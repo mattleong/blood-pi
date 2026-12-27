@@ -1,0 +1,212 @@
+namespace pi.tui
+
+/// Byte range in the editor. After accepting a directory the editor displays
+/// the plain path and keeps the trigger position for the next search.
+@derive(Copy)
+priv struct PathToken {
+    start: u64,
+    name: u64,
+    recursive: bool,
+    quoted: bool,
+}
+
+priv fn separator(c: u32) -> bool {
+    std.text.is_whitespace(std.text.Char(c)) ||
+        c is '，' | '。' | '、' | '．' | '：' | '；' | '！' | '？' | '（' | '）' | '［' | '］' | '｛' | '｝' |
+             '“' | '”' | '‘' | '’' | '…' | '—' | '「' | '」' | '『' | '』' | '《' | '》'
+}
+
+priv fn filename_start(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let close = match text.byte(i) {
+            '(' => ")", '[' => "]", '{' => "}", '<' => ">", '`' => "`", _ => break,
+        }
+        if text[i + 1..].contains(close) { break }
+        i += 1
+    }
+    i
+}
+
+priv fn path_token(editor: Editor, retained: Option<u64>) -> PathToken {
+    let end = editor.at
+    let start = if (try editor.text[..end].rfind("\n")) is .Ok(at) { at + 1 } else { 0 }
+    let quote: Option<u64> = .None
+    let at = start
+    while at < end {
+        let c = std.text.scalar_at(editor.text, at)
+        let next = at + std.text.scalar_len(editor.text.byte(at))
+        if c == '"' {
+            if quote.is_some() { quote = .None; start = next }
+            else { quote = .Some(at) }
+        } else if quote.is_none() && (separator(c) || c is '\'' | '=') { start = next }
+        at = next
+    }
+    start = filename_start(editor.text[..end], start)
+    let name = start
+    let trigger = start < end && editor.text.byte(start) == '@'
+    if trigger { name += 1 }
+    let quoted = quote == .Some(name)
+    if quoted { name += 1 }
+    PathToken { start, name, recursive: trigger || retained == .Some(start), quoted }
+}
+
+priv fn insertion(path: str, token: PathToken) -> str {
+    let value = if token.recursive && path.starts_with("!") { "./$path" } else { path.clone() }
+    let absolute = token.recursive && path.starts_with("/") && !path[1..].contains("/")
+    if token.quoted || absolute { return "\"$value\"" }
+    for c in value.chars() {
+        if separator(c) { return "\"$value\"" }
+    }
+    value
+}
+
+priv fn path_item(display: str, name: str, directory: bool, token: PathToken) -> Choice {
+    let suffix = if directory { "/" } else { "" }
+    Choice {
+        key: insertion("$display$suffix", token), title: "$name$suffix",
+        detail: if token.recursive { display.clone() } else { "" },
+    }
+}
+
+priv struct Candidate {
+    score: u64,
+    depth: u64,
+    size: u64,
+    choice: Choice,
+}
+
+priv struct FileSearch {
+    token: PathToken,
+    directory: str,
+    prefix: str,
+    query: str,
+    sensitive: bool,
+    walker: walk.Walk,
+    shallow: bool = true,
+    hits: u64 = 0,
+    found: Vec<Candidate> = [],
+}
+
+priv fn file_walker(dir: str, depth: u64) -> walk.Walk {
+    walk.Walk.new(walk.Options {
+        roots: [dir.clone()], hidden: true, no_ignore: false, max_depth: depth, gitignore: .RepoOnly,
+        excludes: [], enter_git: false,
+    })
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? return false
+    stat.kind == .Dir
+}
+
+priv fn file_search(paths: pi.Paths, raw: str, token: PathToken) -> FileSearch needs { std.sys.Fs } {
+    let split = if (try raw.rfind("/")) is .Ok(pos) { pos + 1 } else { 0 }
+    let prefix = raw[..split].clone()
+    let query = raw[split..].clone()
+    if raw == "~" && !token.recursive { prefix = "~/"; query = "" }
+    let directory = if prefix.is_empty() { paths.cwd.clone() } else { paths.resolve(prefix) }
+    if token.recursive && !prefix.is_empty() && !is_directory(directory) {
+        directory = paths.cwd.clone()
+        query = raw.clone()
+        prefix = ""
+    }
+    let lower = std.text.lower(query)
+    let sensitive = token.recursive && query != lower
+    FileSearch { token, directory: directory.clone(), prefix, query: if sensitive { query } else { lower },
+        sensitive, walker: file_walker(directory, 1) }
+}
+
+priv fn safe_file(name: str) -> bool {
+    for c in name.chars() {
+        if c < 32 || c == 127 || c == '"' { return false }
+    }
+    true
+}
+
+priv fn file_score(query: str, rel: str, name: str, folder: bool) -> u64 {
+    if query.is_empty() { return 1 }
+    let base = std.text.lower(name)
+    let lower = std.text.lower(query)
+    let score: u64 = if base == lower { 100 } else if base.starts_with(lower) { 80 }
+        else if base.contains(lower) { 50 } else if query.contains("/") && std.text.lower(rel).contains(lower) { 30 }
+        else { return 0 }
+    if folder { score + 10 } else { score }
+}
+
+/// A short slice keeps navigation and abort responsive in large checkouts.
+/// Two passes guarantee that matches one level down are considered first.
+priv fn read_slice(mut search: FileSearch) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + 3_000_000
+    loop {
+        let next: Option<walk.Entry> = if search.hits >= 100 { .None } else { search.walker.next() }
+        if next is .Some(entry) {
+            if (search.shallow || entry.depth > 1) && safe_file(entry.rel) {
+                let folder = entry.kind == .Dir
+                let matches = if search.query.contains("/") { entry.rel.contains(search.query) } else { entry.name.contains(search.query) }
+                let score = if search.sensitive && !matches { 0 } else { file_score(search.query, entry.rel, entry.name, folder) }
+                if score > 0 {
+                    let path = "${search.prefix}${entry.rel}"
+                    let choice = path_item(path, entry.name, folder, search.token)
+                    let size = edit_column(entry.rel) + if folder { 1 } else { 0 }
+                    search.found.push(Candidate { score, choice, depth: entry.depth, size })
+                    search.hits += 1
+                }
+            }
+        } else if search.shallow {
+            search.shallow = false
+            search.hits = 0
+            search.walker = file_walker(search.directory, 0)
+        } else { return false }
+        if std.sys.Clock.now() >= deadline { return true }
+    }
+}
+
+// Sort common punctuation before letters, then compare case-insensitively.
+priv fn name_weight(c: u8) -> u8 {
+    if c >= 128 || std.text.is_ascii_alnum(c) { return std.text.ascii_lower(c) }
+    let marks = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+    std.text.find_byte_in(marks, 0, marks.len(), c).to_u8()
+}
+
+priv fn name_order(a: str, b: str) -> Ordering {
+    let tied: Ordering = .Equal
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        if x == y { continue }
+        let l = name_weight(x)
+        let r = name_weight(y)
+        if l != r { return if l < r { .Less } else { .Greater } }
+        if tied == .Equal { tied = if x > y { .Less } else { .Greater } }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { tied }
+}
+
+priv fn ranked(mut search: FileSearch) -> Vec<Choice> {
+    search.found.sort_by { a, b =>
+        if a.score != b.score { if a.score > b.score { .Less } else { .Greater } }
+        else if a.depth != b.depth { if a.depth < b.depth { .Less } else { .Greater } }
+        else if a.size != b.size { if a.size < b.size { .Less } else { .Greater } }
+        else { name_order(a.choice.detail, b.choice.detail) }
+    }
+    [search.found[i].choice.clone() for i in 0..std.num.min(20, search.found.len())]
+}
+
+priv fn direct_files(search: FileSearch) -> Vec<Choice> needs { std.sys.Fs } {
+    let files: Vec<Choice> = []
+    let entries = std.sys.Fs.list(search.directory) ?? return files
+    for item in entries {
+        if !std.text.lower(item.name).starts_with(search.query) || !safe_file(item.name) { continue }
+        let directory = item.kind == .Dir ||
+            item.kind == .Symlink && is_directory(std.path.join(search.directory, item.name))
+        files.push(path_item("${search.prefix}${item.name}", item.name, directory, search.token))
+    }
+    files.sort_by { a, b =>
+        let first = a.title.ends_with("/")
+        let second = b.title.ends_with("/")
+        if first == second { name_order(a.title, b.title) }
+        else if first { .Less } else { .Greater }
+    }
+    files
+}

@@ -1,0 +1,225 @@
+namespace pi.intercom
+
+/// One activation per displayed root. Jobs and nested agents never receive
+/// registry credentials or a reference to the owning Agent.
+pub struct Address {
+    pub registry: Registry,
+    pub instance: str,
+    pub me: Identity,
+}
+
+pub shareable service Hub {
+    fn begin(move address: Address, move last: Last) -> u64
+    fn current(ticket: u64) -> bool
+    fn address(ticket: u64) -> Option<Address>
+    fn next_publication(retired: u64) -> Option<u64>
+    fn attach(ticket: u64, move fd: std.os.Fd) -> bool
+    fn rename(ticket: u64, name: str)
+    fn failed(ticket: u64, reason: str)
+    fn error(ticket: u64) -> str
+    fn finish(ticket: u64)
+    fn receiving(ticket: u64, change: Option<bool>) -> bool
+    fn running(ticket: u64, busy: bool, interrupted: bool)
+    fn resume(ticket: u64)
+    fn set_last(ticket: u64, move last: Last)
+    fn pending(ticket: u64) -> bool
+    fn drain(ticket: u64) -> Vec<Inbound>
+    fn accept(ticket: u64, move request: Request) -> Reply
+}
+
+priv struct Mailbox {
+    last: Last = Last {},
+    receiving: bool = true,
+    busy: bool = false,
+    interrupted: bool = false,
+    backlog: Vec<Inbound> = [],
+    error: str = "",
+}
+
+priv fn Mailbox.holding(m: Mailbox) -> bool needs { pi.kernel.Dispatcher } { m.interrupted || pi.kernel.Dispatcher.blocked() }
+priv fn Mailbox.state(m: Mailbox) -> State needs { pi.kernel.Dispatcher } { if m.busy || !m.holding() && !m.backlog.is_empty() { .Busy } else { .Idle } }
+
+priv fn Mailbox.answer(mut m: Mailbox, me: Identity, move request: Request) -> Reply needs { pi.kernel.Dispatcher } {
+    if !m.error.is_empty() { return .Refused(.SessionUnavailable) }
+    match move request {
+        .Describe => .Description { sender: me.clone(), state: m.state() },
+        .ReadLast => {
+            let latest = m.last.clone()
+            latest.state = m.state()
+            .Last(move latest)
+        },
+        .Deliver(message) => {
+            if !m.receiving { return .Refused(.SessionReceiveDisabled) }
+            if !message.valid() { return .Refused(.SessionUnavailable) }
+            let disposition: Disposition = if m.holding() { .Held } else if m.state() == .Busy { .Queued } else { .Woken }
+            m.backlog.push(move message)
+            .Delivered(disposition)
+        },
+    }
+}
+
+priv struct Slot {
+    ticket: u64 = 0,
+    publishing: bool = false,
+    address: Option<Address> = .None,
+    mailbox: Mailbox = Mailbox {},
+    control: Option<std.os.Fd> = .None,
+}
+
+priv fn Slot.current(s: Slot, ticket: u64) -> bool { s.ticket == ticket && s.address.is_some() }
+
+priv fn Slot.disconnect(mut s: Slot) needs { std.sys.Net } {
+    match move std.Option.take(mut s.control) { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => {} }
+}
+
+priv fn Slot.close(mut s: Slot) needs { std.sys.Net } {
+    s.address = .None
+    s.mailbox = Mailbox {}
+    s.disconnect()
+}
+
+priv fn dispose(move slot: std.sync.Mutex<Slot>) needs { std.sys.Net } {
+    let Slot { control, .. } = std.sync.Mutex.into_inner(move slot)
+    match move control { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => {} }
+}
+
+pub layer Hub.Local: Hub needs { pi.kernel.Dispatcher, std.sys.Net } {
+    let slot: std.sync.Mutex<Slot> = std.sync.Mutex.new<Slot>(Slot {})
+    defer dispose(move slot)
+    fn begin(move address: Address, move last: Last) -> u64 {
+        let (ticket, start) = slot.with { mut s =>
+            s.close()
+            s.ticket += 1
+            s.address = .Some(move address)
+            s.mailbox.last = move last
+            let start = !s.publishing
+            s.publishing = true
+            (s.ticket, start)
+        }
+        if start { pi.kernel.Dispatcher.schedule(.Intercom(ticket)) }
+        ticket
+    }
+    // Share only the publisher task. A new activation still owns its own
+    // address, credentials and mailbox. Hand off under the same lock as
+    // begin so a session switch racing retirement cannot lose the wakeup.
+    fn next_publication(retired: u64) -> Option<u64> {
+        slot.with { mut s =>
+            if s.ticket != retired && s.address.is_some() { return .Some(s.ticket) }
+            s.publishing = false
+            .None
+        }
+    }
+    fn current(ticket: u64) -> bool { slot.with { mut s => s.current(ticket) } }
+    fn address(ticket: u64) -> Option<Address> {
+        slot.with { mut s =>
+            if ticket == s.ticket { s.address.clone() } else { .None }
+        }
+    }
+    fn attach(ticket: u64, move fd: std.os.Fd) -> bool {
+        slot.with { mut s =>
+            if !s.current(ticket) || s.control.is_some() {
+                std.sys.Net.close_quiet(move fd)
+                return false
+            }
+            let old = std.mem.replace(mut s.control, .Some(move fd))
+            match move old { .Some(f) => std.sys.Net.close_quiet(move f), .None => {} }
+            true
+        }
+    }
+    fn rename(ticket: u64, name: str) {
+        slot.with { mut s =>
+            if !s.current(ticket) { return }
+            let address = std.Option.take(mut s.address) ?? return
+            address.me.name = prefix(name, 1024)
+            s.address = .Some(move address)
+            if s.control is .Some(fd) {
+                let _ = std.sys.Net.send_from(fd, std.bytes.Bytes.from_vec(['r']), 0) ?? 0
+            }
+        }
+    }
+    fn failed(ticket: u64, reason: str) {
+        slot.with { mut s =>
+            if s.current(ticket) {
+                s.disconnect()
+                s.mailbox.error = reason.clone()
+            }
+        }
+    }
+    fn error(ticket: u64) -> str {
+        slot.with { mut s =>
+            if s.current(ticket) { s.mailbox.error.clone() } else { "Intercom is inactive." }
+        }
+    }
+    fn finish(ticket: u64) { slot.with { mut s => if ticket == s.ticket { s.close() } } }
+    fn receiving(ticket: u64, change: Option<bool>) -> bool {
+        slot.with { mut s =>
+            if !s.current(ticket) { return false }
+            if change is .Some(value) { s.mailbox.receiving = value }
+            s.mailbox.receiving
+        }
+    }
+    fn running(ticket: u64, busy: bool, interrupted: bool) {
+        slot.with { mut s =>
+            if s.current(ticket) {
+                s.mailbox.busy = busy
+                if interrupted { s.mailbox.interrupted = true }
+            }
+        }
+    }
+    fn resume(ticket: u64) {
+        slot.with { mut s =>
+            if s.current(ticket) { s.mailbox.interrupted = false }
+        }
+    }
+    fn set_last(ticket: u64, move last: Last) {
+        slot.with { mut s => if s.current(ticket) { s.mailbox.last = move last } }
+    }
+    fn pending(ticket: u64) -> bool {
+        slot.with { mut s => s.current(ticket) && !s.mailbox.holding() && !s.mailbox.backlog.is_empty() }
+    }
+    fn drain(ticket: u64) -> Vec<Inbound> {
+        slot.with { mut s =>
+            if s.current(ticket) && !s.mailbox.holding() { return std.mem.take(mut s.mailbox.backlog) }
+            []
+        }
+    }
+    fn accept(ticket: u64, move request: Request) -> Reply {
+        let answer: Reply = slot.with { mut s =>
+            if ticket == s.ticket && s.address is .Some(addr) { return s.mailbox.answer(addr.me, move request) }
+            .Refused(.SessionUnavailable)
+        }
+        if answer is .Delivered(_) { pi.kernel.Dispatcher.notify() }
+        answer
+    }
+}
+
+test "one publisher handles overlapping replacements and restarts after retirement" {
+    provide { std.sys.Host, pi.kernel.Dispatcher.Local, Hub.Local } {
+        let address = Address {
+            registry: Registry { root: "/unused", uid: 1 },
+            instance: "example", me: Identity { session_id: "first", cwd: "/work" },
+        }
+        let first = Hub.begin(address.clone(), Last {})
+        assert !Hub.receiving(first, .Some(false))
+        Hub.finish(first)
+        let skipped = Hub.begin(address.clone(), Last {})
+        Hub.finish(skipped)
+        address.me.session_id = "current"
+        let current = Hub.begin(address.clone(), Last {})
+        assert Hub.address(first).is_none() && Hub.address(skipped).is_none()
+        assert !Hub.current(first) && !Hub.current(skipped) && Hub.current(current)
+        assert Hub.receiving(current, .None)
+        assert Hub.next_publication(first) == .Some(current)
+        Hub.failed(first, "stale")
+        assert Hub.error(current).is_empty()
+        Hub.finish(current)
+        assert Hub.next_publication(current).is_none()
+        let last = Hub.begin(move address, Last {})
+        Hub.finish(last)
+        assert Hub.next_publication(last).is_none()
+        pi.kernel.Dispatcher.close()
+        assert pi.kernel.Dispatcher.next() is .Some(.Start(_))
+        assert pi.kernel.Dispatcher.next() is .Some(.Start(_))
+        assert pi.kernel.Dispatcher.next().is_none()
+    }
+}

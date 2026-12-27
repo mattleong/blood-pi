@@ -1,0 +1,119 @@
+namespace pi
+
+// generatedAt from @earendil-works/pi-ai 1.12.0's model-data manifest.
+// Match upstream's strict comparison, including milliseconds.
+priv const CATALOG_GENERATED_AT: u64 = 1_798_223_509_425
+priv const CATALOG_INTERVAL: u64 = 14_400_000
+
+priv enum CatalogSource {
+    Public,
+    Personal,
+    Gateway { origin: str },
+}
+
+priv fn catalog_source(auth: Auth, provider: str) -> Option<CatalogSource> {
+    if auth.providers.get_view(provider) is .Some(spec) && spec.oauth == "radius" && !spec.base_url.is_empty() {
+        let address = spec.base_url.clone()
+        while address.ends_with("/") { address = address[..address.len() - 1].clone() }
+        if address.ends_with("/v1") { address = address[..address.len() - 3].clone() }
+        if !address.contains("://") { address = "https://$address" }
+        let url = std.url.parse(address) ?? return .None
+        if !(url.scheme is "http" | "https") || url.host.is_empty() || !url.userinfo.is_empty() { return .None }
+        let host = if url.scheme == "https" && url.port == .Some(443) || url.scheme == "http" && url.port == .Some(80) {
+            url.host.clone()
+        } else { ws.authority(url) }
+        return .Some(.Gateway { origin: "${url.scheme}://${std.text.lower(host)}" })
+    }
+    if provider == "radius" { return .Some(.Gateway { origin: RADIUS_ORIGIN }) }
+    if provider == "openrouter" { return .Some(.Personal) }
+    for (id, _) in ai.defaults() { if id == provider { return .Some(.Public) } }
+    .None
+}
+
+priv fn gateway_origin(auth: Auth, id: str) -> str {
+    if id == "radius" || auth.providers.get_view(id) is .Some(c) && c.oauth == "radius" {
+        if catalog_source(auth, id) is .Some(.Gateway { origin }) { return origin.clone() }
+    }
+    ""
+}
+
+priv fn catalog_key(model: ai.Model) -> str {
+    match model.kind {
+        .Chat => "c:${model.id}",
+        .Image => "i:${model.id}",
+        .Classifier => "d:${model.id}",
+    }
+}
+
+/// Stable merge by type and id. One id may name both a chat and an image model.
+priv fn merge_catalog(mut models: Vec<ai.Model>, id: str, move updates: Vec<ai.Model>, replace: bool) {
+    if replace { models.retain { model => model.provider != id } }
+    let positions: Map<str, u64> = Map.new()
+    if !replace {
+        for i in 0..models.len() {
+            if models[i].provider == id { positions.insert(catalog_key(models[i]), i) }
+        }
+    }
+    for model in move updates {
+        if model.provider != id || model.id.is_empty() { continue }
+        let key = catalog_key(model)
+        if positions.lookup(key) is .Some(at) { models[at] = move model }
+        else {
+            positions.insert(move key, models.len())
+            models.push(move model)
+        }
+    }
+}
+
+priv fn migrate_router(mut models: Vec<ai.Model>) {
+    if (models.any { m => m.api == "openrouter-chat-images" }) { return }
+    for m in mut models {
+        if m.api == "openrouter-images" { m.api = "openrouter-chat-images" }
+    }
+}
+
+priv fn apply_stored(mut models: Vec<ai.Model>, provider: str, source: CatalogSource, entry: std.json.Cursor)
+    fails { std.json.Bad } {
+    match source {
+        .Public => { if entry.u64_or("lastModified", 0)? <= CATALOG_GENERATED_AT { return } },
+        .Gateway { origin, .. } => { if entry.str_or("source", "")? != origin { return } },
+        _ => {},
+    }
+    let rows = entry.field("models")?
+    let updates: Vec<ai.Model> = []
+    while rows.next_elem()? is .Some(row) {
+        let model = row.decode<ai.Model>() ?? continue
+        if model.provider == provider && !model.id.is_empty() { updates.push(move model) }
+    }
+    if source is .Personal {
+        if updates.is_empty() { return }
+        migrate_router(mut updates)
+    }
+    merge_catalog(mut models, provider, move updates, !(source is .Public))
+}
+
+priv fn store_file(auth: Auth) -> str {
+    std.path.join(std.path.parent(auth.path) ?? ".", "models-store.json")
+}
+
+priv fn store_body(auth: Auth) -> str needs { std.sys.Fs } {
+    let content = std.sys.Fs.read_text(store_file(auth)) ?? return ""
+    if content.starts_with("\u{feff}") { return content[3..].clone() }
+    content
+}
+
+/// The store is a cache. A malformed provider or an unknown future model kind
+/// must not prevent startup. Skip inactive groups without materializing JSON.
+priv fn restore_catalogs(mut models: Vec<ai.Model>, auth: Auth, deferred: Set<str>, remaining: bool) needs { std.sys.Fs } {
+    let body = store_body(auth)
+    if body.is_empty() { return }
+    let fields = std.json.Cursor.new(body)
+    loop {
+        let next = fields.next_field() ?? return
+        let .Some(field) = next else { break }
+        let id = field.key_str() ?? continue
+        if deferred.contains(id) != remaining { continue }
+        let source = catalog_source(auth, id) ?? continue
+        apply_stored(mut models, id, source, field.value) ?? ()
+    }
+}

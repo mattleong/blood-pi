@@ -1,0 +1,132 @@
+namespace pi
+
+pub const SESSION_VERSION: u64 = 3
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Header {
+    @std.Json(rename: "type") pub kind: str = "session",
+    pub version: u64 = SESSION_VERSION,
+    pub id: str,
+    pub timestamp: str,
+    pub cwd: str,
+    @std.Json(omit_empty) pub parent_session: str = "",
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum Record {
+    Message { message: ai.Message },
+    ThinkingLevelChange { thinking_level: ai.Thinking },
+    ModelChange { provider: str, model_id: str },
+    SessionInfo { @std.Json(omit_empty) name: str = "" },
+    Label { target_id: str, @std.Json(omit_empty) label: str = "" },
+    ContextEdit { target_id: str, replacement: Option<std.json.Value> },
+    Custom { custom_type: str, @std.Json(omit_empty) data: Option<std.json.Value> = .None },
+    CustomMessage {
+        custom_type: str,
+        content: std.json.Value,
+        display: bool,
+        @std.Json(omit_empty) details: Option<std.json.Value> = .None,
+    },
+    Usage { kind: str, provider: str, model: str, usage: ai.Usage, @std.Json(omit_empty) note: str = "" },
+    Compaction {
+        summary: str,
+        first_kept_entry_id: str,
+        tokens_before: u64,
+        @std.Json(omit_empty) system_message: Option<ai.Message> = .None,
+        @std.Json(omit_empty) usage: Option<ai.Usage> = .None,
+        @std.Json(omit_empty) details: Option<std.json.Value> = .None,
+        @std.Json(omit_empty) from_hook: Option<bool> = .None,
+    },
+    BranchSummary {
+        from_id: str,
+        summary: str,
+        @std.Json(omit_empty) usage: Option<ai.Usage> = .None,
+        @std.Json(omit_empty) details: Option<std.json.Value> = .None,
+        @std.Json(omit_empty) from_hook: Option<bool> = .None,
+    },
+    Unknown,
+}
+
+pub struct Entry {
+    pub id: str,
+    pub parent_id: Option<str>,
+    pub timestamp: str,
+    pub record: Record,
+    // Preserve extension fields we do not own when forking or exporting a loaded entry.
+    priv original: str = "",
+}
+
+pub fn Entry.to_wire(entry: Entry) -> std.json.Value {
+    if !entry.original.is_empty() {
+        if (try std.json.Value.parse(entry.original)) is .Ok(value) { return value }
+    }
+    let meta = wire.object([
+        ("id", wire.string(entry.id)),
+        ("parentId", wire.value(entry.parent_id)),
+        ("timestamp", wire.string(entry.timestamp)),
+    ])
+    wire.overlay(wire.value(entry.record), meta)
+}
+
+pub fn Entry.line(entry: Entry) -> str {
+    if !entry.original.is_empty() { return entry.original.clone() }
+    entry.to_wire().encode()
+}
+
+pub fn Entry.time(entry: Entry) -> u64 {
+    let value = std.time.parse_rfc3339(entry.timestamp) ?? return 0
+    std.num.max(value.ns, 0).to_u64() / 1000000
+}
+
+pub fn Entry.conversation(entry: Entry) -> bool {
+    if entry.record is .Message(m) { return m is .User { .. } | .Assistant { .. } }
+    // A standalone /openai image request is a user turn even when no
+    // inference follows. With save=none this may be its only stored copy.
+    entry.record is .CustomMessage { custom_type, display: true, .. } && custom_type == "openai-image"
+}
+
+priv fn decode_record(data: std.json.Value) -> Record {
+    if wire.text(data, "type") == "message" {
+        let msg = ai.Message.from_wire(wire.field(data, "message")) ?? return .Unknown
+        return .Message(msg)
+    }
+    std.json.decode<Record>(data.encode()) ?? .Unknown
+}
+
+priv fn migrate_entry(value: std.json.Value, version: u64, entries: Vec<Entry>) -> std.json.Value {
+    let patch = std.json.object()
+    if version < 2 {
+        let index = entries.len()
+        // Deterministic legacy IDs keep in-memory projection stable across independent readers.
+        patch.push("id", .Str(std.text.fmt_hex_u64(index + 1, 8)))
+        patch.push("parentId", if index == 0 { .Null } else { wire.string(entries[index - 1].id) })
+        let first = wire.count(value, "firstKeptEntryIndex")
+        if first > 0 && first <= index {
+            patch.push("firstKeptEntryId", wire.string(entries[first - 1].id))
+        }
+    }
+    let message = wire.field(value, "message")
+    if wire.text(message, "role") == "hookMessage" {
+        patch.push("message", wire.overlay(message, wire.object([("role", .Str("custom"))])))
+    }
+    wire.overlay(value, patch.finish())
+}
+
+priv fn entry_from_line(line: str, version: u64, entries: Vec<Entry>) -> Option<Entry> {
+    let value = std.json.Value.parse(line) ?? return .None
+    if !value.is_object() || wire.text(value, "type") == "session" { return .None }
+    if version < SESSION_VERSION { value = migrate_entry(value, version, entries) }
+    let id = wire.text(value, "id")
+    if id.is_empty() { return .None }
+    let record = decode_record(value)
+    let original = if version < SESSION_VERSION { value.encode() } else { line.clone() }
+    .Some(Entry {
+        id,
+        parent_id: wire.field(value, "parentId").as_str(),
+        timestamp: wire.text(value, "timestamp"),
+        record,
+        original,
+    })
+}

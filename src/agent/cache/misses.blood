@@ -1,0 +1,110 @@
+namespace pi
+
+priv struct CachedPrompt {
+    tokens: u64,
+    reported: bool,
+    timestamp: u64,
+    model: str,
+}
+
+@derive(Copy)
+pub struct CacheMiss {
+    pub tokens: u64,
+    pub cost: f64,
+    pub idle_ms: u64,
+    pub switched: bool,
+}
+
+pub struct CacheMeter {
+    previous: Option<CachedPrompt> = .None,
+    pub count: u64 = 0,
+    pub tokens: u64 = 0,
+    pub cost: f64 = 0.0,
+}
+
+priv fn served_key(m: ai.Assistant) -> str {
+    let id = if m.response_model.is_empty() { m.model.clone() } else { m.response_model.clone() }
+    "${m.provider}/$id"
+}
+
+priv fn lost_cache(prev: CachedPrompt, m: ai.Assistant, model: str, models: Vec<ai.Model>) -> Option<CacheMiss> {
+    let u = m.usage
+    if !prev.reported && u.cache_read + u.cache_write == 0 { return .None }
+    let common = std.num.min(prev.tokens, u.prompt_tokens())
+    if u.cache_read >= common || common - u.cache_read <= 1024 { return .None }
+    let tokens = common - u.cache_read
+    let paid = u.input + u.cache_write
+    let amounts = u.cost.amounts
+    let price = if paid == 0 { 0.0 } else { (amounts.input + amounts.cache_write) / paid.to_f64() }
+    let read = if u.cache_read > 0 { amounts.cache_read / u.cache_read.to_f64() }
+        else if (models.find_index { model => model.provider == m.provider && model.id == m.model }) is .Some(index) {
+            models[index].cost.base.cache_read / 1_000_000.0
+        } else { 0.0 }
+    let idle_ms = if m.timestamp >= prev.timestamp { m.timestamp - prev.timestamp } else { 0 }
+    .Some(CacheMiss { tokens, cost: tokens.to_f64() * std.num.max(0.0, price - read), idle_ms, switched: prev.model != model })
+}
+
+/// Scan in branch order. A summary starts a different prefix. An ordinary
+/// model switch still bills the old prefix and must remain visible.
+pub fn CacheMeter.record(mut meter: CacheMeter, entry: Entry, models: Vec<ai.Model>) -> Option<CacheMiss> {
+    match entry.record {
+        .Compaction { .. } | .BranchSummary { .. } => meter.previous = .None,
+        .Usage { kind: "cache_warm", provider, model, usage, .. } if usage.prompt_tokens() > 0 => {
+            meter.previous = .Some(CachedPrompt {
+                tokens: usage.prompt_tokens(), reported: true, timestamp: entry.time(), model: "$provider/$model",
+            })
+        },
+        .Message(.Assistant(m)) if m.usage.prompt_tokens() > 0 => {
+            let reported = m.usage.cache_read + m.usage.cache_write > 0
+            let model = served_key(m)
+            let miss: Option<CacheMiss> = .None
+            if meter.previous is .Some(prev) {
+                miss = lost_cache(prev, m, model, models)
+                reported = reported || prev.reported
+            }
+            meter.previous = .Some(CachedPrompt { tokens: m.usage.prompt_tokens(), reported, timestamp: m.timestamp, model })
+            if miss is .Some(loss) {
+                meter.count += 1
+                meter.cost += loss.cost
+                meter.tokens += loss.tokens
+            }
+            return miss
+        },
+        _ => {},
+    }
+    .None
+}
+
+test "cache tracking ignores small misses, resets on summaries, and accounts for the serving model" {
+    let track = CacheMeter {}
+    let billed = ai.Usage { input: 10000, cost: ai.Cost { amounts: ai.Rates { input: 1.0 } } }
+    let model = ai.Model {
+        provider: "test", id: "selected", name: "Selected", api: "test", base_url: "",
+        cost: ai.Prices { base: ai.Rates { cache_read: 10.0 }, tiers: [], image_output: .None },
+    }
+    let message = ai.Assistant {
+        provider: "test", model: "selected", response_model: "physical", api: "test",
+        usage: billed.clone(), timestamp: 1000,
+    }
+    let row = Entry { id: "a", parent_id: .None, timestamp: "1970-01-01T00:00:01Z", record: .Message(.Assistant(message.clone())) }
+    let models: Vec<ai.Model> = [model]
+    assert track.record(row, models).is_none()
+    assert track.record(row, models).is_none()
+    let cached = Entry { record: .Usage {
+        kind: "cache_warm", provider: "test", model: "physical", usage: ai.Usage { cache_read: 10000 },
+    }, ..row.clone() }
+    assert track.record(cached, models).is_none()
+    let .Some(miss) = track.record(row, models) else { assert false; return }
+    assert !miss.switched && miss.tokens == 10000 && miss.idle_ms == 0
+    assert miss.cost > 0.899 && miss.cost < 0.901
+    let different = ai.Assistant { response_model: "other", timestamp: 500000, ..message.clone() }
+    let change = Entry { record: .Message(.Assistant(different)), ..row.clone() }
+    let .Some(switch) = track.record(change, models) else { assert false; return }
+    assert switch.switched && switch.idle_ms == 499000
+    let tiny = ai.Assistant { usage: ai.Usage { input: 1024, cache_read: 8976 }, ..message.clone() }
+    assert track.record(Entry { record: .Message(.Assistant(tiny)), ..row.clone() }, models).is_none()
+    let compact = Entry { record: .Compaction { summary: "done", first_kept_entry_id: "a", tokens_before: 30000 }, ..row.clone() }
+    assert track.record(compact, models).is_none()
+    assert track.record(row, models).is_none()
+    assert track.count == 2 && track.tokens == 20000
+}

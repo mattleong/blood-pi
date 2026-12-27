@@ -1,0 +1,158 @@
+namespace pi.tui
+
+/// OSC 7501 carries only run state, the session name, dialog titles and
+/// first-line errors. Never echo prompts, answers, tool input or output.
+pub const STATUS_QUERY: str = "\x1b]7501;?\x1b\\"
+pub const STATUS_CLEAR: str = "\x1b]7501;state=clear\x1b\\"
+
+@derive(Copy, Eq)
+pub enum WaitKind { Question, Permission, Auth }
+
+priv struct Dialog {
+    priv kind: WaitKind,
+    priv title: str,
+}
+
+priv enum ResultState { Idle, Done, Error(str) }
+
+pub struct Program {
+    priv enabled: bool = false,
+    priv last: str = "",
+    priv session: str = "",
+    priv name: str = "",
+    priv active: bool = false,
+    priv compacting: bool = false,
+    priv outcome: ResultState = .Idle,
+    priv dialogs: Vec<Dialog> = [],
+}
+
+priv fn first_line(text: str) -> str {
+    let end = std.num.min(text.find_from("\r", 0) ?? text.len(), text.find_from("\n", 0) ?? text.len())
+    text[..end].trim()
+}
+
+priv fn status_line(state: str, message: str = "", wait: Option<WaitKind> = .None) -> str {
+    let fields = "state=$state:app=bpi"
+    if wait is .Some(kind) {
+        let value = match kind { .Question => "question", .Permission => "permission", .Auth => "auth" }
+        fields.push(":kind=$value")
+    }
+    let text = ""
+    for c in message.chars() {
+        if c < 32 || c >= 127 && c < 160 { text.push(" ") }
+        else { std.text.push_scalar(mut text, c) }
+    }
+    text = text.trim()
+    let n = std.num.min(2048, text.len())
+    while n > 0 && !text.is_char_boundary(n) { n -= 1 }
+    if n > 0 { fields.push(":msg=${std.enc.base64_str(text[..n], .Standard)}") }
+    "\x1b]7501;$fields\x1b\\"
+}
+
+priv fn Program.format(p: Program) -> str {
+    if !p.dialogs.is_empty() {
+        let dialog = p.dialogs[p.dialogs.len() - 1]
+        return status_line("blocked", dialog.title, .Some(dialog.kind))
+    }
+    if p.compacting { return status_line("working", "Compacting context") }
+    if p.active { return status_line("working", p.name) }
+    match p.outcome {
+        .Idle => status_line("idle"),
+        .Done => status_line("done", p.name),
+        .Error(message) => status_line("error", if message.is_empty() { "Error" } else { message.clone() }),
+    }
+}
+
+priv fn Program.report(mut p: Program) needs { std.sys.Stdio } {
+    if !p.enabled { return }
+    let text = p.format()
+    if text == p.last { return }
+    std.sys.Stdio.write_out_no_sigpipe(text) ?? ()
+    p.last = text
+}
+
+pub fn Program.supported(mut p: Program) needs { std.sys.Stdio } {
+    p.enabled = true
+    p.report()
+}
+
+pub fn Program.clear(p: Program) needs { std.sys.Stdio } {
+    if p.enabled { std.sys.Stdio.write_out_no_sigpipe(STATUS_CLEAR) ?? () }
+}
+
+pub fn Program.restore(mut p: Program) needs { std.sys.Stdio } {
+    p.last = ""
+    p.report()
+}
+
+pub fn Program.session(mut p: Program, id: str, name: str) needs { std.sys.Stdio } {
+    if p.session != id {
+        p.active = false
+        p.compacting = false
+        p.outcome = .Idle
+        p.session = id.clone()
+    }
+    p.name = name.clone()
+    p.report()
+}
+
+pub fn Program.block(mut p: Program, kind: WaitKind, title: str) needs { std.sys.Stdio } {
+    p.dialogs.push(Dialog { kind, title: first_line(title) })
+    p.report()
+}
+
+pub fn Program.unblock(mut p: Program) needs { std.sys.Stdio } {
+    if p.dialogs.is_empty() { return }
+    p.dialogs.truncate(p.dialogs.len() - 1)
+    p.report()
+}
+
+priv fn outcome(aborted: bool, error: str) -> ResultState {
+    if aborted { return .Idle }
+    if !error.is_empty() { return .Error(first_line(error)) }
+    .Done
+}
+
+pub enum WorkerState { Busy, Question(str), Idle, Done, Error(str) }
+
+pub fn Program.worker(mut p: Program, id: str, name: str, state: WorkerState) needs { std.sys.Stdio } {
+    p.session = id.clone()
+    p.name = name.clone()
+    p.active = state is .Busy
+    p.dialogs = []
+    if state is .Question(title) { p.dialogs.push(Dialog { kind: .Question, title: title.clone() }) }
+    p.outcome = match state {
+        .Error(message) => .Error(first_line(message)),
+        .Done => .Done,
+        _ => .Idle,
+    }
+    p.report()
+}
+
+pub fn Program.observe(mut p: Program, event: pi.Event) needs { std.sys.Stdio } {
+    match event {
+        .AgentStart => { p.active = true; p.outcome = .Done },
+        .MessageEnd(.Assistant(message)) => {
+            p.outcome = if message.stop_reason == .Error { .Error(first_line(message.error_message)) } else { .Done }
+        },
+        .CompactionStart { .. } => p.compacting = true,
+        .CompactionEnd { aborted, reason, error_message, .. } => {
+            p.compacting = false
+            if p.active {
+                if aborted || !error_message.is_empty() { p.outcome = outcome(aborted, error_message) }
+            } else if aborted || reason == "manual" { p.outcome = outcome(aborted, error_message) }
+        },
+        .AgentSettled { aborted } => { p.active = false; if aborted { p.outcome = .Idle } },
+        .SessionInfoChanged(name) => p.name = name.clone(),
+        _ => return,
+    }
+    p.report()
+}
+
+test "program status messages remain valid utf8 and bounded on the wire" {
+    let long = "a${std.text.repeat("雪", 900)}"
+    let encoded = std.enc.base64_str("a${std.text.repeat("雪", 682)}", .Standard)
+    assert status_line("done", long) == "\x1b]7501;state=done:app=bpi:msg=$encoded\x1b\\"
+    assert status_line("working", "  a\x07b  ") == status_line("working", "a b")
+    assert first_line("  test\r\nsecret") == "test"
+}

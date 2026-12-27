@@ -1,0 +1,83 @@
+namespace pi
+
+priv fn per_million(pricing: std.json.Value, key: str, fallback: f64) -> f64 {
+    let price = std.num.parse_f64(wire.text(pricing, key)) ?? return fallback
+    let scaled = price * 1_000_000_000_000.0
+    if !scaled.is_finite() || price < 0.0 { return fallback }
+    scaled.round() / 1_000_000.0
+}
+
+priv fn router_rates(pricing: std.json.Value, base: ai.Rates) -> ai.Rates {
+    ai.Rates {
+        input: per_million(pricing, "prompt", base.input),
+        output: per_million(pricing, "completion", base.output),
+        cache_read: per_million(pricing, "input_cache_read", base.cache_read),
+        cache_write: per_million(pricing, "input_cache_write", base.cache_write),
+    }
+}
+
+priv fn router_prices(pricing: std.json.Value) -> ai.Prices {
+    let base = router_rates(pricing, ai.Rates {})
+    let tiers: Vec<ai.Tier> = []
+    for rule in wire.items(wire.field(pricing, "overrides")) {
+        if rule.get_view("utc_start").is_some() || rule.get_view("utc_end").is_some() ||
+            rule.get_view("utc_days").is_some() { continue }
+        let threshold = wire.field(rule, "min_prompt_tokens").as_u64() ?? continue
+        tiers.push(ai.Tier { input_tokens_above: threshold, rates: router_rates(rule, base) })
+    }
+    ai.Prices { base, tiers, image_output: .None }
+}
+
+/// Only chat models are filtered by OpenRouter's account-specific list.
+/// An absent/zero limit keeps the value supplied by the catalog.
+priv fn personalize_router(move models: Vec<ai.Model>, move body: std.json.Value) -> Vec<ai.Model> fails { Problem } {
+    let entries = wire.field(body, "data")
+    if !entries.is_array() { fail problem("Invalid OpenRouter model list response.") }
+    let allowed: Map<str, std.json.Value> = Map.new()
+    let rows = wire.items(move entries)
+    for entry in move rows {
+        let id = wire.text(entry, "id")
+        if !id.is_empty() { allowed.insert(move id, move entry) }
+    }
+    let kept: Vec<ai.Model> = []
+    for model in move models {
+        if model.kind == .Chat {
+            let row = allowed.get_view(model.id) ?? continue
+            let top = wire.field(row, "top_provider")
+            let window = wire.count(top, "context_length")
+            if window == 0 { window = wire.count(row, "context_length") }
+            if window > 0 { model.context_window = window }
+            let limit = wire.count(top, "max_completion_tokens")
+            if limit > 0 { model.max_tokens = limit }
+            if row.get_view("pricing") is .Some(pricing) && pricing.is_object() {
+                model.cost = router_prices(pricing)
+            }
+        }
+        kept.push(move model)
+    }
+    kept
+}
+
+priv fn personal_models(auth: Auth, key: str, move remote: Vec<ai.Model>) -> Vec<ai.Model>
+    needs { pi.http.Routing, std.sys.Process, std.sys.Clock, Progress } fails { Problem } {
+    let models = ai.provider_groups { id => id == "openrouter" } ?? fail problem("Invalid bundled OpenRouter catalog.")
+    merge_catalog(mut models, "openrouter", move remote, false)
+    if key.is_empty() { return models }
+    let base = "https://openrouter.ai/api/v1"
+    if auth.providers.get_view("openrouter") is .Some(spec) && !spec.base_url.is_empty() { base = spec.base_url.clone() }
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    let request = http.Request { url: "$base/models/user", timeout_ms: 15000 }
+    request.header("Accept", "application/json")
+    request.header("Authorization", "Bearer $key")
+    let response = http.fetch(request)?
+    if response.head.status is 401 | 403 | 404 { return models }
+    personalize_router(move models, response.json()?)?
+}
+
+test "OpenRouter pricing retains base rates for prompt-length tiers" {
+    let raw = std.json.Value.parse(r#"{"prompt":"0.00000125","completion":"0.000002","input_cache_read":"-2","overrides":[{"utc_start":"12","min_prompt_tokens":1},{"min_prompt_tokens":32,"prompt":"0.0000025"}]}"#)?
+    let price = router_prices(raw)
+    assert price.base.input == 1.25 && price.base.cache_read == 0.0
+    assert price.tiers.len() == 1 && price.tiers[0].input_tokens_above == 32
+    assert price.tiers[0].rates.input == 2.5 && price.tiers[0].rates.output == 2.0
+}

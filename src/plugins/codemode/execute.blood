@@ -1,0 +1,181 @@
+namespace pi
+
+priv fn code_update(mut a: Agent, run: codemode.Run) needs { Runtime, Interaction } fails { Problem } {
+    let partial = tools.Output { content: [], details: .Some(run.details()) }
+    a.publish(.ToolExecutionUpdate {
+        tool_call_id: run.parent.clone(), tool_name: "codemode", args: run.args.clone(), partial_result: partial,
+    })?
+}
+
+priv fn queue_nested(mut a: Agent, mut batch: Batch, mut catalog: codemode.Catalog,
+                     seq: u64, name: str, json: str) needs { Runtime, Interaction } fails { Problem } {
+    if catalog.tool(name).is_none() && name.starts_with("mcp__") {
+        if catalog.namespace_for(name) is .Some(space) && space.pending {
+            a.connections(.Server, space.name)?
+            for server in a.mcp.servers {
+                if "mcp__${mcp.normalized(server.name)}" != space.name { continue }
+                if server.state == .NeedsAuth { fail problem("${space.name} needs a sign-in (/mcp login ${server.name})") }
+                if !server.error.is_empty() { fail problem("${space.name}: ${server.error}") }
+            }
+            catalog = a.script_catalog()
+        }
+    }
+    let tool = catalog.tool(name) ?? fail problem("Tool $name not found")
+    let args = std.json.Value.parse(json) ?? fail problem("Invalid JSON arguments for $name")
+    if !args.is_object() { fail problem("Invalid arguments for $name. Expected a JSON object.") }
+    let id = "${a.tool_parent}/${batch.rows.len() - model_count(batch.rows) + 1}"
+    batch_start(mut batch, mut a, Invocation { id, name: tool.name.clone(), args, sequence: seq })?
+}
+
+priv fn nested_reply(seq: u64, result: tools.Outcome) -> codemode.Reply {
+    if result.output.structured_content is .Some(data) { return codemode.Reply.json(seq, data) }
+    let text = ai.text_content(result.output.content)
+    if result.is_error { return codemode.Reply.reject(seq, text) }
+    codemode.Reply.json(seq, .Str(text))
+}
+
+priv fn flush_nested(mut a: Agent, mut batch: Batch, mut replies: Vec<codemode.Reply>)
+    needs { Runtime, Interaction } fails { Problem } {
+    if batch.calls.is_empty() && batch.models.is_empty() { return }
+    batch_execute(mut batch, mut a)?
+    for call in batch.calls {
+        let outcome = call.outcome ?? fail problem("Missing nested tool result.")
+        replies.push(nested_reply(call.sequence, outcome))
+    }
+    batch.calls.clear()
+    replies.append_move(std.mem.take(mut batch.replies))
+}
+
+priv fn completed_script(mut a: Agent, mut run: codemode.Run, ok: bool, value: str, writes: str)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random, Interaction } fails { Problem } {
+    if !ok {
+        let err = std.json.Value.parse(value) ?? .Null
+        let stack = wire.text(err, "stack")
+        run.error = if !stack.is_empty() { stack } else { wire.text(err, "message", "Script error.") }
+        return
+    }
+    if !value.is_empty() {
+        let parsed = std.json.Value.parse(value) ?? fail problem("Invalid return value from CodeMode.")
+        let text = parsed.as_str() ?? value.clone()
+        run.items.push(ai.Block.text(move text))
+    }
+    commit_store(mut a.session, writes)?
+}
+
+priv fn code_check(mut a: Agent) needs { Runtime, Interaction } fails { Problem } {
+    a.poll()?
+    if a.aborted || a.shutting_down { fail problem("Script aborted") }
+    if a.tool_deadline > 0 && std.sys.Clock.now() >= a.tool_deadline { fail problem("Script timed out.") }
+}
+
+/// The script deadline covers queueing as well as execution. The independent
+/// ceiling bounds a parent holding the last slot while it waits on a child.
+priv fn await_guest(mut a: Agent, slot: kernel.Reservation, limit: u64, start: u64, timeout: u64)
+    needs { Runtime, Interaction } fails { Problem } {
+    let bounded = timeout > 0 && timeout <= 60000
+    let deadline = start + (if bounded { timeout } else { 60000 }) * 1000000
+    if !a.aborted && !a.shutting_down && slot.ready(0) { return }
+    loop {
+        a.poll()?
+        if a.aborted || a.shutting_down { fail problem("Script aborted: Execution aborted") }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            if bounded { fail problem("Script timed out: Execution timed out after $timeout ms while waiting for a free codemode worker") }
+            fail problem("No codemode worker became free within 60 seconds. All $limit workers, shared by every session in this process, are held by other scripts. Retry after they finish.")
+        }
+        if slot.ready(std.num.min(deadline - now, 15000000)) { return }
+    }
+}
+
+priv fn run_script(mut a: Agent, mut run: codemode.Run, move script: codemode.Script)
+    needs { Runtime, Interaction } fails { Problem } {
+    let limit = codemode.worker_limit()
+    let slot = codemode.Workers.request(limit)
+    defer codemode.Workers.release(move slot)
+    await_guest(mut a, slot, limit, run.started, script.timeout_ms) catch {
+        e => { run.unstarted = true; fail move e },
+    }
+    let executable = std.sys.Process.self_path() ?? fail problem("Cannot locate blood pi.")
+    let dir = std.path.parent(executable) ?? fail problem("Cannot locate blood pi installation.")
+    let path = std.path.join(dir, "bpi-js")
+    if !(std.sys.Fs.exists(path) ?? false) { fail problem("CodeMode worker missing. Run scripts/build-runtime.sh to build it.") }
+    let cmd = std.sys.command(path)
+    cmd.env = .Some(["LANG=C"])
+    cmd.cwd = a.config.temp_dir.clone()
+    let pid = Peers.start(cmd, .Worker)?
+    defer Peers.stop(pid)
+    let catalog = a.script_catalog()
+    let start = catalog.start(move script.code, code_store(a.session))
+    Peers.send(pid, std.json.encode(start))?
+    code_update(mut a, run)?
+    loop {
+        code_check(mut a)?
+        let packet = Peers.receive(pid, 15)? ?? continue
+        let events = std.json.decode<Vec<codemode.Packet>>(packet) catch {
+            e => fail problem("Invalid response from CodeMode: ${e.format()}"),
+        }
+        let replies: Vec<codemode.Reply> = []
+        let batch = Batch {
+            parent_args: run.args.clone(), rows: std.mem.take(mut run.calls),
+            usage: run.usage.clone(), images: run.generated_images,
+        }
+        defer {
+            run.calls = std.mem.take(mut batch.rows)
+            run.generated_images = batch.images
+            run.usage = batch.usage.clone()
+        }
+        for event in move events {
+            match move event {
+                .Call { id, name, args } => {
+                    code_check(mut a)?
+                    queue_nested(mut a, mut batch, mut catalog, id, name, args) catch {
+                        err => replies.push(codemode.Reply.reject(id, err.message)),
+                    }
+                },
+                .Global { id, name, args } => {
+                    code_check(mut a)?
+                    if name is "models.classify" | "models.generateImages" {
+                        queue_model(mut a, mut batch, id, name, args) catch {
+                            error => replies.push(codemode.Reply.reject(id, error.message)),
+                        }
+                        continue
+                    }
+                    let reply = script_global(mut a, mut catalog, id, name, args) catch {
+                        err => codemode.Reply.reject(id, err.message),
+                    }
+                    replies.push(move reply)
+                },
+                .Output { kind, data, mime_type } => match kind {
+                    "console" => run.console.push(move data),
+                    "text" => run.items.push(ai.Block.text(move data)),
+                    "image" => run.items.push(.Image { data, mime_type }),
+                    _ => fail problem("Invalid script output type."),
+                },
+                .Done { ok, value, writes } => {
+                    code_check(mut a)?
+                    flush_nested(mut a, mut batch, mut replies)?
+                    completed_script(mut a, mut run, ok, value, writes)?
+                    return
+                },
+                .Failure(message) => fail problem(message),
+            }
+        }
+        flush_nested(mut a, mut batch, mut replies)?
+        if replies.is_empty() { fail problem("Script stopped before reporting a result.") }
+        Peers.send(pid, std.json.encode(replies))?
+    }
+}
+
+priv fn run_code(mut a: Agent, id: str, args: std.json.Value) -> tools.Outcome
+    needs { Runtime, Interaction } fails { Problem } {
+    if !a.tool_parent.is_empty() { fail problem("CodeMode cannot call itself.") }
+    let script = codemode.parse(wire.text(args, "code"))?
+    let started = std.sys.Clock.now()
+    let run = codemode.Run { parent: id.clone(), args: args.clone(), started, max_tokens: script.max_output_tokens }
+    a.tool_parent = id.clone()
+    if script.timeout_ms > 0 { a.tool_deadline = started + script.timeout_ms * 1000000 }
+    defer { a.tool_parent = ""; a.tool_deadline = 0 }
+    run_script(mut a, mut run, move script) catch { e => run.error = e.message }
+    for call in mut run.calls { if call.status == "running" { call.status = "cancelled" } }
+    run.finish(a.config.temp_dir)
+}

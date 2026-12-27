@@ -1,0 +1,171 @@
+namespace pi.ai
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Strict { Prefer, Require }
+
+@derive(std.Json, Eq)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Constraint {
+    JsonSchema { strict: Strict },
+    Grammar { variants: Map<str, str> },
+}
+
+priv fn has_type(node: std.json.Value, name: str) -> bool {
+    let tag = pi.wire.field(node, "type")
+    if tag.as_str() is .Some(t) { return t == name }
+    for item in move pi.wire.items(move tag) { if item.as_str() == .Some(name.clone()) { return true } }
+    false
+}
+
+priv fn nullable(schema: std.json.Value) -> bool {
+    if has_type(schema, "null") || schema.get_view("const") is .Some(.Null) { return true }
+    if pi.wire.items(pi.wire.field(schema, "enum")).contains(.Null) { return true }
+    for variant in pi.wire.items(pi.wire.field(schema, "anyOf")) {
+        if nullable(variant) { return true }
+    }
+    false
+}
+
+priv fn anthropic_rejects(keyword: str, value: std.json.Value) -> bool {
+    match keyword {
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" | "multipleOf" | "maxItems" |
+        "uniqueItems" | "minContains" | "maxContains" | "minProperties" | "maxProperties" => true,
+        "minItems" => (value.as_u64() ?? 2) > 1,
+        "format" => !((value.as_str() ?? "") is "date-time" | "time" | "date" | "duration" | "email" |
+            "hostname" | "uri" | "ipv4" | "ipv6" | "uuid"),
+        _ => false,
+    }
+}
+
+priv fn check_keywords(node: std.json.Value, anthropic: bool) fails { pi.Problem } {
+    if !node.is_object() { fail pi.problem("boolean schemas are unsupported") }
+    for key in pi.wire.keys(node) {
+        if key is "$$ref" | "$$defs" | "definitions" | "allOf" | "oneOf" | "patternProperties" | "dependentSchemas" |
+            "dependencies" | "unevaluatedProperties" | "propertyNames" | "contains" | "prefixItems" | "not" | "if" | "then" | "else" {
+            fail pi.problem("$key schemas are unsupported")
+        }
+        if anthropic && anthropic_rejects(key, pi.wire.field(node, key)) {
+            fail pi.problem("$key: ${pi.wire.field(node, key).encode()} is unsupported")
+        }
+    }
+    if node.get_view("type").is_none() && node.get_view("anyOf").is_none() && node.get_view("enum").is_none() {
+        fail pi.problem("schemas without a type are unsupported")
+    }
+}
+
+/// Provider strict mode makes every property required. Wrap optional values in
+/// a nullable union on the wire, preserving the tool's actual validation schema.
+priv fn strict_node(schema: std.json.Value, anthropic: bool, depth: u64) -> std.json.Value fails { pi.Problem } {
+    if depth >= 128 { fail pi.problem("schema recursion limit reached") }
+    check_keywords(schema, anthropic)?
+    let changes = std.json.object()
+    if schema.get_view("anyOf") is .Some(union) {
+        let converted: Vec<std.json.Value> = []
+        for item in pi.wire.items(union.to_owned()) {
+            if has_type(item, "object") || has_type(item, "array") || item.get_view("properties").is_some() ||
+                item.get_view("items").is_some() { fail pi.problem("object and array unions are unsupported") }
+            converted.push(strict_node(item, anthropic, depth + 1)?)
+        }
+        if converted.is_empty() { fail pi.problem("anyOf must contain at least one schema") }
+        changes.push("anyOf", pi.wire.array(move converted))
+    }
+    if schema.get_view("items") is .Some(items) {
+        if items.is_array() { fail pi.problem("tuple schemas are unsupported") }
+        changes.push("items", strict_node(items, anthropic, depth + 1)?)
+    }
+    if pi.wire.text(schema, "type") != "object" {
+        if schema.get_view("properties").is_some() { fail pi.problem("properties require type object") }
+        return pi.wire.overlay(schema, changes.finish())
+    }
+    if schema.get_view("additionalProperties") is .Some(extra) && extra != .Bool(false) {
+        fail pi.problem("schema-valued or true additionalProperties is unsupported")
+    }
+    let props = schema.get("properties") ?? pi.wire.object([])
+    if !props.is_object() { fail pi.problem("object properties must be a schema map") }
+    let required = std.json.decode<Vec<str>>((schema.get("required") ?? pi.wire.array([])).encode())
+        ?? fail pi.problem("object required must be a string array")
+    for name in required {
+        if props.get_view(name).is_none() { fail pi.problem("required contains an unknown property") }
+    }
+    let keys = pi.wire.keys(props)
+    let object = std.json.object()
+    for name in keys {
+        let item = strict_node(pi.wire.field(props, name), anthropic, depth + 1)?
+        if !required.contains(name) && !nullable(item) {
+            let options = pi.wire.array([item, pi.wire.object([("type", .Str("null"))])])
+            object.push(name, pi.wire.object([("anyOf", options)]))
+        } else { object.push(name, item) }
+    }
+    if schema.get_view("properties").is_some() { changes.push("properties", object.finish()) }
+    changes.push("required", pi.wire.value(keys))
+    changes.push("additionalProperties", .Bool(false))
+    pi.wire.overlay(schema, changes.finish())
+}
+
+pub fn strict_schema(schema: std.json.Value, anthropic: bool = false) -> std.json.Value fails { pi.Problem } {
+    if !schema.is_object() { fail pi.problem("root schema must have type object") }
+    let result = strict_node(schema, anthropic, 0)?
+    if pi.wire.text(result, "type") != "object" { fail pi.problem("root schema must have type object") }
+    result
+}
+
+priv fn supports_strict(m: Model) -> bool {
+    let fallback = match m.api {
+        "azure-openai-responses" | "openai-codex-responses" => true,
+        "google-generative-ai" | "google-vertex" => m.id.contains("gemini-3") || m.id.contains("gemini-4"),
+        "anthropic-messages" => return m.compatible("supportsStrictTools"),
+        _ => false,
+    }
+    m.compatible("supportsStrictMode", fallback)
+}
+
+pub fn Tool.strict(tool: Tool) -> bool { tool.constrained_sampling is .Some(.JsonSchema { .. }) }
+
+priv fn constrained_parameters(tool: Tool, m: Model) -> std.json.Value fails { pi.Problem } {
+    if !supports_strict(m) { fail pi.problem("strict tools are unsupported") }
+    strict_schema(tool.parameters, m.api == "anthropic-messages")?
+}
+
+priv fn sample_tools(mut t: Transcript, m: Model) fails { pi.Problem } {
+    if m.api is "pi-messages" | "google-interactions" { return }
+    constrain(mut t.tools, m)?
+    for i in 0..t.messages.len() {
+        if t.messages[i] is .System(s) && !s.tools_added.is_empty() {
+            let update = s.clone()
+            constrain(mut update.tools_added, m)?
+            t.messages[i] = .System(move update)
+        }
+    }
+}
+
+priv fn constrain(mut tools: Vec<Tool>, m: Model) fails { pi.Problem } {
+    for tool in mut tools {
+        match tool.constrained_sampling {
+            .Some(.JsonSchema { strict }) => {
+                let result = try constrained_parameters(tool, m)
+                match result {
+                    .Ok(schema) => tool.parameters = schema.clone(),
+                    .Err(e) if strict == .Require =>
+                        fail pi.problem("Tool \"${tool.name}\" requires JSON-schema constrained sampling, but ${e.message}."),
+                    .Err(_) => tool.constrained_sampling = .None,
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+test "strict schemas preserve nullability, recursively close objects and reject unsupported unions" {
+    let schema = std.json.Value.parse(r#"{"type":"object","required":["names"],"properties":{"names":{"type":"array","items":{"type":"object","properties":{"s":{"type":"string"}}}},"n":{"type":["null","integer"]},"v":{"type":"string"}}}"#)?
+    let result = strict_schema(schema)?
+    assert pi.wire.field(result, "additionalProperties") == .Bool(false)
+    let props = pi.wire.field(result, "properties")
+    assert pi.wire.field(pi.wire.field(props, "n"), "anyOf") == .Null
+    assert pi.wire.items(pi.wire.field(pi.wire.field(props, "v"), "anyOf")).len() == 2
+    let nested = pi.wire.field(pi.wire.field(props, "names"), "items")
+    assert pi.wire.field(nested, "required") == pi.wire.array([.Str("s")])
+    assert pi.wire.field(schema, "additionalProperties") == .Null
+    let bad = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"anyOf":[{"type":"array"}]}}}"#)?
+    assert !(try strict_schema(bad)).is_ok()
+}

@@ -1,0 +1,121 @@
+namespace pi
+
+priv fn initial_prompts(args: Args) -> Vec<Prompt>
+    needs { std.sys.Stdio, std.sys.Fs } fails { Problem } {
+    let prompts: Vec<Prompt> = []
+    let first = Prompt { text: "" }
+    if !std.sys.Stdio.is_tty(0) && args.options.mode != .Rpc {
+        let stdin = std.sys.Stdio.read_all_bytes(268435456) catch { e => fail io_problem(e) }
+        first.text = stdin.into_str_lossy().trim()
+    }
+    for absolute in args.files {
+        let data = std.sys.Fs.read_regular_bounded(absolute, 134217728) catch {
+            e => fail problem("Could not read file $absolute: ${e.kind.message()}"),
+        }
+        if data.len() == 0 { continue }
+        first.text.push("<file name=\"$absolute\">")
+        if tools.image_mime(data.view_of()) is .Some(mime) {
+            match tools.attachment(data.view_of(), mime) {
+                .Ready { block, note } => { first.images.push(move block); first.text.push(note) },
+                .Omitted(reason) => first.text.push(reason),
+            }
+        } else {
+            let content = data.into_str_lossy()
+            first.text.push("\n")
+            let start: u64 = if content.starts_with("﻿") { 3 } else { 0 }
+            first.text.push(content[start..])
+            first.text.push("\n")
+        }
+        first.text.push("</file>\n")
+    }
+    if !args.messages.is_empty() { first.text.push(args.messages[0]) }
+    if !first.text.is_empty() || !first.images.is_empty() { prompts.push(move first) }
+    for i in 1..args.messages.len() { prompts.push(Prompt { text: args.messages[i].clone() }) }
+    prompts
+}
+
+priv fn run_print(mut agent: Agent, move prompts: Vec<Prompt>, mut timing: StartupTimings) -> u8 needs { Runtime, Interaction } fails { Problem } {
+    let json = agent.options.mode == .Json
+    if json { output("${std.json.encode(agent.session.header)}\n")? }
+    agent.start()?
+    defer retire_services(mut agent, .None)
+    mark_startup(mut timing, "activatePlugins")
+    print_timings(timing)
+    let last: Option<ai.Assistant> = .None
+    for prompt in move prompts {
+        if agent.shutting_down { break }
+        last = agent.prompt(move prompt)?
+    }
+    drain_children(mut agent, mut last)?
+    if !json && last is .Some(message) {
+        if message.stop_reason is .Error | .Aborted {
+            let fallback = if message.stop_reason == .Aborted { "Request aborted" } else { "Request error" }
+            std.sys.Stdio.eprintln(if message.error_message.is_empty() { fallback } else { message.error_message })
+            return 1
+        }
+        for block in message.content {
+            if block is .Text { text, .. } { output("$text\n")? }
+        }
+        if message.stop_reason == .Length {
+            std.sys.Stdio.eprintln("Response was truncated: the model reached its output token limit.")
+            return 1
+        }
+    }
+    0
+}
+
+priv fn start(move paths: Paths, move args: Args, move token: str, move timing: StartupTimings) -> u8 needs { Interactive } fails { Problem } {
+    if timing.benchmark && args.options.mode != .Interactive {
+        fail problem("PI_STARTUP_BENCHMARK only supports interactive mode")
+    }
+    let config = Config.load(move paths, args.options)
+    http.Routing.configure(http.Routes.read(config.global.http_proxy))
+    mark_startup(mut timing, "loadConfig")
+    if args.options.session is .Choose {
+        let screen = args.options.screen ?? config.effective.tui_mode
+        let .Some(file) = select_at_startup(config, screen)? else { output("No session selected\n")?; return 0 }
+        args.options.session = .Resume(file)
+    }
+    if args.options.persist && args.options.session is .Resume(id) && !session_path(id) {
+        let path = locate_session(config, id)?
+        let info = session_header(path) ?? fail problem("Malformed session header.")
+        if info.header.cwd != config.paths.cwd {
+            if !confirm_fork(info.header.cwd)? { output("Aborted.\n")?; return 0 }
+            args.options.session = .Fork(path)
+        } else { args.options.session = .Resume(path) }
+    }
+    let session = Session.start(config, args.options)?
+    if args.options.persist && args.options.session == .Fresh && !args.options.session_id.is_empty() &&
+        session.saved_size.is_none() {
+        std.sys.Stdio.eprintln("Warning: No project session found with id '${args.options.session_id}'; creating a new session with that id.")
+    }
+    if missing_workspace(session, config.paths.cwd) {
+        if args.options.mode != .Interactive { fail missing_directory(session, config.paths.cwd) }
+        let screen = args.options.screen ?? config.effective.tui_mode
+        if recover_at_startup(mut session, config, screen)? == .Cancel { return 0 }
+    }
+    mark_startup(mut timing, "createSessionManager")
+    args.files = [tools.attachment_path(config.paths, path)? for path in args.files]
+    let agent = if args.options.mode == .Interactive && !timing.benchmark {
+        provide { ProjectTrust.Startup } { open_session(move config, args.options.clone(), move session)? }
+    } else { open_session(move config, args.options.clone(), move session)? }
+    defer agent.release_tools()
+    mark_startup(mut timing, "createAgentSession")
+    let prompts = initial_prompts(args)?
+    mark_startup(mut timing, "prepareInitialMessage")
+    if agent.options.mode == .Interactive {
+        return supervised() { interactive(mut agent, move prompts, move token, mut timing)? }
+    }
+    noninteractive(mut agent, move prompts, mut timing)?
+}
+
+priv fn confirm_fork(dir: str) -> bool needs { std.sys.Stdio } fails { Problem } {
+    output("Session found in different project: ${tui.line(dir)}\nFork this session into current directory? [y/N] ")?
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 1024 {
+        let count = std.sys.Stdio.read_in(mut bytes) catch { e => fail io_problem(e) }
+        if count == 0 || std.bytes.find_byte(bytes.view_of(), 0, bytes.len(), '\n') < bytes.len() { break }
+    }
+    let answer = std.text.lower(bytes.into_str_lossy().trim())
+    answer is "yes" | "y"
+}

@@ -1,0 +1,52 @@
+namespace pi
+
+priv fn keep_receipt(mut a: Agent, move receipt: Receipt)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Interaction } {
+    let Receipt { provider, model, usage } = move receipt
+    // Usage entries persist in the branch for accounting, outside model context.
+    let entry = Record.Usage { kind: "cache_warm", provider, model, usage }
+    let _ = a.session.append(move entry) ?? return
+    Interaction.account(a)
+}
+
+/// Called at natural input, provider and tool wait boundaries. Pending timers
+/// use the existing wait. Each real provider request supersedes its predecessor.
+priv fn tick_warming(mut a: Agent) -> bool needs { Runtime, Interaction } {
+    let .Some(boxed) = a.warmer.source else { return false }
+    let idle = a.phase == .Idle
+    if a.config.global.cache_warming == "off" || idle && a.config.global.cache_warming != "idle" {
+        a.warmer.stop(if idle { "agent run settled" } else { "cache warming disabled" })
+        return false
+    }
+    let now = milliseconds()
+    if now < a.warmer.next { return false }
+    let source = boxed.view()
+    if !matches_prefix(a, source) { a.warmer.stop("conversation context changed"); return false }
+    if a.warmer.ticket != 0 {
+        let completed = CacheWork.receive(a.warmer.ticket) ?? return false
+        a.warmer.ticket = 0
+        let changed = completed.is_some()
+        if move completed is .Some(receipt) { keep_receipt(mut a, move receipt) }
+        plan_refresh(mut a.warmer, now, last_prompt(a.session), if idle { .RepeatIdle } else { .RepeatActive })
+        return changed
+    }
+    let deadline = a.warmer.next + a.warmer.margin
+    if now > deadline {
+        a.warmer.stop("cache refresh deadline missed")
+        return false
+    }
+    let tokens = last_prompt(a.session)
+    let decision = source.model.cache_decision(tokens, idle)
+    if !decision.warm {
+        let reason = if decision.priced { "expected savings below threshold" } else { "cache economics unavailable" }
+        a.warmer.stop(reason, .Some(decision))
+        return false
+    }
+    let job = Probe {
+        model: source.model.clone(), transcript: source.transcript.clone(),
+        auth: a.registry.auth.clone(), env: std.sys.Env.snapshot(), deadline,
+    }
+    a.warmer.decision = .Some(decision)
+    a.warmer.ticket = CacheWork.enqueue(move job)
+    false
+}

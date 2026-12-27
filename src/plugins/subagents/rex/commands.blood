@@ -1,0 +1,79 @@
+namespace pi.rex
+
+/// Invoke the documented Rex CLI with separate argv entries, including for
+/// the label. Model-produced names never pass through a shell.
+priv fn invoke(executable: str, move args: Vec<str>) -> str needs { std.sys.Process } fails { pi.Problem } {
+    let cmd = std.sys.command(executable)
+    cmd.args = move args
+    cmd.timeout_ns = 4_000_000_000
+    let result = std.sys.Process.run_status(cmd) ?? fail pane_error("Could not start the Rex command.")
+    if result.status != .Code(0) { fail pane_error(pi.tui.clip(pi.tui.line(result.stderr), 180)) }
+    result.stdout.trim()
+}
+
+priv fn decode(raw: str) -> std.json.Value fails { pi.Problem } {
+    std.json.Value.parse(raw) ?? fail pane_error("Could not read the Rex response.")
+}
+
+pub fn Host.current() -> Host needs { std.sys.Process, std.sys.Env } fails { pi.Problem } {
+    let anchor = std.sys.Env.var_non_empty("REX_BLOCK") ?? fail pane_error("Start bpi inside Rex.")
+    let executable = if std.sys.Env.var_non_empty("REX_BIN_DIR") is .Some(dir) { std.path.join(dir, "rex") } else { "rex" }
+    let session = std.sys.Env.var_non_empty("REX_SESSION") ?? ""
+    if session.is_empty() {
+        let info = decode(invoke(executable, ["block", "inspect", anchor.clone(), "--json"])?)?
+        session = pi.wire.text(info, "session_id")
+    }
+    if session.is_empty() { fail pane_error("The current block has no Rex session.") }
+    Host { executable, session, anchor }
+}
+
+priv fn Host.call(h: Host, name: str, id: str, anchor: bool = false) -> std.json.Value needs { std.sys.Process } fails { pi.Problem } {
+    let args = std.json.object()
+    args.push("session_id", pi.wire.string(h.session))
+    if !id.is_empty() { args.push("block_id", pi.wire.string(id)) }
+    if anchor {
+        args.push("anchor_block_id", pi.wire.string(h.anchor))
+        args.push("direction", pi.wire.string("horizontal"))
+    }
+    let result = invoke(h.executable, ["api", "call", name.clone(), args.finish().encode()])?
+    decode(result)?
+}
+
+pub fn Host.start(h: Host, name: str, directory: str, cwd: str) -> str needs { std.sys.Process } fails { pi.Problem } {
+    let binary = std.sys.Process.self_path() ?? fail pane_error("Could not locate the bpi executable.")
+    let label = pi.tui.clip("subagent: ${pi.tui.line(name)}", 112)
+    let result = decode(invoke(h.executable, [
+        "split", "-s", h.session.clone(), "-b", h.anchor.clone(), "--split=right", "--shell=none",
+        "-c", cwd.clone(), "--label", label, "--json", "--", binary, "--rex-view", directory.clone(),
+        "${std.os.current_pid()}",
+    ])?)?
+    let ids = pi.wire.items(pi.wire.field(result, "block_ids"))
+    if ids.is_empty() { fail pane_error("Rex did not return a pane ID.") }
+    let block = ids[0].as_str() ?? fail pane_error("The new pane has no ID.")
+    if block.is_empty() || block == h.anchor { fail pane_error("Unexpected split result.") }
+    block
+}
+
+pub fn Host.owner(h: Host, id: str) -> u64 needs { std.sys.Process } fails { pi.Problem } {
+    let result = decode(invoke(h.executable, ["block", "call", "-b", id.clone(), "process"])?)?
+    let pid = pi.wire.count(pi.wire.field(result, "child"), "pid")
+    if pid == 0 { fail pane_error("The pane exited before connecting.") }
+    pid
+}
+
+pub fn Host.placed(h: Host, id: str) -> bool needs { std.sys.Process } fails { pi.Problem } {
+    let items = h.call("session.list_blocks", "")?
+    for entry in move pi.wire.items(pi.wire.field(items, "blocks")) {
+        if pi.wire.text(entry, "block_id") == id { return pi.wire.text(entry, "placement") == "placed" }
+    }
+    fail pane_error("The pane closed.")
+}
+
+pub fn Host.show(h: Host, id: str) needs { std.sys.Process } fails { pi.Problem } {
+    let _ = h.call("session.move_block", id, true)?
+    let _ = invoke(h.executable, ["block", "focus", "-s", h.session.clone(), id.clone()]) ?? ""
+}
+
+pub fn Host.hide(h: Host, id: str) needs { std.sys.Process } fails { pi.Problem } {
+    let _ = h.call("session.detach_block", id)?
+}

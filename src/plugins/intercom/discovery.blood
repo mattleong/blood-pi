@@ -1,0 +1,109 @@
+namespace pi.intercom
+
+priv bundle Browser = { Client, std.tasks.Tasks, std.sys.ProcSys }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Listed {
+    pub session_id: str,
+    @std.Json(omit_empty) pub name: str = "",
+    pub cwd: str,
+    pub state: State,
+    pub duplicate: bool = false,
+}
+
+pub struct Directory {
+    pub sessions: Vec<Listed>,
+    pub omitted: u64,
+}
+
+priv struct Evidence {
+    index: u64,
+    sender: Identity,
+    state: State,
+    refusal: Option<Refusal> = .None,
+}
+
+priv fn Evidence.rank(e: Evidence) -> u64 {
+    match e.state {
+        .Idle | .Busy => 0,
+        .Unavailable => 1,
+        .Unresponsive => 2,
+        .Unreachable => 3,
+    }
+}
+
+priv fn probe(r: Record, uid: u32, index: u64) -> Evidence needs { Client } {
+    let e = Evidence { index, sender: r.identity(), state: .Unreachable, refusal: .Some(.SessionUnreachable) }
+    match try call(r, uid, .Describe) {
+        .Ok(.Description { sender, state }) => {
+            e.sender.name = sender.name.clone()
+            e.sender.cwd = sender.cwd.clone()
+            e.state = state
+            e.refusal = .None
+        },
+        .Ok(.Refused(code)) => { e.state = .Unavailable; e.refusal = .Some(code) },
+        .Err(fault) if fault.silent() => { e.state = .Unresponsive; e.refusal = .Some(.SessionUnresponsive) },
+        _ => {},
+    }
+    e
+}
+
+priv fn describe(records: Vec<Record>, uid: u32) -> Vec<Evidence> needs { Browser } {
+    if records.is_empty() { return [] }
+    let found = std.sync.Mutex.new<Vec<Evidence>>([])
+    std.tasks.for_n_unordered(records.len(), 64) { i =>
+        if !pi.Progress.cancelled() {
+            let info = probe(records[i], uid, i)
+            found.with { mut results => results.push(move info) }
+        }
+    }
+    let results = std.sync.Mutex.into_inner(move found)
+    let check = [i for i in 0..results.len() if results[i].rank() > 1]
+    if check.is_empty() { return results }
+    let gone = std.sync.Mutex.new<Set<u64>>(Set.new())
+    std.tasks.for_n_unordered(check.len(), 8) { i =>
+        let j = check[i]
+        let record = records[results[j].index]
+        if !pi.Progress.cancelled() && dead(record.pid, record.started) {
+            let _ = gone.with { mut ids => ids.insert(j) }
+        }
+    }
+    let removed = std.sync.Mutex.into_inner(move gone)
+    [results[i].clone() for i in 0..results.len() if !removed.contains(i)]
+}
+
+pub fn discover(address: Address) -> Directory needs { Browser } fails { pi.Problem } {
+    let list = address.registry.list(address.instance)?
+    let live = describe(list.records, address.registry.uid)
+    let names = Set.new<str>()
+    let duplicates = Set.new<str>()
+    for e in live {
+        if e.rank() == 0 && !names.insert(e.sender.session_id.clone()) { let _ = duplicates.insert(e.sender.session_id.clone()) }
+    }
+    let sessions: Vec<Listed> = []
+    for e in move live {
+        let duplicate = e.rank() == 0 && duplicates.contains(e.sender.session_id)
+        let Identity { session_id, name, cwd } = move e.sender
+        sessions.push(Listed { session_id, name, cwd, state: e.state, duplicate })
+    }
+    sessions.sort_by_key { item => (std.text.lower(item.name), item.session_id.clone()) }
+    let omitted = sessions.len() - std.num.min(sessions.len(), 100)
+    while sessions.len() > 100 { let _ = sessions.pop() ?? break }
+    Directory { sessions, omitted }
+}
+
+priv enum Resolution { Target { record: Record }, Refused(Refusal, Option<Identity>) }
+
+priv fn resolve(address: Address, to: str) -> Resolution needs { Browser } fails { pi.Problem } {
+    let list = address.registry.list(address.instance, to)?
+    if list.records.len() == 1 { return .Target(list.records[0].clone()) }
+    let live = describe(list.records, address.registry.uid)
+    if live.is_empty() { return .Refused(.SessionNotFound, .None) }
+    live.sort_by_key { e => (e.rank(), list.records[e.index].instance.clone()) }
+    let first = live[0]
+    let record = list.records[first.index]
+    if first.refusal is .Some(code) { return .Refused(code, .Some(record.identity())) }
+    if live.len() > 1 && live[1].rank() == 0 { return .Refused(.SessionAmbiguous, .Some(record.identity())) }
+    .Target(record.clone())
+}

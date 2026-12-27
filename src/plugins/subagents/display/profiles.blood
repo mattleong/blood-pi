@@ -1,0 +1,145 @@
+namespace pi.previews
+
+priv const ROUTE_HELP: str = "Run /subagents doctor to check sign-in, or /subagents profiles to change the route."
+
+priv fn agent_speed(item: std.json.Value) -> str {
+    if pi.wire.text(item, "openaiFastMode") == "ultrafast" { return " ⚡⚡" }
+    if pi.wire.flag(item, "openaiFastMode") || pi.wire.text(item, "openaiFastMode") == "fast" { " ⚡" } else { "" }
+}
+
+priv fn agent_route(item: std.json.Value, owner: str, inherited: str) -> str {
+    let model = pi.wire.text(item, "model")
+    let parent = model == "parent"
+    if parent { model = if owner.is_empty() { "inherit" } else { "inherit ($owner)" } }
+    let effort = pi.wire.text(item, "effort")
+    if effort == "default" { effort = if parent { "" } else { inherited.clone() } }
+    if !effort.is_empty() { model.push(":$effort") }
+    if pi.wire.text(item, "status") == "eligible" { model.push(agent_speed(item)) }
+    model
+}
+
+priv struct RouteList {
+    owner: str,
+    levels: Map<str, str> = Map.new(),
+    total: u64,
+    custom: u64,
+    disabled: u64 = 0,
+    unavailable: u64 = 0,
+    lead: str = "",
+    index: u64 = 0,
+}
+
+priv fn RouteList.add(mut list: RouteList, item: std.json.Value, mut s: Summary, mut p: AgentPanel, profile: bool) {
+    let name = pi.wire.text(item, if profile { "id" } else { "name" })
+    let source = pi.wire.text(item, "source")
+    let invalid = profile && source.ends_with("-invalid")
+    let origin = if !profile { "$source agent" } else if source.ends_with("-invalid") {
+        "invalid ${source[..source.len() - 8]} override"
+    } else if source == "builtin" || source.is_empty() { "" } else { "$source override" }
+    let parent = pi.wire.text(item, "profile")
+    let effort = pi.wire.text(item, if profile { "defaultEffort" } else { "effort" })
+    let level = if !effort.is_empty() { effort.clone() } else { list.levels.get(parent) ?? "" }
+    if profile { list.levels.insert(name.clone(), effort.clone()) }
+    let intent = pi.wire.text(item, if profile { "defaultWriteIntent" } else { "writeIntent" })
+    let context = pi.wire.text(item, if profile { "defaultContext" } else { "context" })
+    let .Some(.List { items }) = item.get_view("candidates") else { return }
+    let total = items.len()
+    let count: u64 = 0
+    let selected = ""
+    let access = intent.clone()
+    let facts: Vec<str> = []
+    let reasons: Vec<str> = []
+    for i in 0..std.num.min(total, 64) {
+        let choice = items[i]
+        let route = agent_route(choice, list.owner, level)
+        let reason = pi.wire.text(choice, "reason")
+        let mode = pi.wire.text(choice, "context")
+        let write = pi.wire.text(choice, "writeIntent")
+        if intent.is_empty() { intent = write.clone() }
+        if context.is_empty() { context = mode.clone() }
+        let available = pi.wire.text(choice, "status") == "eligible"
+        if available {
+            if !invalid && count == 0 {
+                selected = route.clone()
+                if profile || access.is_empty() { access = write.clone() }
+            }
+            count += 1
+        } else { reasons.push("${pi.wire.text(choice, "model")}:${pi.wire.text(choice, "effort")}: $reason") }
+        let entry = "  ${i + 1}. $route"
+        if mode != context { entry.push(" · $mode") }
+        if write != intent { entry.push(" · $write") }
+        if !available { entry.push(" · skipped: $reason") }
+        facts.push(move entry)
+    }
+    if access.is_empty() { access = "read-only" }
+    if invalid || count == 0 && (!profile || total > 0) {
+        if profile { list.unavailable += 1 }
+        let kind = if profile { "profile" } else { "agent" }
+        let reason = if invalid { "invalid settings" } else { "no eligible options" }
+        reasons.push(ROUTE_HELP.clone())
+        let detail = if invalid { "Its configuration is invalid, so it can't start until repaired. /subagents doctor lists the invalid fields." }
+            else { std.text.join(reasons, "\n") }
+        s.issue(.Warning, "$name $kind has $reason", detail)
+    } else if total == 0 { list.disabled += 1 }
+    if invalid { selected = "invalid settings" }
+    else if total == 0 { selected = "disabled" }
+    else if count == 0 { selected = "unavailable" }
+    if profile && list.total == 1 { list.lead = selected.clone() }
+    let row = "• $name · $selected · $access"
+    if !origin.is_empty() { row.push(" · $origin") }
+    let hidden = list.index >= 10 && list.total + list.custom > 11
+    p.row(row, "muted", if hidden { .Expanded } else { .Always }, 0, true)
+    list.index += 1
+    let header = if profile { "$name: $count/$total eligible · defaults $context · $intent · effort $level" }
+        else { "$name: profile $parent · $count/$total eligible" }
+    if !profile {
+        for value in [context, intent] { if !value.is_empty() { header.push(" · $value") } }
+        if !effort.is_empty() { header.push(" · effort $effort") }
+        let isolation = pi.wire.text(item, "isolation")
+        if !isolation.is_empty() { header.push(" · isolation $isolation") }
+        for (key, label) in [("allowedToolCount", "allowed tool"), ("deniedToolCount", "denied tool")] {
+            if item.get_view(key).is_some() { header.push(" · ${counted(pi.wire.count(item, key), label)}") }
+        }
+    }
+    s.record(header)
+    for fact in facts { s.record(fact) }
+}
+
+priv fn profiles_panel(mut s: Summary, e: Entry) -> bool {
+    let data = e.details
+    let .Some(.List { items }) = data.get_view("profiles") else { return false }
+    if pi.wire.text(data, "action") != "models" || items.len() > 64 { return false }
+    let custom: u64 = if data.get_view("agents") is .Some(.List { items: entries }) { entries.len() } else { 0 }
+    if custom > 128 { return false }
+    s.action = "agent profiles"
+    s.subject = pi.wire.text(e.args, "profile")
+    if s.state == .Ok { s.state = .Info }
+    let p = AgentPanel { title: if s.subject.is_empty() { "inspect profile routes" } else { "inspect profile ${s.subject}" } }
+    let list = RouteList { owner: pi.wire.text(data, "parentModel"), total: items.len(), custom }
+    for i in 0..items.len() { list.add(items[i], mut s, mut p, true) }
+    if data.get_view("agents") is .Some(.List { items: entries }) {
+        for i in 0..custom { list.add(entries[i], mut s, mut p, false) }
+    }
+    if data.get_view("invalidAgents") is .Some(.List { items: invalid }) && invalid.len() > 0 {
+        let label = if invalid.len() == 1 { "1 invalid agent entry" } else { "${invalid.len()} invalid agent entries" }
+        s.issue(.Warning, "Some custom agents are invalid", "$label can't start until repaired; /subagents doctor lists the invalid fields.")
+        for i in 0..std.num.min(invalid.len(), 64) {
+            let fact = "Invalid ${pi.wire.text(invalid[i], "scope")} agent"
+            let name = pi.wire.text(invalid[i], "name")
+            if !name.is_empty() { fact.push(": $name") }
+            s.record(fact)
+        }
+    }
+    if list.index == 0 { p.row("No profile routes were recorded") }
+    if list.index > 11 { p.row("▸ ${list.index - 10} more routes", "dim", .Preview) }
+    if pi.wire.flag(data, "contentOmitted") { p.row("Some route details were too long to keep") }
+    if list.total == 1 { s.fact(list.lead) }
+    else {
+        s.fact(counted(list.total, "profile"))
+        if list.disabled > 0 { s.fact("${list.disabled} disabled") }
+        if list.unavailable > 0 { s.fact("${list.unavailable} unavailable") }
+    }
+    if list.custom > 0 { s.fact(counted(list.custom, "custom agent")) }
+    s.set_panel(move p)
+    true
+}

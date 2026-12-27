@@ -1,0 +1,140 @@
+namespace pi.tui
+
+priv fn ask_line(mut rows: Vec<str>, theme: Theme, cells: u64, inset: u64, hang: u64, text: str, role: str = "toolOutput") {
+    let room = cells - std.num.min(inset, cells)
+    if room == 0 { return }
+    let body = plain(text)
+    let prefix = std.text.repeat(" ", inset)
+    let first = true
+    let indent_width = std.num.min(hang, room - std.num.min(8, room))
+    for range in wrap_ranges(body, room - indent_width) {
+        let left = if first { "" } else { std.text.repeat(" ", indent_width) }
+        let line = body[range.start..range.end].trim_end()
+        if width(left) + width(line) <= room { rows.push(theme.paint(role, "$prefix$left$line")) }
+        else { rows.push(theme.paint(role, "$prefix$line")) }
+        first = false
+    }
+}
+
+priv fn questions(request: pi.ask.DisplayRequest, theme: Theme, cells: u64, mut rows: Vec<str>) {
+    let content: Vec<str> = []
+    let room = inner_width(cells)
+    let asker = request.asked_by.trim()
+    if !asker.is_empty() { ask_line(mut content, theme, room, 0, 4, "Asked by: ${pi.ask.caption_label(asker, 48)}") }
+    for q in request.questions {
+        let prompt = "${pi.ask.caption_label(q.title)}: ${q.prompt}"
+        let note = match q.mode { .Multiple => "any number", .Text => "written answer", .Single => "" }
+        if !note.is_empty() {
+            let fact = " · $note"
+            if width(plain(prompt)) + width(fact) > room { prompt.push("\n· $note") } else { prompt.push(fact) }
+        }
+        ask_line(mut content, theme, room, 0, 4, prompt)
+        for i in 0..q.choices.len() {
+            let choice = q.choices[i]
+            let option = "${i + 1}. ${choice.label}"
+            if !choice.description.is_empty() { option.push(" — ${choice.description}") }
+            ask_line(mut content, theme, room, 2, 3, option)
+            if !choice.preview.is_empty() { ask_line(mut content, theme, room, 7, 0, choice.preview, "dim") }
+        }
+    }
+    if !request.independent_work.is_empty() { ask_line(mut content, theme, room, 0, 4, "Meanwhile: ${request.independent_work}", "muted") }
+    if !request.blocked_work.is_empty() { ask_line(mut content, theme, room, 0, 4, "Blocked until answered: ${request.blocked_work}", "muted") }
+    section(mut rows, "Questions", theme, cells, move content)
+}
+
+priv fn short_reply(text: str, cells: u64) -> str {
+    let value = plain(text)
+    let first = value.find("\n") ?? return end_elide(value, cells)
+    let top = value[..first].clone()
+    if value[first..].trim().is_empty() { return end_elide(top, cells) }
+    while !top.is_empty() {
+        let last = top.byte(top.len() - 1)
+        if !(last == ' ' || last == '.' || last == ',' || last == ';' || last == ':') { break }
+        top = top[..top.len() - 1].clone()
+    }
+    clip("$top…", cells)
+}
+
+priv fn answer_rows(t: pi.ask.Transcript, subject: str, theme: Theme, cells: u64, expanded: bool, mut rows: Vec<str>) {
+    if t.answers.is_empty() { return }
+    let answers: Vec<str> = []
+    for a in t.answers {
+        let title = t.title(a.key)
+        let label = pi.ask.caption_label(title)
+        if expanded {
+            let room = inner_width(cells)
+            ask_line(mut answers, theme, room, 0, 4, "$label: ${a.value}")
+            if a.note is .Some(note) { ask_line(mut answers, theme, room, 2, 4, "Note: $note", "dim") }
+        } else {
+            let bare = t.answers.len() == 1 && t.titles.len() == 1 && subject == label && label == plain(title) && width(label) + 16 <= cells
+            let prefix = if bare { "" } else { "$label: " }
+            rows.push(theme.paint("toolOutput", short_reply("$prefix${a.value}", cells)))
+            if a.note is .Some(note) { rows.push(theme.paint("dim", short_reply("  Note: $note", cells))) }
+        }
+    }
+    if expanded { section(mut rows, "Answers", theme, cells, move answers) }
+}
+
+priv fn receipt_rows(t: pi.ask.Transcript, theme: Theme, cells: u64, mut rows: Vec<str>) {
+    let entries: Vec<str> = []
+    for r in t.receipts {
+        let name = pi.ask.caption(r.captions)
+        if name.is_empty() { name = r.id.clone() }
+        let glyph = match r.state {
+            .Waiting | .Hidden => "?", .Queued => "○", .Answered => "✓", .Cancelled => "⊘", .Failed => "✗",
+        }
+        let role = match r.state {
+            .Waiting | .Hidden => "accent", .Answered => "success", .Failed => "error", .Queued | .Cancelled => "muted",
+        }
+        if r.state is .Waiting | .Hidden | .Answered { name.push(" · ${r.state.word()}") }
+        ask_line(mut entries, theme, inner_width(cells), 0, 2, "$glyph $name", role)
+    }
+    section(mut rows, "Questionnaires", theme, cells, move entries)
+}
+
+priv fn question_status_line(t: pi.ask.Transcript, s: pi.previews.Summary, theme: Theme, cells: u64, mut rows: Vec<str>) {
+    let text = ""
+    if t.listing {
+        let facts = t.counts(true)
+        if facts.is_empty() { return }
+        let n = t.receipts.len()
+        let counts = std.text.join(facts, " · ")
+        let prefix = if t.count(.Waiting) > 0 { "? " } else if t.count(.Queued) > 0 { "○ " } else { "" }
+        let room = cells - std.num.min(width(prefix), cells)
+        if width(counts) > room { counts = facts[0].clone() }
+        if width(counts) > room && t.count(.Hidden) + t.count(.Failed) == 0 { counts = "$n questionnaires" }
+        if n == 0 { counts = if cells < 17 { "None" } else { "No questionnaires" } }
+        text = "$prefix$counts"
+    } else if t.cancelled { text = "⊘ Cancelled" }
+    else if s.state == .Queued { text = "○ Queued" }
+    else if s.state == .Attention && !s.issues.any({ issue => issue.state == .Attention }) { text = "? Needs your input" }
+    else if s.state == .Running { text = "… Running" }
+    if !text.is_empty() { rows.push(theme.paint(s.state.tone(), clip(text, cells))) }
+}
+
+priv fn question_rows(e: pi.previews.Entry, s: pi.previews.Summary, raw: str, theme: Theme, settings: pi.previews.Settings,
+                      cells: u64, expanded: bool, mut rows: Vec<str>, expand_key: str) {
+    let .Some(boxed) = s.question else { return }
+    let t = boxed.view()
+    let compact = settings.tool_call_collapsed_style == "compact"
+    let failed = e.state == .Error
+    if !compact && !failed {
+        if expanded && t.listing && t.receipts.is_empty() { rows.push(theme.paint("muted", clip("• No questionnaires", cells))) }
+        else if !expanded || t.cancelled || s.state == .Attention && s.issues.is_empty() {
+            question_status_line(t, s, theme, cells, mut rows)
+        }
+    }
+    if !t.decoded && e.state != .Running {
+        let text = pi.plugins.redact(raw)
+        if expanded {
+            let repeated = failed && !s.issues.is_empty() && pi.plugins.restates(text, s.issues[0].message)
+            if !repeated && e.invalid.is_none() { display_output(text, theme, cells, if failed { "Error" } else { "Raw result" }, mut rows) }
+        } else if !failed { display_output(text, theme, cells, "", mut rows, .Some(expand_key.clone())) }
+    }
+    if expanded && !e.notice && t.control.is_empty() && e.invalid.is_none() {
+        if pi.ask.DisplayRequest.read(e.args) is .Some(view) { questions(view, theme, cells, mut rows) }
+        else { call_input(e, theme, cells, settings, mut rows) }
+    }
+    if expanded && t.listing { receipt_rows(t, theme, cells, mut rows) }
+    if !t.listing && (!compact || !s.inline_answer) { answer_rows(t, s.subject, theme, cells, expanded, mut rows) }
+}

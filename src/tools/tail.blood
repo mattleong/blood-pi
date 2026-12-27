@@ -1,0 +1,107 @@
+namespace pi.tools
+
+priv const STRUCTURED_LIMIT: u64 = 1_048_576
+
+/// A rolling window for the display and a separate programmatic output prefix.
+/// Only truncated commands spill to disk. Bytes may arrive mid-codepoint.
+pub struct Capture {
+    priv prefix: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv tail: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv total: u64 = 0,
+    priv feeds: u64 = 0,
+    priv last_line: u64 = 0,
+    priv current_line: u64 = 0,
+    priv path: str = "",
+    priv error: str = "",
+}
+
+pub fn Capture.push(mut c: Capture, bytes: [u8]) {
+    c.prefix.push_bytes(bytes[..std.num.min(bytes.len(), STRUCTURED_LIMIT - c.prefix.len())])
+    c.tail.push_bytes(bytes)
+    if c.tail.len() > MAX_BYTES * 3 {
+        c.tail.consume(c.tail.len() - MAX_BYTES * 2)
+    }
+    c.total += bytes.len()
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        c.current_line += end - at
+        if end == bytes.len() { break }
+        c.last_line = c.current_line
+        c.current_line = 0
+        c.feeds += 1
+        at = end + 1
+    }
+}
+
+pub fn Capture.lines(c: Capture) -> u64 { c.feeds + if c.current_line > 0 { 1 } else { 0 } }
+
+pub fn Capture.truncated(c: Capture) -> bool {
+    c.total > MAX_BYTES || c.lines() > MAX_LINES
+}
+
+pub fn Capture.snapshot(c: Capture) -> Truncation {
+    let text = std.text.from_utf8_lossy(c.tail.view_of())
+    let total_lines = c.lines()
+    if !c.truncated() {
+        return Truncation { content: text, total_lines, total_bytes: c.total, output_lines: total_lines, output_bytes: c.total }
+    }
+    let end = if text.ends_with("\n") { text.len() - 1 } else { text.len() }
+    let at = end
+    let count: u64 = 0
+    let partial = false
+    let blank = true
+    let by = "lines"
+    while count < MAX_LINES && count < total_lines {
+        let start = at
+        while start > 0 && text.byte(start - 1) != '\n' { start -= 1 }
+        if end - start > MAX_BYTES {
+            by = "bytes"
+            if count == 0 || (blank && end - at < MAX_BYTES && !text[start..at].trim().is_empty()) {
+                at = end - MAX_BYTES
+                while at < end && !text.is_char_boundary(at) { at += 1 }
+                count += 1
+                partial = true
+            } else if count > 0 { at += 1 }
+            break
+        }
+        blank = blank && text[start..at].trim().is_empty()
+        count += 1
+        at = start
+        if at == 0 || count == MAX_LINES { break }
+        at -= 1
+    }
+    let content = text[at..end].clone()
+    Truncation {
+        content, truncated: true, truncated_by: .Some(by), total_bytes: c.total, total_lines,
+        output_lines: count, output_bytes: end - at, last_line_partial: partial,
+    }
+}
+
+pub fn Capture.report(c: Capture, complete: bool, empty: str) -> Output {
+    let info = c.snapshot()
+    let message = if info.content.is_empty() { empty.clone() } else { info.content.clone() }
+    if !info.truncated { return Output.text(move message) }
+    let fields: Vec<(str, std.json.Value)> = [("truncation", pi.wire.value(info))]
+    if complete {
+        let full = if c.error.is_empty() {
+            fields.push(("fullOutputPath", pi.wire.string(c.path)))
+            "Full output: ${c.path}"
+        } else {
+            fields.push(("fullOutputError", pi.wire.string(c.error)))
+            "Could not save the full output: ${c.error}"
+        }
+        let end = info.total_lines
+        let start = end - info.output_lines + 1
+        if info.last_line_partial {
+            let size = if c.current_line == 0 { c.last_line } else { c.current_line }
+            message.push("\n\n[Showing last ${size_text(info.output_bytes)} of line $start (line is ${size_text(size)}). $full]")
+        } else {
+            let note = if info.truncated_by == .Some("bytes") { " (50.0KB limit)" } else { "" }
+            message.push("\n\n[Showing lines $start-$end of $end$note. $full]")
+        }
+    }
+    Output { details: .Some(pi.wire.object(move fields)), ..Output.text(move message) }
+}
+
+pub fn Capture.new() -> Capture { Capture {} }

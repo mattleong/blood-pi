@@ -1,0 +1,173 @@
+namespace pi.mermaid
+
+priv struct Reader {
+    priv source: str,
+    priv pos: u64 = 0,
+}
+
+priv fn Reader.skip(mut r: Reader) {
+    while r.pos < r.source.len() && std.text.is_ascii_space(r.source.byte(r.pos)) { r.pos += 1 }
+}
+
+priv fn Reader.eat(mut r: Reader, token: str) -> bool {
+    if !r.source[r.pos..].starts_with(token) { return false }
+    r.pos += token.len()
+    true
+}
+
+priv fn Reader.name(mut r: Reader) -> str {
+    let start = r.pos
+    while r.pos < r.source.len() {
+        let b = r.source.byte(r.pos)
+        if b == '-' {
+            if r.pos == start || r.pos + 1 >= r.source.len() || r.source.byte(r.pos + 1) is '-' | '.' | '>' { break }
+        } else if b < 128 && !std.text.is_ascii_alnum(b) && !(b is '_' | '.' | '$' | '/') { break }
+        r.pos += 1
+    }
+    r.source[start..r.pos].clone()
+}
+
+priv fn Reader.label(mut r: Reader, closing: str) -> (str, bool) {
+    let start = r.pos
+    let quote = false
+    while r.pos < r.source.len() {
+        let b = r.source.byte(r.pos)
+        if b == '"' && (r.pos == 0 || r.source.byte(r.pos - 1) != '\\') { quote = !quote }
+        if !quote && b == closing.byte(0) && r.source[r.pos..].starts_with(closing) {
+            let text = r.source[start..r.pos].clone()
+            r.pos += closing.len()
+            return (text, true)
+        }
+        r.pos += 1
+    }
+    (r.source[start..].clone(), false)
+}
+
+priv fn Reader.shape(mut r: Reader) -> (str, Shape) {
+    if r.eat("[[") { return ("]]", .Square) }
+    if r.eat("[(") { return (")]", .Cylinder) }
+    if r.eat("[") { return ("]", .Square) }
+    if r.eat("([") { return ("])", .Stadium) }
+    if r.eat("(((") { return (")))", .Round) }
+    if r.eat("((") { return ("))", .Round) }
+    if r.eat("(") { return (")", .Round) }
+    if r.eat("{{") { return ("}}", .Double) }
+    if r.eat("{") { return ("}", .Double) }
+    if r.eat(">") { return ("]", .Square) }
+    ("", .Square)
+}
+
+priv fn Reader.node(mut r: Reader, mut g: Graph) -> Option<u64> {
+    r.skip()
+    let key = r.name()
+    if key.is_empty() { return .None }
+    r.skip()
+    let (closing, shape) = r.shape()
+    let label = ""
+    if !closing.is_empty() {
+        let (value, complete) = r.label(closing)
+        if !complete { g.warnings.push("node \"$key\": label is missing its closing `$closing`") }
+        label = value
+    }
+    let id = g.node(key, label, shape)
+    r.skip()
+    while r.eat(":::") {
+        let class = r.name()
+        if !class.is_empty() { g.nodes[id].classes.push(class) }
+        r.skip()
+    }
+    .Some(id)
+}
+
+priv fn Reader.batch(mut r: Reader, mut g: Graph) -> Vec<u64> {
+    let nodes: Vec<u64> = []
+    while !g.capped {
+        let id = r.node(mut g) ?? break
+        nodes.push(id)
+        if !r.eat("&") { break }
+    }
+    nodes
+}
+
+priv fn Reader.edge(mut r: Reader) -> Option<Edge> {
+    let edge = Edge { a: 0, b: 0, head: .None }
+    if r.eat("<") { edge.tail = .Arrow }
+    else if r.eat("o") { edge.tail = .Circle }
+    else if r.eat("x") { edge.tail = .Cross }
+    let token = if r.eat("-.") { edge.dashed = true; ".-" }
+        else if r.eat("==") { edge.thick = true; "==" }
+        else if r.eat("--") { "--" }
+        else if r.eat("~~~") { return .Some(edge) }
+        else { return .None }
+    let start = r.pos
+    let middle = if edge.dashed { "." } else if edge.thick { "=" } else { "-" }
+    while r.eat(middle) {}
+    if edge.dashed { let _ = r.eat("-") }
+    if start == r.pos && !r.source[r.pos..].starts_with(">") {
+        let (text, found) = r.label(token)
+        if !found {
+            // Still permit an incomplete edge during streaming.
+            return .Some(edge)
+        }
+        edge.text = clean(text)
+        if !edge.dashed { while r.eat(middle) {} }
+    }
+    if r.eat(">") { edge.head = .Arrow }
+    else if r.eat("o") { edge.head = .Circle }
+    else if r.eat("x") { edge.head = .Cross }
+    r.skip()
+    if r.eat("|") { edge.text = clean(r.label("|").0) }
+    .Some(edge)
+}
+
+priv fn flow(source: Vec<str>, arg: str) -> Graph {
+    let graph = Graph { dir: direction(arg) }
+    for i in 1..source.len() {
+        if graph.capped { break }
+        let line = source[i].trim()
+        let (command, args) = words(line)
+        if graph.directive(command, args, true) { continue }
+        if command == "end" { graph.end_group(); continue }
+        if command == "subgraph" {
+            let title = if args.ends_with("]") && args.contains("[") { divide(args, "[").1 } else { args.clone() }
+            graph.group(if title.ends_with("]") { title[..title.len() - 1].clone() } else { title })
+            continue
+        }
+        let reader = Reader { source: line.clone() }
+        let batch = reader.batch(mut graph)
+        if batch.is_empty() { graph.warnings.push("dropped, does not start with a node: \"${pi.tui.clip(line, 80)}\""); continue }
+        while !graph.capped && reader.pos < line.len() {
+            let start = reader.pos
+            let .Some(link) = reader.edge() else {
+                graph.warnings.push("dropped, expected a link: \"${pi.tui.clip(line[start..].clone(), 80)}\"")
+                break
+            }
+            let targets = reader.batch(mut graph)
+            if targets.is_empty() {
+                graph.warnings.push("dropped, link has no target: \"${pi.tui.clip(line, 80)}\"")
+                break
+            }
+            for a in batch {
+                if graph.capped { break }
+                for b in targets {
+                    if graph.capped { break }
+                    let edge = link.clone()
+                    edge.a = a
+                    edge.b = b
+                    graph.connect(move edge)
+                }
+            }
+            batch = move targets
+        }
+    }
+    graph
+}
+
+priv fn mind_label(text: str) -> str {
+    let raw = divide(text, ":::").0
+    let reader = Reader { source: raw.clone() }
+    let _ = reader.name()
+    let (ending, _) = reader.shape()
+    if ending.is_empty() { return clean(raw) }
+    clean(reader.label(ending).0)
+}

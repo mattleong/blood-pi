@@ -1,0 +1,120 @@
+# Terminal guide
+
+Start `bpi` in a terminal. Use `/help` for commands, `/hotkeys` for the resolved keyboard shortcuts, and `/settings` for preferences. The [Cosmic guide](cosmic.md) covers Activity, questions and tool previews.
+
+## Compose a message
+
+Type `/` to browse commands. Use Tab to complete the selection. Type `@` followed by a path fragment to search the project, or press Tab to complete an ordinary path. The file menu waits 20 ms after typing stops. Tab bypasses that delay. Inspect suggested paths before sending. A leading `!` runs a shell command with the result in the conversation. A leading `!!` keeps the output out of model context. Commands run with your user permissions.
+
+| Default | Action |
+|---|---|
+| Enter | Submit, or steer a running turn |
+| Alt+Enter | Queue a follow-up |
+| Alt+Up | Restore queued text to the editor |
+| Shift+Enter or Ctrl+J | Insert a newline |
+| Up, Down | Move through wrapped lines, then prompt history |
+| Ctrl+Page Up, Ctrl+Page Down | Scroll through a long draft |
+| Tab | Complete |
+| Ctrl+G | Open the draft with `externalEditor`, `VISUAL`, `EDITOR` or `nano` |
+| Ctrl+A, Ctrl+E | Move to line start or end |
+| Alt+B, Alt+F | Move by word |
+| Ctrl+U, Ctrl+K | Cut to line start or end |
+| Ctrl+Y, Alt+Y | Yank, then cycle through cuts |
+| Ctrl+− | Undo |
+| Ctrl+V | Paste from the system clipboard |
+| Ctrl+X | Copy the latest assistant message |
+| Ctrl+O | Expand or collapse tool results |
+| Ctrl+T | Toggle thinking block visibility |
+| Shift+Tab | Cycle thinking level |
+| Ctrl+L | Select a model |
+| Ctrl+P, Ctrl+Shift+P | Cycle enabled models in either direction |
+
+Use `/model` or Ctrl+L to pick a model. Enter selects it for this session. Ctrl+S sets the default and, if needed, adds it to your current cycle list. Search by provider, ID, display name, or label. Type `default` to find the saved default. Tab switches between all configured models and your cycle list without losing the search. An exact, unambiguous `/model provider/id` switches directly when the model is in scope.
+
+Use `/scoped-models` to choose the models for Ctrl+P. Enter toggles a row. Ctrl+A and Ctrl+X enable or clear every visible match. Ctrl+P toggles the entire provider of the selected row. Alt+Up and Alt+Down reorder the enabled models. Ctrl+C clears a search. Esc closes the list and keeps your changes for this session. Ctrl+S saves them in `settings.json`. Unavailable models stay visible so you can keep or remove them. With no available selections, cycling uses all configured models.
+
+On the first line, Up moves to the start of the draft. Press Up again to browse the 100 most recent distinct prompts. Down past the newest prompt restores your draft and cursor. On macOS, word navigation uses the system dictionary for unspaced East Asian text. Other platforms keep consecutive East Asian letters together.
+
+Pastes over 10 lines or 1,000 UTF-16 units appear as numbered markers. Move over a marker or delete it in one step. Undo restores the marker and its contents. The complete text goes into the submitted prompt. Bracketed paste preserves literal marker text inside a large paste.
+
+When a terminal turns Shift+Enter into an ordinary Enter, end a line with a backslash and press Enter. On macOS, Alt shortcuts may require configuring Option as Meta in the terminal. For text, the terminal's regular Paste command also works. Right-click in fullscreen pastes plain text. Ctrl+V first checks copied file paths on macOS. In shell mode it quotes each path as one argument. Otherwise it inserts the paths on separate lines. Pasted images are saved as owner-only temporary files and their paths are inserted into the editor. Use the path to ask the agent to read the image. Text is the final fallback.
+
+Over SSH or Mosh, bpi also sends copied text to the terminal using OSC 52. Set `PI_CLIPBOARD_OSC52=1` to request this locally. This route accepts up to 75,000 bytes of text and requires terminal support.
+
+Esc closes completion, stops an active turn or returns to the bottom of the transcript. Pressing Esc twice in the empty editor opens the session tree by default. Ctrl+C copies a fullscreen selection or clears the editor. Two presses within half a second exit. You can also press Ctrl+D on an empty editor or use `/quit`.
+
+While a reply streams, Enter steers the next turn and Alt+Enter waits for the agent to finish its tool calls. A queued skill or template uses its contents at the time you submitted it. Alt+Up puts the queue back in the editor. A prompt entered during manual compaction starts once compaction finishes.
+
+You can open `/tree` and search while the current response continues. The agent only interrupts a running turn once you confirm the branch and summary choice. If compaction is still running when you confirm, wait for it to finish and try again.
+
+Run a shell command with `!command`. Its output streams alongside a pending reply and enters the transcript after that turn. Use `!!command` to keep the command and its output out of later model requests. Both forms are recorded in saved sessions. The terminal shows the last 20 screen lines as the command runs. Ctrl+O expands earlier output, including commands waiting for an assistant reply to finish. If the result exceeds the context limit, look for the full output path below it.
+
+Escape interrupts a streaming model response first. If the command is still running, press Escape again to stop it. While only a shell is running, Escape cancels it directly. The hints use your configured interrupt and expansion keys.
+
+## Read equations and diagrams
+
+blood pi renders inline math in `$…$` and `\(…\)`. Put `$$…$$` or `\[…\]` on separate lines to stack fractions, align matrices and place operator limits above and below the baseline. If the layout is too wide, widen the terminal to switch from the source to the equation. Unknown commands and incomplete expressions remain visible. Inline code and fenced code stay literal. Use `\$` for a literal dollar sign.
+
+Fenced `mermaid` diagrams adapt to the terminal width. The Mermaid setting controls whether bpi renders diagrams during streaming, after completion, or as source. These display choices leave the original text in session history, RPC and model requests.
+
+## Navigate the transcript
+
+`bpi --tui-mode fullscreen` uses the alternate screen. With `--tui-mode regular` the terminal keeps the normal scrollback. The defaults below apply to fullscreen.
+
+- Page Up and Page Down scroll a page. Ctrl+Home and Ctrl+End go to the top and bottom. Ctrl+Up and Ctrl+Down jump between prompts.
+- Ctrl+Shift+F opens search. Enter or Ctrl+G selects the next match. Shift+Enter or Ctrl+Shift+G selects the previous one. Esc closes search.
+- Use the mouse wheel to scroll. Drag to select text. `fullscreenCopyOnSelect` controls automatic copying. Click a tool heading to expand or collapse it.
+- Set `fullscreenExitOutput` to `transcript` or `resume-hint` for the text left on exit. `fullscreenScrollbar` accepts `auto`, `always` or `hidden`.
+
+### Sessions
+
+Use `/name` to label the current session and `/session` to see token usage and costs. `/resume` opens the session selector. Type to search. Ctrl+N filters named sessions, Ctrl+P shows paths, Ctrl+S changes the sort order and Ctrl+R renames a session. Use double quotes to search for a phrase or `re:` for a regular expression. Verify the selected session before deleting it.
+
+If the stored working directory has disappeared, choose Continue to work in your current folder with the same session. The original directory remains in its header, so you get the same choice next time. Fork starts a new session in the current directory and preserves the old file. Cancel keeps your current session open.
+
+`/tree` follows the branches of this session. Type to filter. Ctrl+O cycles the filters. Ctrl+T hides tools, Ctrl+U shows user messages, Ctrl+L shows labeled entries and Ctrl+A shows all entries. Shift+L edits a label and Shift+T toggles timestamps. Use Alt+Left and Alt+Right to fold and expand branches. Enter selects an entry. Switching branches changes future conversation context. Your files stay as they are on disk.
+
+`/fork` makes a new session from an earlier user message. `/clone` duplicates the current position. `/new` starts over. See [sessions and input](configuration.md#sessions-and-input) for storage and command-line flags.
+
+## Change shortcuts
+
+Save a JSON object in `keybindings.json` under the agent directory. Each value can be a key, a list of alternatives or an empty list to remove a binding. Current namespaced keys take precedence over legacy spellings.
+
+```json
+{
+  "app.model.select": "ctrl+q",
+  "tui.input.newLine": ["shift+enter", "ctrl+j"],
+  "app.message.copy": []
+}
+```
+
+Use `/reload` after editing and check `/hotkeys`. Choose distinct chords your terminal forwards. Modal views and the editor can assign different meanings to the same key.
+
+## Choose a theme
+
+Pick `system`, `light` or `dark` in `/settings`. The system theme uses terminal palette and foreground/background reports. Terminals without color reports keep their own ANSI colors. For automatic switching use `bpi --use-theme light/dark` or set `"theme": "light/dark"` in `settings.json`. The first name is used on light backgrounds. Either name can be a custom theme. A reported background takes priority over a light/dark notification, then `COLORFGBG`. Save custom JSON files in `themes/` under the agent directory or in `.blood-pi/themes/` in a trusted project. Use `/reload` before selecting a new theme. A theme can override a subset of colors. For example, save this as `harbor.json`.
+
+```json
+{
+  "name": "harbor",
+  "vars": { "sea": "#59C5C8", "foam": "#C3F3E2" },
+  "colors": {
+    "accent": "sea",
+    "border": "sea",
+    "markdownHeading": "foam",
+    "success": 78
+  }
+}
+```
+
+Colors accept palette indices from 0 to 255, RGB hex values, variables, `okhsl()` expressions and the empty string for the terminal default. Set `NO_COLOR=1` for plain output. True-color rendering uses terminal capabilities or the `terminal.trueColor` override. `markdown.mermaid` controls diagram rendering with `off`, `final` or `streaming`. Complex or incomplete diagrams can fall back to text.
+
+## Rex and other terminals
+
+Rex supports inline images, links, progress and session status. In Rex, a child opened with `p` in Activity has its own viewer. The parent owns the running agent. Use `/hide` in the viewer to dismiss it, then `p` to reopen. Check the action hints before interrupting or stopping a child.
+
+Set `PI_PROGRAM_STATUS=0` to disable session status or `PI_PROGRAM_STATUS=1` to send it without negotiation. By default bpi asks the terminal first. A legacy Alt chord can arrive as two separate reads. The editor waits up to 10 ms after Escape locally and 100 ms on SSH. Set `PI_TUI_ESC_TIMEOUT` to a positive number of milliseconds to adjust that delay.
+
+`PI_IMAGE_PROTOCOL` accepts `kitty`, `iterm2`, `none` or `0`. `PI_TRUE_COLOR` and `PI_HYPERLINKS` accept `1` or `0`. Explicit protocol, color and link settings in `settings.json` take precedence over the environment.
+
+The display detects Kitty and iTerm image protocols where available. Under tmux or screen it defaults to text fallbacks for images. The editor checks tmux in the background. It can show plain URLs while waiting and redraw them as links when the attached client advertises `hyperlinks`. A timeout after two seconds leaves the plain URLs in place. Set `PI_HYPERLINKS=0` to skip the check and disable links. Override protocol detection with `terminal.images` set to `"kitty"`, `"iterm2"`, `"auto"` or `false`. Set `terminal.imageWidthCells` for the preferred width. Fullscreen iTerm output also takes the available height into account. If the terminal captures a shortcut first, choose another binding in bpi or the terminal.

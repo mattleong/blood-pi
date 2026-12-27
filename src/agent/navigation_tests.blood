@@ -1,0 +1,60 @@
+namespace pi
+
+test "tree navigation puts a user message back in the editor and summarizes only the abandoned suffix" {
+    provide { std.sys.Host } {
+        let s = Session.create(memory_config(), false)?
+        let first = s.append(.Message(Prompt { text: "original" }.message(1)))?
+        let mid = s.append(.ThinkingLevelChange(.Low))?
+        let second = s.append(.Message(Prompt { text: "follow-up" }.message(2)))?
+        let plan = s.plan(second)?
+        assert plan.new_leaf == .Some(mid.clone())
+        assert plan.editor_text == .Some("follow-up")
+        assert plan.departed == [2u64]
+        s.branch(first)?
+        let _ = s.append(.Message(Prompt { text: "alternate" }.message(3)))?
+        let other = s.plan(second)?
+        assert other.new_leaf == .Some(mid)
+        assert other.departed == [3u64]
+    }
+}
+
+test "a branch summary projects edits and conceals raw tool results without rewriting the session" {
+    provide { std.sys.Host } {
+        let s = Session.create(memory_config(), false)?
+        let start = s.append(.Message(Prompt { text: "keep" }.message(1)))?
+        let first = s.append(.Message(Prompt { text: "private original" }.message(2)))?
+        let hidden = s.append(.Message(Prompt { text: "remove" }.message(3)))?
+        let _ = s.append(.Message(.ToolResult(ai.ToolResult {
+            tool_call_id: "abc", tool_name: "read", content: [ai.Block.text("tool output")], is_error: false, timestamp: 4,
+        })))?
+        let _ = s.append(.ContextEdit { target_id: first.clone(), replacement: .Some(wire.object([("content", .Str("edited"))])) })?
+        let _ = s.append(.ContextEdit { target_id: hidden, replacement: .None })?
+        let plan = s.plan(start)?
+        let input = prepare_branch(s, plan, 0)
+        assert input.messages.len() == 2
+        assert conversation(input.messages, mut input.files) == "[User]: keep\n\n[User]: edited"
+        let narrow = prepare_branch(s, plan, input.messages[1].estimated_tokens())
+        assert narrow.messages.len() == 1 && narrow.messages[0].text() == "edited"
+        assert s.entries[1].line().contains("private original")
+        assert s.plan(first)?.editor_text == .Some("private original")
+    }
+}
+
+test "a previous branch summary retains file operations outside the budget and can cross a soft limit" {
+    provide { std.sys.Host } {
+        let s = Session.create(memory_config(), false)?
+        let split = s.append(.ThinkingLevelChange(.Low))?
+        let files = Artifacts { read_files: ["readme", "notes"], modified_files: ["notes"] }
+        let _ = s.append(.BranchSummary { from_id: "previous", summary: "Earlier branch information", details: .Some(wire.value(files)) })?
+        let recent = s.append(.Message(Prompt { text: "keep" }.message(3)))?
+        let plan = s.plan(split)?
+        let short = prepare_branch(s, plan, 1)
+        assert short.messages.len() == 1 && short.messages[0].text() == "keep"
+        assert short.files.read_files == ["readme"]
+        assert short.files.modified_files == ["notes"]
+        let extended = prepare_branch(s, plan, 2)
+        assert extended.messages.len() == 2 && extended.tokens > 2
+        let _ = s.append(.ContextEdit { target_id: recent, replacement: .None })?
+        assert prepare_branch(s, s.plan(split)?, 1).messages[0] is .BranchSummary { .. }
+    }
+}

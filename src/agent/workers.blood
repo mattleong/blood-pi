@@ -1,0 +1,78 @@
+namespace pi
+
+priv struct Job {
+    index: u64,
+    id: str,
+    input: std.json.Value,
+    tool: tools.Builtin,
+    preview: previews.WritePolicy = .Off,
+    limits: image.Limits = tools.default_image_limits(),
+}
+
+@derive(Eq)
+priv enum Destination {
+    Existing(std.sys.FileId),
+    New(str),
+}
+
+priv struct Group {
+    destinations: Vec<Destination> = [],
+    jobs: Vec<Job>,
+}
+
+/// Group by physical identity for existing hard links. For new files, resolve
+/// the closest existing parent so writes through directory symlinks also queue.
+priv fn destination(absolute: str) -> Destination needs { std.sys.Fs } {
+    let canonical = std.sys.Fs.resolve(absolute) ?? absolute.clone()
+    if (try std.sys.Fs.stat(canonical)) is .Ok(stat) && stat.file_id() is .Some(id) {
+        return .Existing(id)
+    }
+    .New(move canonical)
+}
+
+/// Merge intersecting queues before launching workers. An edit can name
+/// several aliases, joining two previously independent write queues.
+priv fn schedule(mut groups: Vec<Group>, paths: Paths, move job: Job) needs { std.sys.Fs } {
+    if !(job.tool is .Edit | .Write) {
+        groups.push(Group { jobs: [move job] })
+        return
+    }
+    let name = wire.text(job.input, "path")
+    let names: Vec<str> = if job.tool == .Edit { tools.edit_paths(paths, name) } else { [paths.resolve(name)] }
+    let keys: Vec<Destination> = []
+    for path in names {
+        let key = destination(path)
+        if !keys.contains(key) { keys.push(move key) }
+    }
+    let jobs: Vec<Job> = []
+    let merged: u64 = 0
+    let i: u64 = 0
+    while i < groups.len() {
+        if !(groups[i].destinations.any { existing => keys.contains(existing) }) {
+            i += 1
+            continue
+        }
+        let group = groups.remove(i) ?? break
+        for key in move group.destinations {
+            if !keys.contains(key) { keys.push(move key) }
+        }
+        jobs.append_move(move group.jobs)
+        merged += 1
+    }
+    if merged > 1 { jobs.sort_by_key { entry => entry.index } }
+    jobs.push(move job)
+    groups.push(Group { destinations: keys, jobs })
+}
+
+priv fn run_groups(groups: Vec<Group>, config: Config, environment: Option<Vec<str>>)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Progress } {
+    std.tasks.for_n_unordered(groups.len(), 16) { i =>
+        for job in groups[i].jobs {
+            let start = std.sys.Clock.now()
+            let outcome = job.tool.execute(config, job.input, job.id, environment, job.preview, job.limits) catch {
+                error => tools.Outcome.error(error.message),
+            }
+            Progress.send(.Finished { index: job.index, outcome, elapsed: std.sys.Clock.now() - start })
+        }
+    }
+}

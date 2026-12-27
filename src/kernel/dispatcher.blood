@@ -1,0 +1,137 @@
+namespace pi.kernel
+
+/// Only small, copyable handles cross the scheduler. A plugin keeps its own
+/// typed jobs, inboxes and results, and never lends mutable state to a peer.
+@derive(Copy, Eq)
+pub enum Job { Worktree { ticket: u64 }, Shell { ticket: u64 }, Clipboard { ticket: u64 }, Pane { ticket: u64 }, Warm { ticket: u64 }, Catalog { ticket: u64 }, Intercom { ticket: u64 }, Handshake, PeerErrors { ticket: u64 }, McpWatch { ticket: u64 }, McpRefresh { ticket: u64 }, Subscription { ticket: u64 }, Agent { ticket: u64 }, Background { ticket: u64 }, Repository { ticket: u64 } }
+
+@derive(Copy)
+pub enum Signal {
+    Start { ticket: u64 },
+    Done { ticket: u64 },
+}
+
+pub shareable service Dispatcher {
+    /// One optional destination for a notification that the front end can
+    /// consume. The state itself belongs to its originating plugin.
+    fn listen(move target: Option<std.sys.Waker>)
+    fn notify()
+    fn dialog(open: bool)
+    fn blocked() -> bool
+    fn schedule(job: Job)
+    fn take(ticket: u64) -> Option<Job>
+    fn finished(ticket: u64)
+    fn next() -> Option<Signal>
+    fn close()
+}
+
+priv struct Pending {
+    dialogs: u64 = 0,
+    last: u64 = 0,
+    tasks: Map<u64, Job> = Map.new(),
+}
+
+priv fn free_queue(move q: std.sync.Channel<Signal>) { q.release() }
+priv fn free_pending(move slots: std.sync.Mutex<Pending>) { let _ = std.sync.Mutex.into_inner(move slots) }
+
+priv fn release_listener(move listener: std.sync.Mutex<Option<std.sys.Waker>>) {
+    let target = std.sync.Mutex.into_inner(move listener)
+    if move target is .Some(wake) { wake.release() }
+}
+
+pub layer Dispatcher.Local: Dispatcher {
+    let listener: std.sync.Mutex<Option<std.sys.Waker>> = std.sync.Mutex.new<Option<std.sys.Waker>>(.None)
+    defer release_listener(move listener)
+    let queue: std.sync.Channel<Signal> = std.sync.Channel.new<Signal>(0)
+    let slots: std.sync.Mutex<Pending> = std.sync.Mutex.new<Pending>(Pending {})
+    defer free_queue(move queue)
+    defer free_pending(move slots)
+
+    fn listen(move target: Option<std.sys.Waker>) {
+        let old = listener.with { mut slot => std.mem.replace(mut slot, move target) }
+        if move old is .Some(wake) { wake.release() }
+    }
+    fn notify() {
+        listener.with { mut slot =>
+            if slot is .Some(wake) { wake.wake() }
+        }
+    }
+    // All message sources see the same modal depth. A nested editor cannot
+    // wake a held session by closing a single dialog.
+    fn dialog(open: bool) {
+        slots.with { mut state =>
+            if open { state.dialogs += 1 } else if state.dialogs != 0 { state.dialogs -= 1 }
+        }
+    }
+    fn blocked() -> bool { slots.with { mut state => state.dialogs != 0 } }
+    fn schedule(job: Job) {
+        let ticket = slots.with { mut state =>
+            state.last += 1
+            state.tasks.insert(state.last, job)
+            state.last
+        }
+        let _ = queue.send(.Start(ticket))
+    }
+    fn take(ticket: u64) -> Option<Job> {
+        slots.with { mut state => state.tasks.remove(ticket) }
+    }
+    fn finished(ticket: u64) { let _ = queue.send(.Done(ticket)) }
+    fn next() -> Option<Signal> { .Some(queue.recv() ?? return .None) }
+    fn close() { queue.close() }
+}
+
+pub bundle Services = {
+    std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Fs, std.sys.Random,
+    std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks, Dispatcher,
+    pi.ProjectTrust, pi.ShellJobs, pi.clipboard.Reader, pi.KeyCommands, pi.http.Routing, pi.CacheWork, pi.Catalogs,
+    pi.agents.Supervisor, pi.workspace.Writers, pi.ws.Sessions, pi.intercom.Unix, pi.intercom.Hub,
+    pi.cosmic.Probes, pi.openai.Subscriptions, pi.openai.Decoders, pi.background.Tasks,
+    pi.mcp.Connections, pi.codemode.Workers, pi.Peers,
+}
+
+priv fn execute(job: Job) needs { Services } {
+    match job {
+        .Worktree(ticket) => pi.workspace.sweep(ticket),
+        .Shell(ticket) => pi.shell_worker(ticket),
+        .Clipboard(ticket) => pi.clipboard.worker(ticket),
+        .Pane(ticket) => pi.rex.worker(ticket),
+        .Warm(ticket) => pi.cache_worker(ticket),
+        .Catalog(ticket) => pi.catalog_worker(ticket),
+        .Intercom(ticket) => pi.intercom.serve(ticket),
+        .Subscription(ticket) => pi.openai.refresh(ticket),
+        .Repository(ticket) => pi.cosmic.probe(ticket),
+        .Handshake => pi.mcp.worker(),
+        .PeerErrors(ticket) => pi.Peers.listen(ticket),
+        .McpWatch(ticket) => pi.mcp.watch(ticket),
+        .McpRefresh(ticket) => pi.mcp.refresh(ticket),
+        .Agent(ticket) => pi.agent_worker(ticket),
+        .Background(ticket) => pi.background.worker(ticket),
+    }
+}
+
+/// This is the lifetime boundary for background work. Schedule on demand
+/// within one structured scope and retire completed tasks as they finish,
+/// including while an unrelated, long lived job is still running.
+pub fn supervise() needs { Services } {
+    scope {
+        let tasks: Vec<(u64, std.tasks.Task<(), std.tasks.NoError>)> = []
+        loop {
+            let signal = Dispatcher.next() ?? break
+            match move signal {
+                .Start(ticket) => {
+                    let task = fork {
+                        if Dispatcher.take(ticket) is .Some(job) { execute(job) }
+                        Dispatcher.finished(ticket)
+                    }
+                    tasks.push((ticket, move task))
+                },
+                .Done(ticket) => {
+                    let index = tasks.find_index { slot => slot.0 == ticket } ?? continue
+                    let (_, task) = tasks.swap_remove(index) ?? continue
+                    task.join_ok()
+                },
+            }
+        }
+        for (_, task) in move tasks { task.join_ok() }
+    }
+}

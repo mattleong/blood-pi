@@ -1,0 +1,65 @@
+namespace pi
+
+priv fn aws_available() -> bool needs { std.sys.Env } {
+    for name in ["AWS_PROFILE", "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                 "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_BEARER_TOKEN_BEDROCK"] {
+        if !(std.sys.Env.var(name) ?? "").is_empty() { return true }
+    }
+    if std.sys.Env.var("AWS_BEDROCK_SKIP_AUTH") is .Some("1") { return true }
+    !(std.sys.Env.var("AWS_ACCESS_KEY_ID") ?? "").is_empty() && !(std.sys.Env.var("AWS_SECRET_ACCESS_KEY") ?? "").is_empty()
+}
+
+/// Resolve role, process, SSO and web identity profiles through the user's
+/// AWS CLI. Credentials remain in memory and are never passed via argv.
+priv fn aws_profile(profile: str, move args: Vec<str>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { Problem } {
+    let exe = std.sys.which("aws", .BinaryOnly) ?? fail problem("AWS profile authentication requires the AWS CLI, or set AWS_BEARER_TOKEN_BEDROCK.")
+    let command = std.sys.command(exe)
+    if !profile.is_empty() { args.push("--profile"); args.push(profile.clone()) }
+    command.args = move args
+    command.timeout_ns = 30_000_000_000
+    let reply = std.sys.Process.run(command) ?? fail problem("Could not resolve AWS credentials. Check your profile and sign in again.")
+    reply.stdout.trim()
+}
+
+priv fn aws_option(key: Credential, name: str) -> str needs { std.sys.Env } {
+    key.extras.get(name) ?? std.sys.Env.var(name) ?? ""
+}
+
+priv fn bedrock_credentials(auth: Auth, provider: str) -> Credential
+    needs { KeyCommands, pi.http.Routing, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let key = auth.resolve(provider) catch {
+        e => { if !aws_available() { fail e }; Credential { secret: "" } },
+    }
+    for name in ["AWS_REGION", "AWS_DEFAULT_REGION", "AWS_BEDROCK_FORCE_CACHE", "AWS_BEDROCK_FORCE_HTTP1"] {
+        let value = aws_option(key, name)
+        if !value.is_empty() { key.extras.insert(name.clone(), value) }
+    }
+    let skip = aws_option(key, "AWS_BEDROCK_SKIP_AUTH") == "1"
+    if skip { key.secret = "" }
+    else if key.secret.is_empty() { key.secret = aws_option(key, "AWS_BEARER_TOKEN_BEDROCK") }
+    if !key.secret.is_empty() { return key }
+    let profile = aws_option(key, "AWS_PROFILE")
+    let access = aws_option(key, "AWS_ACCESS_KEY_ID")
+    let secret = aws_option(key, "AWS_SECRET_ACCESS_KEY")
+    let token = aws_option(key, "AWS_SESSION_TOKEN")
+    if skip {
+        access = "dummy-access-key"
+        secret = "dummy-secret-key"
+        token = ""
+    } else if access.is_empty() || secret.is_empty() || key.extras.contains("AWS_PROFILE") {
+        let body = aws_profile(profile, ["configure", "export-credentials", "--format", "process"])?
+        let info = std.json.Value.parse(body) ?? fail problem("The AWS CLI did not return JSON credentials.")
+        access = wire.text(info, "AccessKeyId")
+        secret = wire.text(info, "SecretAccessKey")
+        token = wire.text(info, "SessionToken")
+        if !key.extras.contains("AWS_REGION") && !key.extras.contains("AWS_DEFAULT_REGION") {
+            let location = aws_profile(profile, ["configure", "get", "region"]) ?? ""
+            if !location.is_empty() { key.extras.insert("AWS_REGION", location) }
+        }
+    }
+    if access.is_empty() || secret.is_empty() { fail problem("Missing AWS credentials.") }
+    key.extras.insert("AWS_ACCESS_KEY_ID", move access)
+    key.extras.insert("AWS_SECRET_ACCESS_KEY", move secret)
+    key.extras.insert("AWS_SESSION_TOKEN", move token)
+    key
+}

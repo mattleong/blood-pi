@@ -1,0 +1,48 @@
+namespace pi.clipboard
+
+priv fn writer(text: str, program: str, move args: Vec<str> = []) -> bool
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let path = std.sys.which(program, .BinaryOnly) ?? return false
+    let command = std.sys.command(path)
+    command.args = move args
+    command.cwd = "/"
+    command.timeout_ns = 3_000_000_000
+    command.stdout = .Null
+    command.stderr = .Null
+    let child = std.sys.spawn_stdin(command) ?? return false
+    child.write_all(text) catch { std.sys.IoError { .. } => { child.abort(); return false } }
+    (child.close_exit() ?? return false) == .Code(0)
+}
+
+pub fn copy(text: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { pi.Problem } {
+    let remote = std.sys.Env.var_non_empty("SSH_CONNECTION").is_some() ||
+        std.sys.Env.var_non_empty("SSH_CLIENT").is_some() ||
+        std.sys.Env.var_non_empty("MOSH_CONNECTION").is_some() ||
+        std.sys.Env.var("PI_CLIPBOARD_OSC52") == .Some("1")
+    let copied = false
+    let headless = false
+    if std.os.macos() {
+        copied = writer(text, "pbcopy")
+    } else {
+        let termux = std.sys.Env.var_non_empty("TERMUX_VERSION").is_some()
+        let wayland = std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some()
+        let x = std.sys.Env.var_non_empty("DISPLAY").is_some()
+        if termux { copied = writer(text, "termux-clipboard-set") }
+        if !copied && wayland { copied = writer(text, "wl-copy") }
+        if !copied && x {
+            copied = writer(text, "xclip", ["-selection", "clipboard"]) || writer(text, "xsel", ["--clipboard", "--input"])
+        }
+        headless = !termux && !wayland && !x
+    }
+    // A local display can report errors. A remote terminal can only
+    // acknowledge receipt of the encoded payload indirectly.
+    if remote || (!copied && headless) {
+        if text.len() <= 75_000 {
+            let encoded = std.enc.base64_str(text, .Standard)
+            std.sys.Stdio.write_out_no_sigpipe("\x1b]52;c;$encoded\x07") catch { e => { if !copied { fail pi.io_problem(e) } } }
+            return
+        }
+        if !copied { fail pi.problem("Clipboard unavailable: text exceeds the OSC 52 size limit") }
+    }
+    if !copied { fail pi.problem("Clipboard unavailable") }
+}

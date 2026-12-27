@@ -1,0 +1,102 @@
+namespace pi.tui
+
+test "a completion token respects CJK punctuation, quotes, wrappers and embedded at signs" {
+    let editor = Editor.new()
+    for text in ["(@plan", "cat=@plan", "请求，@plan", "See `@plan"] {
+        editor.reset(text)
+        let token = path_token(editor, .None)
+        assert token.recursive && editor.text[token.name..] == "plan"
+    }
+    editor.reset("user@host")
+    assert !path_token(editor, .None).recursive
+    editor.reset("read @\"a folder/file")
+    let token = path_token(editor, .None)
+    assert token.quoted && token.recursive && editor.text[token.name..] == "a folder/file"
+}
+
+test "completing between existing quotes consumes the closing quote exactly once and undoes as a unit" {
+    provide { std.sys.Host, SystemDictionary } {
+        let temp = std.r#test.TempDir.with_prefix("pi-complete")?
+        defer temp.close()?
+        let dir = temp.path()
+        let source = Completions { paths: pi.Paths { cwd: dir.clone(), home: dir.clone(), agent: dir.clone() } }
+        std.sys.write_text(std.path.join(dir, "more notes.md"), "hello")?
+        let e = Editor.new()
+        let original = "use @\"more\"next"
+        e.reset(original)
+        e.at = 10
+        let c = Completion.new()
+        c.suggest(e, source)
+        while c.pending() { let _ = c.advance() }
+        let keys = Bindings.load()
+        assert c.handle(mut e, "enter", keys, source, 5) == .Handled
+        assert e.text == "use \"more notes.md\" next"
+        assert e.text[e.at..] == "next"
+        assert e.handle(.Key("ctrl+-"), keys, 40)
+        assert e.text == original
+    }
+}
+
+test "recursive file matches use ignore files, exclude git metadata, and prefer a shallow match" {
+    provide { std.sys.Host, SystemDictionary } {
+        let temp = std.r#test.TempDir.with_prefix("pi-complete")?
+        defer temp.close()?
+        let dir = temp.path()
+        let source = Completions { paths: pi.Paths { cwd: dir.clone(), home: dir.clone(), agent: dir.clone() } }
+        for folder in [".git", "lib", "build"] { std.sys.Fs.make_dir_all(std.path.join(dir, folder))? }
+        for path in ["road.md", ".git/road.md", "lib/road.md", "build/road.md", "lib/broad.md"] {
+            std.sys.write_text(std.path.join(dir, path), "")?
+        }
+        std.sys.write_text(std.path.join(dir, ".gitignore"), "build/\n")?
+        let c = Completion.new()
+        let e = Editor.new()
+        e.reset("see @road")
+        c.suggest(e, source)
+        while c.pending() { let _ = c.advance() }
+        let paths = [item.key.clone() for item in c.menu.choices]
+        assert paths == ["road.md", "lib/road.md", "lib/broad.md"]
+        e.reset("see @other")
+        assert c.handle(mut e, "tab", Bindings.load(), source, 5) == .Handled
+        assert e.text == "see @other"
+    }
+}
+
+test "the latest attachment owns the debounce timer and cancelling it never starts a walk" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("bpi-complete")?
+        defer temp.close()?
+        let dir = temp.path()
+        let source = Completions { paths: pi.Paths { cwd: dir.clone(), home: dir.clone(), agent: dir.clone() } }
+        std.sys.write_text(std.path.join(dir, "plan.txt"), "data")?
+        std.sys.write_text(std.path.join(dir, "piece.txt"), "data")?
+        let keys = Bindings.load()
+        let e = Editor.new()
+        let c = Completion.new()
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.set_step(std.time.millis(0))
+            e.reset("compare，@p")
+            c.edited(e, source, .Text("p"), keys)
+            assert c.active() && !c.pending() && c.wait(200) == 20
+            std.sys.Clock.Test.advance(std.time.millis(19))
+            assert !c.tick(mut e, source) && c.wait(200) == 1
+            e.insert("l")
+            c.edited(e, source, .Text("l"), keys)
+            std.sys.Clock.Test.advance(std.time.millis(1))
+            assert !c.tick(mut e, source)
+            assert c.menu.visible.is_empty()
+            std.sys.Clock.Test.advance(std.time.millis(19))
+            assert c.tick(mut e, source)
+            assert c.menu.visible.len() == 1 && c.menu.choices[0].key == "plan.txt"
+            c.close()
+            e.reset("compare @piece")
+            c.edited(e, source, .Text("e"), keys)
+            c.close()
+            std.sys.Clock.Test.advance(std.time.millis(21))
+            assert !c.tick(mut e, source) && !c.active()
+            e.reset("read ./pl")
+            c.edited(e, source, .Text("l"), keys)
+            assert !c.active()
+            assert c.handle(mut e, "tab", keys, source, 4) == .Handled && e.text == "read ./plan.txt"
+        }
+    }
+}

@@ -1,0 +1,145 @@
+namespace pi
+
+priv fn task_hints(mut library: Library, limit: Option<u64> = .None, child: bool = false) {
+    library.snippets.insert("background_task", "Start and manage long-running local commands without blocking the current turn")
+    let lines: Vec<str> = [r##"Use background_task only when a server, watcher, long test suite, or other command can run independently; use bash when validation or the next step must finish before responding."##]
+    if child { lines.push(r##"You are running as a subagent, so ending your turn ends your run and stops every background task you started, and a notify message can't reach you after that. Before your final report, wait for each task whose result the report needs and stop the tasks you no longer need."##) }
+    let cap = if limit is .Some(seconds) { ", ${plugins.display_elapsed(seconds)} in this session" } else { "" }
+    lines.push("At a dependency barrier, use wait instead of polling status or logs. One wait blocks for at most the maxWaitSeconds setting${cap}, and its result reports the applied limit, how long the task has run, and its recent output. A timeout leaves the task running; call wait again until it matches or completes. Output waits match the plain text that logs shows within one stream, without the [stderr] label. Set afterCursor to an earlier nextCursor to wait only for new output, because earlier retained output can match immediately.")
+    lines.push(r##"In codemode, print a started task's ID at once: a script that fails later loses it while the task keeps running. A task's finished flag means it ended, not that it succeeded."##)
+    lines.push(r##"A rejected or cancelled call may still have started or stopped a task, so check list before repeating a start. Task IDs and log cursors survive /reload in the same blood pi session."##)
+    library.guidelines.insert("background_task", move lines)
+}
+
+pub fn Agent.stop_tasks(mut a: Agent, owner: str) needs { background.Tasks, std.sys.Clock } {
+    if a.native.tasks.started() { background.shutdown(owner) }
+    a.native.tasks = background.Session {}
+}
+
+pub fn Agent.refresh_tasks(mut a: Agent) needs { std.sys.Fs, std.sys.Stdio, background.Tasks } {
+    a.native.tasks.settings = .None
+    if a.native.tasks.started() { let _ = a.task_settings() }
+}
+
+pub fn Agent.task_settings(mut a: Agent) -> background.Settings needs { std.sys.Fs, std.sys.Stdio, background.Tasks } {
+    if a.native.tasks.settings is .Some(settings) { return settings.clone() }
+    let settings = background.Settings.load(a.config)
+    task_hints(mut a.library, .Some(settings.max_wait_seconds), a.native.caller.child())
+    if a.native.tasks.started() { background.Tasks.configure(a.session.header.id, settings) }
+    a.native.tasks.settings = .Some(settings.clone())
+    settings
+}
+
+priv fn task_environment(a: Agent) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for entry in move shell_environment(a, false) {
+        if entry.starts_with("BASH_ENV=") || entry.starts_with("ENV=") || entry.starts_with("NODE_OPTIONS=")
+            || entry.starts_with("NODE_PATH=") || entry.starts_with("PI_SESSION_") { continue }
+        env.push(move entry)
+    }
+    env
+}
+
+priv fn prepare_task(a: Agent, settings: background.Settings, req: background.Request) -> background.Launch
+    needs { Runtime } fails { background.Failure } {
+    let cwd = if req.cwd.is_empty() { a.config.paths.cwd.clone() } else { a.config.paths.resolve(req.cwd) }
+    if kernel.units(cwd) > 1024 { fail background.invalid_cwd(cwd, "Resolved background working directory must not exceed 1,024 characters.") }
+    // Discovery errors after admission belong to a failed task record.
+    // Retain their display text even when no child could be launched.
+    let rejection: Option<background.Failure> = .None
+    let stat: Option<std.sys.Stat> = try std.sys.Fs.stat(cwd)
+    if stat is .Some(info) {
+        if info.kind != .Dir { rejection = .Some(background.invalid_cwd(cwd, "The working directory is not a directory: $cwd")) }
+    } else { rejection = .Some(background.invalid_cwd(cwd, "Couldn't find the working directory $cwd")) }
+    let inherited = settings.shell_path.is_empty()
+    let path = if inherited { a.config.effective.shell_path.clone() } else { settings.shell_path.clone() }
+    let shell = if path.is_empty() { "/bin/bash" }
+        else if path.contains("/") { absolute(cwd, a.config.paths.home, path) }
+        else { std.sys.which(path, .BinaryOnly) ?? "" }
+    if rejection.is_none() && (shell.is_empty() || !(std.sys.Fs.exists(shell) ?? false)) {
+        rejection = .Some(background.failure(.SpawnFailed, "Couldn't find the shell $path"))
+    }
+    let prefix = a.config.effective.shell_command_prefix
+    let command = std.sys.command(shell)
+    command.args = ["-c", if inherited && !prefix.is_empty() { "$prefix\n${req.command}" } else { req.command.clone() }]
+    command.cwd = cwd.clone()
+    command.env = .Some(task_environment(a))
+    let token = (uuid() ?? fail background.failure(.SpawnFailed, "Cannot allocate a task id.")).replace("-", "")
+    let snapshot = background.Snapshot {
+        id: "task-${token[..10]}", command: background.limit(pi.plugins.redact(req.command), 2048), cwd, name: req.name.clone(),
+        started_at: milliseconds(), timeout_seconds: req.timeout_seconds,
+    }
+    background.Launch { snapshot, command, notify: req.notify, rejection }
+}
+
+priv fn task_read(mut a: Agent, req: background.Request, seconds: f64, claim: u64 = 0) -> background.Reading
+    needs { Runtime, Interaction } fails { background.Failure } {
+    let ticket = if claim == 0 { background.Tasks.claim(a.session.header.id, req.id)? } else { claim }
+    defer background.Tasks.release(ticket)
+    let start = std.sys.Clock.now()
+    let allotted = (seconds * 1e9).to_u64()
+    let scan = background.Scan {}
+    loop {
+        let now = std.sys.Clock.now()
+        let elapsed = now - start
+        let current = background.Tasks.read(ticket, req, elapsed >= allotted, mut scan)?
+        if move current is .Some(reading) { return move reading }
+        a.poll() catch { e => fail background.failure(.Aborted, e.message) }
+        if a.aborted || a.shutting_down { fail background.failure(.Aborted, "Operation aborted") }
+        if a.tool_deadline > 0 && now >= a.tool_deadline { fail background.failure(.Aborted, "Script timed out.") }
+        if elapsed >= allotted { fail background.failure(.Timeout, "Task did not respond.") }
+        background.Tasks.wait(std.num.min(10_000_000, allotted - elapsed))
+    }
+}
+
+priv fn task_action(mut a: Agent, move req: background.Request) -> tools.Outcome
+    needs { Runtime, Interaction } fails { background.Failure } {
+    let owner = a.session.header.id.clone()
+    let settings = a.task_settings()
+    let stop_wait = settings.stop_grace_ms.to_f64() / 1000.0 + 2.0
+    let cap = settings.max_wait_seconds.to_f64()
+    let requested = req.wait_seconds ?? (if req.action == .Wait { cap } else { 0.0 })
+    let seconds = if requested > cap { cap } else { requested }
+    match req.action {
+        .Start => {
+            if !settings.enabled { fail background.failure(.Disabled, "Background tasks are disabled.") }
+            let launch = prepare_task(a, settings, req)?
+            req.id = launch.snapshot.id.clone()
+            let ticket = background.Tasks.start(owner, settings, move launch)?
+            a.native.tasks.jobs = .Watching
+            let ready = task_read(mut a, req, 5.0, ticket)?
+            if ready.snapshot.pid.is_none() && ready.snapshot.state == .Failed {
+                fail background.failure(.SpawnFailed, ready.snapshot.error)
+            }
+            background.single(.Start, ready.snapshot, milliseconds(), false, req.notify)
+        },
+        .List => background.listed(.List, background.Tasks.list(owner, req.state, true), milliseconds(), req.state),
+        .Clear => background.cleared(background.Tasks.clear(owner)),
+        .Status => background.single(.Status, task_read(mut a, req, 0.0)?.snapshot, milliseconds()),
+        .Logs => background.logs(task_read(mut a, req, seconds)?)?,
+        .Wait => background.waited(task_read(mut a, req, seconds)?, req, seconds, milliseconds())?,
+        .Stop => {
+            let done = background.Tasks.stop(owner, req.id, req.force, .Agent)?
+            background.single(.Stop, task_read(mut a, req, stop_wait)?.snapshot, milliseconds(), done)
+        },
+        .StopAll => {
+            let ids: Vec<str> = []
+            for task in background.Tasks.list(owner, "active", false) {
+                if !background.Tasks.stop(owner, task.id, req.force, .Agent)? { ids.push(task.id.clone()) }
+            }
+            let tasks: Vec<background.Snapshot> = []
+            for id in move ids {
+                let query = background.Request { action: .Stop, id }
+                let read = task_read(mut a, query, stop_wait)?
+                tasks.push(move read.snapshot)
+            }
+            background.listed(.StopAll, tasks, milliseconds())
+        },
+    }
+}
+
+priv fn background_tool(mut a: Agent, args: std.json.Value) -> tools.Outcome needs { Runtime, Interaction } {
+    try { task_action(mut a, background.parse(args)?)? } catch {
+        err => background.rejected(err),
+    }
+}

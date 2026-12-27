@@ -1,0 +1,97 @@
+namespace pi.agents
+
+@derive(Eq)
+pub enum Wake { Control, Reply { text: str } }
+
+/// The run owns exactly one answer slot. The worker takes an early
+/// answer or attaches its channel while holding the same table lock
+/// used for delivery. No registry or broadcast to siblings is needed.
+pub fn Run.register(mut run: Run, wake: std.sync.Channel<Wake>) -> Option<Wake> {
+    if move std.mem.take(mut run.answer) is .Some(text) { return .Some(.Reply(move text)) }
+    if run.signal != .Continue || run.card.state != .WaitingForParent || run.waiter.is_some() {
+        return .Some(.Control)
+    }
+    let prior = std.mem.replace(mut run.waiter, .Some(wake.sink()))
+    if move prior is .Some(sink) { sink.release() }
+    .None
+}
+
+pub fn Run.reply(mut run: Run, move text: str) {
+    if move std.mem.take(mut run.waiter) is .Some(sink) {
+        defer sink.release()
+        // Capacity one lets the sender finish even before recv parks.
+        // If the receiver went away, retain the reply until settlement.
+        match sink.try_send(.Reply(move text)) {
+            .Ok(_) => return,
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                if move item is .Reply(answer) { run.answer = .Some(move answer) }
+            },
+        }
+    } else { run.answer = .Some(move text) }
+}
+
+pub fn Run.cancel_question(mut run: Run) {
+    cancel_waiter(std.mem.take(mut run.waiter))
+}
+
+priv fn cancel_waiter(move waiter: Option<std.sync.Sink<Wake>>) {
+    if move waiter is .Some(sink) {
+        let _ = sink.try_send(.Control)
+        sink.release()
+    }
+}
+
+test "questions deliver once whether an answer or cancellation races registration" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "one" }
+    let _ = fixture(mut t, root, "A")?
+    let inbox = std.sync.Channel.new<Wake>(1)
+    defer inbox.release()
+    let msg = Letter { root: "one", from: "main", to: "A", text: "early" }
+    t.runs[0].contact("question", "First?")?
+    let _ = t.send(root, msg.clone(), Limits {}, 1)?
+    assert t.runs[0].register(inbox) == .Some(.Reply("early"))
+    assert t.runs[0].answer.is_none() && t.runs[0].waiter.is_none()
+    t.runs[0].contact("question", "Second?")?
+    assert t.runs[0].register(inbox).is_none()
+    msg.text = "delivered before cancellation"
+    let _ = t.send(root, move msg, Limits {}, 2)?
+    let _ = t.control(root, "A", .Interrupt, 3)?
+    assert inbox.try_recv() is .Ok(.Reply("delivered before cancellation"))
+    assert inbox.try_recv().is_err()
+    assert t.runs[0].register(inbox) == .Some(.Control)
+    assert t.runs[0].answer.is_none() && t.runs[0].waiter.is_none()
+}
+
+test "interrupt, tree stop and retirement wake only questions they own" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "one" }
+    let parent = fixture(mut t, root, "A")?
+    let _ = fixture(mut t, parent, "B")?
+    let _ = fixture(mut t, root, "C")?
+    let _ = fixture(mut t, Caller { root: "two" }, "A")?
+    for run in mut t.runs { run.contact("question", "Continue?")? }
+    let a = std.sync.Channel.new<Wake>(1)
+    let b = std.sync.Channel.new<Wake>(1)
+    let c = std.sync.Channel.new<Wake>(1)
+    let other = std.sync.Channel.new<Wake>(1)
+    defer a.release()
+    defer b.release()
+    defer c.release()
+    defer other.release()
+    assert t.runs[0].register(a).is_none() && t.runs[1].register(b).is_none()
+    assert t.runs[2].register(c).is_none() && t.runs[3].register(other).is_none()
+    let _ = t.control(root, "A", .Interrupt, 1)?
+    assert a.try_recv() is .Ok(.Control)
+    assert b.try_recv().is_err() && c.try_recv().is_err() && other.try_recv().is_err()
+    let _ = t.control(root, "A", .Stop, 2)?
+    assert b.try_recv() is .Ok(.Control)
+    assert a.try_recv().is_err() && c.try_recv().is_err() && other.try_recv().is_err()
+    assert !t.retire("one", 3)
+    assert c.try_recv() is .Ok(.Control)
+    assert other.try_recv().is_err()
+    t.closed("two")
+    assert other.try_recv() is .Ok(.Control)
+}

@@ -1,0 +1,303 @@
+namespace pi
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Artifacts {
+    pub read_files: Vec<str> = [],
+    pub modified_files: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct CompactionResult {
+    pub summary: str,
+    pub first_kept_entry_id: str,
+    pub tokens_before: u64,
+    pub estimated_tokens_after: u64,
+    @std.Json(omit_empty) pub usage: Option<ai.Usage> = .None,
+    @std.Json(omit_empty) pub details: Option<std.json.Value> = .None,
+}
+
+priv fn Artifacts.observe(mut files: Artifacts, name: str, args: std.json.Value) {
+    files.track(name, wire.text(args, "path"))
+}
+
+priv fn Artifacts.track(mut files: Artifacts, name: str, path: str) {
+    if path.is_empty() { return }
+    if name == "read" && !files.modified_files.contains(path) && !files.read_files.contains(path) {
+        files.read_files.push(path.clone())
+    }
+    if name is "write" | "edit" && !files.modified_files.contains(path) {
+        files.read_files = [file.clone() for file in files.read_files if file != path]
+        files.modified_files.push(path.clone())
+    }
+}
+
+priv fn inherit_operations(mut files: Artifacts, data: std.json.Value) {
+    for (field, action) in [("readFiles", "read"), ("modifiedFiles", "edit")] {
+        for path in wire.items(wire.field(data, field)) {
+            if path.as_str() is .Some(s) { files.track(action, s) }
+        }
+    }
+}
+
+priv fn collect_operations(mut files: Artifacts, message: ai.Message) {
+    if message is .Assistant(a) {
+        for block in a.content {
+            if block is .ToolCall { name, arguments, .. } { files.observe(name, arguments) }
+        }
+    }
+}
+
+pub fn Artifacts.append(mut files: Artifacts, mut summary: str) {
+    if !files.read_files.is_empty() {
+        files.read_files.sort()
+        summary.push("\n\n<read-files>\n${std.text.join(files.read_files, "\n")}\n</read-files>")
+    }
+    if !files.modified_files.is_empty() {
+        files.modified_files.sort()
+        summary.push("\n\n<modified-files>\n${std.text.join(files.modified_files, "\n")}\n</modified-files>")
+    }
+}
+
+priv fn abbreviated(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let count: u64 = 0
+    let result = ""
+    for c in text.chars() {
+        count += if c > 65535 { 2 } else { 1 }
+        if count <= max { std.text.push_char(mut result, std.text.Char(c)) }
+    }
+    if count > max { result.push("\n\n[... ${count - max} more characters truncated]") }
+    result
+}
+
+/// Serialize a transcript as quoted conversation, omitting private reasoning.
+/// Never send a tool schema to the summarizer.
+pub fn conversation(messages: Vec<ai.Message>, mut files: Artifacts) -> str {
+    let parts: Vec<str> = []
+    for entry in messages {
+        let message = entry.for_model() ?? continue
+        match message {
+            .User { content, .. } => {
+                let text = ai.text_content(content, "")
+                if !text.is_empty() { parts.push("[User]: $text") }
+            },
+            .Assistant(a) => {
+                let text = ai.text_content(a.content)
+                if !text.is_empty() { parts.push("[Assistant]: $text") }
+                let calls: Vec<str> = []
+                for block in a.content {
+                    if block is .ToolCall { name, arguments, .. } {
+                        files.observe(name, arguments)
+                        let args = ["$key=${wire.field(arguments, key).encode()}" for key in wire.keys(arguments)]
+                        calls.push("$name(${std.text.join(args, ", ")})")
+                    }
+                }
+                if !calls.is_empty() { parts.push("[Assistant tool calls]: ${std.text.join(calls, "; ")}") }
+            },
+            .ToolResult(t) => {
+                if t.nested_calls is .Some(nested) {
+                    for call in wire.items(wire.field(nested, "calls")) {
+                        files.observe(wire.text(call, "name"), wire.field(call, "arguments"))
+                    }
+                }
+                let text = ai.text_content(t.content, "")
+                if !text.is_empty() { parts.push("[Tool result]: ${abbreviated(text, 2000)}") }
+            },
+            _ => {},
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn summary_prompt(text: str, previous: str, instructions: str, prefix: bool) -> str {
+    let prompt = ""
+    if prefix {
+        prompt = "# Conversation\n$text\n\n# Instructions\n$TURN_PREFIX_SUMMARIZATION_PROMPT"
+    } else {
+        prompt = "<conversation>\n$text\n</conversation>\n\n"
+        if !previous.is_empty() {
+            prompt.push("<previous-summary>\n$previous\n</previous-summary>\n\n")
+            prompt.push(UPDATE_SUMMARIZATION_PROMPT)
+        } else { prompt.push(SUMMARIZATION_PROMPT) }
+    }
+    if !instructions.is_empty() { prompt.push("\n\nAdditional focus: $instructions") }
+    prompt
+}
+
+@derive(Copy, Eq)
+priv enum SummaryKind { Compaction, Branch }
+
+priv fn summarize(mut agent: Agent, model: ai.Model, input: str, kind: SummaryKind = .Compaction, reason: str = "manual") -> ai.Assistant
+    needs { Runtime, Interaction } fails { Problem } {
+    let label = if kind == .Branch { "Branch summarization" } else { "Compaction" }
+    let credential = agent.registry.auth.for_model(model)?
+    let t = ai.Transcript {
+        system: SUMMARIZATION_SYSTEM_PROMPT.clone(),
+        messages: [Prompt { text: input.clone() }.message(milliseconds())],
+        session_id: if kind == .Branch { "" } else { agent.session.header.id.clone() },
+        level: if model.reasoning { agent.thinking } else { .Off }, cache_retention: .None,
+        idle_ms: agent.config.effective.http_idle_timeout_ms, retry: agent.config.effective.retry.provider,
+    }
+    t.service_tier = agent.native.openai.speed.effective(model).name()
+    let policy = agent.config.effective.retry
+    let attempt: u64 = 0
+    loop {
+        let outcome = try model_turn(mut agent, model, t.clone(), credential, milliseconds(), true)
+        let retrying = if outcome is .Ok(reply) {
+            !agent.aborted && !agent.shutting_down && policy.enabled && attempt < policy.max_retries && reply.retryable()
+        } else { false }
+        if !retrying && attempt > 0 { agent.publish(.SummarizationRetryFinished)? }
+        let answer = outcome?
+        if answer.stop_reason == .Aborted || agent.aborted { fail problem("$label cancelled") }
+        if answer.stop_reason == .Length { fail problem("$label failed: generation hit the token cap and the summary is incomplete.") }
+        if retrying {
+            attempt += 1
+            let delay_ms = policy.delay(attempt)
+            agent.publish(.SummarizationRetryScheduled {
+                attempt, max_attempts: policy.max_retries, delay_ms, error_message: answer.error_message.clone(),
+            })?
+            let wait = try pause(mut agent, delay_ms)
+            if wait.is_err() || agent.aborted || agent.shutting_down {
+                agent.publish(.SummarizationRetryFinished)?
+                wait?
+                fail problem("$label cancelled")
+            }
+            if kind == .Branch {
+                agent.publish(.SummarizationRetryAttemptStart { source: "branchSummary" })?
+            } else {
+                agent.publish(.SummarizationRetryAttemptStart { source: "compaction", reason: reason.clone() })?
+            }
+            continue
+        }
+        if answer.stop_reason == .Error {
+            if kind == .Branch { fail problem("$label failed: ${answer.error_message}") }
+            fail problem(answer.error_message)
+        }
+        if (answer.content.find_index { b => b is .ToolCall { .. } }).is_some() {
+            fail problem("$label attempted to call a tool")
+        }
+        if answer.stop_reason != .Stop || ai.text_content(answer.content).trim().is_empty() {
+            fail problem("Summarization returned no usable text.")
+        }
+        return answer
+    }
+}
+
+priv fn compact_history(mut agent: Agent, instructions: str, reason: str) -> CompactionResult
+    needs { Runtime, Interaction } fails { Problem } {
+    own_branch(mut agent)?
+    if reason == "manual" { agent.publish(.CompactionStart(reason.clone()))? }
+    let model = agent.model()?
+    if agent.session.leaf is .Some(id) && agent.session.entries[agent.session.index(id)?].record is .Compaction { .. } {
+        fail problem("Already compacted")
+    }
+    let ctx = agent.session.model_context()
+    let checkpoint = ctx.checkpoint
+    let (tokens_before, _) = estimate_context(ctx)
+    if checkpoint is .Some(at) { ctx = openai.restore(agent.session, at)? }
+    let (_, keep) = agent.config.effective.compaction.limits(model)
+    let plan = summary_plan(agent.session, ctx, keep, checkpoint.is_some()) ?? fail problem("Nothing to compact (session too small)")
+    if reason != "manual" { agent.publish(.CompactionStart(reason.clone()))? }
+    if agent.aborted { fail problem("Compaction cancelled") }
+    if native_compaction(mut agent, model, ctx, checkpoint, instructions, tokens_before)? is .Some(result) { return result }
+
+    if checkpoint.is_some() {
+        let (restored, _) = estimate_context(ctx)
+        tokens_before = std.num.max(tokens_before, restored)
+    }
+    // Complete history and an open turn use different prompts. Publish only
+    // after both succeed, preserving the last usable checkpoint on failure.
+    let files = move plan.files
+    let total = ai.Usage {}
+    let summary = if plan.previous.is_empty() { "No prior history." } else { plan.previous.clone() }
+    if plan.history_end > plan.start {
+        let history = [ctx.messages[i].clone() for i in plan.start..plan.history_end if !(ctx.messages[i] is .System(_))]
+        if !history.is_empty() {
+            let text = conversation(history, mut files)
+            let answer = summarize(mut agent, model, summary_prompt(text, plan.previous, instructions, false), .Compaction, reason)?
+            summary = ai.text_content(answer.content, "")
+            total.add(answer.usage)
+        }
+    }
+    if plan.cut > plan.history_end {
+        let prefix = [ctx.messages[i].clone() for i in plan.history_end..plan.cut if !(ctx.messages[i] is .System(_))]
+        let text = conversation(prefix, mut files)
+        let answer = summarize(mut agent, model, summary_prompt(text, "", instructions, true), .Compaction, reason)?
+        summary.push("\n\n---\n\n**Turn Context (split turn):**\n\n${ai.text_content(answer.content, "")}")
+        total.add(answer.usage)
+    }
+    files.append(mut summary)
+    let usage = Option.Some(total)
+    let details = Option.Some(wire.value(files))
+    let system = agent.system(model)
+    let after = system.estimated_tokens() + (ai.text_units(summary) + 3) / 4
+    for i in plan.cut..ctx.messages.len() {
+        if !(ctx.messages[i] is .System(_)) { after += ctx.messages[i].estimated_tokens() }
+    }
+    let id = plan.anchor
+    let _ = agent.session.append(.Compaction {
+        summary: summary.clone(), first_kept_entry_id: id.clone(), tokens_before,
+        system_message: .Some(.System(system)), usage: usage.clone(), details: details.clone(),
+    })?
+    CompactionResult { summary, first_kept_entry_id: id, tokens_before, estimated_tokens_after: after, usage, details }
+}
+
+pub fn Agent.compact(mut agent: Agent, instructions: str = "")
+    -> CompactionResult needs { Runtime, Interaction } fails { Problem } {
+    if agent.phase != .Idle { fail problem("Cannot compact while the agent is running.") }
+    agent.aborted = false
+    perform_compaction(mut agent, instructions, "manual", false)?
+}
+
+priv fn perform_compaction(mut agent: Agent, instructions: str, reason: str, will_retry: bool)
+    -> CompactionResult needs { Runtime, Interaction } fails { Problem } {
+    let phase = agent.phase
+    if agent.warmer.active() { agent.warmer.stop("conversation context changed") }
+    agent.phase = .Compacting
+    defer agent.phase = phase
+    let result = try compact_history(mut agent, instructions, reason)
+    match move result {
+        .Ok(value) => {
+            agent.publish(.CompactionEnd {
+                reason: reason.clone(), result: .Some(wire.value(value)), aborted: false, will_retry,
+            })?
+            Interaction.account(agent)
+            value
+        },
+        .Err(error) => {
+            if reason != "manual" && (error.message.starts_with("Nothing to compact") || error.message == "Already compacted") { fail error }
+            let label = match reason {
+                "manual" => "Compaction failed", "overflow" => "Context overflow recovery failed", _ => "Auto-compaction failed",
+            }
+            let message = if agent.aborted { "" } else { "$label: ${error.message}" }
+            agent.publish(.CompactionEnd {
+                reason: reason.clone(), aborted: agent.aborted, will_retry: false, error_message: message,
+            })?
+            fail error
+        },
+    }
+}
+
+test "compaction keeps tool results paired and never exports thinking" {
+    let answer = ai.Assistant {
+        provider: "test", api: "api", model: "tiny", timestamp: 0, stop_reason: .ToolUse,
+        content: [.Thinking { thinking: "hidden" }, .ToolCall { name: "read", id: "c", arguments: wire.object([("path", .Str("a.blood"))]) }],
+    }
+    let ctx = Context { messages: [
+        .User { content: [ai.Block.text("test")], timestamp: 0 },
+        .Assistant(answer),
+        .ToolResult(ai.ToolResult { content: [ai.Block.text("output")], tool_call_id: "c", tool_name: "read", timestamp: 0, is_error: false }),
+        .User { content: [ai.Block.text("next")], timestamp: 0 },
+    ] }
+    let session = Session { header: Header { id: "s", cwd: ".", timestamp: "" } }
+    for i in 0..ctx.messages.len() {
+        insert_entry(mut session, Entry { id: "$i", parent_id: session.leaf.clone(), timestamp: "", record: .Message(ctx.messages[i].clone()) })
+    }
+    assert (summary_plan(session, session.context(), 2, false) ?? fail problem("no split")).cut == 3
+    let files = Artifacts {}
+    let result = conversation(ctx.messages, mut files)
+    assert result.contains("read(path=\"a.blood\")") && !result.contains("hidden")
+    assert files.read_files == ["a.blood"]
+}

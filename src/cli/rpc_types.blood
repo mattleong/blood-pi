@@ -1,0 +1,129 @@
+namespace pi
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum RpcCommand {
+    Prompt { message: str, images: Vec<ai.Block> = [], streaming_behavior: str = "" },
+    Steer { message: str, images: Vec<ai.Block> = [] },
+    FollowUp { message: str, images: Vec<ai.Block> = [] },
+    Abort,
+    ClearQueue,
+    NewSession { parent_session: str = "" },
+    GetState,
+    SetModel { provider: str, model_id: str },
+    CycleModel,
+    GetAvailableModels,
+    SetThinkingLevel { level: ai.Thinking },
+    CycleThinkingLevel,
+    GetAvailableThinkingLevels,
+    SetSteeringMode { mode: Delivery },
+    SetFollowUpMode { mode: Delivery },
+    Compact { custom_instructions: str = "" },
+    SetAutoCompaction { enabled: bool },
+    SetAutoRetry { enabled: bool },
+    AbortRetry,
+    Bash { command: str, exclude_from_context: bool = false },
+    AbortBash,
+    GetSessionStats,
+    ExportHtml { output_path: str = "" },
+    SwitchSession { session_path: str },
+    Fork { entry_id: str },
+    Clone,
+    GetForkMessages,
+    GetEntries { since: Option<str> = .None },
+    GetTree,
+    GetLastAssistantText,
+    SetSessionName { name: str },
+    GetMessages,
+    GetCommands,
+}
+
+priv enum RpcWork {
+    Done,
+    Data { value: std.json.Value },
+    Prompt { input: Prompt },
+    Change { session: SessionChange },
+    Bash { command: str, exclude: bool },
+    Compact { instructions: str },
+}
+
+pub struct RequestId {
+    priv id: Option<std.json.Value> = .None,
+    priv command: str,
+}
+
+pub fn RequestId.response(r: RequestId, success: bool, move data: Option<std.json.Value>, error: str)
+    -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    if r.id is .Some(id) { fields.push(("id", id.clone())) }
+    fields.push(("type", .Str("response")))
+    fields.push(("command", wire.string(r.command)))
+    fields.push(("success", .Bool(success)))
+    if data is .Some(value) { fields.push(("data", value.clone())) }
+    if !success { fields.push(("error", wire.string(error))) }
+    wire.object(move fields)
+}
+
+pub fn RequestId.ok(r: RequestId, move data: Option<std.json.Value> = .None) needs { std.sys.Stdio } fails { Problem } {
+    let result = r.response(true, move data, "")
+    output("${result.encode()}\n")?
+}
+
+pub fn RequestId.reject(r: RequestId, message: str) needs { std.sys.Stdio } fails { Problem } {
+    let result = r.response(false, .None, message)
+    output("${result.encode()}\n")?
+}
+
+priv fn report_rpc(event: Event) needs { std.sys.Stdio } fails { Problem } {
+    output("${std.json.encode(event)}\n")?
+}
+
+priv fn disposition(state: str) -> std.json.Value { wire.object([("disposition", wire.string(state))]) }
+
+priv fn rpc_entries(session: Session, since: Option<str>) -> std.json.Value fails { Problem } {
+    let start = if since is .Some(id) { session.index(id)? + 1 } else { 0 }
+    let entries = [session.entries[i].to_wire() for i in start..session.entries.len()]
+    wire.object([("entries", wire.array(move entries)), ("leafId", wire.value(session.leaf))])
+}
+
+priv fn resource_info(entry: Resource) -> std.json.Value {
+    let scope = match entry.source {
+        .User => "user", .Project => "project", .Temporary | .Package => "temporary",
+    }
+    let packaged = !entry.package_source.is_empty()
+    let source = if packaged { entry.package_source.clone() } else if entry.automatic { "auto" } else { "local" }
+    let origin = if packaged { "package" } else { "top-level" }
+    let fields: Vec<(str, std.json.Value)> = [
+        ("path", wire.string(entry.path)), ("source", .Str(source)), ("scope", .Str(scope)), ("origin", .Str(origin)),
+    ]
+    if !entry.base_dir.is_empty() { fields.push(("baseDir", wire.string(entry.base_dir))) }
+    wire.object(move fields)
+}
+
+priv fn rpc_commands(agent: Agent) -> std.json.Value {
+    let commands: Vec<std.json.Value> = []
+    for slot in bundled_commands(agent) {
+        let path = command_source(slot.handler)
+        let name = slot.name
+        let description = slot.description
+        let source = wire.object([
+            ("path", wire.string(path)), ("source", .Str("builtin")), ("scope", .Str("temporary")), ("origin", .Str("top-level")),
+        ])
+        commands.push(wire.object([
+            ("name", wire.string(name)), ("description", wire.string(description)),
+            ("source", .Str("extension")), ("sourceInfo", source),
+        ]))
+    }
+    for kind in [ResourceKind.Prompt, ResourceKind.Skill] {
+        for entry in agent.library.entries {
+            if entry.kind != kind { continue }
+            let name = if kind == .Skill { "skill:${entry.name}" } else { entry.name.clone() }
+            let source = if kind == .Skill { "skill" } else { "prompt" }
+            commands.push(wire.object([
+                ("name", .Str(name)), ("description", wire.string(entry.description)), ("source", .Str(source)),
+                ("sourceInfo", resource_info(entry)),
+            ]))
+        }
+    }
+    wire.object([("commands", wire.array(move commands))])
+}

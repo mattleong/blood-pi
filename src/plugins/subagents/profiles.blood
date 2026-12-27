@@ -1,0 +1,123 @@
+namespace pi.agents
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Profile { Explorer, Planner, Worker, Reviewer, Oracle }
+
+pub fn profiles() -> Vec<Profile> { [.Explorer, .Planner, .Worker, .Reviewer, .Oracle] }
+
+pub fn Profile.name(profile: Profile) -> str {
+    match profile {
+        .Explorer => "explorer", .Planner => "planner", .Worker => "worker", .Reviewer => "reviewer", .Oracle => "oracle",
+    }
+}
+
+pub fn Profile.parse(text: str) -> Option<Profile> {
+    for profile in profiles() { if profile.name() == text { return .Some(profile) } }
+    .None
+}
+
+pub fn Profile.level(profile: Profile) -> pi.ai.Thinking {
+    match profile { .Explorer => .Low, .Planner => .XHigh, _ => .High }
+}
+
+pub fn Profile.access(profile: Profile) -> Access { if profile == .Worker { .Writer } else { .ReadOnly } }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Access { ReadOnly, Writer }
+
+pub fn Access.name(intent: Access) -> str { if intent == .ReadOnly { "read-only" } else { "writer" } }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum Isolation { SharedCheckout, Worktree }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum History { Auto, Fresh, Fork }
+
+pub fn History.name(h: History) -> str { match h { .Auto => "auto", .Fork => "fork", .Fresh => "fresh" } }
+
+pub struct Candidate {
+    pub model: str = "parent",
+    pub effort: Option<pi.ai.Thinking> = .None,
+    pub context: History = .Auto,
+    pub access: Access,
+    pub speed: pi.openai.Tier = .Normal,
+}
+
+pub fn Candidate.builtin(profile: Profile) -> Candidate { Candidate { access: profile.access() } }
+
+pub fn Candidate.value(candidate: Candidate) -> std.json.Value {
+    let effort = if candidate.effort is .Some(level) { level.name() } else { "default" }
+    pi.wire.object([
+        ("model", pi.wire.string(candidate.model)), ("effort", .Str(effort)), ("context", pi.wire.value(candidate.context)),
+        ("writeIntent", pi.wire.value(candidate.access)), ("openaiFastMode", candidate.speed.value()),
+    ])
+}
+
+pub fn alnum(c: u8) -> bool {
+    c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+pub fn valid_selector(model: str) -> bool {
+    if model == "parent" { return true }
+    let slash = model.find("/") ?? return false
+    if model.len() > 256 || slash == 0 || slash > 128 || slash + 1 >= model.len() { return false }
+    if !alnum(model.byte(0)) || !alnum(model.byte(slash + 1)) { return false }
+    for i in 0..model.len() {
+        let c = model.byte(i)
+        if alnum(c) || c is '.' | '_' | '@' | '-' | '/' || c == ':' && i > slash { continue }
+        return false
+    }
+    for part in model.split("/") { if part.is_empty() || part is "." | ".." { return false } }
+    true
+}
+
+pub fn valid_set(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 || !alnum(name.byte(0)) || !alnum(name.byte(name.len() - 1)) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !alnum(c) && !(c is '.' | '_' | '-' | ' ') { return false }
+    }
+    true
+}
+
+pub fn Candidate.parse(value: std.json.Value) -> Option<Candidate> {
+    if !pi.wire.only_keys(value, ["model", "effort", "writeIntent", "context", "openaiFastMode"]) { return .None }
+    let model = pi.wire.text(value, "model")
+    if !valid_selector(model) { return .None }
+    let access = std.json.decode<Access>(pi.wire.field(value, "writeIntent").encode()) ?? return .None
+    let context = std.json.decode<History>(pi.wire.field(value, "context").encode()) ?? return .None
+    let effort = pi.wire.text(value, "effort")
+    let level: Option<pi.ai.Thinking> = if effort == "default" { .None } else { .Some(pi.ai.Thinking.parse(effort) ?? return .None) }
+    let speed = pi.openai.Tier.parse(value.get("openaiFastMode") ?? .Bool(false)) ?? return .None
+    if model != "parent" && !speed.allowed(model) { return .None }
+    .Some(Candidate { model, access, context, effort: level, speed })
+}
+
+pub enum Route {
+    Disabled,
+    Invalid,
+    Candidates { choices: Vec<Candidate> },
+}
+
+pub fn Route.parse(value: std.json.Value) -> Route {
+    if value == .Str("disabled") { return .Disabled }
+    if value.is_object() { return .Candidates([Candidate.parse(value) ?? return .Invalid]) }
+    let choices: Vec<Candidate> = []
+    for row in pi.wire.items(value.clone()) {
+        if choices.len() >= 32 { return .Invalid }
+        choices.push(Candidate.parse(row) ?? return .Invalid)
+    }
+    if choices.is_empty() { .Invalid } else { .Candidates(choices) }
+}
+
+pub fn Route.value(route: Route) -> std.json.Value {
+    match route {
+        .Disabled => .Str("disabled"),
+        .Invalid => .Null,
+        .Candidates(choices) => pi.wire.array([c.value() for c in choices]),
+    }
+}

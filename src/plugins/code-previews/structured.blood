@@ -1,0 +1,170 @@
+namespace pi.tui
+
+/// The JSON parser preserves duplicate keys and the original number
+/// lexemes. Reject ambiguous values even when re-encoding preserves them.
+priv fn field_values(v: std.json.Value, depth: u64 = 0) -> bool {
+    if depth > 64 { return false }
+    if v is .Object { keys, values } {
+        let seen: Set<str> = Set.new()
+        for i in 0..keys.len() {
+            if seen.contains(keys[i]) || !field_values(values[i], depth + 1) { return false }
+            seen.insert(keys[i].clone())
+        }
+    } else if v is .List { items } {
+        for i in 0..items.len() { if !field_values(items[i], depth + 1) { return false } }
+    } else if v.is_number() {
+        let n = v.as_f64() ?? return false
+        if !n.is_finite() { return false }
+        let exact = if n.floor() == n { std.text.fmt_f64_fixed(n, 0) } else { std.json.Value.from_f64(n).encode() }
+        if exact != v.encode() { return false }
+    }
+    true
+}
+
+/// Pretty-print only a lossless round trip. Whitespace inside a string,
+/// duplicated keys, escapes and numeric notation all carry information.
+priv fn structured_value(output: str) -> Option<std.json.Value> {
+    let text = output.trim()
+    if !(text.starts_with("[") || text.starts_with("{")) || text.len() > 262144 || pi.kernel.units(text) > 65536 { return .None }
+    let value = std.json.Value.parse(text) ?? return .None
+    let compact = value.encode()
+    let at: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !quoted && c is ' ' | '\r' | '\n' | '\t' { continue }
+        if at == compact.len() || compact.byte(at) != c { return .None }
+        at += 1
+        if escaped { escaped = false }
+        else if c == '"' { quoted = !quoted }
+        else if c == '\\' && quoted { escaped = true }
+    }
+    if at != compact.len() || !field_values(value) { return .None }
+    .Some(move value)
+}
+
+priv fn block_scalar(value: std.json.Value) -> Option<(str, str)> {
+    if value is .Str(text) {
+        if text.contains("\n") { return .None }
+        let ambiguous = text.is_empty() || text.trim() != text || text is "true" | "false" | "null" || numeric_string(text)
+        return .Some((if ambiguous { value.encode() } else { line(text) }, "text"))
+    }
+    if value is .List { items } && items.len() != 0 || value is .Object { keys, .. } && keys.len() != 0 { return .None }
+    let role = if value is .Null { "dim" } else if value.as_bool().is_some() { "syntaxType" }
+        else if value.as_f64().is_some() { "mdLink" } else { "text" }
+    .Some((value.encode(), role))
+}
+
+priv fn numeric_string(text: str) -> bool {
+    if text.is_empty() { return false }
+    let start: u64 = if text.byte(0) == '-' { 1 } else { 0 }
+    if start == text.len() || !std.text.is_ascii_digit(text.byte(start)) { return false }
+    for i in start + 1..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_digit(c) && !(c is '.' | 'e' | 'E' | '-' | '+') { return false }
+    }
+    true
+}
+
+priv fn field_name(key: str) -> str {
+    if key.is_empty() || key.trim() != key || key.contains("\t") || key.contains("\n") || key.contains("\r") {
+        return pi.wire.string(key).encode()
+    }
+    line(key)
+}
+
+priv fn block_field(key: str, value: std.json.Value, widest: u64, depth: u64, mut rows: Vec<Rich>) {
+    let label = Rich {}
+    label.add(if widest == 0 { "$key:" } else { key }, "syntaxVariable")
+    rows.push(move label)
+    if block_scalar(value) is .Some((text, role)) {
+        let gap = if widest == 0 { 1 } else { widest - width(key) + 2 }
+        let i = rows.len() - 1
+        rows[i].add(std.text.repeat(" ", gap))
+        rows[i].add(text, role)
+    } else {
+        let child: Vec<Rich> = []
+        structured_block(value, depth + 1, mut child)
+        append_block(mut rows, move child, false)
+    }
+}
+
+priv fn append_block(mut rows: Vec<Rich>, move nested: Vec<Rich>, bullet: bool) {
+    let first = bullet
+    for child in move nested {
+        let row = Rich {}
+        row.add(if first { "- " } else { "  " }, "muted")
+        first = false
+        let from: u64 = 0
+        for part in child.parts {
+            row.add(child.text[from..part.end], part.role, part.style)
+            from = part.end
+        }
+        rows.push(move row)
+    }
+}
+
+/// Lists of string/value pairs retain their order and duplicate labels.
+priv fn structured_block(v: std.json.Value, depth: u64, mut rows: Vec<Rich>) {
+    if block_scalar(v) is .Some((text, role)) {
+        let row = Rich {}
+        row.add(text, role)
+        rows.push(move row)
+    } else if v is .Str(text) {
+        for line in preview_text(text).split("\n") {
+            let row = Rich {}
+            row.add(pi.tui.line(line))
+            rows.push(move row)
+        }
+    } else if depth >= 12 {
+        let row = Rich {}
+        row.add(v.encode(), "toolOutput")
+        rows.push(move row)
+    } else if v is .List { items } {
+        let names: Vec<str> = []
+        let widest: u64 = 0
+        for i in 0..items.len() {
+            if items[i] is .List { items: pair } && pair.len() == 2 && pair[0] is .Str(label) {
+                let key = field_name(label)
+                widest = std.num.max(widest, width(key))
+                names.push(move key)
+            } else { break }
+        }
+        if widest > 18 || names.len() == 1 { widest = 0 }
+        for i in 0..items.len() {
+            if names.len() == items.len() && items[i] is .List { items: pair } {
+                block_field(names[i], pair[1], widest, depth, mut rows)
+            } else {
+                let branch: Vec<Rich> = []
+                structured_block(items[i], depth + 1, mut branch)
+                append_block(mut rows, move branch, true)
+            }
+        }
+    } else if v is .Object { keys, values } {
+        let widest: u64 = 0
+        for i in 0..keys.len() { widest = std.num.max(widest, width(field_name(keys[i]))) }
+        if widest > 18 || keys.len() == 1 { widest = 0 }
+        for i in 0..keys.len() { block_field(field_name(keys[i]), values[i], widest, depth, mut rows) }
+    }
+}
+
+priv fn structured_rows(output: str, theme: Theme, cells: u64) -> Option<Vec<str>> {
+    let data = structured_value(output) ?? return .None
+    let body: Vec<Rich> = []
+    structured_block(pi.previews.diagnostic_json(data), 0, mut body)
+    let rows: Vec<str> = []
+    for row in body { rows.append_move(row.rows(theme, cells)) }
+    .Some(move rows)
+}
+
+test "expanded structured values preserve ambiguous scalars and quoted whitespace" {
+    let rows: Vec<Rich> = []
+    let value = structured_value(r#"{ "a": "hello   world", "long": ["12", "true", null, {"foo": 9}] }"#) ?? fail std.Malformed { at: 0 }
+    structured_block(value, 0, mut rows)
+    assert [row.text.clone() for row in rows] == ["a     hello   world", "long", "  - \"12\"", "  - \"true\"", "  - null", "  - foo: 9"]
+    assert structured_value(r#"{"k":1,"k":2}"#).is_none()
+    assert structured_value(r#"[1.00000000000000000000001]"#).is_none()
+    assert structured_value(r#"["\u0032"]"#).is_none()
+    assert structured_value(r#"[{"a":true}] trailing"#).is_none()
+}

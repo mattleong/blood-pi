@@ -1,0 +1,205 @@
+namespace pi.ask
+
+/// Presentation reads a subset of the wire contract. In particular the
+/// value behind a choice and the instructions to the model never cross
+/// this boundary. Missing titles cannot invalidate a delivery receipt.
+pub struct Caption {
+    pub key: str,
+    pub title: str,
+}
+
+pub struct Reply {
+    pub key: str,
+    pub value: str,
+    pub note: Option<str>,
+    pub labels: bool,
+    pub single: bool,
+}
+
+@derive(Copy, Eq)
+pub enum Condition { Failed, Waiting, Hidden, Queued, Answered, Cancelled }
+
+pub struct Receipt {
+    pub id: str,
+    pub delivery_id: str,
+    pub delivery: Delivery,
+    pub captions: Vec<Caption>,
+    pub state: Condition,
+}
+
+pub struct Transcript {
+    pub titles: Vec<Caption> = [],
+    pub receipts: Vec<Receipt> = [],
+    pub answers: Vec<Reply> = [],
+    pub listing: bool = false,
+    pub cancelled: bool = false,
+    pub decoded: bool = false,
+    pub control: str = "",
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(.Str(s)) { return .Some(s.clone()) }
+    .None
+}
+
+priv fn captions(value: std.json.Value, saved: bool) -> Vec<Caption> {
+    let name = if saved { "titles" } else { "questions" }
+    let .Some(.List { items }) = value.get_view(name) else { return [] }
+    if items.len() > 6 { return [] }
+    let result: Vec<Caption> = []
+    for i in 0..items.len() {
+        let title = field(items[i], "title") ?? return []
+        let key = field(items[i], "key") ?? {
+            if saved || items[i].get_view("key").is_some() { return [] }
+            ""
+        }
+        if saved && (units(title) > 120 || units(key) > 32) { return [] }
+        result.push(Caption { key, title })
+    }
+    result
+}
+
+pub fn caption(items: Vec<Caption>) -> str {
+    std.text.join([compact(pi.tui.line(item.title), 24) for item in items], ", ")
+}
+
+pub fn Transcript.title(t: Transcript, key: str) -> str {
+    for title in t.titles { if key == title.key { return title.title.clone() } }
+    key.clone()
+}
+
+priv fn read_answers(data: std.json.Value) -> Option<Vec<Reply>> {
+    let .Some(.List { items }) = data.get_view("answers") else { return .None }
+    if items.len() == 0 || items.len() > 6 { return .None }
+    let replies: Vec<Reply> = []
+    for i in 0..items.len() {
+        let item = items[i]
+        let key = field(item, "key") ?? return .None
+        let kind = pi.wire.text(item, "kind")
+        let note = field(item, "note")
+        if note.is_none() && item.get_view("note").is_some() { return .None }
+        let single = true
+        let value = match kind {
+            "text" | "custom" => field(item, "text") ?? return .None,
+            "choices" => {
+                let .Some(.List { items: raw }) = item.get_view("labels") else { return .None }
+                if raw.len() == 0 || raw.len() > 6 { return .None }
+                let labels: Vec<str> = []
+                for j in 0..raw.len() {
+                    let .Str(s) = raw[j] else { return .None }
+                    labels.push(s.clone())
+                }
+                single = labels.len() == 1
+                std.text.join(labels, ", ")
+            },
+            _ => return .None,
+        }
+        replies.push(Reply { key, value, note, labels: kind == "choices", single })
+    }
+    .Some(move replies)
+}
+
+priv fn receipt(row: std.json.Value, mut replies: Vec<Reply>) -> Option<Receipt> {
+    let id = field(row, "requestId") ?? return .None
+    let delivery_id = field(row, "deliveryId") ?? return .None
+    let delivery: Delivery = match pi.wire.text(row, "delivery") {
+        "pending" => .Pending, "sending" => .Sending, "sent" => .Sent,
+        "failed" => .Failed, "none" => .None, "waiter" => .Waiter, _ => return .None,
+    }
+    let shown = field(row, "presentation")
+    if shown.is_none() && row.get_view("presentation").is_some() { return .None }
+    let view = shown ?? "open"
+    if !(view is "queued" | "open" | "opening" | "hidden" | "settled") { return .None }
+    let status = pi.wire.text(row, "status")
+    if row.get_view("outcome") is .Some(value) {
+        if pi.wire.text(value, "outcome") != status { return .None }
+        if status == "submitted" { replies = read_answers(value) ?? return .None }
+        else if status != "cancelled" { return .None }
+    }
+    let state: Condition = match status {
+        "submitted" => .Answered,
+        "cancelled" => .Cancelled,
+        "failed" => .Failed,
+        "pending" if delivery == .Pending && view != "settled" => match view {
+            "queued" => .Queued, "hidden" => .Hidden, _ => .Waiting,
+        },
+        _ => return .None,
+    }
+    .Some(Receipt { id, delivery_id, delivery, captions: captions(row, true), state })
+}
+
+priv fn decisions(mut t: Transcript, data: std.json.Value) -> bool {
+    match pi.wire.text(data, "outcome") {
+        "cancelled" => t.cancelled = true,
+        "submitted" => t.answers = read_answers(data) ?? return false,
+        _ => return false,
+    }
+    true
+}
+
+priv fn read_receipts(mut t: Transcript, input: std.json.Value, data: std.json.Value) -> bool {
+    let replies: Vec<Reply> = []
+    let rows: Vec<Receipt> = []
+    if data.get_view("requests") is .Some(.List { items }) {
+        if items.len() > 16 { return false }
+        for i in 0..items.len() { rows.push(receipt(items[i], mut replies) ?? return false) }
+    } else { rows.push(receipt(data, mut replies) ?? return false) }
+    t.listing = rows.len() != 1 || t.control == "status" && input.get_view("requestId").is_none()
+    if !t.listing {
+        if !t.control.is_empty() { t.titles = rows[0].captions.clone() }
+        t.answers = move replies
+        t.cancelled = rows[0].state == .Cancelled
+    }
+    t.receipts = move rows
+    true
+}
+
+pub fn Transcript.restore(name: str, input: std.json.Value, data: std.json.Value, notice: bool) -> Transcript {
+    let t = Transcript { titles: captions(if notice { data } else { input }, notice) }
+    if notice {
+        if field(data, "generation").is_none() || field(data, "requestId").is_none() || field(data, "deliveryId").is_none() { return t }
+        t.decoded = decisions(mut t, pi.wire.field(data, "outcome"))
+    } else if name == "ask_user" {
+        t.decoded = decisions(mut t, data)
+    } else {
+        let op = pi.wire.text(input, "action")
+        if op is "status" | "await" | "cancel" { t.control = op }
+        t.decoded = read_receipts(mut t, input, data)
+    }
+    t
+}
+
+pub fn Receipt.details(r: Receipt, listing: bool) -> str {
+    let subject = if listing { caption(r.captions) } else { "" }
+    let id = if subject.is_empty() { r.id.clone() } else { "$subject: ${r.id}" }
+    let text = "$id · delivery ID ${r.delivery_id}"
+    let fact = match r.delivery {
+        .Pending => "not delivered yet", .Sending => "delivering", .Sent => "delivered automatically",
+        .Failed => "automatic delivery failed", .Waiter => "returned to an await", .None => "",
+    }
+    if !fact.is_empty() { text.push(" · $fact") }
+    pi.tui.line(text)
+}
+
+pub fn Condition.word(c: Condition, n: u64 = 1) -> str {
+    match c {
+        .Waiting => if n == 1 { "needs your input" } else { "need your input" },
+        .Failed => "failed", .Hidden => "hidden", .Queued => "queued", .Answered => "answered", .Cancelled => "cancelled",
+    }
+}
+
+pub fn Transcript.count(t: Transcript, state: Condition) -> u64 {
+    t.receipts.count { r => r.state == state }
+}
+
+pub fn Transcript.counts(t: Transcript, preview: bool = false) -> Vec<str> {
+    if t.receipts.is_empty() { return ["no questionnaires"] }
+    let parts: Vec<str> = []
+    let order: Vec<Condition> = [.Failed, .Waiting, .Hidden, .Queued, .Answered, .Cancelled]
+    for state in order {
+        if preview && state is .Hidden | .Failed { continue }
+        let n = t.count(state)
+        if n != 0 { parts.push("$n ${state.word(n)}") }
+    }
+    parts
+}

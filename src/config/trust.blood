@@ -1,0 +1,59 @@
+namespace pi
+
+/// Only the owner of an interactive session offers project consent. Catalog
+/// jobs, subagents and RPC clients cannot make an implicit approval persistent.
+@derive(Copy, Eq)
+pub enum TrustChoice {
+    Unattended,
+    Directory(bool),
+    Parent,
+    Once(bool),
+}
+
+pub service ProjectTrust {
+    fn choose(config: Config, screen: Screen) -> TrustChoice fails { Problem }
+}
+
+pub layer ProjectTrust.Unattended: ProjectTrust {
+    fn choose(_config: Config, _screen: Screen) -> TrustChoice { .Unattended }
+}
+
+priv fn saved_trust(paths: Paths) -> Option<(str, bool)> needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = optional_object(paths.global("trust.json"))
+    for dir in ancestors(paths.cwd) {
+        if wire.field(saved, dir).as_bool() is .Some(trusted) { return .Some((dir.clone(), trusted)) }
+    }
+    .None
+}
+
+priv fn save_trust(paths: Paths, choice: TrustChoice) needs { std.sys.Fs } fails { Problem } {
+    let file = paths.global("trust.json")
+    match choice {
+        .Directory(value) => change_field(file, paths.cwd, .Some(.Bool(value)))?,
+        .Parent => {
+            let parent = std.path.parent(paths.cwd) ?? fail problem("No parent directory.")
+            if parent == paths.cwd { fail problem("No parent directory.") }
+            // Installing a parent rule and removing a nearer rule must be atomic.
+            change_field(file, parent, .Some(.Bool(true)), false, .Some(paths.cwd.clone()))?
+        },
+        _ => {},
+    }
+}
+
+pub fn Options.trust_override(opts: Options, cwd: str) -> Option<bool> {
+    if opts.trust.is_some() { return opts.trust }
+    if opts.temporary_trust.get_view(cwd) is .Some(choice) { return .Some(choice.to_owned()) }
+    .None
+}
+
+priv fn resolve_consent(mut config: Config, mut opts: Options)
+    needs { ProjectTrust, std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Problem } {
+    if !config.ask_trust { return }
+    let choice = ProjectTrust.choose(config, opts.screen ?? config.effective.tui_mode)?
+    match choice {
+        .Unattended => return,
+        .Once(value) => opts.temporary_trust.insert(config.paths.cwd.clone(), value),
+        .Directory(_) | .Parent => save_trust(config.paths, choice)?,
+    }
+    config = config.reread(opts)
+}

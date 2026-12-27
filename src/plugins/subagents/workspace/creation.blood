@@ -1,0 +1,122 @@
+namespace pi.workspace
+
+/// Verify identity before operating on an existing tree. Never trust
+/// persisted paths as removal targets.
+pub fn same_repo(g: Git, directory: str) -> bool needs { IO } {
+    if !((try std.sys.Fs.lstat(directory)) is .Ok(info) && info.kind == .Dir) { return false }
+    let path = std.sys.Fs.resolve(directory) ?? return false
+    let top = Git.repository(directory) ?? return false
+    if top.root != path { return false }
+    let expected = g.run(["rev-parse", "--path-format=absolute", "--git-common-dir"]) ?? return false
+    let actual = top.run(["rev-parse", "--path-format=absolute", "--git-common-dir"]) ?? return false
+    expected == actual
+}
+
+pub fn Space.verify(s: Space, g: Git) needs { IO } fails { pi.agents.Failure } {
+    s.verify_source()?
+    let path = s.worker()
+    if (std.sys.Fs.lstat(path) catch { e => fail io(e) }).kind != .Dir ||
+       identity(path)? != s.record.worker_identity || identity(s.cwd())? != s.record.worker_cwd_identity || !same_repo(g, path) {
+        fail error("workspace_worker_changed", "The worker's private checkout is missing or was replaced.")
+    }
+}
+
+pub fn Space.verify_preparation(s: Space, tree: str, current: str) fails { pi.agents.Failure } {
+    if s.record.preparation is .Some(p) && tree == s.tree(p.id) && p.identity != current {
+        fail error("workspace_prepared_changed", "The test checkout was replaced.")
+    }
+}
+
+pub fn Space.remove_tree(s: Space, g: Git, dir: str, hooks: pi.agents.Hooks) needs { IO } fails { pi.agents.Failure } {
+    let worker = dir == s.worker()
+    if !worker && !(dir.starts_with("${s.dir}/prepare-") && valid_id(dir[s.dir.len() + 9..])) {
+        fail error("workspace_path", "Refusing to remove an unmanaged tree.")
+    }
+    if (try std.sys.Fs.lstat(dir)) is .Ok(st) {
+        if st.kind != .Dir || !same_repo(g, dir) { fail error("workspace_path", "Refusing to remove a replaced checkout.") }
+        if worker && !s.record.worker_identity.is_empty() && identity(dir)? != s.record.worker_identity {
+            fail error("workspace_worker_changed", "The worker's private checkout was replaced.")
+        }
+        let original = identity(dir)?
+        s.verify_preparation(dir, original)?
+        if !hooks.remove.is_empty() {
+            provide { pi.Progress.Quiet } { s.hook(hooks, false, if worker { .Worker } else { .Prepare }, dir) ?? () }
+            if identity(dir)? != original || !same_repo(g, dir) {
+                fail error("workspace_path", "The checkout changed during removal.")
+            }
+        }
+    } else { return }
+    let _ = g.status(["worktree", "unlock", dir.clone()])?
+    let _ = g.run(["worktree", "remove", "--force", dir.clone()], "workspace_cleanup")?
+}
+
+pub fn Space.cleanup(s: Space, g: Git, hooks: pi.agents.Hooks) needs { IO } fails { pi.agents.Failure } {
+    for entry in move (std.sys.Fs.list(s.dir) catch { e => fail io(e) }) {
+        if entry.name.starts_with("prepare-") && valid_id(entry.name[8..]) {
+            s.remove_tree(g, "${s.dir}/${entry.name}", hooks)?
+        }
+    }
+    s.remove_tree(g, s.worker(), hooks)?
+    for name in ["baseline", "revision", "prepared", "rebase-worker", "rebase-base"] {
+        let _ = g.run(["update-ref", "-d", "refs/pi/workspaces/${s.record.workspace_id}/$name"])?
+    }
+}
+
+pub fn Space.discard(mut s: Space, g: Git, automatic: bool, hooks: pi.agents.Hooks) needs { IO } fails { pi.agents.Failure } {
+    if s.record.status == .Integrating { fail error("workspace_integration_unsettled", "Roll back the partial integration first.") }
+    if !s.record.status.done() {
+        s.record.status = if automatic { .AutoDiscarded } else { .Discarded }
+        s.write()?
+    }
+    s.cleanup(g, hooks)?
+}
+
+pub fn create(paths: pi.Paths, who: pi.agents.Caller, req: pi.agents.Request, hooks: pi.agents.Hooks, lease: str = "") -> Space
+    needs { IO, pi.Progress } fails { pi.agents.Failure } {
+    checkpoint()?
+    let cwd = std.sys.Fs.resolve(paths.cwd) catch { e => fail io(e) }
+    let g = Git.repository(cwd)?
+    if g.root == "/" || g.root != cwd && !cwd.starts_with("${g.root}/") { fail error("workspace_path", "Run inside a regular Git checkout.") }
+    let base = paths.global(ROOT)
+    private_dir(base)?
+    let canonical = std.sys.Fs.resolve(base) catch { e => fail io(e) }
+    if overlaps(canonical, g.root) { fail error("workspace_path", "The workspace store must be outside the source checkout.") }
+    let id = uuid()?
+    let dir = "$base/$id"
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail io(e) }
+    errdefer { std.sys.Fs.remove(dir) ?? () }
+    let lock = operation_lock(base, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let head = g.oid(["rev-parse", "--verify", "HEAD"])?
+    let snapshot = capture(g.root, dir, false, [])?
+    let included = includes(g, snapshot.tree)?
+    let baseline = g.commit(snapshot.tree, head, id, .Baseline)?
+    let record = Record {
+        workspace_id: id, run_id: who.id.clone(), session: who.root.clone(), owner_lease: lease.clone(), pid: std.sys.Process.pid().to_u64(),
+        source_identity: identity(g.root)?, cwd_identity: identity(cwd)?,
+        source_root: g.root.clone(), source_cwd: cwd, profile: req.profile, role: req.role.clone(),
+        baseline: baseline.clone(), included_paths: included,
+    }
+    let space = Space { dir: dir.clone(), record }
+    errdefer { space.discard(g, false, hooks) ?? () }
+    space.write()?
+    let worker = space.worker()
+    g.checkout(worker, baseline)?
+    space.record.worker_identity = identity(worker)?
+    space.record.worker_cwd_identity = identity(space.cwd())?
+    space.write()?
+    copy_included(g.root, worker, space.record.included_paths)?
+    space.hook(hooks, true, .Worker, worker)?
+    space.verify(g)?
+    let resolved = std.sys.Fs.resolve(worker) catch { e => fail io(e) }
+    let suffix = space.record.source_cwd[g.root.len()..]
+    if (std.sys.Fs.resolve(space.cwd()) ?? "") != "$resolved$suffix" {
+        fail error("workspace_path", "The corresponding directory is missing or resolves outside the worker tree.")
+    }
+    let check = capture(worker, space.dir, true, space.record.included_paths)?
+    if check.tree != snapshot.tree { fail error("workspace_hook_changed", "Worktree setup changed files that would enter the proposal.") }
+    checkpoint()?
+    space.record.status = .Open
+    space.write()?
+    space
+}

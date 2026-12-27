@@ -1,0 +1,114 @@
+namespace pi.schema
+
+priv fn report(mut out: Vec<Issue>, path: str, keyword: str, message: str) {
+    if out.len() < 256 { out.push(Issue { path: path.clone(), keyword: keyword.clone(), message: message.clone() }) }
+}
+
+priv fn bounds(node: std.json.Value, n: u64, path: str, kind: str, what: str, mut out: Vec<Issue>) {
+    let low = pi.wire.count(node, "min$kind")
+    let high = pi.wire.count(node, "max$kind", 18446744073709551615)
+    if n < low { report(mut out, path, "min$kind", "expected at least $low $what") }
+    if n > high { report(mut out, path, "max$kind", "expected at most $high $what") }
+}
+
+priv fn string_checks(node: std.json.Value, value: str, path: str, mut out: Vec<Issue>) {
+    if node.get_view("minLength").is_some() || node.get_view("maxLength").is_some() {
+        let chars: u64 = 0
+        for _ in value.chars() { chars += 1 }
+        bounds(node, chars, path, "Length", "characters", mut out)
+    }
+    let pattern = pi.wire.text(node, "pattern")
+    if !pattern.is_empty() && !matches(pattern, value) { report(mut out, path, "pattern", "expected to match $pattern") }
+    let format = pi.wire.text(node, "format")
+    if !format.is_empty() && !valid_format(format, value) { report(mut out, path, "format", "expected format $format") }
+}
+
+priv fn number_checks(node: std.json.Value, value: f64, path: str, mut out: Vec<Issue>) {
+    for (key, operator) in [("minimum", ">="), ("maximum", "<="), ("exclusiveMinimum", ">"), ("exclusiveMaximum", "<"), ("multipleOf", "a multiple of")] {
+        let n = node.get_view(key) ?? continue
+        let limit = n.as_f64() ?? continue
+        let ok = match key {
+            "minimum" => value >= limit, "maximum" => value <= limit,
+            "exclusiveMinimum" => value > limit, "exclusiveMaximum" => value < limit,
+            _ => limit > 0.0 && (value / limit - (value / limit).round()).abs() < 1e-10,
+        }
+        if !ok { report(mut out, path, key, "expected $operator ${n.encode()}") }
+    }
+}
+
+priv fn objects(v: Validator, node: std.json.Value, value: std.json.Value, path: str, depth: u64,
+                mut fuel: Budget, mut out: Vec<Issue>) {
+    let empty = std.json.Value.Null
+    let props = node.get_view("properties") ?? empty
+    let patterns = node.get_view("patternProperties") ?? empty
+    for field in pi.wire.list_view(node, "required") ?? [] {
+        let name = field.as_str() ?? continue
+        if value.get_view(name).is_none() { report(mut out, pointer(path, name), "required", "missing") }
+    }
+    for key in pi.wire.keys_view(props) ?? [] {
+        let item = value.get_view(key) ?? continue
+        walk(v, props.get_view(key) ?? continue, item, pointer(path, key), depth + 1, mut fuel, mut out)
+    }
+    for key in pi.wire.keys_view(value) ?? [] {
+        let item = value.get_view(key) ?? continue
+        let child = pointer(path, key)
+        let matched = props.get_view(key).is_some()
+        for pattern in pi.wire.keys_view(patterns) ?? [] {
+            if !matches(pattern, key) { continue }
+            matched = true
+            walk(v, patterns.get_view(pattern) ?? continue, item, child, depth + 1, mut fuel, mut out)
+        }
+        if !matched && node.get_view("additionalProperties") is .Some(extra) {
+            if extra == .Bool(false) { report(mut out, child, "additionalProperties", "unknown field") }
+            else { walk(v, extra, item, child, depth + 1, mut fuel, mut out) }
+        }
+        if node.get_view("propertyNames") is .Some(rule) && !valid(v, rule, pi.wire.string(key), depth + 1, mut fuel) {
+            report(mut out, child, "propertyNames", "invalid property name")
+        }
+    }
+    bounds(node, value.len(), path, "Properties", "properties", mut out)
+    for kind in ["dependencies", "dependentRequired", "dependentSchemas"] {
+        let deps = node.get_view(kind) ?? continue
+        for key in pi.wire.keys_view(deps) ?? [] {
+            if value.get_view(key).is_none() { continue }
+            let dep = deps.get_view(key) ?? continue
+            if dep is .List { items } {
+                for item in items.slice(0, items.len()) {
+                    let target = item.as_str() ?? continue
+                    if value.get_view(target).is_none() { report(mut out, pointer(path, target), kind, "required by $key") }
+                }
+            } else { walk(v, dep, value, path, depth + 1, mut fuel, mut out) }
+        }
+    }
+}
+
+priv fn arrays(v: Validator, node: std.json.Value, value: std.json.Value, path: str, depth: u64,
+               mut fuel: Budget, mut out: Vec<Issue>) {
+    let found: u64 = 0
+    let unique = pi.wire.flag(node, "uniqueItems")
+    let duplicated = false
+    for i in 0..value.len() {
+        let item = value.at_view(i) ?? continue
+        if member(node, i) is .Some(sub) {
+            walk(v, sub, item, "$path/$i", depth + 1, mut fuel, mut out)
+        }
+        if node.get_view("contains") is .Some(contains) && valid(v, contains, item, depth + 1, mut fuel) { found += 1 }
+        if unique && !duplicated {
+            for j in 0..i {
+                if !fuel.enter(depth) { break }
+                if equivalent(value.at_view(j) ?? continue, item) { duplicated = true; break }
+            }
+        }
+        if fuel.remaining == 0 { break }
+    }
+    bounds(node, value.len(), path, "Items", "items", mut out)
+    if duplicated { report(mut out, path, "uniqueItems", "expected unique items") }
+    if node.get_view("contains").is_some() {
+        let low = pi.wire.count(node, "minContains", 1)
+        let high = pi.wire.count(node, "maxContains", 18446744073709551615)
+        if found < low || found > high {
+            let message = if found < low { "expected at least $low matching item" } else { "expected at most $high matching item" }
+            report(mut out, path, "contains", message)
+        }
+    }
+}

@@ -1,0 +1,126 @@
+namespace pi
+
+priv fn server_picker(a: Agent, initial: str) -> tui.Menu {
+    let choices: Vec<tui.Choice> = []
+    for state in [mcp.State.NeedsAuth, .Failed, .Disconnected, .Connecting, .Connected, .Disabled] {
+        for s in a.mcp.servers {
+            if s.state != state { continue }
+            choices.push(tui.Choice {
+                key: s.name.clone(), title: s.name.clone(),
+                detail: "${connection_summary(s)} · ${s.config.exposure.name()} · ${s.scope}",
+                tags: s.summary(), help: s.config.display(),
+            })
+        }
+    }
+    tui.Menu.new(move choices, "MCP servers", initial)
+}
+
+priv fn server_actions(s: mcp.Server, trusted: bool) -> tui.Menu {
+    let choices: Vec<tui.Choice> = []
+    let project = trusted && s.scope == "global" && s.override_path.is_empty()
+    let scope = if s.override_path.is_empty() { s.scope.clone() } else { "project" }
+    let saved = if s.scope == "extension" { "for this session" } else { "saved to the $scope mcp.json" }
+    let action = if s.config.enabled { "Disable" } else { "Enable" }
+    if s.config.enabled {
+        if s.state == .NeedsAuth {
+            choices.push(tui.Choice.item("login", "Sign in", "opens the browser"))
+        }
+        if s.state == .Connected { choices.push(tui.Choice.item("tools", "Tools", "${s.tools.len()} offered")) }
+        if s.state != .Connecting { choices.push(tui.Choice.item("reconnect", "Reconnect")) }
+        if s.state == .Connected && s.config.supports_oauth() {
+            choices.push(tui.Choice.item("logout", "Sign out", "deletes the stored credentials"))
+        }
+        choices.push(tui.Choice.item("exposure", "Exposure", s.config.exposure.name()))
+    }
+    choices.push(tui.Choice.item("toggle", action, saved))
+    if project { choices.push(tui.Choice.item("project", "$action in this project", "saved to the project mcp.json")) }
+    for item in mut choices {
+        item.help = if s.error.is_empty() { s.source.clone() } else { s.error.clone() }
+    }
+    tui.Menu.new(move choices, "MCP server ${s.name} · ${connection_summary(s)}")
+}
+
+priv fn server_tools(s: mcp.Server) needs { Display } fails { Problem } {
+    let choices: Vec<tui.Choice> = []
+    for tool in s.tools {
+        choices.push(tui.Choice {
+            key: tool.name.clone(), title: tool.name.clone(), detail: tool.exposure.name(),
+            help: tool.declaration.description.clone(), tags: tool.declaration.name.clone(),
+        })
+    }
+    let menu = tui.Menu.new(move choices, "Tools of ${s.name}")
+    let .Accept { key, .. } = Display.choose(move menu)? else { return }
+    for tool in s.tools {
+        if tool.name != key { continue }
+        let params = std.json.format_pretty(tool.declaration.parameters.encode()) ?? tool.declaration.parameters.encode()
+        notice("${tool.declaration.name}\n${tool.declaration.description}\n$params")?
+    }
+}
+
+priv fn configure_mcp(mut a: Agent, i: u64, action: str) needs { App } fails { Problem } {
+    let change = if action == "exposure" {
+        let choices: Vec<tui.Choice> = [
+            tui.Choice.item("codemode", "Codemode", "Call from scripts"),
+            tui.Choice.item("deferred", "Deferred", "Discover through tool_search"),
+            tui.Choice.item("direct", "Direct", "Declare to the model"),
+            tui.Choice.item("hidden", "Hidden", "Make tools unreachable"),
+        ]
+        let current = a.mcp.servers[i].config.exposure.name()
+        let menu = tui.Menu.new(move choices, "Tool exposure", current)
+        let .Accept { key, .. } = Display.choose(move menu)? else { return }
+        wire.object([("exposure", .Str(key))])
+    } else { wire.object([("enabled", .Bool(!a.mcp.servers[i].config.enabled))]) }
+    let server = a.mcp.servers[i].clone()
+    if action == "project" && a.config.trusted { server.override_path = a.config.paths.project("mcp.json") }
+    let path = if !server.override_path.is_empty() { server.override_path.clone() } else { server.source.clone() }
+    if server.scope != "extension" { let _ = edit_mcp(path, server.name, .Some(change.clone()), true)? }
+    if action == "exposure" {
+        server.config.exposure = mcp.Exposure.parse(wire.text(change, "exposure"))?
+        server.expose()
+        a.mcp.loaded.clear()
+    } else {
+        server.config.enabled = !server.config.enabled
+        server.connect(a.config.paths, a.registry.auth, true)
+        a.mcp.waited = false
+    }
+    a.mcp.servers[i] = move server
+    a.rebuild_tools()?
+}
+
+priv fn interactive_mcp(mut a: Agent, args: str) -> str needs { App } fails { Problem } {
+    let login = args.trim_start().starts_with("login ")
+    if login { Display.authenticating(.Some("Sign in to MCP server")) }
+    defer { if login { Display.authenticating(.None) } }
+    provide { Login.Panel } { session_mcp(mut a, args)? }
+}
+
+priv fn manage_mcp(mut a: Agent, args: str) needs { App } fails { Problem } {
+    a.connections()?
+    a.mcp.edit()
+    if !args.is_empty() {
+        let result = interactive_mcp(mut a, args)?
+        if !result.is_empty() { notice(result)? }
+        return
+    }
+    if a.mcp.servers.is_empty() { notice(mcp_status(a))?; return }
+    let last = ""
+    loop {
+        a.connections()?
+        let .Accept { key: name, .. } = Display.choose(server_picker(a, last))? else { return }
+        let i = a.mcp.find_server(name) ?? continue
+        last = name.clone()
+        loop {
+            a.connections()?
+            let actions = server_actions(a.mcp.servers[i], a.config.trusted)
+            let .Accept { key: action, .. } = Display.choose(move actions)? else { break }
+            match action {
+                "tools" => server_tools(a.mcp.servers[i])?,
+                "toggle" | "project" | "exposure" => configure_mcp(mut a, i, action)?,
+                _ => {
+                    let result = interactive_mcp(mut a, "$action $name")?
+                    notice(result)?
+                },
+            }
+        }
+    }
+}

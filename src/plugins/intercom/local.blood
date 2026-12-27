@@ -1,0 +1,179 @@
+namespace pi.intercom
+
+/// Keep the POSIX surface small. Blood's Unix listener publishes the socket
+/// atomically in a private staging directory with the requested mode.
+pub fn user() -> u32 fails { pi.Problem } {
+    std.os.current_euid() ?? fail pi.problem("Intercom needs a local Unix user.")
+}
+
+pub shareable service Unix {
+    fn publisher() -> (u64, str)
+    fn start_time(pid: u64) -> str
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { pi.Problem }
+    fn owned(path: str, stat: std.sys.Stat, uid: u32) -> bool
+    fn listen(path: str) -> std.os.Fd fails { pi.Problem }
+    fn connect(path: str) -> std.os.Fd fails { pi.Problem }
+    fn same_user(fd: std.os.Fd, uid: u32) -> bool
+    fn peer_pid(fd: std.os.Fd) -> Option<i32>
+}
+
+priv struct Publisher {
+    pid: u64 = 0,
+    started: str = "",
+}
+
+priv fn release_publisher(move state: std.sync.Mutex<Publisher>) {
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+pub bundle LocalUnix = { DarwinProc, Unix.Local }
+
+priv layer Unix.Local: Unix needs { DarwinProc, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    // Process birth time survives a session change. Ask the OS only from
+    // the publishing worker, never under the mailbox lock. Other processes
+    // still require a fresh identity check on every lookup.
+    let state: std.sync.Mutex<Publisher> = std.sync.Mutex.new<Publisher>(Publisher {})
+    defer release_publisher(move state)
+    fn publisher() -> (u64, str) {
+        let pid = std.os.current_pid().to_u64()
+        state.with { mut process =>
+            if process.pid != pid || process.started.is_empty() {
+                process.pid = pid
+                process.started = birth_time(pid)
+            }
+            (pid, process.started.clone())
+        }
+    }
+    fn start_time(pid: u64) -> str { birth_time(pid) }
+    fn pair() -> (std.os.Fd, std.os.Fd) fails { pi.Problem } {
+        std.os.unix_pair_nonblocking() ?? fail pi.problem("Could not create a local control channel.")
+    }
+    fn owned(path: str, st: std.sys.Stat, uid: u32) -> bool {
+        let raw = std.os.lstat_bytes(path) ?? return false
+        let mode = std.sys.stat_mode(raw)
+        if st.kind == .Other && mode & 0o170000 != 0o140000 { return false }
+        std.sys.stat_uid(raw) == uid && std.sys.stat_dev(raw) == st.dev && std.sys.stat_ino(raw) == st.inode && mode == st.mode
+    }
+    fn listen(path: str) -> std.os.Fd fails { pi.Problem } {
+        std.os.unix_listen_with_mode(path, 64, 0o600) ?? fail pi.problem("Could not open a private Intercom socket.")
+    }
+    fn connect(path: str) -> std.os.Fd fails { pi.Problem } {
+        std.os.unix_connect_nonblocking(path) ?? fail pi.problem("Cannot reach the session.")
+    }
+    fn peer_pid(fd: std.os.Fd) -> Option<i32> {
+        // Darwin exposes LOCAL_PEERPID separately from getpeereid.
+        if std.os.macos() { return .Some(std.os.get_option(fd, 0, 2) ?? return .None) }
+        let peer = std.os.unix_peer(fd) ?? return .None
+        peer.pid()
+    }
+    fn same_user(fd: std.os.Fd, uid: u32) -> bool {
+        let info = std.os.unix_peer(fd) ?? return false
+        info.uid() == uid
+    }
+}
+
+pub fn private_entry(path: str, kind: std.sys.FileKind, uid: u32) -> bool needs { std.sys.Fs, Unix } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    if st.kind != kind || st.mode & 0o077 != 0 || kind != .Dir && st.nlink != 1 { return false }
+    Unix.owned(path, st, uid)
+}
+
+pub fn directory(path: str, uid: u32) needs { std.sys.Fs, Unix } fails { pi.Problem } {
+    if !(std.sys.Fs.exists(path) catch { e => fail pi.io_problem(e) }) {
+        std.sys.Fs.create_dir_mode(path, 0o700) catch { e => if !private_entry(path, .Dir, uid) { fail pi.io_problem(e) } }
+    }
+    if !private_entry(path, .Dir, uid) {
+        fail pi.problem("Intercom needs a private directory owned by your user at ${pi.tui.line(path)}.")
+    }
+}
+
+pub fn listen(path: str) -> std.os.Fd needs { std.sys.Net, Unix } fails { pi.Problem } {
+    let fd = Unix.listen(path)?
+    std.sys.Net.set_nonblocking(fd, true) catch { e => { std.sys.Net.close_quiet(move fd); fail pi.io_problem(e) } }
+    fd
+}
+
+pub fn connect(path: str, uid: u32) -> std.os.Fd needs { std.sys.Net, std.sys.Fs, Unix } fails { pi.Problem } {
+    if !private_entry(path, .Other, uid) { fail pi.problem("Missing or unsafe Intercom socket.") }
+    let fd = Unix.connect(path)?
+    if !Unix.same_user(fd, uid) {
+        std.sys.Net.close_quiet(move fd)
+        fail pi.problem("Intercom socket belongs to a different user.")
+    }
+    fd
+}
+
+priv shareable extern service DarwinProc {
+    @target(os: "macos")
+    fn pidinfo(pid: i32, flavor: i32, arg: u64, mut result: BsdInfo, size: i32) -> i32 = "proc_pidinfo"
+}
+
+/// Stable proc_bsdinfo layout in Darwin's sys/proc_info.h. Group
+/// unused fields while preserving their alignment and size.
+@repr(C)
+priv struct BsdInfo {
+    flags_and_status: [u32; 3] = [0; 3],
+    pid: u32 = 0,
+    parent_and_credentials: [u32; 8] = [0; 8],
+    names: [u8; 48] = [0; 48],
+    files_and_group: [u32; 6] = [0; 6],
+    start_seconds: u64 = 0,
+    start_microseconds: u64 = 0,
+}
+
+priv fn darwin_start(pid: u64) -> Option<str> needs { DarwinProc } {
+    let result = BsdInfo {}
+    let size = std.mem.size_of<BsdInfo>().to_i32()
+    // PROC_PIDTBSDINFO = 3. Match Cosmic's second-resolution ps stamp.
+    if DarwinProc.pidinfo(pid.to_i32(), 3, 0, mut result, size) != size { return .None }
+    if result.pid.to_u64() != pid || result.start_seconds == 0 { return .None }
+    .Some("ps-utc:${result.start_seconds}")
+}
+
+priv fn ps_start(text: str) -> str {
+    let parts = std.text.split_whitespace(text)
+    if parts.len() != 5 { return "" }
+    let months: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let month = (months.find_index { m => m == parts[1] } ?? return "") + 1
+    let day = std.num.parse_u64(parts[2]) ?? return ""
+    let m = if month < 10 { "0$month" } else { "$month" }
+    let d = if day < 10 { "0$day" } else { "$day" }
+    let date = std.time.parse_rfc3339("${parts[4]}-$m-${d}T${parts[3]}Z") ?? return ""
+    "ps-utc:${date.ns / 1000000000}"
+}
+
+priv fn birth_time(pid: u64) -> str needs { DarwinProc, std.sys.Fs, std.sys.Process } {
+    if pid == 0 || pid > 2147483647 { return "" }
+    if std.os.target() == .MacOs && darwin_start(pid) is .Some(value) { return value }
+    if std.os.target() is .Linux {
+        let text = std.sys.Fs.read_text("/proc/$pid/stat") ?? return ""
+        let end = text.rfind(")") ?? return ""
+        let fields = std.text.split_whitespace(text[end + 1..])
+        if fields.len() < 20 { return "" }
+        let start = std.num.parse_u64(fields[19]) ?? return ""
+        return "proc:$start"
+    }
+    // Keep a portable fallback if the kernel cannot supply an identity.
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-o", "lstart=", "-p", "$pid"]
+    cmd.env = .Some(["LC_ALL=C", "TZ=UTC"])
+    cmd.timeout_ns = 2000000000
+    let result = std.sys.Process.run_status(cmd) ?? return ""
+    if result.status == .Code(0) { ps_start(result.stdout) } else { "" }
+}
+
+test "Darwin process identity matches the C-locale ps stamp" {
+    assert ps_start("Thu Jan  1 00:00:01 1970\n") == "ps-utc:1"
+    assert ps_start("invalid") == ""
+}
+
+test "Darwin reads the current PID from a complete kernel record" {
+    assert std.mem.size_of<BsdInfo>() == 136
+    if std.os.target() == .MacOs {
+        provide { std.os.Libc, DarwinProc } {
+            let pid = std.os.current_pid().to_u64()
+            let first = darwin_start(pid)
+            assert first.is_some() && first == darwin_start(pid)
+        }
+    }
+}

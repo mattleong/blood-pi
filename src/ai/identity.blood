@@ -1,0 +1,67 @@
+namespace pi.ai
+
+/// Attribution is separate from the transport identifier. An embedding can
+/// supply its own application name and URL, or omit attribution altogether.
+pub struct Attribution {
+    pub name: str = pi.APP_NAME,
+    pub url: str = "",
+    pub categories: Vec<str> = ["cli-agent"],
+}
+
+pub struct ClientIdentity {
+    pub user_agent: Option<str> = .None,
+    pub attribution: Option<Attribution> = .Some(Attribution {}),
+}
+
+pub fn user_agent(first_party: bool = false) -> str {
+    let platform = if std.os.macos() { "darwin" } else if std.os.linux() { "linux" }
+        else if std.os.windows() { "win32" } else { "other" }
+    // Pi's service uses the Pi version to select compatible payloads.
+    if first_party { "pi/${pi.PI_VERSION} ($platform; Blood) blood-pi/${pi.VERSION}" }
+    else { "blood-pi/${pi.VERSION} ($platform; Blood)" }
+}
+
+priv fn capitalized(name: str) -> str {
+    for c in name.chars() {
+        let first = ""
+        std.text.push_scalar(mut first, c)
+        return "${std.text.upper(first)}${name[first.len()..]}"
+    }
+    ""
+}
+
+pub fn ClientIdentity.apply(identity: ClientIdentity, mut request: pi.http.Request, m: Model, session: str) {
+    let host = if (try std.url.parse(m.base_url)) is .Ok(url) { std.text.lower(url.host) } else { "" }
+    let first_party = host == "pi.dev" || host.ends_with(".pi.dev")
+    request.header("User-Agent", identity.user_agent ?? user_agent(first_party))
+    let opencode = m.provider is "opencode" | "opencode-go" || host == "opencode.ai"
+    if opencode && !session.is_empty() { request.header("x-opencode-session", session) }
+    if identity.attribution is .Some(app) {
+        if m.provider == "openrouter" || m.base_url.contains("openrouter.ai") {
+            if !app.url.is_empty() { request.header("HTTP-Referer", app.url) }
+            request.header("X-OpenRouter-Title", app.name)
+            if !app.categories.is_empty() { request.header("X-OpenRouter-Categories", std.text.join(app.categories, ",")) }
+        } else if m.provider == "nvidia" || host == "integrate.api.nvidia.com" {
+            request.header("X-Billing-Invoke-Origin", capitalized(app.name))
+        } else if opencode { request.header("x-opencode-client", app.name) }
+    }
+}
+
+test "provider identity matches hosts and leaves configured headers in control" {
+    let m = Model { id: "demo", api: "openai-completions", provider: "local", base_url: "https://opencode.ai:443/v1" }
+    let t = Transcript { session_id: "session", identity: ClientIdentity { user_agent: .Some("test-host"), attribution: .None } }
+    let key = pi.Credential { secret: "fixture" }
+    let req = m.request(m.base_url, .Null, key, t)
+    assert req.headers.get("user-agent")? == "test-host"
+    assert req.headers.get("x-opencode-session")? == "session"
+    assert !req.headers.contains("x-opencode-client")
+    m.base_url = "https://opencode.ai.example.org/"
+    let unrelated = m.request(m.base_url, .Null, key, t)
+    assert !unrelated.headers.contains("x-opencode-session")
+    m.base_url = "https://integrate.api.nvidia.com"
+    t.identity.attribution = .Some(Attribution { name: "host" })
+    let nim = m.request(m.base_url, .Null, key, t)
+    assert nim.headers.get("x-billing-invoke-origin")? == "Host"
+    m.headers.insert("USER-AGENT", "explicit")
+    assert m.request(m.base_url, .Null, key, t).headers.get("user-agent")? == "explicit"
+}

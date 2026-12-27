@@ -1,0 +1,150 @@
+namespace pi.mcp
+
+pub const LATEST: str = "2025-11-25"
+pub const STATELESS: str = "2026-07-28"
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Exposure { Direct, Deferred, Codemode, Hidden }
+
+pub fn Exposure.parse(text: str) -> Exposure fails { pi.Problem } {
+    match text {
+        "direct" => .Direct, "codemode" | "codemode-deferred" => .Codemode,
+        "deferred" => .Deferred, "hidden" => .Hidden,
+        _ => fail pi.problem("Invalid MCP exposure \"$text\"."),
+    }
+}
+
+pub fn Exposure.name(e: Exposure) -> str {
+    match e { .Direct => "direct", .Deferred => "deferred", .Codemode => "codemode", .Hidden => "hidden" }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Config {
+    @std.Json(rename: "type") pub kind: str = "",
+    pub command: str = "",
+    pub args: Vec<str> = [],
+    pub env: Map<str, str> = Map.new(),
+    pub cwd: str = "",
+    pub url: str = "",
+    pub headers: Map<str, str> = Map.new(),
+    pub auth: Option<std.json.Value> = .None,
+    pub oauth: Option<std.json.Value> = .None,
+    pub description: str = "",
+    pub timeout: f64 = 60.0,
+    pub enabled: bool = true,
+    pub protocol: str = "auto",
+    pub exposure: Exposure = .Codemode,
+    pub tool_exposure: Map<str, str> = Map.new(),
+}
+
+pub fn Config.expose(c: Config, name: str) -> Exposure {
+    if c.tool_exposure.get_view(name) is .Some(raw) { return Exposure.parse(raw) ?? .Hidden }
+    for pattern in c.tool_exposure.keys_view() {
+        if !pattern.contains("*") { continue }
+        let glob = pi.Glob.compile(pattern) ?? continue
+        if glob.matches(name) { return Exposure.parse(c.tool_exposure.get(pattern) ?? "") ?? .Hidden }
+    }
+    c.exposure
+}
+
+pub fn normalized(name: str) -> str {
+    let text = ""
+    for c in name.chars() {
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' {
+            std.text.push_char(mut text, std.text.Char(c))
+        } else { text.push("_") }
+    }
+    text
+}
+
+pub fn tool_name(server: str, tool: str, collision: bool = false) -> str {
+    let name = normalized("mcp__${server}__$tool")
+    if !collision && name.len() <= 64 { return name }
+    let digest = std.enc.hex_32(std.crypto.sha256("$server\0$tool"))
+    "${name[..std.num.min(55, name.len())]}_${digest[..8]}"
+}
+
+pub fn trusted_url(url: str) -> bool {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return false }
+    for c in url.chars() { if c <= 32 || c == 127 || c == '\\' { return false } }
+    let parsed = std.url.parse(url) ?? return false
+    if parsed.host.is_empty() || !parsed.userinfo.is_empty() || parsed.fragment.is_some() { return false }
+    parsed.scheme == "https" || parsed.host is "localhost" | "127.0.0.1" | "[::1]"
+}
+
+pub fn Config.parse(name: str, raw: std.json.Value, local: bool) -> Config fails { pi.Problem } {
+    if name.is_empty() || normalized(name) != name.replace("-", "_") {
+        fail pi.problem("invalid server name \"$name\" (use letters, digits, \"_\" and \"-\")")
+    }
+    let value = if pi.wire.text(raw, "exposure") == "codemode-deferred" {
+        pi.wire.overlay(raw, pi.wire.object([("exposure", .Str("codemode"))]))
+    } else { raw.clone() }
+    let c = std.json.decode<Config>(value.encode()) ?? fail pi.problem("Invalid configuration for server \"$name\".")
+    if c.kind == "sse" { fail pi.problem("server \"$name\": legacy SSE transport is not supported; use the streamable HTTP URL") }
+    if c.timeout <= 0.0 || c.timeout > 86400.0 { fail pi.problem("server \"$name\": timeout must be a positive number of seconds") }
+    if c.protocol != "auto" && c.protocol != STATELESS { fail pi.problem("server \"$name\": unsupported protocol version") }
+    for key in c.tool_exposure.keys_view() { let _ = Exposure.parse(c.tool_exposure.get(key) ?? "")? }
+    if !c.command.is_empty() && c.url.is_empty() && c.kind is "" | "stdio" {
+        if c.auth.is_some() || c.oauth.is_some() || !c.headers.is_empty() { fail pi.problem("HTTP options require a URL.") }
+        return c
+    }
+    if !c.url.is_empty() && c.command.is_empty() && c.kind is "" | "http" | "streamable-http" {
+        if !c.url.starts_with("https://") && !c.url.starts_with("http://") { fail pi.problem("url must be an http or https URL") }
+        if c.auth is .Some(auth) {
+            if local { fail pi.problem("Provider auth is allowed only in a user-level mcp.json.") }
+            if pi.wire.text(auth, "provider").is_empty() || !trusted_url(c.url) || c.oauth.is_some() {
+                fail pi.problem("Provider auth needs a provider and an HTTPS or loopback URL without OAuth.")
+            }
+        }
+        if c.oauth is .Some(oauth) && oauth != .Bool(false) {
+            if !trusted_url(c.url) { fail pi.problem("MCP OAuth requires an HTTPS or loopback URL.") }
+            let registration = pi.wire.text(oauth, "clientRegistration", "auto")
+            if !(registration is "auto" | "cimd" | "dcr") { fail pi.problem("Invalid OAuth clientRegistration.") }
+            if registration == "cimd" && (oauth.get_view("clientId").is_some() || oauth.get_view("clientName").is_some()) {
+                fail pi.problem("cimd cannot be combined with clientId or clientName.")
+            }
+            let metadata = pi.wire.text(oauth, "authServerMetadataUrl")
+            if !metadata.is_empty() && !trusted_url(metadata) { fail pi.problem("Invalid authServerMetadataUrl.") }
+        }
+        return c
+    }
+    fail pi.problem("server \"$name\" needs either \"command\" (stdio) or \"url\" (streamable HTTP)")
+}
+
+pub fn Config.display(c: Config) -> str {
+    if !c.url.is_empty() { return c.url.clone() }
+    let cmd = c.command.clone()
+    for arg in c.args { cmd.push(" $arg") }
+    cmd
+}
+
+pub fn Config.timeout_ms(c: Config) -> u64 { std.num.max(1, (c.timeout * 1000.0).to_u64()) }
+
+test "MCP provider authentication stays in personal configuration on HTTPS or loopback" {
+    let entry = pi.wire.object([("url", .Str("http://localhost:7070")), ("auth", pi.wire.object([("provider", .Str("lab"))]))])
+    assert (try Config.parse("example", entry, false)).is_ok()
+    assert !(try Config.parse("example", entry, true)).is_ok()
+    assert !trusted_url("http://localhost:5432@other.test/path")
+    assert !trusted_url("http://127.0.0.1.example/path")
+    assert trusted_url("http://[::1]:8000/mcp")
+    assert tool_name("s-v", "t.x") == "mcp__s_v__t_x"
+    assert tool_name("s-v", "t.x", true) != tool_name("s-v", "t-x", true)
+}
+
+pub fn Config.supports_oauth(c: Config) -> bool {
+    if c.auth.is_some() || c.oauth == .Some(.Bool(false)) || !trusted_url(c.url) { return false }
+    for name in c.headers.keys_view() {
+        if std.text.lower(name) == "authorization" { return false }
+    }
+    true
+}
+
+pub fn Config.has_exposure(c: Config, exposure: Exposure) -> bool {
+    if c.exposure == exposure { return true }
+    for name in c.tool_exposure.keys_view() {
+        if c.expose(name) == exposure { return true }
+    }
+    false
+}

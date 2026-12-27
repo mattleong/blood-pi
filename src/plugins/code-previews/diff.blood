@@ -1,0 +1,118 @@
+namespace pi.tui
+
+priv fn tint(sign: str, intensity: str, theme: Theme) -> str {
+    if intensity == "off" || theme.depth == .None { return "" }
+    let strong = intensity == "medium"
+    let add = sign == "+"
+    let hex = if theme.light {
+        if strong { if add { "#b6efbf" } else { "#ffcaca" } }
+        else if add { "#e0f5e6" } else { "#ffeaea" }
+    } else if strong {
+        if add { "#164d2d" } else { "#65232b" }
+    } else if add { "#133022" } else { "#38191d" }
+    let rgb = parse_rgb(hex) ?? return ""
+    ansi(.True(rgb), theme.depth, true)
+}
+
+priv fn diff_content(row: pi.previews.Line, theme: Theme, cells: u64, expanded: bool, intensity: str, digits: u64, mut rows: Vec<str>) {
+    let role = match row.sign { "+" => "toolDiffAdded", "-" => "toolDiffRemoved", _ => "toolDiffContext" }
+    let body = Rich {}
+    let at: u64 = 0
+    for range in row.marks {
+        body.add(row.text[at..range.start], role)
+        body.add(row.text[range.start..range.end], role, "$BOLD\x1b[4m")
+        at = range.end
+    }
+    body.add(row.text[at..], role)
+    let numbered = if row.prefix.len() > 1 {
+        let number = row.prefix[1..].trim()
+        let gap = std.text.repeat(" ", digits - std.num.min(digits, number.len()))
+        "${row.sign}$gap$number │ "
+    } else { row.prefix.clone() }
+    let prefix = if width(numbered) + 3 <= cells { numbered } else if cells > 1 { row.sign.clone() } else { "" }
+    let left = width(prefix)
+    let painted = if row.changed() { tint(row.sign, intensity, theme) } else { "" }
+    let lines = body.rows(theme, cells - left)
+    for j in 0..lines.len() {
+        if !expanded && j >= 3 { rows.push(theme.paint("dim", clip("… ${lines.len() - j} wrapped rows", cells))); break }
+        let gutter = if j == 0 { theme.paint(role, prefix) } else { std.text.repeat(" ", left) }
+        let text = "$gutter${lines[j]}"
+        if painted.is_empty() { rows.push(move text) }
+        else { rows.push("$painted$text\x1b[49m") }
+    }
+}
+
+priv fn line_number(row: pi.previews.Line, shift: i64) -> Option<i64> {
+    if row.prefix.len() < 3 { return .None }
+    let n = std.num.parse_u64(row.prefix[1..].trim()) ?? return .None
+    if n > 9007199254740991 { return .None }
+    .Some(n.to_i64() + if row.sign == "-" { shift } else { 0 })
+}
+
+priv fn gap_label(lines: Vec<pi.previews.Line>, index: u64, shift: i64) -> str {
+    let unknown = "unchanged lines"
+    if index + 1 == lines.len() { return unknown }
+    let previous: i64 = if index == 0 { 0 } else { line_number(lines[index - 1], shift) ?? return unknown }
+    let next = line_number(lines[index + 1], shift) ?? return unknown
+    if next - previous < 2 { return unknown }
+    pi.previews.counted((next - previous - 1).to_u64(), "unchanged line")
+}
+
+priv fn diff_rows(text: str, settings: pi.previews.Settings, theme: Theme, cells: u64, expanded: bool, write: bool = false) -> Vec<str> {
+    let raw = preview_text(plain(text))
+    if raw.is_empty() { return [] }
+    let total = pi.previews.lines_of(raw)
+    let limit = if expanded { std.u64.MAX } else if write { settings.write_collapsed_lines } else { settings.edit_collapsed_lines }
+    let fold = !write && limit != std.u64.MAX && limit >= total
+    let diff = pi.previews.aligned(raw, limit, settings.word_emphasis)
+    let digits: u64 = 1
+    for row in diff {
+        if row.prefix.len() > 2 { digits = std.num.max(digits, std.num.min(row.prefix.len() - 2, 16)) }
+    }
+    let indent = std.text.repeat(" ", digits + 2)
+    let rows: Vec<str> = []
+    let shift: i64 = 0
+    let i: u64 = 0
+    while i < diff.len() {
+        let start = i
+        if fold {
+            while i < diff.len() && diff[i].sign == " " && diff[i].prefix.len() > 2 { i += 1 }
+        }
+        if i == start { i += 1 }
+        let j = start
+        while j < i {
+            if i - start >= 7 && j == start + 2 {
+                rows.push(theme.paint("dim", clip("$indent▸ ${i - start - 4} unchanged lines", cells)))
+                j = i - 2
+                continue
+            }
+            let row = diff[j]
+            if row.prefix.len() < 3 && row.text.trim() == "..." {
+                if j + 1 < diff.len() || total > limit {
+                    rows.push(theme.paint("muted", clip("$indent… ${gap_label(diff, j, shift)}", cells)))
+                }
+            } else {
+                if row.prefix.len() > 2 {
+                    if row.sign == "+" { shift += 1 }
+                    else if row.sign == "-" { shift -= 1 }
+                }
+                diff_content(row, theme, cells, expanded, settings.diff_intensity, digits, mut rows)
+            }
+            j += 1
+        }
+    }
+    if total > limit { rows.push(hidden_row(total - limit, "diff line", cells, theme)) }
+    rows
+}
+
+test "diff folding and expansion never drop marked edits" {
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let text = "- 1 let attempts = 100\n+ 1 let attempts = 101\n  2 a\n  3 b\n  4 c\n  5 d\n  6 e\n  7 f\n  8 g\n  9 h\n-10 foo\n+10 bar"
+    let collapsed = diff_rows(text, pi.previews.Settings {}, theme, 60, false)
+    let full = diff_rows(text, pi.previews.Settings {}, theme, 60, true)
+    assert collapsed.len() == 9 && full.len() == 12
+    assert plain(collapsed[4]).contains("4 unchanged")
+    assert plain(full[4]) == "  4 │ c"
+    assert full[0].contains("\x1b[4m${theme.color("toolDiffRemoved")}0")
+    assert full[1].contains("\x1b[4m${theme.color("toolDiffAdded")}1")
+}

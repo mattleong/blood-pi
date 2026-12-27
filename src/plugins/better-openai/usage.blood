@@ -1,0 +1,159 @@
+namespace pi.openai
+
+@derive(Copy, Eq)
+pub struct Window {
+    pub left: Option<u64> = .None,
+    pub reset: Option<u64> = .None,
+}
+
+@derive(Eq)
+pub struct Snapshot {
+    pub captured: u64 = 0,
+    pub short: Window = Window {},
+    pub weekly: Window = Window {},
+}
+
+priv fn optional_number(doc: std.json.Value, key: str) -> Option<f64> fails { pi.Problem } {
+    let value = pi.wire.field(doc, key)
+    if value is .Null { return .None }
+    if value.as_f64() is .Some(n) && n.is_finite() { return .Some(n) }
+    fail pi.problem("OpenAI returned malformed usage data.")
+}
+
+priv fn reset_time(doc: std.json.Value, now: u64) -> Option<u64> fails { pi.Problem } {
+    let after = optional_number(doc, "reset_after_seconds")?
+    let at = optional_number(doc, "reset_at")?
+    let limit = 31622400.0
+    if after is .Some(n) && n >= 0.0 && n <= limit { return .Some(now + (n * 1000.0).round().to_u64()) }
+    if at is .Some(n) && n >= 0.0 {
+        let ms = if n > 100000000000.0 { n } else { n * 1000.0 }
+        if ms <= now.to_f64() + limit * 1000.0 { return .Some(std.num.max(now, ms.round().to_u64())) }
+    }
+    .None
+}
+
+priv fn window(doc: std.json.Value, now: u64) -> Window fails { pi.Problem } {
+    if doc is .Null { return Window {} }
+    if !doc.is_object() { fail pi.problem("OpenAI returned malformed usage data.") }
+    let w = Window { reset: reset_time(doc, now)? }
+    if optional_number(doc, "used_percent")? is .Some(n) {
+        let remaining = if n < 0.0 { 100.0 } else if n > 100.0 { 0.0 } else { 100.0 - n }
+        w.left = .Some(remaining.round().to_u64())
+    }
+    w
+}
+
+pub fn snapshot(doc: std.json.Value, now: u64) -> Snapshot fails { pi.Problem } {
+    let rate = pi.wire.field(doc, "rate_limit")
+    if !doc.is_object() || !(rate is .Null) && !rate.is_object() { fail pi.problem("OpenAI returned malformed usage data.") }
+    for key in ["allowed", "limit_reached"] {
+        if rate.get_view(key) is .Some(value) && !(value is .Bool(_)) { fail pi.problem("OpenAI returned malformed usage data.") }
+    }
+    let primary = window(pi.wire.field(rate, "primary_window"), now)?
+    let secondary = pi.wire.field(rate, "secondary_window")
+    if secondary is .Null { return Snapshot { captured: now, weekly: primary } }
+    Snapshot { captured: now, short: primary, weekly: window(secondary, now)? }
+}
+
+priv fn local(ms: u64) -> std.time.DateTime needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: std.num.min(ms, 9223372036854).to_i64() * 1000000 }
+    std.time.local(ts) ?? std.time.utc(ts)
+}
+
+priv fn clock(ms: u64, now: u64) -> str needs { std.sys.Clock } {
+    let time = local(ms)
+    let date = if time.date == local(now).date { "" } else { "${std.time.format_civil(time, "%b %e, ").replace("  ", " ")}" }
+    let hour = std.num.parse_u64(std.time.format_civil(time, "%H")) ?? 0
+    let marker = if hour >= 12 { "PM" } else { "AM" }
+    "$date${(hour + 11) % 12 + 1}:${std.time.format_civil(time, "%M")} $marker"
+}
+
+priv fn countdown(reset: u64, now: u64) -> str {
+    if reset <= now { return "0s" }
+    let n = (reset - now + 500) / 1000
+    if n < 60 { return "${n}s" }
+    let (count, unit, rest, small) = if n < 3600 { (n / 60, "m", n % 60, "s") }
+        else if n < 86400 { (n / 3600, "h", n / 60 % 60, "m") }
+        else { (n / 86400, "d", n / 3600 % 24, "h") }
+    if rest == 0 { "$count$unit" } else { "$count$unit $rest$small" }
+}
+
+pub fn Snapshot.details(s: Snapshot, now: u64) -> str needs { std.sys.Clock } {
+    let text = "OpenAI subscription usage · updated ${clock(s.captured, now)}"
+    for (label, w) in [("5-hour", s.short), ("7-day ", s.weekly)] {
+        text.push("\n  $label  ")
+        let .Some(n) = w.left else { text.push("not reported"); continue }
+        text.push("$n% left")
+        if w.reset is .Some(at) { text.push(" · resets ${clock(at, now)}") }
+    }
+    text
+}
+
+pub fn Snapshot.quota(s: Snapshot, config: UsageConfig, now: u64, stale: bool = false) -> pi.plugins.Quota needs { std.sys.Clock } {
+    let age = std.num.max(s.captured, now) - s.captured
+    let ago = if age < 1000 { "just now" } else { "${pi.plugins.display_elapsed(age / 1000)} ago" }
+    let provider = if stale { "OpenAI (stale · $ago)" } else { "OpenAI" }
+    let quota = pi.plugins.Quota { key: "openai.usage", provider }
+    for (label, w) in [("5h", s.short), ("7d", s.weekly)] {
+        if w.left.is_none() && w.reset.is_none() { continue }
+        let entry = pi.plugins.UsageWindow { label: label.clone(), left: w.left }
+        if config.show_reset_times && w.reset is .Some(at) {
+            entry.countdown = countdown(at, now)
+            entry.reset = clock(at, now)
+        }
+        quota.windows.push(move entry)
+    }
+    quota
+}
+
+/// The identity travels only between this plugin's refresh task and its
+/// renderer. It is never serialized into a transcript or diagnostic.
+pub enum Check {
+    Current { identity: str, sample: Snapshot },
+    Unavailable { reason: str, retry_identity: Option<str> },
+}
+
+priv fn unavailable(reason: str, identity: str = "") -> Check {
+    .Unavailable { reason: reason.clone(), retry_identity: if identity.is_empty() { .None } else { .Some(identity.clone()) } }
+}
+
+pub fn usage(auth: pi.Auth) -> Check
+    needs { pi.KeyCommands, pi.http.Routing, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Env, pi.Progress } {
+    if !auth.available("openai-codex") { return unavailable("Sign in with /login openai-codex") }
+    let account = Account.read(auth) catch { e => return unavailable(e.message) }
+    let identity = std.enc.hex_32(std.crypto.sha256("${account.id}\0${account.token}"))
+    let request = pi.http.Request { url: "https://chatgpt.com/backend-api/wham/usage", timeout_ms: 10000 }
+    account.authorize(mut request) catch { e => return unavailable(e.message) }
+    request.header("Accept", "*/*")
+    let response = try pi.http.fetch(request, 1024 * 1024)
+    // The store can be replaced by another Pi session while the request
+    // is in flight. Don't publish the old account's response in that case.
+    let current = auth.clone()
+    if !(try pi.sync_credentials(mut current)).is_ok() { return unavailable("Unable to read OpenAI credentials.") }
+    if !current.same_access(auth) {
+        let next = Account.read(current) ?? return unavailable("Sign in with /login openai-codex")
+        if next.id != account.id || next.token != account.token { return unavailable("OpenAI account changed") }
+    }
+    let .Ok(reply) = move response else { return unavailable("Usage request failed", identity) }
+    if !reply.head.success() {
+        let status = reply.head.status
+        let transient = status is 408 | 429 || status >= 500
+        return unavailable("Usage request failed with status $status", if transient { identity } else { "" })
+    }
+    let unreadable = "OpenAI returned an unreadable usage response"
+    let doc = reply.json() ?? return unavailable(unreadable, identity)
+    let sample = snapshot(doc, pi.milliseconds()) ?? return unavailable(unreadable, identity)
+    .Current { identity, sample }
+}
+
+test "usage handles a weekly-only plan and second or millisecond reset times" {
+    let now: u64 = 1700000000000
+    let single = snapshot(std.json.Value.parse(r#"{"rate_limit":{"primary_window":{"used_percent":91.4,"reset_at":1700000020}}}"#)?, now)?
+    assert single.short.left.is_none() && single.weekly.left == .Some(9)
+    assert single.weekly.reset == .Some(now + 20000)
+    let both = snapshot(std.json.Value.parse(r#"{"rate_limit":{"primary_window":{"used_percent":-4,"reset_at":1700000001000},"secondary_window":{"used_percent":101,"reset_after_seconds":3600}}}"#)?, now)?
+    assert both.short.left == .Some(100) && both.weekly.left == .Some(0)
+    assert both.short.reset == .Some(now + 1000) && both.weekly.reset == .Some(now + 3600000)
+    assert countdown(now + 90000000, now) == "1d 1h"
+    assert countdown(now, now) == "0s"
+}

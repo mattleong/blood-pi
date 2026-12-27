@@ -1,0 +1,183 @@
+namespace pi.directory
+
+pub struct Location {
+    pub cwd: str,
+    pub folder: str,
+    pub shown: str,
+    pub file: str,
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Preference {
+    pub version: u64 = 1,
+    pub cwd: str,
+    pub provider: str,
+    pub model: str,
+    pub thinking_level: pi.ai.Thinking,
+}
+
+pub struct Record {
+    pub raw: str,
+    pub provider: str,
+    pub model: str,
+    pub level: Option<pi.ai.Thinking>,
+    pub invalid: bool,
+    pub stat: std.sys.Stat,
+}
+
+priv fn punctuation(c: u8) -> bool { c == '.' || c == '-' || c == '_' }
+
+/// Only compatibility characters producing allowed ASCII and combining
+/// marks which consume a preceding ASCII starter can affect the final slug.
+priv fn normalized(name: str) -> str {
+    let plain = for i in 0..name.len() { if name.byte(i) >= 128 { break false } } else { true }
+    if plain { return name.clone() }
+    let compatible = std.json.decode<Map<str, str>>(COMPATIBLE) ?? Map.new()
+    let composing = std.json.decode<Map<str, str>>(COMBINING) ?? Map.new()
+    let out = ""
+    for c in name.chars() {
+        if c < 128 { out.push_char(c); continue }
+        let key = ""
+        key.push_char(c)
+        if !out.is_empty() && composing.get_view(key) is .Some(starters) && starters.contains(out[out.len() - 1..]) {
+            out = out[..out.len() - 1].clone()
+        }
+        out.push(compatible.get(key) ?? " ")
+    }
+    out
+}
+
+priv fn slug(name: str) -> str {
+    let out = ""
+    let gap = false
+    let source = normalized(name)
+    for i in 0..source.len() {
+        let c = source.byte(i)
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || punctuation(c) {
+            if out.is_empty() && punctuation(c) { continue }
+            if gap && !out.is_empty() { out.push("-") }
+            if out.len() < 48 { out.push_char(std.text.Char(c.to_u32())) }
+            if out.len() == 48 { break }
+            gap = false
+        } else { gap = true }
+    }
+    let n = out.len()
+    while n > 0 && punctuation(out.byte(n - 1)) { n -= 1 }
+    if n == 0 { "directory" } else { out[..n].clone() }
+}
+
+pub fn filename(cwd: str) -> str {
+    let name = slug(std.path.file_name(cwd) ?? "")
+    let hash = std.enc.hex_32(std.crypto.sha256(cwd))
+    "$name--${hash[..12]}.json"
+}
+
+pub fn Location.resolve(paths: pi.Paths) -> Location needs { std.sys.Fs } fails { pi.Problem } {
+    let cwd = std.sys.Fs.resolve(paths.cwd) catch { e => fail pi.io_problem(e) }
+    if (std.sys.Fs.stat(cwd) catch { e => fail pi.io_problem(e) }).kind != .Dir { fail pi.problem("The current directory no longer exists.") }
+    let folder = paths.global("pi-directory-models")
+    let file = std.path.join(folder, filename(cwd))
+    let shown = pi.tui.display_path(file, paths.home, cwd)
+    Location { cwd, folder, file, shown }
+}
+
+priv fn safe_folder(loc: Location, create: bool) -> bool needs { std.sys.Fs } fails { pi.Problem } {
+    if !(std.sys.Fs.exists(loc.folder) catch { e => fail pi.io_problem(e) }) {
+        if !create { return false }
+        pi.ensure_parent(loc.folder) catch { e => fail pi.io_problem(e) }
+        std.sys.Fs.create_dir_mode(loc.folder, 0o700) catch {
+            e => if !(std.sys.Fs.exists(loc.folder) ?? false) { fail pi.io_problem(e) },
+        }
+    }
+    let st = std.sys.Fs.lstat(loc.folder) catch { e => fail pi.io_problem(e) }
+    if st.kind != .Dir { fail pi.problem("Directory model preferences require an unlinked directory.") }
+    true
+}
+
+priv fn inspect(loc: Location) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { pi.Problem } {
+    let stat = std.sys.Fs.lstat(loc.file) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        e => fail pi.io_problem(e),
+    }
+    if stat.kind != .File || stat.nlink > 1 { fail pi.problem("The saved model must be a regular file without links.") }
+    .Some(stat)
+}
+
+@derive(Copy)
+pub enum ReadIssue { Invalid, Foreign, Unreadable }
+
+pub fn Location.load(loc: Location) -> Option<Record> needs { std.sys.Fs } fails { ReadIssue } {
+    if !(safe_folder(loc, false) ?? fail ReadIssue.Unreadable) { return .None }
+    let st = (inspect(loc) ?? fail ReadIssue.Unreadable) ?? return .None
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(loc.file, 1048576) ?? fail ReadIssue.Unreadable
+    if (inspect(loc) ?? fail ReadIssue.Unreadable) != .Some(st) { fail ReadIssue.Unreadable }
+    let raw = bytes.into_str() ?? fail ReadIssue.Invalid
+    let value = std.json.Value.parse(raw) ?? fail ReadIssue.Invalid
+    let provider = pi.wire.text(value, "provider")
+    let model = pi.wire.text(value, "model")
+    if pi.wire.count(value, "version") != 1 || !value.is_object() || provider.is_empty() || model.is_empty() ||
+        pi.tui.line(provider) != provider || pi.tui.line(model) != model || !(value.get_view("cwd") is .Some(.Str(_))) {
+        fail ReadIssue.Invalid
+    }
+    if pi.wire.text(value, "cwd") != loc.cwd {
+        fail ReadIssue.Foreign
+    }
+    let level = pi.ai.Thinking.parse(pi.wire.text(value, "thinkingLevel"))
+    let invalid = level.is_none() && !(pi.wire.field(value, "thinkingLevel") is .Null)
+    .Some(Record { raw, provider, model, level, invalid, stat: st })
+}
+
+pub fn Record.label(r: Record) -> str {
+    let level = if r.level is .Some(value) { value.name() } else if r.invalid { "invalid" } else { "not saved" }
+    let label = pi.tui.clip(pi.tui.line("${r.provider}/${r.model}").trim(), 240)
+    "$label · thinking $level"
+}
+
+pub fn Record.matches(r: Record, p: Preference) -> bool {
+    r.provider == p.provider && r.model == p.model && r.level == .Some(p.thinking_level)
+}
+
+pub enum Change { Seed, Repair { prior: Record }, Forget { prior: Record }, Select }
+
+priv fn applies(loc: Location, change: Change) -> bool needs { std.sys.Fs } fails { pi.Problem } {
+    match change {
+        .Seed => inspect(loc)?.is_none(),
+        .Select => { let _ = inspect(loc)?; true },
+        .Repair(before) | .Forget(before) => {
+            let after = (loc.load() ?? return false) ?? return false
+            before.raw == after.raw && before.stat == after.stat
+        },
+    }
+}
+
+pub fn Location.commit(loc: Location, change: Change, value: Option<Preference>) -> bool needs { std.sys.Fs } fails { pi.Problem } {
+    if !safe_folder(loc, !(change is .Forget(_)))? { return false }
+    if value is .Some(p) && p.cwd != loc.cwd { fail pi.problem("The selected model belongs to another directory.") }
+    try {
+        std.sys.Fs.with_lock("${loc.file}.blood-lock", .Exclusive) {
+            if !applies(loc, change)? { false }
+            else {
+                if change is .Forget(_) { std.sys.Fs.remove(loc.file)? }
+                else if value is .Some(p) {
+                    let data = std.json.format_pretty(std.json.encode(p)) ?? fail pi.problem("Cannot encode directory preference.")
+                    pi.private_atomic(loc.file, "$data\n")?
+                }
+                true
+            }
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail pi.problem("$path: ${kind.message()}"),
+        _ => ?,
+    }
+}
+
+test "directory preference names use the canonical path and readable bounded slug" {
+    assert filename("/Users/example/work/CERN") == "CERN--3c447ca20025.json"
+    assert slug("  cern: detector / software  ") == "cern-detector-software"
+    assert slug("...") == "directory"
+    assert slug(".. ＡＢＣ ") == "ABC"
+    assert slug("ＡＢⒸ büro ① ﬁ") == "ABC-b-ro-1-fi"
+    assert slug("Raw café") == "Raw-caf"
+    assert slug(std.text.repeat("abc", 30)).len() == 48
+}

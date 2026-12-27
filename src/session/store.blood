@@ -1,0 +1,227 @@
+namespace pi
+
+/// An append-only record tree with a movable leaf. A fresh session has a path but
+/// materializes on disk only when its first user or assistant message arrives.
+pub struct Session {
+    pub header: Header,
+    pub file: Option<str> = .None,
+    pub entries: Vec<Entry> = [],
+    pub leaf: Option<str> = .None,
+    priv indices: Map<str, u64> = Map.new(),
+    // An in-memory child with a supervisor-owned prefix stores only its
+    // local suffix here. Use full UUIDs outside the parent's short-ID space.
+    priv inherited: bool = false,
+    priv saved_size: Option<u64> = .None,
+    priv trailing_newline: bool = true,
+    priv migrate: bool = false,
+    // Continuing in a different working directory is a local choice. The
+    // original header must survive a rewrite of even a legacy session.
+    priv current_directory: bool = false,
+}
+
+pub fn Session.create(config: Config, persist: bool, id: str = "", parent: str = "")
+    -> Session needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    if !id.is_empty() && !valid_id(id) { fail problem("Invalid session ID.") }
+    let session_id = if id.is_empty() {
+        let unique = std.Uuid.v7() ?? fail problem("Cannot generate session ID.")
+        unique.text()
+    } else { id.clone() }
+    let timestamp = iso_now()
+    let header = Header {
+        cwd: config.paths.cwd.clone(),
+        timestamp: timestamp.clone(),
+        id: session_id.clone(),
+        parent_session: parent.clone(),
+    }
+    let file: Option<str> = if persist {
+        let filename = timestamp.replace(":", "-").replace(".", "-")
+        .Some(std.path.join(config.sessions, "${filename}_$session_id.jsonl"))
+    } else { .None }
+    Session { header, file }
+}
+
+priv fn insert_entry(mut session: Session, move entry: Entry) {
+    session.indices.insert(entry.id.clone(), session.entries.len())
+    session.leaf = .Some(entry.id.clone())
+    session.entries.push(move entry)
+}
+
+pub fn Session.parse(data: str) -> Session fails { Problem } {
+    let lines = data.split("\n")
+    if lines.is_empty() { fail problem("Empty session.") }
+    let raw_header = strip_bom(lines[0])
+    let first = std.json.Value.parse(raw_header) ?? fail problem("Malformed session header.")
+    if wire.text(first, "type") != "session" { fail problem("Expected a Pi session header.") }
+    let header = std.json.decode<Header>(raw_header) ?? fail problem("Invalid Pi session header.")
+    let version = wire.count(first, "version", 1)
+    if version > SESSION_VERSION { fail problem("Session version $version is newer than supported.") }
+    header.version = SESSION_VERSION
+    // Bound the hint for files with many blank or corrupt lines.
+    let n = std.num.min(lines.len() - 1, data.len() / 128)
+    let session = Session {
+        header, migrate: version < SESSION_VERSION, trailing_newline: data.ends_with("\n"),
+        entries: Vec.with_capacity<Entry>(n), indices: Map.with_capacity(n),
+    }
+    for i in 1..lines.len() {
+        let entry = entry_from_line(lines[i], version, session.entries) ?? continue
+        if session.indices.contains(entry.id) { fail problem("Duplicate session entry ${entry.id}.") }
+        insert_entry(mut session, move entry)
+    }
+    session
+}
+
+pub fn Session.open(path: str, persist: bool = true) -> Session needs { std.sys.Fs } fails { Problem } {
+    let data = read_text(path)?
+    let session = Session.parse(data)?
+    if persist {
+        session.file = .Some(path.clone())
+        session.saved_size = .Some(data.len())
+    }
+    session
+}
+
+pub fn Session.jsonl(session: Session) -> str {
+    let data = std.json.encode(session.header)
+    data.push("\n")
+    for entry in session.entries {
+        data.push(entry.line())
+        data.push("\n")
+    }
+    data
+}
+
+priv fn persist_entry(session: Session, path: str, entry: Entry) -> u64
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let line = entry.line()
+    if session.saved_size is .Some(size) {
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.lock(fd, .Exclusive)?
+        if std.sys.Fs.size(fd)? != size {
+            fail problem("Session changed on disk. Reopen it before appending.")
+        }
+        if session.migrate {
+            let contents = session.jsonl()
+            contents.push("$line\n")
+            std.sys.Fs.write_atomic(path, contents)?
+            return contents.len()
+        }
+        let prefix = if session.trailing_newline { "" } else { "\n" }
+        let bytes = "$prefix$line\n"
+        let _ = std.sys.Fs.write_at(fd, size, bytes)?
+        return size + bytes.len()
+    }
+    let data = session.jsonl()
+    data.push("$line\n")
+    write_private(path, data)?
+    data.len()
+}
+
+priv fn write_private(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    ensure_parent(path)?
+    let fd = private_file(path)?
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data)?
+}
+
+pub fn Session.append(mut session: Session, move record: Record) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    if record is .SessionInfo(name) { record = .SessionInfo(session_name(name)) }
+    let id = loop {
+        let random = uuid()?
+        let key = if session.inherited { move random } else { random[0..8].clone() }
+        if !session.indices.contains(key) { break key }
+    }
+    if record is .Compaction { first_kept_entry_id, .. } && first_kept_entry_id.is_empty() {
+        record = with_checkpoint_id(move record, id)
+    }
+    let entry = Entry { id: id.clone(), parent_id: session.leaf.clone(), timestamp: iso_now(), record }
+    if session.file is .Some(path) && (session.saved_size.is_some() || entry.conversation()) {
+        let written = persist_entry(session, path, entry) catch {
+            std.sys.IoError { kind, path: file } => fail problem("$file: ${kind.message()}"),
+            _ => ?,
+        }
+        session.saved_size = .Some(written)
+        session.trailing_newline = true
+        session.migrate = false
+    }
+    insert_entry(mut session, move entry)
+    id
+}
+
+priv fn with_checkpoint_id(move record: Record, id: str) -> Record {
+    match move record {
+        .Compaction { summary, tokens_before, system_message, usage, details, from_hook, .. } =>
+            .Compaction { summary, first_kept_entry_id: id.clone(), tokens_before, system_message, usage, details, from_hook },
+        other => other,
+    }
+}
+
+pub fn Session.index(session: Session, id: str) -> u64 fails { Problem } {
+    session.indices.get(id) ?? fail problem("Entry not found: $id")
+}
+
+pub fn Session.branch(mut session: Session, id: str) fails { Problem } {
+    let _ = session.index(id)?
+    session.leaf = .Some(id.clone())
+}
+
+pub fn Session.path(session: Session) -> Vec<u64> {
+    session.path_to(session.leaf)
+}
+
+pub fn Session.path_to(session: Session, leaf: Option<str>) -> Vec<u64> {
+    let .Some(id) = leaf else { return [] }
+    let index = session.indices.get(id) ?? return []
+    let path = Vec.with_capacity<u64>(std.num.min(index + 1, 4096))
+    loop {
+        path.push(index)
+        let .Some(parent) = session.entries[index].parent_id else { break }
+        if index != 0 && parent == session.entries[index - 1].id {
+            index -= 1
+            continue
+        }
+        let previous = session.indices.get(parent) ?? break
+        // A strict descent is cycle-free. Imported files can also have
+        // forward links, in which case track the visited entries explicitly.
+        if previous >= index { return unordered_path(session, leaf) }
+        index = previous
+    }
+    path.reverse()
+    path
+}
+
+priv fn unordered_path(session: Session, leaf: Option<str>) -> Vec<u64> {
+    let path: Vec<u64> = []
+    let previous = leaf.clone()
+    let seen: Set<u64> = Set.new()
+    while previous is .Some(id) {
+        let index = session.indices.get(id) ?? break
+        if !seen.insert(index) { break }
+        path.push(index)
+        previous = session.entries[index].parent_id.clone()
+    }
+    path.reverse()
+    path
+}
+
+priv fn session_name(input: str) -> str {
+    if !input.contains("\r") && !input.contains("\n") { return input.trim() }
+    let label = ""
+    for line in input.replace("\r", "\n").split("\n") {
+        if line.is_empty() { continue }
+        if !label.is_empty() { label.push(" ") }
+        label.push(line)
+    }
+    label.trim()
+}
+
+pub fn Session.name(session: Session) -> str {
+    let i = session.entries.len()
+    while i > 0 {
+        i -= 1
+        if session.entries[i].record is .SessionInfo(name) { return name.clone() }
+    }
+    ""
+}

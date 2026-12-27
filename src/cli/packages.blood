@@ -1,0 +1,223 @@
+namespace pi
+
+priv const PACKAGE_HELP: str = r#"Usage:
+  bpi install <source> [--local]
+  bpi remove <source> [--local]
+  bpi list [--approve|--no-approve]
+  bpi config [--local]
+  bpi update [<source>|--extension <source>|--extensions|--models|--all|--self] [--force]
+
+Sources may be a local path, a Git URL, git:host/owner/repo@ref or npm:name@version.
+Packages can supply skills, prompts, and themes. Projects require trust to load their packages.
+"#
+
+@derive(Copy, Eq)
+priv enum UpdateTarget { Application, Packages, Source, Models, All }
+
+priv struct PackageArgs {
+    update: UpdateTarget = .Application,
+    force: bool = false,
+    pub command: str,
+    pub target: str = "",
+    pub local: bool = false,
+    pub offline: bool = false,
+    pub trust: Option<bool> = .None,
+}
+
+priv fn parse_package_args(command: str, args: Vec<str>) -> PackageArgs fails { Problem } {
+    let result = PackageArgs { command: if command == "uninstall" { "remove" } else { command.clone() } }
+    let selections: Set<str> = Set.new()
+    let explicit = false
+    let next_source = false
+    for arg in args {
+        if next_source {
+            if arg.is_empty() || arg.starts_with("-") { fail problem("--extension requires a package source.") }
+            if !result.target.is_empty() { fail problem("--extension cannot be combined with a positional source.") }
+            result.target = arg.clone()
+            next_source = false
+            continue
+        }
+        match arg {
+            "--approve" | "-a" => result.trust = .Some(true),
+            "--no-approve" | "-na" => result.trust = .Some(false),
+            "--local" | "-l" if command is "install" | "remove" | "uninstall" | "config" => result.local = true,
+            "--offline" => result.offline = true,
+            "--force" if command == "update" => result.force = true,
+            "--extension" if command == "update" => {
+                if explicit { fail problem("--extension can only be provided once.") }
+                explicit = true
+                next_source = true
+            },
+            "--self" | "--models" | "--all" | "--extensions" if command == "update" => { let _ = selections.insert(arg.clone()) },
+            _ if arg.starts_with("-") => fail problem("Unknown option $arg for \"$command\"."),
+            _ => {
+                if !result.target.is_empty() || command is "list" | "config" { fail problem("Unexpected package argument $arg") }
+                result.target = arg.clone()
+            },
+        }
+    }
+    if next_source { fail problem("--extension requires a package source.") }
+    if command == "update" {
+        let self_flag = selections.contains("--self")
+        let packages = selections.contains("--extensions")
+        let source = !result.target.is_empty()
+        if selections.contains("--all") || selections.contains("--models") {
+            if source || selections.len() != 1 { fail problem("--all and --models each require a single update target.") }
+            result.update = if selections.contains("--all") { .All } else { .Models }
+        } else if source && (explicit || !(result.target is "self" | "pi" | "bpi")) {
+            if packages || self_flag { fail problem("A package source cannot be combined with --self or --extensions.") }
+            result.update = .Source
+        } else if packages {
+            result.update = if self_flag || source { .All } else { .Packages }
+        }
+    }
+    if result.command is "install" | "remove" && result.target.is_empty() {
+        fail problem("Usage: bpi $command <source> [--local]")
+    }
+    result
+}
+
+priv fn list_packages(config: Config) needs { std.sys.Stdio, std.sys.Fs } fails { Problem } {
+    let count: u64 = 0
+    for scope in [Source.User, Source.Project] {
+        if scope == .Project && !config.trusted { continue }
+        let entries = if scope == .Project { config.project.packages } else { config.global.packages }
+        if entries.is_empty() { continue }
+        if count != 0 { output("\n")? }
+        output(if scope == .Project { "Project packages:\n" } else { "User packages:\n" })?
+        for entry in entries {
+            let decl = declaration(entry, config.paths, scope)?
+            let dir = decl.installation.path(decl.base)
+            let location = if std.sys.Fs.exists(dir) ?? false { dir } else { "(not installed)" }
+            output("  ${decl.spec.source}\n    $location\n")?
+            count += 1
+        }
+    }
+    if count == 0 { output("No packages installed.\n")? }
+}
+
+/// Hold a collection lock while reading sources and replacing by normalized
+/// identity. change_field separately coordinates unrelated settings changes.
+priv fn set_package(paths: Paths, base: str, source: PackageSource, value: Option<std.json.Value>) -> bool
+    needs { std.sys.Fs } fails { Problem } {
+    let path = std.path.join(base, "settings.json")
+    ensure_parent(path) catch { e => fail io_problem(e) }
+    try {
+        std.sys.Fs.with_lock("$path.packages-lock", .Exclusive) {
+            let raw = read_object(path)?
+            let items = wire.items(wire.field(raw, "packages"))
+            let result: Vec<std.json.Value> = []
+            let found = false
+            for entry in move items {
+                let spec = PackageSpec.parse(entry)?
+                let parsed = PackageSource.parse(spec.source, base, paths.home)?
+                if parsed.identity() != source.identity() { result.push(move entry); continue }
+                if !found && value is .Some(update) {
+                    let item = if entry.is_object() && update is .Str(name) {
+                        wire.overlay(entry, wire.object([("source", wire.string(name))]))
+                    } else { update.clone() }
+                    result.push(move item)
+                }
+                found = true
+            }
+            if !found && value is .Some(update) { result.push(update.clone()) }
+            if found || value.is_some() { change_field(path, "packages", .Some(wire.array(move result)))? }
+            found
+        }?
+    } catch {
+        std.sys.IoError { kind, path: file } => fail problem("$file: ${kind.message()}"),
+        _ => ?,
+    }
+}
+
+priv fn edit_package(config: Config, args: PackageArgs) -> u8 needs { Runtime } fails { Problem } {
+    if args.local && !config.trusted && (args.command != "install" || args.trust == .Some(false)) {
+        fail problem("Project is not trusted. Use --approve to modify local package config.")
+    }
+    let paths = config.paths
+    let base = if args.local { paths.project("") } else { paths.agent.clone() }
+    let raw = args.target
+    let source = PackageSource.parse(raw, paths.cwd, paths.home)?
+    if args.command == "install" {
+        output("Installing $raw...\n")?
+        let _ = source.install(base, if args.offline { .Offline } else { .Refresh }, config.effective.npm_command)?
+        let ref = if source is .Local(path) { std.path.relative(base, path) } else { raw.clone() }
+        let _ = set_package(paths, base, source, .Some(.Str(ref)))?
+        output("Installed $raw\n")?
+    } else {
+        output("Removing $raw...\n")?
+        if !set_package(paths, base, source, .None)? {
+            std.sys.Stdio.eprintln("No matching package found for $raw")
+            return 1
+        }
+        source.uninstall(base, config.effective.npm_command)?
+        output("Removed $raw\n")?
+    }
+    0
+}
+
+priv fn update_packages(config: Config, args: PackageArgs) needs { Runtime } fails { Problem } {
+    if args.offline { output("Skipped package updates (offline mode)\n")?; return }
+    let every = args.update is .All | .Packages
+    let target = if every { "" } else { PackageSource.parse(args.target, config.paths.cwd, config.paths.home)?.identity() }
+    let seen = false
+    for scope in [Source.User, Source.Project] {
+        if scope == .Project && !config.trusted || scope == .User && args.local { continue }
+        let settings = if scope == .Project { config.project } else { config.global }
+        let npm: Vec<str> = []
+        let base = if scope == .Project { config.paths.project("") } else { config.paths.global("") }
+        for value in settings.packages {
+            let entry = declaration(value, config.paths, scope)?
+            if !every && target != entry.installation.identity() && args.target != entry.spec.source { continue }
+            seen = true
+            if entry.installation is .Local(_) { continue }
+            if entry.installation is .Npm { name, version } {
+                let dir = entry.installation.path(entry.base)
+                if !npm_outdated(dir, name, version, config.effective.npm_command, true) { continue }
+                let spec = npm_install_spec(name, version)
+                if !npm.contains(spec) { npm.push(move spec) }
+                continue
+            }
+            output("Updating ${entry.spec.source}...\n")?
+            let _ = entry.installation.install(entry.base, .Refresh, config.effective.npm_command)?
+        }
+        if !npm.is_empty() {
+            output("Updating ${std.text.join(npm, ", ")}...\n")?
+            update_npm_group(base, move npm, config.effective.npm_command)?
+        }
+    }
+    if !seen && !every { fail problem("No matching package found for ${args.target}") }
+    output("Packages updated\n")?
+}
+
+priv fn package_command_line(paths: Paths, command: str, args: Vec<str>) -> u8 needs { Interactive } fails { Problem } {
+    if args.contains("-h") || args.contains("--help") { output(PACKAGE_HELP)?; return 0 }
+    let options = parse_package_args(command, args)?
+    options.offline = options.offline || offline_environment()
+    let config = Config.load(paths.clone(), Options { trust: options.trust })
+    match command {
+        "list" => list_packages(config)?,
+        "config" => package_settings(config, options.local)?,
+        "update" => {
+            if options.update == .Models { refresh_catalog(config, options.offline)? }
+            if options.update is .Application | .All { self_update(config, options.offline, options.force)? }
+            if options.update is .Packages | .Source | .All { update_packages(config, options)? }
+        },
+        _ => return edit_package(config, options)?,
+    }
+    0
+}
+
+test "update target selection disambiguates special names and packages" {
+    assert parse_package_args("update", [])?.update == .Application
+    assert parse_package_args("update", ["--self", "--extensions"])?.update == .All
+    assert parse_package_args("update", ["pi", "--extensions"])?.update == .All
+    assert parse_package_args("update", ["--force"])?.force
+    assert parse_package_args("update", ["--extension", "self"])?.update == .Source
+    assert parse_package_args("update", ["bpi"])?.update == .Application
+    assert parse_package_args("update", ["--models"])?.update == .Models
+    assert (try parse_package_args("update", ["--extension"])) is .Err(_)
+    assert (try parse_package_args("install", ["--force", "somewhere"])) is .Err(_)
+    assert (try parse_package_args("update", ["--extension", "a", "--all"])) is .Err(_)
+    assert (try parse_package_args("update", ["--models", "--extensions"])) is .Err(_)
+}

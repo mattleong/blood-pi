@@ -1,0 +1,137 @@
+namespace pi.previews
+
+priv fn requested_launch(job: std.json.Value) -> str {
+    let agent = pi.wire.text(job, "agent").trim()
+    let profile = pi.wire.text(job, "profile").trim()
+    let text = if !agent.is_empty() { "agent $agent" } else if !profile.is_empty() { "profile $profile" }
+        else { "profile missing" }
+    if job.get_view("model") is .Some(route) && route.get_view("model") is .Some(.Str(id)) {
+        text.push(" · model $id")
+        if route.get_view("effort") is .Some(.Str(level)) { text.push(":$level") }
+    }
+    if job.get_view("isolation") is .Some(.Str(mode)) { text.push(" · isolation $mode") }
+    let context = pi.wire.text(job, "context").trim()
+    if !context.is_empty() { text.push(" · context $context") }
+    text
+}
+
+priv fn AgentPanel.launches(mut p: AgentPanel, mut s: Summary, args: std.json.Value) {
+    let .Some(.List { items }) = args.get_view("agents") else { return }
+    let total = items.len()
+    if total == 0 { return }
+    p.title = "start ${counted(total, "subagent")}"
+    let names: Vec<str> = []
+    for i in 0..std.num.min(total, 32) {
+        let job = items[i]
+        let name = pi.wire.text(job, "name", pi.wire.text(job, "agent", pi.wire.text(job, "profile"))).trim()
+        names.push(move name)
+        let label = pi.wire.text(job, "name").trim()
+        if label.is_empty() { label = "launch ${i + 1}" }
+        let text = pi.wire.text(job, "task")
+        let head = message_head(text)
+        if i < 6 { p.row(if head.is_empty() { label } else { "$label · $head" }, "toolTitle", .Preview) }
+        p.row(label, "toolTitle", .Expanded)
+        p.words(text, .Expanded)
+        p.row(requested_launch(job), "dim", .Expanded, 1, true)
+    }
+    if total > 6 {
+        p.row(if total == 7 { "… 1 more launch" } else { "… ${total - 6} more launches" }, "dim", .Preview)
+    }
+    if total > 32 { p.row("… ${total - 32} more launches", "dim", .Expanded) }
+    s.subject = if total == 1 { names[0].clone() } else { short_names(names) }
+    s.fact("$total requested")
+}
+
+priv fn route_error(code: str) -> bool {
+    code is "profile_no_eligible_model" | "model_override_unavailable" | "pi_model_unknown" | "pi_model_ambiguous" |
+        "pi_model_unauthenticated" | "pi_model_unsupported" | "pi_effort_unsupported" | "pi_auth_resolution_failed" | "pi_auth_unavailable"
+}
+
+priv fn Summary.failed_launch(mut s: Summary, row: std.json.Value, named: bool) {
+    let i = pi.wire.count(row, "index")
+    let label = pi.wire.text(row, "name", "Launch ${std.num.min(i, 32) + 1}")
+    let uncertain = pi.wire.flag(row, "unconfirmed")
+    let message = pi.wire.text(row, "message")
+    let cause = pi.plugins.quote(message, 120, true)
+    if cause.line.is_empty() { cause.line = if uncertain { "it may have started" } else { "startup failed" } }
+    if uncertain && !named { cause.line = "$label may have started"; cause.detail = message.clone() }
+    else if !named { cause.line = "$label couldn't start: ${cause.line}" }
+    if route_error(pi.wire.text(row, "code")) && !cause.detail.contains("/subagents doctor") {
+        if !cause.detail.is_empty() { cause.detail.push("\n\n") }
+        cause.detail.push(ROUTE_HELP)
+    }
+    s.issue(if uncertain { .Warning } else { .Error }, cause.line, cause.detail)
+    if row.get_view("admittedRun") is .Some(run) {
+        let id = pi.wire.text(run, "runId")
+        if id.is_empty() { return }
+        let quarantined = pi.wire.text(run, "cleanupDisposition") == "quarantined"
+        let next = pi.wire.text(run, "nextCandidate")
+        let issue = if quarantined { "cleanup is quarantined" }
+            else if next.is_empty() { "it was admitted before failing" }
+            else if next == "none" { "its route has no other model" } else { "its route has another model to try" }
+        let detail = "Admitted as $id"
+        if quarantined { detail.push("; its cleanup is unconfirmed") }
+        if !next.is_empty() { detail.push("\nNext route candidate: $next") }
+        s.issue(if quarantined { .Warning } else { .Info }, "$label: $issue", detail)
+    }
+}
+
+priv fn launch_id(data: std.json.Value, job: std.json.Value) -> str {
+    if pi.wire.text(job, "status") == "started" { return pi.wire.text(job, "runId") }
+    let .Some(.List { items }) = data.get_view("startFailures") else { return "" }
+    for i in 0..std.num.min(items.len(), 32) {
+        if pi.wire.count(items[i], "index") != pi.wire.count(job, "index") { continue }
+        let run = items[i].get_view("admittedRun") ?? return ""
+        return pi.wire.text(run, "runId")
+    }
+    ""
+}
+
+priv fn launch_fact(data: std.json.Value, job: std.json.Value) -> str {
+    let route = pi.wire.text(job, "routeStatus") == "selected"
+    let label = pi.wire.text(job, "name")
+    let id = launch_id(data, job)
+    let text = "$label: "
+    if !id.is_empty() { text.push("$id · ") }
+    let status = pi.wire.text(job, "status")
+    if route { text.push(selected_route(job)) }
+    else if status == "pending" { text.push("${role_label(job)} · resolving its route") }
+    else { text.push("${role_label(job)} · no eligible route") }
+    if status == "started" { text.push(" · context ${pi.wire.text(job, "context")}") }
+    let index = pi.wire.count(job, "candidateIndex")
+    if route && index > 0 { text.push(" · fallback $index") }
+    text
+}
+
+priv fn start_panel(mut s: Summary, e: Entry) -> bool {
+    let p = AgentPanel { title: "start subagents" }
+    let data = e.details
+    let .Some(.List { items }) = data.get_view("startEntries") else { return false }
+    if items.len() > 32 || pi.wire.text(data, "action") != "start" { return false }
+    s.action = "start agent"
+    p.launches(mut s, e.args)
+    let started: Vec<str> = []
+    let pending: Vec<str> = []
+    let total = items.len()
+    let named = total == 1 && !s.subject.is_empty()
+    for i in 0..total {
+        let row = items[i]
+        let name = pi.wire.text(row, "name")
+        let status = pi.wire.text(row, "status")
+        if status == "started" { started.push(name.clone()) }
+        if status == "pending" { pending.push(name.clone()) }
+        s.warning_for(name, pi.wire.text(row, "warning"))
+        s.record(launch_fact(data, row))
+    }
+    if data.get_view("startFailures") is .Some(.List { items: failures }) {
+        for i in 0..std.num.min(32, failures.len()) { s.failed_launch(failures[i], named) }
+    }
+    s.facts.clear()
+    if !named { s.fact("${started.len()}/$total started") }
+    if e.state == .Running {
+        p.row("… Launching ${total - pending.len()} of $total", "warning")
+        for name in pending { p.row("  … $name", "warning") }
+    } else if !started.is_empty() && started.len() < total { p.row("✓ Started ${std.text.join(started, ", ")}", "success") }
+    s.set_panel(move p)
+    true
+}

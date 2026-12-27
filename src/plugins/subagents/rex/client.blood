@@ -1,0 +1,202 @@
+namespace pi.rex
+
+priv struct Screen {
+    view: pi.agents.Viewer,
+    theme: pi.tui.Theme,
+    themes: pi.tui.Themes,
+    keys: pi.tui.Bindings,
+    hardware: bool,
+    progress: bool,
+    pending: str = "",
+    dialog: str = "",
+    form: Option<pi.ask.Form> = .None,
+    deciding: bool = false,
+}
+
+priv fn Screen.open(move config: Settings, move page: pi.agents.Page) -> Screen
+    needs { std.sys.Env, std.sys.Fs } fails { pi.Problem } {
+    let caps = pi.tui.Capabilities.detect()
+    let true_color = config.terminal.true_color ?? caps.true_color
+    let depth: pi.tui.Depth = if std.sys.Env.var("NO_COLOR").is_some() { .None }
+        else if true_color { .TrueColor } else { .Indexed }
+    let theme = config.themes.render(depth)?
+    let keys = pi.tui.Bindings.load(config.bindings)
+    let view = pi.agents.Viewer {
+        card: page.card.clone(), external: true, writer: config.writer, home: std.sys.Env.var("HOME") ?? "",
+    }
+    view.configure(config.terminal, config.markdown, config.hide_thinking, config.padding)
+    if move config.preview is .Some(p) {
+        view.chat.policy = .Some(pi.previews.Policy { plan: p.plan, aliases: p.aliases, settings: p.settings })
+    }
+    view.update(move page)
+    Screen { view, keys, theme, themes: config.themes, hardware: config.hardware, progress: config.terminal.show_terminal_progress }
+}
+
+priv fn Screen.report(s: Screen, mut tty: pi.tui.Terminal, question: str = "") needs { std.sys.Stdio, std.sys.Clock } {
+    let card = s.view.card
+    let state: pi.tui.WorkerState = match card.state {
+        _ if !question.is_empty() => .Question(question.clone()),
+        .WaitingForParent => .Question("Waiting for parent"),
+        .Completed => .Done,
+        .Failed => .Error(card.error.clone()),
+        .Stopped | .Paused => .Idle,
+        _ => .Busy,
+    }
+    tty.program.worker(card.id, card.name, state)
+    if s.progress { tty.progress(question.is_empty() && card.state.active() && card.state != .WaitingForParent, std.sys.Clock.now()) }
+}
+
+priv fn Screen.input(mut s: Screen, key: pi.tui.Input, fd: std.os.Fd) -> bool
+    needs { pi.tui.Dictionary, std.sys.Net, std.sys.Clock } fails { pi.Problem } {
+    match s.view.handle(key, s.keys) {
+        .Close => { transmit(fd, Request.Close, MAX_REQUEST)?; return false },
+        .Hide => {
+            if s.view.editor.value().trim() == "/hide" { s.view.editor.reset() }
+            transmit(fd, Request.Hide, MAX_REQUEST)?
+        },
+        .Interrupt => transmit(fd, Request.Interrupt, MAX_REQUEST)?,
+        .Send(text) => {
+            if !s.pending.is_empty() { s.view.info = "Waiting for delivery"; return true }
+            if text.len() > MAX_REQUEST - 128 { s.view.info = "Message too long"; return true }
+            transmit(fd, Request.Send { text: text.clone(), address: s.view.card.address }, MAX_REQUEST) catch {
+                e => { s.view.info = e.message; return true }
+            }
+            s.pending = move text
+        },
+        .Continue => {},
+    }
+    true
+}
+
+/// Editing stays local to the terminal. Publish one validated checkpoint
+/// per input burst so losing a split does not lose the user's draft.
+priv fn Screen.answer(mut s: Screen, move keys: Vec<pi.tui.Input>, fd: std.os.Fd) -> bool
+    needs { pi.tui.Dictionary, std.sys.Net, std.sys.Clock } fails { pi.Problem } {
+    if keys.is_empty() { return true }
+    if keys.any({ key => key is .Key("eof") }) {
+        transmit(fd, Request.Close, MAX_REQUEST)?
+        return false
+    }
+    if s.deciding { return true }
+    let form = std.mem.take(mut s.form) ?? return true
+    let intent = pi.ask.Intent.Save
+    for key in move keys {
+        intent = match form.handle(key, s.keys) {
+            .Stay => continue,
+            .Finish(result) => if result.outcome == "submitted" { .Submit } else { .Cancel },
+            .Exit => { transmit(fd, Request.Close, MAX_REQUEST)?; return false },
+            .External => .External,
+            .Hide => .Hide,
+        }
+        break
+    }
+    let revision = form.snapshot(s.dialog, intent)
+    s.deciding = intent != .Save
+    transmit(fd, Request.Draft { revision }, MAX_REQUEST) catch {
+        e => {
+            if !e.message.contains("too large") { fail move e }
+            s.deciding = false
+            form.error = "Draft too large to sync. Shorten the answer."
+        },
+    }
+    s.form = .Some(move form)
+    true
+}
+
+priv fn Screen.update(mut s: Screen, move packet: Response) needs { std.sys.Fs } fails { pi.Problem } {
+    match move packet {
+        .Update(page) => s.view.update(move page),
+        .Question { id, request } => {
+            s.dialog = id
+            s.deciding = false
+            s.form = .Some(pi.ask.Form.new(move request))
+            s.view.dirty = true
+        },
+        .Dismiss => {
+            s.dialog = ""
+            s.form = .None
+            s.deciding = false
+            s.view.dirty = true
+        },
+        .Acknowledged { text, ok } => {
+            if ok && !s.pending.is_empty() && s.pending == s.view.editor.value().trim() {
+                s.view.editor.reset()
+                s.view.viewport.follow = true
+            }
+            s.pending = ""
+            s.view.dirty = true
+            s.view.info = text
+        },
+        .Ready(_) => fail pane_error("Duplicate greeting."),
+        .Error(message) => fail pane_error(message),
+    }
+}
+
+priv fn read_packet(mut data: std.bytes.Bytes, fd: std.os.Fd, until: u64) -> Response
+    needs { std.sys.Net, std.sys.Clock } fails { pi.Problem } {
+    while std.sys.Clock.now() < until {
+        if frame<Response>(mut data, MAX_PAGE)? is .Some(packet) { return move packet }
+        if !receive(mut data, fd, MAX_PAGE)? { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    fail pane_error("Parent did not respond.")
+}
+
+priv fn display(fd: std.os.Fd) needs { pi.tui.Console, std.sys.Env, std.sys.Net } fails { pi.Problem } {
+    let data = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 8_000_000_000
+    let .Ready(config) = read_packet(mut data, fd, until)? else { fail pane_error("Missing greeting.") }
+    let .Update(page) = read_packet(mut data, fd, until)? else { fail pane_error("Missing conversation.") }
+    let tty = pi.tui.Terminal.open(true)?
+    defer tty.close()
+    tty.watch(fd)?
+    tty.clear_on_shrink(config.terminal.clear_on_shrink ?? false)
+    let s = Screen.open(move config, move page)?
+    loop {
+        let (size, cells) = tty.geometry()
+        if move std.mem.take(mut s.form) is .Some(form) {
+            if form.dirty || form.size != size || s.view.dirty {
+                s.report(mut tty, form.request.questions[0].title)
+                tty.draw(form.frame(s.theme, size, s.hardware, s.keys), size)?
+                s.view.dirty = false
+            }
+            s.form = .Some(move form)
+        } else if s.view.chat.update_cells(cells) || s.view.dirty || s.view.size != size {
+            s.report(mut tty)
+            let frame = s.view.frame(s.theme, size, s.hardware)
+            tty.draw(move frame, size, s.view.chat.gallery)?
+        }
+        let keys = tty.read(250)?
+        if tty.colors_changed() && s.themes.adaptive() {
+            s.theme = s.themes.render(s.theme.depth, tty.colors)?
+            s.view.chat.invalidate()
+            s.view.dirty = true
+        }
+        if s.form.is_some() {
+            if !s.answer(move keys, fd)? { return }
+        } else {
+            for key in move keys {
+                if !s.input(key, fd)? { return }
+            }
+        }
+        let _ = receive(mut data, fd, MAX_PAGE)?
+        loop {
+            let packet = frame<Response>(mut data, MAX_PAGE)? ?? break
+            s.update(move packet)?
+        }
+    }
+}
+
+pub fn view(directory: str, pid: str) -> u8 needs { pi.Interactive } fails { pi.Problem } {
+    let prefix = "/tmp/bpi-rex-"
+    if !directory.starts_with(prefix) || directory[prefix.len()..].contains("/") { fail pane_error("Invalid directory.") }
+    let uid = pi.intercom.user()?
+    if !pi.intercom.private_entry(directory, .Dir, uid) { fail pane_error("Expected a private directory.") }
+    let expected = std.num.parse_u64(pid) ?? fail pane_error("Invalid parent PID.")
+    let block = std.sys.Env.var_non_empty("REX_BLOCK") ?? fail pane_error("Expected a Rex block.")
+    let fd = pi.intercom.connect("$directory/pane.sock", uid)?
+    defer std.sys.Net.close_quiet(move fd)
+    if !peer(fd, expected) { fail pane_error("Unexpected parent process.") }
+    transmit(fd, Request.Attach { block }, MAX_REQUEST)?
+    display(fd) catch { e => if e.message != "Rex pane: Disconnected." { fail e } }
+    0
+}

@@ -1,0 +1,123 @@
+namespace sandbox
+
+/// Keep the continuation in a native handle. It and its message queue are
+/// lexical bindings, inaccessible to the script evaluated by AsyncFunction.
+priv fn dispatcher() -> str {
+    let script = r###"(() => {
+    "use strict";
+    const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
+    const queue = [];
+    const bridge = (type, a, b, c) => {
+        if (type === "done") queue.push({ type, ok:a, value:b, writes:c });
+        else if (type === "output") queue.push({ type, kind:a, data:b, mimeType:c });
+        else queue.push({ type, id:a, name:b, args:c });
+    };
+    const init = "###
+    script.push(PRELUDE)
+    script.push(r###";
+    let session;
+    return frame => {
+        if (frame === "") {
+            session.stalled();
+            return JSON.stringify(queue.splice(0));
+        }
+        const message = JSON.parse(frame);
+        if (!session) {
+            session = init(bridge, JSON.stringify(message.tools), JSON.stringify(message.globals),
+                           JSON.stringify(message.store), JSON.stringify(message.pending));
+            session.run(new AsyncFunction(message.code));
+        } else {
+            for (const item of message) session.settle(item.id, item.ok, item.value, item.properties);
+        }
+    };
+})()"###)
+    script.push("\0")
+    script
+}
+
+priv struct Failure { pub message: str }
+
+priv fn text(ctx: u64, value: Value) -> str needs { Engine } {
+    let ptr = Engine.text(ctx, 0, value, false) ?? return "QuickJS allocation failed."
+    defer Engine.release_text(ctx, ptr)
+    ptr.to_str() ?? "Invalid UTF-8 in JavaScript output."
+}
+
+priv fn exception(ctx: u64) -> Failure needs { Engine } {
+    let value = Engine.exception(ctx)
+    defer Engine.release(ctx, value)
+    Failure { message: text(ctx, value) }
+}
+
+priv fn submit(ctx: u64, fn_value: Value, frame: str) -> Value needs { Engine } fails { Failure } {
+    let arg = Engine.string(ctx, frame)
+    if arg.tag == 6 { fail exception(ctx) }
+    defer Engine.release(ctx, arg)
+    let result = Engine.call(ctx, fn_value, Value {}, 1, arg)
+    if result.tag == 6 { fail exception(ctx) }
+    result
+}
+
+priv fn advance(runtime: u64, ctx: u64, fn_value: Value, frame: str) -> str needs { Engine } fails { Failure } {
+    let result = submit(ctx, fn_value, frame)?
+    Engine.release(ctx, result)
+    let active: Vec<u64> = [ctx]
+    loop {
+        let n = Engine.next(runtime, mut active)
+        if n == 0 { break }
+        if n < 0 { fail exception(ctx) }
+    }
+    let queue = submit(ctx, fn_value, "")?
+    defer Engine.release(ctx, queue)
+    text(ctx, queue)
+}
+
+priv fn line(mut pending: std.bytes.Bytes) -> Option<str> needs { std.sys.Stdio } fails { Failure } {
+    let at: u64 = 0
+    loop {
+        let data = pending.view_of()
+        at = std.bytes.find_byte(data, at, data.len(), '\n')
+        if at < data.len() {
+            let value = std.text.from_utf8_lossy(data[..at])
+            pending.consume(at + 1)
+            return .Some(value)
+        }
+        if at > 134217728 { fail Failure { message: "CodeMode message exceeds 128 MiB." } }
+        if (std.sys.Stdio.read_in(mut pending) ?? 0) == 0 { return .None }
+    }
+}
+
+priv fn run() needs { std.sys.Stdio, Engine } fails { Failure } {
+    let runtime = Engine.runtime()
+    if runtime == 0 { fail Failure { message: "Unable to create JavaScript runtime." } }
+    defer Engine.release_runtime(runtime)
+    Engine.limit_memory(runtime, 256 * 1024 * 1024)
+    Engine.limit_stack(runtime, 512 * 1024)
+    Engine.can_block(runtime, false)
+    let ctx = Engine.context(runtime)
+    if ctx == 0 { fail Failure { message: "Unable to create JavaScript context." } }
+    defer Engine.release_context(ctx)
+    let source = dispatcher()
+    let handle = Engine.eval(ctx, source, source.len() - 1, c"codemode-prelude.js", 0)
+    if handle.tag == 6 { fail exception(ctx) }
+    defer Engine.release(ctx, handle)
+    let pending = std.bytes.Bytes.new()
+    loop {
+        let request = line(mut pending)? ?? break
+        let reply = advance(runtime, ctx, handle, request)?
+        std.sys.Stdio.write_out_no_sigpipe("$reply\n") ?? break
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Engine } {
+        run() catch {
+            err => {
+                let value = std.json.encode(err.message)
+                std.sys.Stdio.write_out_no_sigpipe("[{\"type\":\"failure\",\"message\":$value}]\n") ?? ()
+                return 1
+            },
+        }
+        0
+    }
+}

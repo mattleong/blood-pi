@@ -1,0 +1,113 @@
+namespace pi.agents
+
+/// Describe static routing only. Looking at a profile must never execute
+/// credential commands, renew a token, or start a worktree.
+priv fn ineligible(a: pi.Agent, c: Candidate) -> str {
+    let index = resolve_model(a, c.model) catch { e => return e.message }
+    let model = a.registry.models[index]
+    if c.effort is .Some(level) && !model.supports(level) { return effort_error(model, level) }
+    if !c.speed.allowed(model.key()) { return tier_error(model.key(), c.speed) }
+    ""
+}
+
+priv fn discovery_candidates(a: pi.Agent, p: Policy, profile: Profile, name: str, mut text: str) -> std.json.Value {
+    let req = Request { profile, role: name.clone(), name: "", task: "" }
+    if p.roles.get_view(name) is .Some(role) { req.context = role.context }
+    let (_, candidates) = req.candidates(p) catch { e => { text.push("\n  ${e.message}"); return pi.wire.array([]) } }
+    let views: Vec<std.json.Value> = []
+    for c in candidates {
+        let reason = ineligible(a, c)
+        let eligible = reason.is_empty()
+        if eligible { reason = "Candidate is statically eligible before model authentication and readiness checks." }
+        let status = if eligible { "eligible" } else { "skipped" }
+        let item = c.value()
+        let effort = pi.wire.text(item, "effort")
+        text.push("\n  ${c.model}:$effort · ${c.context.name()} · ${c.access.name()} · $status")
+        if !eligible { text.push(" · $reason") }
+        views.push(pi.wire.overlay(item, pi.wire.object([("status", .Str(status)), ("reason", .Str(reason))])))
+    }
+    pi.wire.array(move views)
+}
+
+/// Explicit allow-list. Never derive a public route from a serialized Role,
+/// which also carries private instructions.
+priv fn Role.public_route(role: Role, key: str, choices: std.json.Value, include_names: bool) -> std.json.Value {
+    let fields = std.json.object()
+    fields.push("name", pi.wire.string(key))
+    fields.push("description", pi.wire.string(role.description))
+    fields.push("source", pi.wire.string(role.source))
+    fields.push("profile", pi.wire.value(role.profile))
+    if role.effort is .Some(value) { fields.push("effort", pi.wire.value(value)) }
+    if role.context is .Some(value) { fields.push("context", pi.wire.value(value)) }
+    if role.write_intent is .Some(value) { fields.push("writeIntent", pi.wire.value(value)) }
+    if role.isolation is .Some(value) { fields.push("isolation", pi.wire.value(value)) }
+    if include_names {
+        if role.tools.allow.is_some() || !role.tools.deny.is_empty() { fields.push("tools", pi.wire.value(role.tools)) }
+    } else {
+        if role.tools.allow is .Some(names) { fields.push("allowedToolCount", pi.wire.number(names.len())) }
+        if !role.tools.deny.is_empty() { fields.push("deniedToolCount", pi.wire.number(role.tools.deny.len())) }
+    }
+    fields.push("candidates", choices)
+    fields.finish()
+}
+
+pub fn describe(a: pi.Agent, policy: Policy, args: std.json.Value) -> pi.tools.Outcome fails { Failure } {
+    let filter = pi.wire.text(args, "profile")
+    if !filter.is_empty() && Profile.parse(filter).is_none() { fail failure("invalid_profile", "Unknown profile $filter.") }
+    let items: Vec<std.json.Value> = []
+    let names: Vec<std.json.Value> = []
+    let cards: Vec<std.json.Value> = []
+    let text = "Profile routes · static preflight\nChoose a profile or a named custom agent for each launch."
+    for profile in profiles() {
+        if !filter.is_empty() && filter != profile.name() { continue }
+        let route = policy.resolve(profile)
+        text.push("\n\n${profile.name()} · ${route.source}\n${profile.description()}")
+        let choices = discovery_candidates(a, policy, profile, "", mut text)
+        items.push(pi.wire.object([
+            ("id", pi.wire.value(profile)), ("description", .Str(profile.description())), ("source", pi.wire.string(route.source)),
+            ("defaultContext", .Str("auto")), ("defaultWriteIntent", pi.wire.value(profile.access())),
+            ("defaultEffort", pi.wire.value(profile.level())), ("candidates", choices),
+        ]))
+    }
+    let keys = policy.roles.keys()
+    keys.sort()
+    for key in keys {
+        let .Some(role) = policy.roles.get_view(key) else { continue }
+        if !filter.is_empty() && role.profile.name() != filter { continue }
+        text.push("\n\n$key · ${role.profile.name()} · ${role.source}\n${role.description}")
+        if role.tools.allow is .Some(list) { text.push("\n  tools allow=${std.text.join(list, ", ")}") }
+        if !role.tools.deny.is_empty() { text.push("\n  tools deny=${std.text.join(role.tools.deny, ", ")}") }
+        let choices = discovery_candidates(a, policy, role.profile, key, mut text)
+        names.push(role.public_route(key, choices, true))
+        cards.push(role.public_route(key, choices, false))
+    }
+    let payload = std.json.object()
+    let details = std.json.object()
+    details.push("action", .Str("models"))
+    if a.selected is .Some(index) { details.push("parentModel", .Str(a.registry.models[index].key())) }
+    let profiles = pi.wire.array(move items)
+    payload.push("profiles", profiles)
+    details.push("profiles", profiles)
+    if !names.is_empty() {
+        payload.push("agents", pi.wire.array(move names))
+        details.push("agents", pi.wire.array(move cards))
+    }
+    let invalid: Vec<std.json.Value> = []
+    for scope in policy.invalid_scopes {
+        invalid.push(pi.wire.object([("scope", pi.wire.string(scope))]))
+        text.push("\nInvalid custom agent configuration · $scope")
+    }
+    let bad = policy.invalid_roles.keys()
+    bad.sort()
+    for key in bad {
+        let scope = policy.invalid_roles.get(key) ?? continue
+        invalid.push(pi.wire.object([("scope", .Str(scope)), ("name", pi.wire.string(key))]))
+        text.push("\nInvalid custom agent · $key")
+    }
+    if !invalid.is_empty() {
+        let rows = pi.wire.array(move invalid)
+        payload.push("invalidAgents", rows)
+        details.push("invalidAgents", rows)
+    }
+    result("agent_profiles", move text, details.finish(), payload.finish())
+}

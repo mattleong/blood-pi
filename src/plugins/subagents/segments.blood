@@ -1,0 +1,222 @@
+namespace pi
+
+/// One launch point can extend an earlier one. Share only immutable log
+/// segments and eligible encoded rows. Usage estimates and the launch
+/// identity always belong to the exact leaf.
+pub struct ForkLog {
+    pub session: str,
+    pub leaf: Option<str>,
+    pub local_count: u64,
+    pub count: u64 = 0,
+    priv parts: Vec<std.sync.Shared<Session>> = [],
+    priv prefix: Option<ForkPrefix> = .None,
+}
+
+/// Only a boundary immediately before a user message can reuse an
+/// encoded prefix. A following tool result might satisfy a call that the
+/// encoder would otherwise close with an artificial missing result.
+priv struct ForkPrefix {
+    end: u64,
+    input: std.sync.Shared<std.sync.Mutex<ai.HistoryCache>>,
+}
+
+priv fn prefix_for(count: u64, end: u64) -> Option<ForkPrefix> {
+    if count < 128 { return .None }
+    .Some(ForkPrefix { end, input: std.sync.Shared.new_mutex(ai.HistoryCache.new()) })
+}
+
+priv fn release_prefix(move prefix: Option<ForkPrefix>) {
+    if move prefix is .Some(cached) {
+        let ForkPrefix { input, .. } = move cached
+        input.release_mutex_with { move cache => cache.release() }
+    }
+}
+
+priv fn continues_after(log: ForkLog, tail: Session) -> bool {
+    let .Some(prefix) = log.prefix else { return false }
+    if prefix.end < log.parts.len() { return true }
+    for entry in tail.entries {
+        match entry.record {
+            .Message(.User { .. }) => return true,
+            .ModelChange { .. } | .ThinkingLevelChange(_) | .Custom { .. } | .Usage { .. } => {},
+            _ => return false,
+        }
+    }
+    false
+}
+
+pub fn ForkLog.project(log: ForkLog, model: ai.Model) -> Option<(ai.EncodedHistory, Context)> {
+    let .Some(prefix) = log.prefix else { return .None }
+    let encoded = prefix.input.with_mutex { mut cache =>
+        cache.project(model) { log.range(0, prefix.end, true).messages }
+    } ?? return .None
+    .Some((move encoded, log.range(prefix.end, log.parts.len(), true)))
+}
+
+pub fn ForkLog.lease(log: ForkLog) -> Option<std.sync.Shared<str>> {
+    let .Some(prefix) = log.prefix else { return .None }
+    prefix.input.with_mutex { mut cache => cache.lease() }
+}
+
+pub fn ForkLog.empty() -> ForkLog { ForkLog { session: "", leaf: .None, local_count: 0 } }
+
+pub fn ForkLog.start(move history: Session) -> ForkLog {
+    let length = history.entries.len()
+    ForkLog {
+        session: history.header.id.clone(), leaf: history.leaf.clone(), local_count: length, count: length,
+        parts: [std.sync.Shared.new(move history)], prefix: prefix_for(length, 1),
+    }
+}
+
+pub fn ForkLog.share(log: ForkLog) -> ForkLog {
+    let result = ForkLog {
+        session: log.session.clone(), leaf: log.leaf.clone(), local_count: log.local_count, count: log.count,
+    }
+    for part in log.parts { result.parts.push(part.share()) }
+    if log.prefix is .Some(prefix) {
+        let old = std.mem.replace(mut result.prefix, .Some(ForkPrefix { end: prefix.end, input: prefix.input.share() }))
+        release_prefix(move old)
+    }
+    result
+}
+
+pub fn ForkLog.release(move log: ForkLog) {
+    release_prefix(move log.prefix)
+    for part in move log.parts { part.release() }
+}
+
+priv fn join_context(mut base: Context, move tail: Context) {
+    if tail.model.is_some() { base.model = move tail.model }
+    if tail.thinking.is_some() { base.thinking = tail.thinking }
+    base.messages.append_move(move tail.messages)
+    base.origins.append_move(move tail.origins)
+}
+
+pub fn ForkLog.context(log: ForkLog, model: bool = true) -> Context {
+    log.range(0, log.parts.len(), model)
+}
+
+priv fn ForkLog.range(log: ForkLog, start: u64, end: u64, model: bool) -> Context {
+    let result = Context {}
+    for i in start..end {
+        let part = log.parts[i].with { s => project_history(s, false, model) }
+        if i == start { result = move part } else { join_context(mut result, move part) }
+    }
+    result
+}
+
+/// Materialize only for a write to inherited entries. Restore the exact
+/// links between consecutive segments, including non-conversation anchors.
+pub fn ForkLog.materialize(move log: ForkLog, header: Header) -> Session {
+    release_prefix(move log.prefix)
+    let result = Session { header: header.clone() }
+    for part in move log.parts {
+        let segment = match move part.try_unwrap() {
+            .Ok(value) => move value,
+            .Err(shared) => {
+                defer shared.release()
+                shared.with { s => s.clone() }
+            },
+        }
+        if result.entries.is_empty() {
+            result = move segment
+        } else {
+            for entry in move segment.entries {
+                if entry.parent_id.is_none() { entry.parent_id = result.leaf.clone() }
+                insert_entry(mut result, move entry)
+            }
+        }
+    }
+    result.header = header.clone()
+    result
+}
+
+/// An edit or a receipt can affect earlier rows. Never project those
+/// independently. Keep their dependencies in a single contiguous log.
+priv fn split_before(record: Record) -> bool {
+    match record {
+        .ContextEdit { .. } | .Compaction { .. } => false,
+        .Custom { custom_type, .. } => custom_type != ask.RECEIPT,
+        .CustomMessage { custom_type, .. } | .Message(.Custom { custom_type, .. }) => custom_type != ask.RESULT,
+        _ => true,
+    }
+}
+
+/// When a tool launches an agent, its call is in the parent history but
+/// its result is still pending. Keep the current exchange outside the
+/// encoded prefix so a subsequent launch can include the real receipt.
+priv fn pending_turn(source: Session, path: Vec<u64>) -> u64 {
+    let i = path.len()
+    let pending = false
+    while i > 128 {
+        i -= 1
+        let record = source.entries[path[i]].record
+        if !split_before(record) { break }
+        if record is .Message(.Assistant(a)) && a.has_calls() { pending = true }
+        if record is .Message(.User { .. }) {
+            if pending { return i }
+            break
+        }
+    }
+    path.len()
+}
+
+priv fn copy_segment(source: Session, path: Vec<u64>, from: u64, end: u64) -> Session {
+    let count = end - from
+    let segment = Session {
+        header: source.header.clone(), entries: Vec.with_capacity<Entry>(count), indices: Map.with_capacity(count),
+    }
+    extend_branch(mut segment, source, path, from, end)
+    segment
+}
+
+pub fn ForkLog.append(move log: ForkLog, source: Session, path: Vec<u64>, from: u64) -> ForkLog {
+    if log.parts.is_empty() {
+        log.release()
+        let boundary = pending_turn(source, path)
+        let first = ForkLog.start(copy_segment(source, path, 0, boundary))
+        if boundary == path.len() { return first }
+        return append_tail(move first, source, path, boundary)
+    }
+    // Limit the number of small allocations to walk on long campaigns.
+    let flatten = log.parts.len() >= 64
+    for i in from..path.len() {
+        if !split_before(source.entries[path[i]].record) { flatten = true; break }
+    }
+    if !flatten { return append_tail(move log, source, path, from) }
+    let branch = log.materialize(source.header)
+    branch.entries.reserve(path.len() - from)
+    extend_branch(mut branch, source, path, from, path.len())
+    let merged = ForkLog.start(move branch)
+    merged.leaf = source.leaf.clone()
+    merged.local_count = path.len()
+    merged
+}
+
+priv fn append_tail(move log: ForkLog, source: Session, path: Vec<u64>, from: u64) -> ForkLog {
+    let length = path.len() - from
+    if length != 0 {
+        let tail = copy_segment(source, path, from, path.len())
+        if !continues_after(log, tail) {
+            let old = std.mem.replace(mut log.prefix, prefix_for(log.count + length, log.parts.len() + 1))
+            release_prefix(move old)
+        }
+        log.parts.push(std.sync.Shared.new(move tail))
+        log.count += length
+    }
+    log.session = source.header.id.clone()
+    log.leaf = source.leaf.clone()
+    log.local_count = path.len()
+    log
+}
+
+priv fn extend_branch(mut branch: Session, source: Session, path: Vec<u64>, from: u64, end: u64) {
+    for i in from..end {
+        let entry = source.entries[path[i]]
+        let prior = branch.leaf.clone()
+        insert_entry(mut branch, Entry {
+            id: entry.id.clone(), parent_id: prior, timestamp: entry.timestamp.clone(),
+            record: fork_record(entry.record),
+        })
+    }
+}

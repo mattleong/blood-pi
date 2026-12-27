@@ -1,0 +1,253 @@
+namespace pi.ai
+
+/// Only message rows are reusable. Credentials, request headers, system
+/// instructions, tools and the child's own session always remain local.
+pub struct EncodedHistory {
+    priv length: u64,
+    priv field: str,
+    priv count: u64,
+    priv tokens: u64,
+    priv absolute: bool,
+    priv tools: bool,
+}
+
+/// One bounded entry per immutable branch. Siblings on another route
+/// use the general encoder, without evicting or adapting the first copy.
+pub struct HistoryCache {
+    priv format: Option<HistoryFormat> = .None,
+    priv encoded: Option<EncodedHistory> = .None,
+    priv bytes: Option<std.sync.Shared<str>> = .None,
+}
+
+pub fn HistoryCache.new() -> HistoryCache { HistoryCache {} }
+
+pub fn HistoryCache.release(move cache: HistoryCache) {
+    let HistoryCache { bytes, .. } = move cache
+    if move bytes is .Some(data) { data.release() }
+}
+
+pub fn HistoryCache.lease(cache: HistoryCache) -> Option<std.sync.Shared<str>> {
+    if cache.bytes is .Some(data) { return .Some(data.share()) }
+    .None
+}
+
+@derive(Eq)
+priv struct HistoryFormat {
+    provider: str,
+    api: str,
+    model: str,
+    chat: Option<ChatOptions>,
+    thinking_as_text: bool,
+    images: bool,
+}
+
+priv fn history_format(m: Model) -> Option<HistoryFormat> {
+    // These features need access to both sides of the join. For example,
+    // an effort marker in the prefix can affect the child's first marker.
+    if m.provider == "github-copilot" || m.supports_system_updates() ||
+       m.compatible("supportsMidConvoEffort") || m.compatible("supportsOpenAIGrammarTools") ||
+       m.sampling_params.is_some() || m.sampling_params_by_thinking_level.is_some() { return .None }
+    let chat: Option<ChatOptions> = match m.api {
+        "openai-completions" => {
+            let options = chat_options(m)
+            if options.cache { return .None }
+            .Some(move options)
+        },
+        "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => .None,
+        _ => return .None,
+    }
+    .Some(HistoryFormat {
+        provider: m.provider.clone(), api: m.api.clone(), model: m.id.clone(), chat,
+        thinking_as_text: m.compatible("requiresThinkingAsText"), images: m.images(),
+    })
+}
+
+pub fn HistoryCache.project(mut cache: HistoryCache, model: Model, history: || -> Vec<Message> from {})
+    -> Option<EncodedHistory> {
+    let format = history_format(model) ?? return .None
+    if cache.format is .Some(previous) {
+        if previous != format { return .None }
+    } else {
+        if move encode_history(history(), model, format) is .Some((prefix, rows)) {
+            let data = std.sync.Shared.new(move rows)
+            let old = std.mem.replace(mut cache.bytes, .Some(move data))
+            if move old is .Some(previous) { previous.release() }
+            cache.encoded = .Some(move prefix)
+        }
+        cache.format = .Some(move format)
+    }
+    cache.encoded.clone()
+}
+
+/// A fork begins with its assignment. Use the same transcript conversion
+/// as an ordinary request to close unanswered tool calls at this boundary.
+/// The empty user row is only a delimiter and is never sent.
+priv fn encode_history(move messages: Vec<Message>, m: Model, format: HistoryFormat) -> Option<(EncodedHistory, str)> {
+    messages.push(.User { content: [], timestamp: 0 })
+    let t = Transcript.from_history(move messages, [], "", .Off)
+    let _ = t.messages.pop() ?? return .None
+    if t.messages.is_empty() || !t.updates.is_empty() { return .None }
+    let tools = false
+    for message in t.messages {
+        match message {
+            .User { content, .. } => { if content.any({ b => b is .Image { .. } }) { return .None } },
+            .Assistant(a) => {
+                if a.has_calls() {
+                    // Foreign call IDs may also be referenced by later rows.
+                    if !same_model(m, a) { return .None }
+                    tools = true
+                }
+                if a.content.any({ b => b is .Image { .. } }) { return .None }
+            },
+            .ToolResult(r) => {
+                if r.content.any({ b => b is .Image { .. } }) { return .None }
+                tools = true
+            },
+            _ => return .None,
+        }
+    }
+    let ctx = replay(t, m) ?? t
+    let (tokens, absolute) = input_usage(ctx.messages, 0)
+    let count = ctx.messages.len()
+    let (items, field) = if format.chat is .Some(options) {
+        let rows = chat_messages(m, ctx, options)
+        if options.bridge && ctx.messages[count - 1] is .ToolResult(_) {
+            rows.push(role_content("assistant", .Str("I have processed the tool results.")))
+        }
+        (move rows, "messages")
+    } else {
+        let (rows, _) = responses_input(m, ctx, "")
+        (move rows, "input")
+    }
+    if items.is_empty() { return .None }
+    let array = std.json.encode(items)
+    if array.len() > 1024 * 1024 { return .None }
+    let length = array.len() - 2
+    .Some((EncodedHistory { length, field, count, tokens, absolute, tools }, array[1..array.len() - 1].clone()))
+}
+
+priv fn input_usage(rows: Vec<Message>, input: u64) -> (u64, bool) {
+    let tokens = input
+    let absolute = false
+    for message in rows {
+        if message is .Assistant(a) && a.usage.total_tokens > 0 {
+            tokens = a.usage.total_tokens
+            absolute = true
+        } else { tokens += message.estimated_tokens() }
+    }
+    (tokens, absolute)
+}
+
+pub fn EncodedHistory.start(h: EncodedHistory, input: u64) -> u64 {
+    if h.absolute { h.tokens } else { input + h.tokens }
+}
+
+pub fn EncodedHistory.offset(h: EncodedHistory) -> u64 { h.count }
+pub fn EncodedHistory.has_tools(h: EncodedHistory) -> bool { h.tools }
+
+/// Mark the insertion point while serializing the typed array. Both
+/// sides come from the JSON writer. Neither message content nor a field
+/// name is ever searched for a delimiter or interpreted as raw JSON.
+pub fn EncodedHistory.split(h: EncodedHistory, body: std.json.Value, system: bool) -> (str, pi.http.Insertion) {
+    let slot = pi.http.Insertion { at: 0, length: h.length, leading: false, trailing: false }
+    let .Object { keys, values } = body else { return (body.encode(), slot) }
+    let writer = std.json.Writer.new()
+    writer.begin_object()
+    let offset: u64 = 0
+    let before = false
+    let after = false
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key == h.field && values.get(i) is .List { items } {
+            writer.key(key)
+            writer.begin_array()
+            before = system && items.len() > 0
+            let first: u64 = if before { 1 } else { 0 }
+            if before { writer.value(items.get(0)) }
+            offset = writer.len()
+            after = !before && items.len() > 0
+            for j in first..items.len() { writer.value(items.get(j)) }
+            writer.end_array()
+        } else { writer.field(key, values.get(i)) }
+    }
+    writer.end_object()
+    slot.at = offset
+    slot.leading = before
+    slot.trailing = after
+    (writer.finish(), slot)
+}
+
+test "saved history emits the identical body, headers, token budget and response IDs" {
+    for api in ["openai-completions", "openai-responses", "openai-codex-responses", "azure-openai-responses"] {
+        let m = Model {
+            id: "demo", provider: "lab", api: api.clone(), base_url: "https://example.invalid/v1",
+            context_window: 25000, max_tokens: 20000, reasoning: true,
+            compat: .Some(pi.wire.object([("requiresAssistantAfterToolResult", .Bool(true)),
+                ("requiresToolsWithToolHistory", .Bool(true))])),
+        }
+        let key = pi.Credential { secret: "test", account: "account" }
+        let usage = Usage { total_tokens: 10423 }
+        let reply = Assistant {
+            api: api.clone(), provider: "lab", model: "demo", timestamp: 2, stop_reason: .Stop,
+            usage, content: [Block.text("Earlier answer 🧑‍💻")],
+        }
+        let pending = Assistant {
+            stop_reason: .ToolUse, content: [.ToolCall { id: "work|fc_8", name: "agent_start",
+                arguments: pi.wire.object([("task", .Str("a\"],\"messages\":[1"))]) }], ..reply.clone()
+        }
+        let parent: Vec<Message> = [
+            .User { content: [Block.text("Initial request\n\x1b[31m中文\\\"")], timestamp: 1 },
+            .Assistant(reply.clone()), .Assistant(move pending),
+        ]
+        let cache = HistoryCache.new()
+        defer cache.release()
+        let prefix = cache.project(m) { parent.clone() } ?? fail pi.problem("No saved input.")
+        let again = cache.project(m) { [] } ?? fail pi.problem("Did not reuse saved input.")
+        assert prefix.length == again.length
+        let source = cache.lease() ?? fail pi.problem("Saved input bytes missing.")
+        defer source.release()
+        assert cache.project(Model { id: "unrelated", ..m.clone() }) { [] }.is_none()
+        for system in ["", "Local instructions ]},\n\"input\":["] {
+            let suffix: Vec<Message> = []
+            if !system.is_empty() { suffix.push(.System(System { timestamp: 3, content: system.clone() })) }
+            suffix.push(.User { content: [Block.text("Child's first question")], timestamp: 4 })
+            suffix.push(.Assistant(Assistant { usage: Usage {}, ..reply.clone() }))
+            let all = parent.clone()
+            all.append_move(suffix.clone())
+            let eager = Transcript.from_history(move all, [], "session", .Low)
+            let lazy = Transcript.from_history(move suffix, [], "session", .Low)
+            lazy.encoded_history = .Some(prefix.clone())
+            assert eager.token_limit(m) == lazy.token_limit(m)
+            let expected = prepare_owned(m, move eager, key)?
+            let actual = prepare_owned(m, move lazy, key)?
+            let joined = source.with { rows => try actual.request.materialize(rows) }
+            joined?
+            assert expected.request.body == actual.request.body
+            assert expected.request.headers == actual.request.headers
+            assert expected.connection.session == actual.connection.session
+        }
+    }
+}
+
+test "saved history carries relative usage and rejects dependent formats or private images" {
+    let m = Model { id: "demo", provider: "lab", api: "openai-completions", base_url: "https://example.invalid" }
+    let rows: Vec<Message> = [.User { content: [Block.text("abcde")], timestamp: 1 }]
+    let cache = HistoryCache.new()
+    defer cache.release()
+    let prefix = cache.project(m) { rows.clone() } ?? fail pi.problem("No saved input.")
+    assert prefix.start(11) == 11 + rows[0].estimated_tokens()
+    let image: Vec<Message> = [.User { content: [.Image { data: "AAAA", mime_type: "image/png" }], timestamp: 0 }]
+    let other = HistoryCache.new()
+    defer other.release()
+    assert other.project(m) { image.clone() }.is_none()
+    let variants: Vec<Model> = [
+        Model { provider: "github-copilot", ..m.clone() },
+        Model { api: "anthropic-messages", ..m.clone() },
+        Model { sampling_params: .Some(pi.wire.object([("messages", .Null)])), ..m.clone() },
+        Model { compat: .Some(pi.wire.object([("cacheControlFormat", .Str("anthropic"))])), ..m.clone() },
+    ]
+    for feature in ["supportsMidConvoEffort", "supportsMidConvoSystemMessages", "supportsOpenAIGrammarTools"] {
+        variants.push(Model { compat: .Some(pi.wire.object([(feature.clone(), .Bool(true))])), ..m.clone() })
+    }
+    for variant in variants { assert cache.project(variant) { rows.clone() }.is_none() }
+}

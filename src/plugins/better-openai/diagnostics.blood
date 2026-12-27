@@ -1,0 +1,91 @@
+namespace pi.openai
+
+/// Diagnostic fields are a separate projection. No access token, response
+/// body, or fingerprint can reach the menu or settings status text.
+pub struct Trace {
+    pub model: str = "",
+    pub fetched: u64 = 0,
+    pub updated: u64 = 0,
+    pub error: str = "",
+}
+pub fn Trace.select(mut trace: Trace, model: str) {
+    if trace.model != model { trace = Trace { model: model.clone() } }
+}
+
+pub fn Trace.record(mut trace: Trace, check: Check, now: u64) {
+    trace.fetched = now
+    match check {
+        .Current { sample, .. } => { trace.updated = sample.captured; trace.error = "" },
+        .Unavailable { reason, retry_identity } => {
+            trace.error = pi.plugins.redact(pi.tui.line(reason))
+            if retry_identity.is_none() { trace.updated = 0 }
+        },
+    }
+}
+
+priv fn masked(auth: pi.Auth) -> str {
+    let .Some(.OAuth { account_id, .. }) = auth.stored.get_view("openai-codex") else { return "none" }
+    let text = account_id.trim()
+    if text.is_empty() { return "none" }
+    if text.len() <= 8 || !valid_header(text) { return "found" }
+    "${text[..4]}…${text[text.len() - 4..]}"
+}
+
+priv fn short_path(cfg: pi.Config, file: str) -> str from {} {
+    let p = cfg.paths
+    let path = if file.starts_with("${p.cwd}/") { std.path.relative(p.cwd, file) }
+        else if !p.home.is_empty() && file.starts_with("${p.home}/") { "~/${std.path.relative(p.home, file)}" }
+        else { file.clone() }
+    pi.plugins.redact(pi.tui.line(path))
+}
+
+pub fn paths(cfg: pi.Config) -> str needs { std.sys.Fs } {
+    let lines: Vec<str> = [
+        "Selected: ${short_path(cfg, location(cfg))}",
+        "Project:  ${short_path(cfg, cfg.paths.project(FILE))}",
+        "Global:   ${short_path(cfg, cfg.paths.global(FILE))}",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn timestamp(at: u64) -> str needs { std.sys.Clock } {
+    if at == 0 { "never" } else { clock(at, 0) }
+}
+
+priv fn yes(value: bool) -> str { if value { "yes" } else { "no" } }
+
+pub fn diagnostics(a: pi.Agent, model: str) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, Subscriptions } {
+    let cfg = a.config
+    let service = a.native.openai
+    let .Some(settings) = service.settings else { return "Better OpenAI is disabled." }
+    let speed = service.speed
+    let supported = (if speed == .Normal { Tier.Priority } else { speed }).allowed(model)
+    let active = speed != .Normal && supported
+    let label = if active { speed.name() } else if speed != .Normal { "none (${speed.name()} paused)" } else { "none" }
+    let visible = !cfg.plugins.has(.CosmicUI) || pi.cosmic.Settings.load(cfg).visible("openai.usage")
+    let last = if service.last_model.is_empty() { "never" } else { "${service.last_model}, ${service.last_tier}" }
+    let auth = a.registry.auth
+    let visits = Subscriptions.trace(model)
+    let error = if visits.error.is_empty() { "none" } else { visits.error.clone() }
+    let lines: Vec<str> = [
+        "Current model: ${pi.tui.line(model)}",
+        "Config: ${short_path(cfg, location(cfg))}",
+        "Fast mode",
+        "  Active: ${yes(active)}",
+        "  Model supported: ${yes(supported)}",
+        "  Service tier: $label",
+        "  Last fast request: ${pi.tui.line(last)}",
+        "Usage",
+        "  Footer: ${if visible { "auto" } else { "off" }} (/cosmic-ui settings)",
+        "  Model eligible: ${yes(eligible(a, settings.usage))}",
+        "  Auth: ${if auth.available("openai-codex") { "found" } else { "missing" }}",
+        "  Account ID: ${masked(auth)}",
+        "  Last fetch: ${timestamp(visits.fetched)}",
+        "  Last update: ${timestamp(visits.updated)}",
+        "  Last error: $error",
+        "  Endpoint: https://chatgpt.com/backend-api/wham/usage",
+        "  Auth file: ${short_path(cfg, cfg.paths.global("auth.json"))}",
+    ]
+    std.text.join(lines, "\n")
+}

@@ -1,0 +1,106 @@
+namespace pi.ai
+
+priv fn mistral_image(data: str, mime: str) -> std.json.Value {
+    pi.wire.object([("type", .Str("image_url")), ("image_url", .Str(image_url(data, mime)))])
+}
+
+priv fn mistral_assistant(a: Assistant) -> Option<std.json.Value> {
+    let calls: Vec<std.json.Value> = []
+    let parts: Vec<std.json.Value> = []
+    for block in a.content {
+        match block {
+            .Text { text, .. } if !text.trim().is_empty() => parts.push(prompt_text(text)),
+            .Thinking { thinking, .. } if !thinking.trim().is_empty() => parts.push(pi.wire.object([
+                ("type", .Str("thinking")), ("thinking", pi.wire.array([prompt_text(thinking)])),
+            ])),
+            .ToolCall { id, name, arguments, .. } => calls.push(pi.wire.overlay(
+                function_call(name, arguments, id), pi.wire.object([("index", pi.wire.number(0))]),
+            )),
+            _ => {},
+        }
+    }
+    if parts.is_empty() && calls.is_empty() { return .None }
+    let fields: Vec<(str, std.json.Value)> = [("role", .Str("assistant")), ("prefix", .Bool(false))]
+    if !parts.is_empty() { fields.push(("content", pi.wire.array(move parts))) }
+    if !calls.is_empty() { fields.push(("tool_calls", pi.wire.array(move calls))) }
+    .Some(pi.wire.object(move fields))
+}
+
+priv fn mistral_result(result: ToolResult) -> std.json.Value {
+    let parts: Vec<std.json.Value> = []
+    let text = text_content(result.content).trim().clone()
+    for block in result.content {
+        if block is .Image { data, mime_type } { parts.push(mistral_image(data, mime_type)) }
+    }
+    if text.is_empty() { text = if parts.is_empty() { "(no tool output)" } else { "(see attached image)" } }
+    if result.is_error { text = "[tool error] $text" }
+    let content: Vec<std.json.Value> = [prompt_text(text)]
+    content.append_move(move parts)
+    pi.wire.object([
+        ("role", .Str("tool")), ("name", pi.wire.string(result.tool_name)),
+        ("tool_call_id", pi.wire.string(result.tool_call_id)), ("content", pi.wire.array(move content)),
+    ])
+}
+
+priv fn mistral_messages(t: Transcript) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    if !t.system.is_empty() { rows.push(role_content("system", pi.wire.string(t.system))) }
+    for i in 0..t.messages.len() {
+        let message = t.messages[i]
+        match message {
+            .System(s) => {
+                let text = if i == 0 { s.render() } else { s.render_update() }
+                if !text.is_empty() { rows.push(role_content("system", .Str(text))) }
+            },
+            .User { content, .. } => {
+                let parts: Vec<std.json.Value> = []
+                for block in content {
+                    match block {
+                        .Text { text, .. } => parts.push(prompt_text(text)),
+                        .Image { data, mime_type } => parts.push(mistral_image(data, mime_type)),
+                        _ => {},
+                    }
+                }
+                if !parts.is_empty() { rows.push(role_content("user", pi.wire.array(move parts))) }
+            },
+            .Assistant(a) => if mistral_assistant(a) is .Some(row) { rows.push(row.clone()) },
+            .ToolResult(result) => rows.push(mistral_result(result)),
+            _ => {},
+        }
+    }
+    pi.wire.array(move rows)
+}
+
+priv fn mistral_function(tool: Tool, strict: bool) -> std.json.Value {
+    let enabled = strict && tool.strict()
+    let definition = pi.wire.object([
+        ("name", pi.wire.string(tool.name)), ("description", pi.wire.string(tool.description)),
+        ("parameters", tool.parameters.clone()), ("strict", .Bool(enabled)),
+    ])
+    pi.wire.object([("type", .Str("function")), ("function", definition)])
+}
+
+pub fn mistral_request(m: Model, t: Transcript, key: pi.Credential) -> pi.http.Request {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("model", pi.wire.string(m.id)), ("stream", .Bool(true)),
+        ("messages", mistral_messages(t)), ("max_tokens", pi.wire.number(t.token_limit(m))),
+    ]
+    if !t.tools.is_empty() {
+        let strict = m.compatible("supportsStrictMode")
+        fields.push(("tools", pi.wire.array([mistral_function(tool, strict) for tool in t.tools])))
+    }
+    if t.temperature is .Some(temp) { fields.push(("temperature", pi.wire.value(temp))) }
+    if m.reasoning {
+        if m.thinking_level_map.is_empty() {
+            if t.level != .Off { fields.push(("prompt_mode", .Str("reasoning"))) }
+        } else {
+            let effort = (m.thinking_level_map.get(t.level.name()) ?? .None) ?? if t.level == .Off { "" } else { "high" }
+            if !effort.is_empty() { fields.push(("reasoning_effort", .Str(effort))) }
+        }
+    }
+    let affinity = t.cache_retention != .None && !t.session_id.is_empty()
+    if affinity { fields.push(("prompt_cache_key", pi.wire.string(t.session_id))) }
+    let req = m.request(m.endpoint("/v1/chat/completions"), pi.wire.object(move fields), key, t)
+    if affinity && !req.headers.contains("x-affinity") { req.header("x-affinity", t.session_id) }
+    req
+}

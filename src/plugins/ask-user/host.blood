@@ -1,0 +1,111 @@
+namespace pi
+
+priv fn offers_questions(a: Agent) -> bool {
+    a.config.plugins.has(.AskUser) && !a.native.caller.child() && a.options.mode is .Interactive | .Rpc
+}
+
+priv fn question_hints(mut library: Library) {
+    library.snippets.insert("ask_user", "Ask the user for decisions you can't infer and wait for the answers")
+    library.snippets.insert("ask_user_async", "Ask the user for decisions while you continue independent work")
+    library.snippets.insert("ask_user_async_control", "Check, await, or cancel a pending questionnaire")
+    let common: Vec<str> = [
+        "Ask only when you cannot infer a decision and it would be costly to reverse. Batch related decisions into one questionnaire.",
+        "When you recommend an option, place it first, append (Recommended) to the label, and explain why in its description.",
+        "When a subagent needs a decision only the user can make, use ask_user with the subagent ID in askedBy and pass the answer on to it.",
+        "Never collect passwords, API keys, tokens, or other credentials in a questionnaire. Answers enter session history and are sent to the model.",
+    ]
+    library.guidelines.insert("ask_user", common.clone())
+    common.push("Use ask_user_async only while you have independent work. Wait with ask_user_async_control before any blocked work and never assume the answer.")
+    common.push("Cancellation of a CodeMode script does not undo an admitted questionnaire. Check status before asking again.")
+    library.guidelines.insert("ask_user_async", common)
+    library.guidelines.insert("ask_user_async_control", ["Await a pending questionnaire once independent work runs out. Do not poll repeatedly."])
+}
+
+priv fn question_tools(a: Agent, mut tools: Vec<ai.Tool>) {
+    if !offers_questions(a) { return }
+    for item in move ask.declarations() {
+        if item.name == "ask_user" || a.options.mode == .Interactive { tools.push(move item) }
+    }
+}
+
+priv fn resolve_asker(a: Agent, mut req: ask.Request) -> str needs { agents.Supervisor } {
+    if req.asked_by.is_empty() || !a.native.agents.started { return "" }
+    let matching = ""
+    for card in move agents.Supervisor.cards(a.native.caller.root) {
+        if card.who.id == req.asked_by { req.asked_by = card.name; return card.who.id }
+        if card.name == req.asked_by {
+            if !matching.is_empty() { return "" }
+            matching = card.who.id
+        }
+    }
+    matching
+}
+
+priv fn wait_question(mut a: Agent, id: str, call: str, tool: str, args: std.json.Value) needs { Runtime, Interaction } fails { Problem } {
+    let shown: Option<ask.Presentation> = .None
+    loop {
+        a.native.questions.route(a.native.caller.root)
+        let i = a.native.questions.index(id)?
+        if a.aborted || a.shutting_down { fail problem("Questionnaire wait interrupted.") }
+        if a.native.questions.entries[i].item.status != .Pending { return }
+        let presentation = a.native.questions.entries[i].item.presentation
+        if shown != .Some(presentation) {
+            shown = .Some(presentation)
+            let progress = wire.object([("questionnaire", wire.value(presentation))])
+            a.publish(.ToolExecutionUpdate {
+                tool_call_id: call.clone(), tool_name: tool.clone(), args: args.clone(),
+                partial_result: tools.Output { content: [], details: .Some(progress) },
+            })?
+        }
+        if a.native.questions.visible().is_some() { Interaction.form(mut a, false, 100)? }
+        else {
+            a.poll()?
+            if !a.aborted { std.sys.Clock.sleep(std.time.millis(10)) }
+        }
+    }
+}
+
+priv fn control_question(mut a: Agent, call: str, args: std.json.Value) -> tools.Outcome needs { Runtime, Interaction } fails { Problem } {
+    let action = wire.text(args, "action")
+    let id = wire.text(args, "requestId")
+    if action == "await" && !a.tool_parent.is_empty() {
+        fail problem("A script can't wait for answers. Call ask_user_async_control await directly; scripts can use status and cancel.")
+    }
+    if action != "status" && id.is_empty() { fail problem("await and cancel require a requestId.") }
+    if !(action is "status" | "await" | "cancel") || ask.units(id) > 100 { fail problem("Invalid async questionnaire control.") }
+    if action == "await" {
+        wait_question(mut a, id, call, "ask_user_async_control", args)?
+    }
+    a.native.questions.route(a.native.caller.root)
+    if action == "cancel" && (try a.native.questions.index(id)) is .Ok(i) && !a.native.questions.entries[i].blocking {
+        a.native.questions.receive(i, true)
+    }
+    let showing = a.native.questions.visible()
+    let result = a.native.questions.control(action, id)?
+    if showing != a.native.questions.visible() { Interaction.dismiss_form() }
+    result
+}
+
+priv fn questionnaire(mut a: Agent, call: str, name: str, args: std.json.Value) -> tools.Outcome needs { Runtime, Interaction } fails { Problem } {
+    if name == "ask_user_async_control" { return control_question(mut a, call, args)? }
+    let blocking = name == "ask_user"
+    let req = ask.Request.parse(args, !blocking)?
+    let parent = resolve_asker(a, mut req)
+    if a.options.mode == .Rpc { return ask.rpc(req)?.result() }
+    let id = a.native.questions.admit(move req, blocking, move parent)?
+    errdefer {
+        if blocking {
+            if (try a.native.questions.index(id)) is .Ok(i) { a.native.questions.receive(i, true) }
+            a.native.questions.withdraw(id)
+            Interaction.dismiss_form()
+        }
+    }
+    a.native.questions.route(a.native.caller.root)
+    let i = a.native.questions.index(id)?
+    if a.native.questions.visible() == .Some(i) { Interaction.form(mut a, true, 0)? }
+    if !blocking { return a.native.questions.entries[i].item.admission() }
+    wait_question(mut a, id, call, name, args)?
+    let entry = a.native.questions.entries.remove(a.native.questions.index(id)?) ?? fail problem("Questionnaire no longer available.")
+    let result = entry.item.outcome ?? fail problem("Questionnaire could not be shown.")
+    result.result()
+}

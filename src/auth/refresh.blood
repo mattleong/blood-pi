@@ -1,0 +1,43 @@
+namespace pi
+
+priv fn refresh_token(id: str, saved: std.json.Value, origin: str) -> std.json.Value
+    needs { pi.http.Routing, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Fs } fails { Problem } {
+    if origin.is_empty() && id == "google-ai-ultra" { return refresh_google(saved)? }
+    let refresh = required_field(saved, "refresh")?
+    if origin.is_empty() && id == "meta" { return meta_key(refresh)? }
+    if origin.is_empty() && id == "github-copilot" { return copilot_grant(refresh, wire.text(saved, "enterpriseUrl"), false)? }
+    let client = oauth_client(id, origin)?
+    if client.provider == "openai" { client.client_id = required_field(saved, "clientId")? }
+    if wire.text(saved, "gateway", origin) != origin {
+        fail problem("Radius login belongs to a different gateway.")
+    }
+    let params: Vec<(str, str)> = [
+        ("client_id", client.client_id.clone()), ("grant_type", "refresh_token"), ("refresh_token", refresh.clone()),
+    ]
+    if client.provider == "openai" { params.push(("resource", "https://api.openai.com/v1")) }
+    let response = auth_http(oauth_post(client, client.token, move params))?
+    let token = token_result(client, auth_payload(response)?, refresh)?
+    wire.overlay(saved, token)
+}
+
+/// OAuth refresh tokens can rotate. Serialize refresh across Pi processes and
+/// check the file again under the lock before spending the saved refresh token.
+priv fn renew_auth(path: str, provider: str, min_expiry_ms: u64, origin: str) -> Credential
+    needs { pi.http.Routing, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Problem } {
+    if path.is_empty() { fail problem("Missing credentials file for $provider.") }
+    let guard = lock_store(path)?
+    defer unlock_store(move guard)
+    let doc = auth_document(guard.file)?
+    let saved = wire.field(doc, provider)
+    if wire.text(saved, "type") != "oauth" { fail problem("Your $provider login has changed. Use /reload.") }
+    if wire.text(saved, "gateway", origin) != origin { fail problem("Radius login belongs to a different gateway.") }
+    let now = milliseconds()
+    let expires = wire.count(saved, "expires")
+    let next = if expires > now && expires - now > min_expiry_ms { saved }
+        else {
+            let fresh = refresh_token(provider, saved, origin)?
+            replace_secret(guard.file, wire.overlay(doc, wire.object([(provider.clone(), fresh.clone())])))?
+            fresh
+        }
+    Credential { secret: required_field(next, "access")?, bearer: true, account: wire.text(next, "accountId") }
+}

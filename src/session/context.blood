@@ -1,0 +1,218 @@
+namespace pi
+
+pub struct Context {
+    pub model: Option<(str, str)> = .None,
+    pub thinking: Option<ai.Thinking> = .None,
+    pub messages: Vec<ai.Message> = [],
+    pub origins: Vec<str> = [],
+    /// Provider counts before an edit or compaction describe a different transcript.
+    /// Index into the branch's source entries. The provider can reconstruct
+    /// the original history when a native checkpoint no longer applies.
+    pub checkpoint: Option<u64> = .None,
+    pub usage_floor: u64 = 0,
+}
+
+priv fn active_indices(entries: Vec<Entry>, move path: Vec<u64>) -> Vec<u64> {
+    let latest: Option<u64> = .None
+    for i in 0..path.len() {
+        if entries[path[i]].record is .Compaction { .. } { latest = .Some(i) }
+    }
+    let index = latest ?? return path
+    let checkpoint = path[index]
+    let .Compaction { first_kept_entry_id, .. } = entries[checkpoint].record else { return path }
+    let indices: Vec<u64> = [checkpoint]
+    let keep = false
+    for i in 0..index {
+        let entry = entries[path[i]]
+        if entry.id == first_kept_entry_id { keep = true }
+        if !keep || entry.record is .Compaction { .. } { continue }
+        if entry.record is .Message(msg) && msg is .System { .. } { continue }
+        indices.push(path[i])
+    }
+    for i in index + 1..path.len() { indices.push(path[i]) }
+    indices
+}
+
+priv fn as_blocks(value: std.json.Value) -> Vec<ai.Block> {
+    if value.as_str() is .Some(text) { return [ai.Block.text(move text)] }
+    std.json.decode<Vec<ai.Block>>(value.encode()) ?? []
+}
+
+priv fn replace_content(move message: ai.Message, move content: Vec<ai.Block>) -> ai.Message {
+    match move message {
+        .User { timestamp, .. } => .User { content, timestamp },
+        .ToolResult(data) => .ToolResult(ai.ToolResult { content, ..data }),
+        .Assistant(data) => .Assistant(ai.Assistant { content, ..data }),
+        .Custom { display, custom_type, details, timestamp, .. } => .Custom { display, custom_type, details, content, timestamp },
+        other => other,
+    }
+}
+
+priv fn project_edit(entry: Entry, move msg: ai.Message, edits: Map<str, Option<std.json.Value>>) -> Option<ai.Message> {
+    if edits.get_view(entry.id) is .Some(replacement) {
+        let .Some(data) = replacement else { return .None }
+        msg = replace_content(move msg, as_blocks(wire.field(data, "content")))
+    }
+    .Some(move msg)
+}
+
+priv fn contribute(mut ctx: Context, entry: Entry, move message: ai.Message, edits: Map<str, Option<std.json.Value>>) {
+    let msg = project_edit(entry, move message, edits) ?? return
+    ctx.messages.push(move msg)
+    ctx.origins.push(entry.id.clone())
+}
+
+/// The prompt diff needs only system revisions. Preserve the full edit
+/// semantics for a branch that actually contains context edits.
+pub fn Session.prior_system(session: Session) -> ai.System {
+    let unwrapped = [i for i in session.path() if !openai.owned(session.entries[i].record)]
+    let path = active_indices(session.entries, move unwrapped)
+    let prior = ai.System { timestamp: 0 }
+    for i in path {
+        match session.entries[i].record {
+            .Message(.System(s)) | .Compaction { system_message: .Some(.System(s)), .. } => prior.patch(s),
+            .ContextEdit { .. } => {
+                let edited = ai.System { timestamp: 0 }
+                for message in session.context(true).messages {
+                    if message is .System(s) { edited.patch(s) }
+                }
+                return edited
+            },
+            _ => {},
+        }
+    }
+    prior
+}
+
+/// Transcript readers retain every message for inspection and export.
+pub fn Session.context(session: Session, restore: bool = false) -> Context {
+    project_history(session, restore, false)
+}
+
+/// Model calls also enforce the provenance of automatically delivered answers.
+pub fn Session.model_context(session: Session, restore: bool = false) -> Context {
+    project_history(session, restore, true)
+}
+
+priv fn project_history(session: Session, restore: bool, model: bool) -> Context {
+    let receipts = ask.Receipts.new()
+    let path = session.path()
+    if restore { path = [i for i in path if !openai.owned(session.entries[i].record)] }
+    let ctx = Context {}
+    for i in path {
+        match session.entries[i].record {
+            .Custom { custom_type, data: .Some(data) } if model && custom_type == ask.RECEIPT => receipts.record(data),
+            .ModelChange { provider, model_id } => ctx.model = .Some((provider.clone(), model_id.clone())),
+            .ThinkingLevelChange(level) => ctx.thinking = .Some(level),
+            .Message(m) => if m is .Assistant(data) {
+                ctx.model = .Some((data.provider.clone(), data.model.clone()))
+            },
+            _ => {},
+        }
+    }
+    let active = active_indices(session.entries, move path)
+    let boundary: Option<u64> = .None
+    let edits: Map<str, Option<std.json.Value>> = Map.new()
+    let count: u64 = 0
+    for i in active {
+        if session.entries[i].record is .Message(_) | .CustomMessage { .. } | .BranchSummary { .. } | .Compaction { .. } {
+            count += 1
+        }
+        if session.entries[i].record is .Compaction { .. } | .ContextEdit { .. } { boundary = .Some(i) }
+        if session.entries[i].record is .ContextEdit { target_id, replacement } {
+            edits.insert(target_id.clone(), replacement.clone())
+        }
+    }
+    if count > 0 {
+        // Leave a slot for a compaction's system message or a join delimiter.
+        ctx.messages = Vec.with_capacity<ai.Message>(count + 1)
+        ctx.origins = Vec.with_capacity<str>(count + 1)
+    }
+    for i in active {
+        let entry = session.entries[i]
+        if model && !receipts.accepts(entry.record) { continue }
+        match entry.record {
+            .Message(m) => contribute(mut ctx, entry, m.clone(), edits),
+            .CustomMessage { custom_type, content, display, details } => {
+                contribute(mut ctx, entry, .Custom {
+                    custom_type: custom_type.clone(), content: as_blocks(content), display,
+                    details: details.clone(), timestamp: entry.time(),
+                }, edits)
+            },
+            .BranchSummary { summary, from_id, .. } if !summary.is_empty() => {
+                contribute(mut ctx, entry, .BranchSummary {
+                    summary: summary.clone(), from_id: .Some(from_id.clone()), timestamp: entry.time(),
+                }, edits)
+            },
+            .Compaction { system_message, summary, tokens_before, .. } => {
+                if openai.owned(entry.record) { ctx.checkpoint = .Some(i) }
+                if system_message is .Some(system) { contribute(mut ctx, entry, system.clone(), edits) }
+                contribute(mut ctx, entry, .CompactionSummary {
+                    summary: summary.clone(), tokens_before, timestamp: entry.time(),
+                }, edits)
+            },
+            _ => {},
+        }
+        if boundary is .Some(at) && i <= at { ctx.usage_floor = ctx.messages.len() }
+    }
+    ctx
+}
+
+pub fn Session.fork(session: Session, config: Config, leaf: Option<str>, persist: bool, id: str = "")
+    -> Session needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let fork = Session.create(config, persist, id, session.file.clone() ?? "")?
+    let selected = leaf ?? return fork
+    let i = session.index(selected)?
+    let chain: Vec<u64> = []
+    let visited: Set<u64> = Set.new()
+    while visited.insert(i) {
+        chain.push(i)
+        let .Some(parent) = session.entries[i].parent_id else { break }
+        i = session.index(parent)?
+    }
+    chain.reverse()
+    let has_conversation = false
+    for at in chain {
+        if session.entries[at].conversation() { has_conversation = true }
+        insert_entry(mut fork, session.entries[at].clone())
+    }
+    if has_conversation && fork.file is .Some(path) {
+        let data = fork.jsonl()
+        write_private(path, data) catch { e => fail io_problem(e) }
+        fork.saved_size = .Some(data.len())
+    }
+    fork
+}
+
+pub fn Session.tree(session: Session) -> std.json.Value {
+    let labels: Map<str, (str, str)> = Map.new()
+    let children: Map<str, Vec<std.json.Value>> = Map.new()
+    let roots: Vec<std.json.Value> = []
+    for entry in session.entries {
+        if entry.record is .Label { target_id, label } {
+            labels.insert(target_id.clone(), (label.clone(), entry.timestamp.clone()))
+        }
+    }
+    // Descendants are appended after parents. Assemble bottom-up without a recursive
+    // traversal, even for session files with thousands of entries on a single branch.
+    let i = session.entries.len()
+    while i > 0 {
+        i -= 1
+        let entry = session.entries[i]
+        let descendants = children.remove(entry.id) ?? []
+        descendants.reverse()
+        let payload: Vec<(str, std.json.Value)> = [("entry", entry.to_wire()), ("children", wire.array(move descendants))]
+        if labels.get_view(entry.id) is .Some(pair) {
+            if !pair.0.is_empty() { payload.push(("label", wire.string(pair.0))) }
+            payload.push(("labelTimestamp", wire.string(pair.1)))
+        }
+        let node = wire.object(move payload)
+        if entry.parent_id is .Some(parent) && (session.indices.get(parent) ?? i) < i {
+            let siblings = children.remove(parent) ?? []
+            siblings.push(move node)
+            children.insert(parent.clone(), move siblings)
+        } else { roots.push(move node) }
+    }
+    roots.reverse()
+    wire.array(move roots)
+}

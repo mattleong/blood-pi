@@ -1,0 +1,119 @@
+namespace pi.workspace
+
+priv struct FileStat {
+    kind: str = "modified",
+    old_mode: str = "",
+    new_mode: str = "",
+    binary: bool = false,
+    content: bool = false,
+    added: u64 = 0,
+    deleted: u64 = 0,
+}
+
+priv fn FileStat.consume(mut s: FileStat, line: str) {
+    if s.content {
+        if line.starts_with("+") { s.added += 1 }
+        if line.starts_with("-") { s.deleted += 1 }
+    } else if line.starts_with("@@ ") { s.content = true }
+    else if line.starts_with("new file mode ") { s.kind = "added" }
+    else if line.starts_with("deleted file mode ") { s.kind = "deleted" }
+    else if line.starts_with("old mode ") { s.old_mode = line[9..].trim() }
+    else if line.starts_with("new mode ") { s.new_mode = line[9..].trim() }
+    else if line == "GIT binary patch" || line.starts_with("Binary files ") { s.binary = true }
+}
+
+priv fn FileStat.describe(s: FileStat, path: str) -> str {
+    let counts = if s.binary { "binary" } else { "+${s.added} -${s.deleted}" }
+    let line = "  ${s.kind} $counts ${pi.tui.line(path)}"
+    if !s.old_mode.is_empty() && !s.new_mode.is_empty() { line.push(" (mode ${s.old_mode} -> ${s.new_mode})") }
+    line
+}
+
+pub fn path_list(paths: Vec<str>, limit: u64) -> str {
+    let names: Vec<str> = []
+    for path in paths {
+        if names.len() >= limit { break }
+        names.push(pi.tui.line(path))
+    }
+    let list = std.text.join(names, ", ")
+    if paths.len() > limit { list.push(", and ${paths.len() - limit} more") }
+    list
+}
+
+/// Git can quote names and split a type change across two sections. Use
+/// the NUL-delimited path order only when the sections correspond exactly.
+pub fn summary(paths: Vec<str>, dropped: Vec<str>, patch: str) -> str {
+    let stats: Vec<FileStat> = []
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") { stats.push(FileStat {}) }
+        else if !stats.is_empty() { stats[stats.len() - 1].consume(line) }
+    }
+    let files = if paths.len() == 1 { "1 file" } else { "${paths.len()} files" }
+    let text = "SUMMARY: $files changed"
+    if stats.len() == paths.len() {
+        let added: u64 = 0
+        let deleted: u64 = 0
+        for stat in stats { added += stat.added; deleted += stat.deleted }
+        text.push(", +$added -$deleted\n")
+        for i in 0..paths.len() { text.push(stats[i].describe(paths[i])); text.push("\n") }
+    } else {
+        text.push("\n")
+        for p in paths { text.push("  changed ${pi.tui.line(p)}\n") }
+    }
+    if !dropped.is_empty() {
+        text.push("Left out on purpose (credential files the worker created; not part of the proposal): ${path_list(dropped, 20)}\n")
+    }
+    text.push("END SUMMARY\n")
+    text
+}
+
+test "diffstat counts changed content, binary changes and new executable modes" {
+    let patch = "diff --git a/name b/name\nold mode 100644\nnew mode 100755\n--- a/name\n+++ b/name\n@@ -1 +1 @@\n-old\n++new\n+text\ndiff --git a/app b/app\nnew file mode 100644\nGIT binary patch\nliteral 20\n"
+    let text = summary(["name", "app"], [".env"], patch)
+    assert text.starts_with("SUMMARY: 2 files changed, +2 -1\n")
+    assert text.contains("modified +2 -1 name (mode 100644 -> 100755)")
+    assert text.contains("added binary app")
+    assert text.ends_with(".env\nEND SUMMARY\n")
+    assert summary(["type-change"], [], patch).contains("  changed type-change\n")
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct FileCounts {
+    pub path: str,
+    pub added_lines: u64,
+    pub deleted_lines: u64,
+    @std.Json(omit_empty) pub binary: Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Counts {
+    pub added_lines: u64 = 0,
+    pub deleted_lines: u64 = 0,
+    pub files: Vec<FileCounts> = [],
+}
+
+/// The outcome keeps totals for every path and a bounded file list. A
+/// NUL-terminated --numstat record can itself contain tabs and newlines.
+pub fn counts(g: Git, base: str, tree: str) -> Option<Counts> needs { std.sys.Process } {
+    let rows = g.fields(["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+        base.clone(), tree.clone(), "--"]) ?? return .None
+    if rows.is_empty() { return .None }
+    let stats = Counts {}
+    for line in rows {
+        let a = line.find("\t") ?? return .None
+        let rest = line[a + 1..]
+        let b = rest.find("\t") ?? return .None
+        let binary = line[..a] == "-" && rest[..b] == "-"
+        let added: u64 = if binary { 0 } else { std.num.parse_u64(line[..a]) ?? return .None }
+        let deleted: u64 = if binary { 0 } else { std.num.parse_u64(rest[..b]) ?? return .None }
+        stats.added_lines += added
+        stats.deleted_lines += deleted
+        if stats.files.len() < 20 {
+            let name = pi.kernel.clipped(pi.tui.line(rest[b + 1..]), 256)
+            stats.files.push(FileCounts { path: name, added_lines: added, deleted_lines: deleted, binary: if binary { .Some(true) } else { .None } })
+        }
+    }
+    .Some(stats)
+}

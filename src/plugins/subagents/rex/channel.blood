@@ -1,0 +1,51 @@
+namespace pi.rex
+
+priv fn peer(fd: std.os.Fd, expected: u64) -> bool needs { pi.intercom.Unix } {
+    let uid = pi.intercom.user() ?? return false
+    if !pi.intercom.Unix.same_user(fd, uid) { return false }
+    let actual = pi.intercom.Unix.peer_pid(fd) ?? return false
+    actual > 0 && actual.to_u64() == expected
+}
+
+priv const MAX_PAGE: u64 = 16 * 1024 * 1024
+priv const MAX_REQUEST: u64 = 1024 * 1024
+
+priv fn receive(mut data: std.bytes.Bytes, fd: std.os.Fd, limit: u64) -> bool needs { std.sys.Net } fails { pi.Problem } {
+    if data.len() > limit { fail pane_error("Oversized frame.") }
+    match try std.sys.Net.recv_upto(fd, mut data, 65536) {
+        .Ok(0) => fail pane_error("Disconnected."),
+        .Ok(_) => true,
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => false,
+        .Err(_) => fail pane_error("Disconnected."),
+    }
+}
+
+priv fn frame<T: std.Json>(mut data: std.bytes.Bytes, limit: u64) -> Option<T> fails { pi.Problem } {
+    let end = std.bytes.find_byte(data.view_of(), 0, data.len(), '\n')
+    if end > limit { fail pane_error("Oversized frame.") }
+    if end == data.len() { return .None }
+    let text = std.text.from_utf8_slice(data.view_of()[..end]) ?? fail pane_error("Invalid text.")
+    let message = std.json.decode<T>(text) ?? fail pane_error("Invalid frame.")
+    data.consume(end + 1)
+    .Some(move message)
+}
+
+priv fn transmit<T: std.Json>(fd: std.os.Fd, packet: T, limit: u64) needs { std.sys.Net, std.sys.Clock } fails { pi.Problem } {
+    let data = std.bytes.Bytes.new()
+    data.push_str(std.json.encode(packet))
+    if data.len() > limit { fail pane_error("The message is too large to display.") }
+    data.push_byte('\n')
+    let until = std.sys.Clock.now() + 2_000_000_000
+    let pos: u64 = 0
+    while pos < data.len() {
+        match try std.sys.Net.send_from(fd, data, pos) {
+            .Ok(0) => fail pane_error("Disconnected."),
+            .Ok(n) => pos += n,
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if std.sys.Clock.now() >= until { fail pane_error("Viewer stopped responding.") }
+                std.sys.Clock.sleep(std.time.millis(2))
+            },
+            .Err(_) => fail pane_error("Disconnected."),
+        }
+    }
+}

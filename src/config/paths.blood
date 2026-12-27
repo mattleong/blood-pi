@@ -1,0 +1,146 @@
+namespace pi
+
+pub const DEFAULT_AGENT_DIR: str = "~/.blood-pi/agent"
+pub const PROJECT_DIR: str = ".blood-pi"
+
+pub struct Paths {
+    pub cwd: str,
+    pub home: str,
+    pub agent: str,
+}
+
+pub fn Paths.discover(override: str = "") -> Paths needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let cwd = std.sys.Fs.resolve(".")?
+    let home = std.sys.Env.var("HOME") ?? cwd.clone()
+    let root = std.sys.Env.var_non_empty("BPI_AGENT_DIR") ?? std.sys.Env.var_non_empty("PI_CODING_AGENT_DIR") ?? DEFAULT_AGENT_DIR
+    let agent = absolute(cwd, home, if override.is_empty() { root } else { override })
+    Paths { cwd, home, agent }
+}
+
+/// Resolve once, before starting services or opening profile files. The
+/// shell may still be in a checkout that was removed by another process.
+priv fn startup_paths(override: str) -> Paths needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    Paths.discover(override) catch {
+        std.sys.IoError { kind: .NotFound, .. } =>
+            fail problem("The current working directory no longer exists. Change to an existing directory and run bpi again."),
+        e => fail io_problem(e),
+    }
+}
+
+pub fn absolute(cwd: str, home: str, path: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return std.path.normalize(std.path.join(home, path[2..].clone())) }
+    if path.starts_with("file:///") {
+        let decoded = ""
+        if (try std.enc.push_percent_decode(mut decoded, path[7..])).is_ok() { return std.path.normalize(decoded) }
+    }
+    if path.starts_with("/") { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+pub fn Paths.resolve(p: Paths, path: str) -> str { absolute(p.cwd, p.home, path) }
+
+pub fn Paths.project(p: Paths, name: str) -> str { std.path.join(std.path.join(p.cwd, PROJECT_DIR), name) }
+
+pub fn Paths.global(p: Paths, name: str) -> str { std.path.join(p.agent, name) }
+
+pub fn ancestors(directory: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let current = directory.clone()
+    while !current.is_empty() {
+        result.push(current.clone())
+        let parent = std.path.parent(current) ?? break
+        if current == parent { break }
+        current = parent
+    }
+    result
+}
+
+pub fn ensure_parent(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent(path) ?? return
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+}
+
+pub fn io_problem(e: std.sys.IoError) -> Problem {
+    problem("${e.path}: ${e.kind.message()}")
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail problem("$path: ${kind.message()}"),
+        std.Malformed {} => fail problem("$path: invalid UTF-8"),
+    }
+}
+
+pub fn read_object(path: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    if !(std.sys.Fs.exists(path) catch { e => fail io_problem(e) }) { return wire.object([]) }
+    let contents = read_text(path)?
+    let offset: u64 = if contents.starts_with("﻿") { 3 } else { 0 }
+    let data = std.json.Value.parse(contents[offset..]) catch { e => fail problem("$path: ${e.format()}") }
+    if !data.is_object() { fail problem("$path: expected a JSON object") }
+    data
+}
+
+pub fn optional_object(path: str) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } {
+    read_object(path) catch {
+        e => {
+            std.sys.Stdio.eprintln(e.message)
+            wire.object([])
+        },
+    }
+}
+
+/// Serialize read-modify-write edits across concurrent sessions and preserve unknown keys.
+priv fn change_field(path: str, key: str, value: Option<std.json.Value>,
+                     merge: bool = false, remove: Option<str> = .None) needs { std.sys.Fs } fails { Problem } {
+    update_object(path) { current =>
+        let next = std.json.object()
+        if current is .Object { keys, values } {
+            for i in 0..keys.len() {
+                if remove is .Some(omit) && keys.get(i) == omit { continue }
+                if keys.get(i) != key { next.push(keys.get(i), values.get(i)) }
+            }
+        }
+        if value is .Some(v) {
+            if merge && v.is_object() { next.push(key, wire.overlay(wire.field(current, key), v)) }
+            else { next.push(key, v) }
+        }
+        next.finish()
+    }?
+}
+
+/// Read after acquiring the lock so simultaneous sessions can safely edit
+/// unrelated preferences. Related fields share a single atomic replacement.
+priv fn update_object(path: str, edit: |std.json.Value| -> std.json.Value)
+    needs { std.sys.Fs } fails { Problem } {
+    try {
+        ensure_parent(path)?
+        std.sys.Fs.with_lock("$path.blood-lock", .Exclusive) {
+            let next = edit(read_object(path)?)
+            let text = std.json.format_pretty(next.encode()) ?? fail problem("Unable to encode $path")
+            std.sys.Fs.write_atomic(path, "$text\n")?
+        }?
+    } catch {
+        std.sys.IoError { kind, path: file } => fail problem("$file: ${kind.message()}"),
+        _ => ?,
+    }
+}
+
+pub fn milliseconds() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / 1_000_000
+}
+
+pub fn iso_now() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall()
+    let iso = std.time.format_rfc3339(wall)
+    let s = iso[0..19].clone()
+    s.push(".")
+    std.text.push_u64_pad_start(mut s, (wall.ns.to_u64() / 1_000_000) % 1000, 3, std.text.Char('0'))
+    s.push("Z")
+    s
+}
+
+pub fn uuid() -> str needs { std.sys.Random } fails { Problem } {
+    let id = std.Uuid.v4() ?? fail problem("Cannot create a random ID.")
+    id.text()
+}

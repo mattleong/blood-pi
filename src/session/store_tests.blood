@@ -1,0 +1,107 @@
+namespace pi
+
+priv fn memory_config() -> Config {
+    Config {
+        paths: Paths { cwd: "/project", agent: "/app", home: "/" },
+        trusted: false, ask_trust: false, global: Settings {}, project: Settings {},
+        effective: Settings {}, sessions: "/store",
+    }
+}
+
+priv fn user_entry(text: str) -> Record {
+    .Message(.User { content: [ai.Block.text(text.clone())], timestamp: 5 })
+}
+
+test "session creation is lazy and failed appends never advance the leaf" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("session")?
+        defer temp.close()?
+        let cfg = memory_config()
+        cfg.sessions = temp.path()
+        let session = Session.create(cfg, true, "test-123")?
+        let path = session.file.clone() ?? ""
+        let _ = session.append(.ModelChange { provider: "local", model_id: "example" })?
+        assert !std.sys.Fs.exists(path)?
+        let id = session.append(user_entry("hello"))?
+        assert std.sys.Fs.exists(path)?
+        let reloaded = Session.open(path)?
+        assert reloaded.context().messages[0].text() == "hello"
+        assert reloaded.leaf == .Some(id.clone())
+        let _ = session.append(.SessionInfo("renamed"))?
+        assert Session.open(path)?.name() == "renamed"
+        assert (try reloaded.append(user_entry("stale append"))).is_err()
+        assert reloaded.leaf == .Some(id)
+        assert reloaded.entries.len() == 2
+    }
+}
+
+test "compaction follows the active branch and edits preserve stored messages" {
+    provide { std.sys.Host } {
+        let s = Session.create(memory_config(), false)?
+        let first = s.append(user_entry("hidden"))?
+        let _ = s.append(user_entry("other branch"))?
+        s.branch(first)?
+        let kept = s.append(user_entry("kept"))?
+        let _ = s.append(.Compaction { summary: "checkpoint", first_kept_entry_id: kept.clone(), tokens_before: 55 })?
+        let _ = s.append(.ContextEdit { target_id: kept.clone(), replacement: .Some(wire.object([("content", .Str("edited"))])) })?
+        let messages = s.context().messages
+        assert messages.len() == 2 && messages[0].text() == "checkpoint"
+        assert messages[1].text() == "edited"
+        assert s.jsonl().contains("kept")
+        let copy = Session.parse(s.jsonl())?
+        assert copy.context().messages[1].text() == "edited"
+        assert copy.path().len() == 4
+        assert wire.field(copy.tree().at(0)?, "children").len() == 2
+        let fork = s.fork(memory_config(), .Some(kept), false)?
+        assert fork.context().messages[1].text() == "kept"
+        assert fork.entries.len() == 2
+    }
+}
+
+test "linear sessions migrate to a linked path and malformed lines are skipped" {
+    let file = r#"{"type":"session","id":"old","timestamp":"2026-01-02T00:00:00Z","cwd":"/project"}
+{"type":"message","message":{"role":"user","timestamp":0,"content":"a"}}
+partial record
+{"type":"message","message":{"role":"hookMessage","customType":"test","display":true,"timestamp":0,"content":"b"}}"#
+    let s = Session.parse(file)?
+    assert s.header.version == 3 && s.path().len() == 2
+    assert s.context().messages[1].text() == "b"
+    assert !s.jsonl().contains("hookMessage")
+}
+
+test "a sequential path, forward link, missing parent and cycle give the same ancestry as the guarded walk" {
+    let session = Session { header: Header { id: "a", timestamp: "", cwd: "/" } }
+    let parents: Vec<Option<str>> = [.None, .Some("0"), .Some("0"), .Some("2"), .Some("8"), .Some("6"),
+                                      .Some("5"), .Some("absent"), .Some("1"), .Some("9")]
+    for i in 0..parents.len() {
+        insert_entry(mut session, Entry {
+            id: "$i", parent_id: parents[i].clone(), timestamp: "", record: user_entry("$i"),
+        })
+    }
+    for i in 0..parents.len() {
+        let leaf = Option.Some("$i")
+        assert session.path_to(leaf) == unordered_path(session, leaf)
+    }
+    assert session.path_to(.None).is_empty() && session.path_to(.Some("bad")).is_empty()
+}
+
+test "fork usage reads ordinary messages directly and defers context edits to projection" {
+    provide { std.sys.Host } {
+        let s = Session.create(memory_config(), false)?
+        let first = s.append(user_entry("opening 😀"))?
+        let reply = ai.Assistant {
+            api: "demo", model: "example", provider: "lab", timestamp: 5, content: [ai.Block.text("reply")],
+            stop_reason: .Stop, usage: ai.Usage { input: 130, output: 4, total_tokens: 134 },
+        }
+        let rows = [user_entry("more"), Record.ThinkingLevelChange(.Medium), Record.Message(.Assistant(reply.clone())),
+                    user_entry("another"), Record.Message(.Assistant(ai.Assistant { stop_reason: .Error, ..reply.clone() }))]
+        for row in move rows {
+            let _ = s.append(move row)?
+            let direct = direct_usage(s, 5000) ?? fail problem("Missing token estimate.")
+            let projected = s.context().usage(5000)
+            assert direct.tokens == projected.tokens && direct.percent == projected.percent
+        }
+        let _ = s.append(.ContextEdit { target_id: first, replacement: .None })?
+        assert direct_usage(s, 5000).is_none()
+    }
+}

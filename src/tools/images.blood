@@ -1,0 +1,155 @@
+namespace pi.tools
+
+/// Match Pi's file sniffing instead of trusting extensions. Animated PNG
+/// and JPEG-LS are excluded from the inline provider formats.
+pub fn image_mime(bytes: [u8]) -> Option<str> {
+    if bytes.len() >= 3 && bytes[0] == 255 && bytes[1] == 216 && bytes[2] == 255 {
+        if bytes.len() == 3 || bytes[3] != 247 { return .Some("image/jpeg") }
+    }
+    if bytes.len() >= 16 && bytes[..8].eq(b"\x89PNG\r\n\x1a\n") &&
+        std.bytes.load_u32_be(bytes, 8) == 13 && bytes[12..16].eq(b"IHDR") {
+        let at: u64 = 8
+        let end = std.num.min(bytes.len(), 4100)
+        while at + 8 <= end {
+            let kind = bytes[at + 4..at + 8]
+            if kind.eq(b"acTL") { return .None }
+            if kind.eq(b"IDAT") { break }
+            at += 12 + std.bytes.load_u32_be(bytes, at).to_u64()
+        }
+        return .Some("image/png")
+    }
+    if bytes.len() >= 6 && (bytes[..6].eq(b"GIF87a") || bytes[..6].eq(b"GIF89a")) { return .Some("image/gif") }
+    if bytes.len() >= 12 && bytes[..4].eq(b"RIFF") && bytes[8..12].eq(b"WEBP") { return .Some("image/webp") }
+    if bytes.len() >= 26 && bytes[..2].eq(b"BM") {
+        let size = std.bytes.load_u32_le(bytes, 2)
+        let pixels = std.bytes.load_u32_le(bytes, 10)
+        let dib = std.bytes.load_u32_le(bytes, 14)
+        if size != 0 && (size < 26 || pixels >= size) { return .None }
+        let offset: u64 = if dib == 12 { 22 }
+            else if dib >= 40 && dib <= 124 && bytes.len() >= 30 { 26 }
+            else { return .None }
+        if pixels >= 14 + dib && std.bytes.load_u16_le(bytes, offset) == 1 &&
+            std.bytes.load_u16_le(bytes, offset + 2) is 1 | 4 | 8 | 16 | 24 | 32 { return .Some("image/bmp") }
+    }
+    .None
+}
+
+pub fn default_image_limits() -> image.Limits { image.Limits { max_base64_bytes: 4_718_592 } }
+
+pub fn image_limits(model: pi.ai.Model) -> image.Limits {
+    let base = default_image_limits()
+    if model.input_limits is .Some(limits) {
+        let resize = pi.wire.field(pi.wire.field(limits, "images"), "resize")
+        let width = pi.wire.count(resize, "maxWidth", base.max_width.to_u64())
+        let height = pi.wire.count(resize, "maxHeight", base.max_height.to_u64())
+        base.max_width = std.num.min(4294967295, std.num.max(1, width)).to_u32()
+        base.max_height = std.num.min(4294967295, std.num.max(1, height)).to_u32()
+        base.max_base64_bytes = std.num.max(1, pi.wire.count(resize, "maxBytes", base.max_base64_bytes))
+    }
+    base
+}
+
+priv fn dimension_note(before: [u8], after: [u8]) -> str {
+    let a = image.probe(before, image.Caps.default()) ?? return ""
+    let b = image.probe(after, image.Caps.default()) ?? return ""
+    if b.w == 0 || a.w == b.w && a.h == b.h { return "" }
+    let scale = ""
+    std.text.push_f64(mut scale, a.w.to_f64() / b.w.to_f64(), 2)
+    "[Image: original ${a.w}x${a.h}, displayed at ${b.w}x${b.h}. Multiply coordinates by $scale to map to original image.]"
+}
+
+pub enum Inline {
+    Ready { block: pi.ai.Block, note: str },
+    Omitted(str),
+}
+
+priv const NOT_CONVERTED: str = "[Image omitted: could not be converted to a supported inline image format.]"
+priv const NOT_RESIZED: str = "[Image omitted: could not be resized below the inline image size limit.]"
+
+priv fn original(bytes: [u8], mime: str) -> pi.ai.Block {
+    .Image { mime_type: mime.clone(), data: std.enc.base64_str(bytes, .Standard) }
+}
+
+priv fn normalized(bytes: [u8], mime: str, resize: bool, limits: image.Limits, move note: str = "") -> Inline {
+    let result: image.NormalizeResult = if resize { image.normalize(bytes, limits) } else { .Unchanged }
+    match move result {
+        .Unchanged => .Ready { block: original(bytes, mime), note },
+        .Content { bytes: data, mime: kind } => {
+            let dimensions = dimension_note(bytes, data.view_of())
+            if !dimensions.is_empty() {
+                if !note.is_empty() { note.push("\n") }
+                note.push(dimensions)
+            }
+            .Ready { block: original(data.view_of(), kind), note }
+        },
+        .SizeError { .. } | .DecodeError | .Unsupported => .Omitted(NOT_RESIZED),
+    }
+}
+
+priv fn inline_image(bytes: [u8], mime: str, resize: bool, limits: image.Limits) -> Inline {
+    let kind = std.text.lower(mime.split(";")[0].trim())
+    if kind is "image/png" | "image/jpeg" | "image/gif" | "image/webp" {
+        return normalized(bytes, kind, resize, limits)
+    }
+    if kind == "image/jpg" { return normalized(bytes, "image/jpeg", resize, limits) }
+    // A BMP can be smaller than every resize limit and still be unsuitable
+    // for providers. Convert it even with automatic resizing disabled.
+    let source = image.decode(bytes, image.Caps.default()) ?? return .Omitted(NOT_CONVERTED)
+    let png = image.png_encode(source) ?? return .Omitted(NOT_CONVERTED)
+    normalized(png.view_of(), "image/png", resize, limits, "[Image converted from $kind to image/png.]")
+}
+
+/// File tags describe conversion. Model-specific resizing happens later,
+/// when the prompt and any preceding queued commands reach the agent.
+pub fn attachment(bytes: [u8], mime: str) -> Inline {
+    inline_image(bytes, mime, false, default_image_limits())
+}
+
+priv fn admit(block: pi.ai.Block, resize: bool, limits: image.Limits) -> Inline {
+    let .Image { data, mime_type } = block else { return .Omitted(NOT_CONVERTED) }
+    let bytes = std.enc.base64_decode_vec(data, .Standard) ?? return .Omitted(NOT_CONVERTED)
+    inline_image(bytes.view_of(), mime_type, resize, limits)
+}
+
+pub fn prepare_prompt(mut prompt: pi.Prompt, settings: pi.ImageSettings, model: pi.ai.Model) {
+    let limits = image_limits(model)
+    let notes: Vec<str> = []
+    for block in move std.mem.take(mut prompt.images) {
+        match admit(block, settings.auto_resize, limits) {
+            .Ready { block: image_block, note } => {
+                prompt.images.push(move image_block)
+                if !note.is_empty() { notes.push(move note) }
+            },
+            .Omitted(reason) => notes.push(move reason),
+        }
+    }
+    if !notes.is_empty() {
+        prompt.text.push("\n\n")
+        prompt.text.push(std.text.join(notes, "\n"))
+    }
+}
+
+/// Tool output may come from another process. Keep the original if the
+/// decoder cannot handle it. The receipt and history use the same content.
+pub fn prepare_tool_images(mut content: Vec<pi.ai.Block>, settings: pi.ImageSettings, model: pi.ai.Model) {
+    if !(content.any { block => block is .Image { .. } }) { return }
+    let limits = image_limits(model)
+    for block in move std.mem.take(mut content) {
+        if block is .Image { .. } && admit(block, settings.auto_resize, limits) is .Ready { block: ready, note } {
+            content.push(move ready)
+            if !note.is_empty() { content.push(pi.ai.Block.text(move note)) }
+        } else { content.push(move block) }
+    }
+}
+
+priv fn image_output(bytes: [u8], mime: str, name: str, settings: pi.ImageSettings, limits: image.Limits) -> Output {
+    let (block, hint) = match inline_image(bytes, mime, settings.auto_resize, limits) {
+        .Ready { block, note } => (move block, move note),
+        .Omitted(reason) => return Output.structured("Read image file $name [$mime]\n$reason"),
+    }
+    let kind = if block is .Image { mime_type, .. } { mime_type } else { mime }
+    let note = "Read image file $name [$kind]"
+    if !hint.is_empty() { note.push("\n$hint") }
+    let structured = pi.wire.overlay(pi.wire.value(block), pi.wire.object([("note", pi.wire.string(note))]))
+    Output { content: [pi.ai.Block.text(move note), block], structured_content: .Some(structured) }
+}

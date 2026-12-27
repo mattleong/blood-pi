@@ -1,0 +1,113 @@
+namespace pi.cosmic
+
+priv fn token_count(n: u64) -> str {
+    if n >= 10000000 { return "${(n.to_f64() / 1000000.0).round().to_u64()}M" }
+    pi.count_label(n)
+}
+
+/// Preserve tiny but nonzero charges. Dollar amounts below one cent are
+/// usually the ones whose last significant digit matters to the caller.
+priv fn dollars(cost: f64) -> str {
+    if cost <= 0.0 { return "$$0" }
+    if cost < 0.0001 { return "$$<0.0001" }
+    let label = "$$${std.text.fmt_f64_fixed(cost, if cost < 0.01 { 4 } else { 2 })}"
+    if cost < 0.01 {
+        while label.ends_with("0") { label = label[..label.len() - 1].clone() }
+    }
+    label
+}
+
+priv struct Metric {
+    plain: str,
+    paint: str,
+    role: str,
+    pair: bool = false,
+    cache: bool = false,
+}
+
+priv fn metrics(data: Footer, s: Settings, theme: pi.tui.Theme, compact: bool) -> Vec<Metric> {
+    let values: Vec<Metric> = []
+    if !data.name.is_empty() && s.visible("session") {
+        let plain = pi.tui.line(data.name)
+        let role = "customMessageLabel"
+        values.push(Metric { plain: plain.clone(), paint: theme.paint(role, plain), role })
+    }
+    let t = data.tokens
+    let input = t.input > 0 && s.visible("metrics.input")
+    if input {
+        let plain = "↑${token_count(t.input)}"
+        values.push(Metric { plain: plain.clone(), paint: theme.paint("syntaxVariable", plain), role: "syntaxVariable" })
+    }
+    if t.output > 0 && s.visible("metrics.output") {
+        let plain = "↓${token_count(t.output)}"
+        values.push(Metric { plain: plain.clone(), paint: theme.paint("thinkingHigh", plain), role: "thinkingHigh", pair: input })
+    }
+    let cache = ""
+    if t.cache_read > 0 && s.visible("metrics.cacheRead") { cache.push(" r${token_count(t.cache_read)}") }
+    if t.cache_write > 0 && !compact && s.visible("metrics.cacheWrite") { cache.push(" w${token_count(t.cache_write)}") }
+    if !cache.is_empty() {
+        let plain = "cache$cache"
+        values.push(Metric { plain: plain.clone(), paint: theme.paint("dim", plain), role: "dim", cache: true })
+    }
+    values
+}
+
+priv fn wrapped(text: str, theme: pi.tui.Theme, role: str, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    for span in pi.tui.wrap_ranges(text, width) {
+        let line = text[span.start..span.end].clone()
+        rows.push(theme.paint(role, pi.tui.clip(line, width, "")))
+    }
+    rows
+}
+
+/// Keep cost on the first row. When no tokens have been used it can
+/// share the checkout row if neither half has to be shortened to fit.
+priv fn totals(data: Footer, s: Settings, theme: pi.tui.Theme, compact: bool, width: u64,
+               mut repo: Vec<Piece>) -> Vec<str> {
+    let values = metrics(data, s, theme, compact)
+    let right: Vec<str> = []
+    if s.visible("metrics.cost") && (data.cost > 0.0 || !data.billing.is_empty()) {
+        let cost = dollars(data.cost)
+        if !data.billing.is_empty() { cost.push(" ${pi.tui.line(data.billing)}") }
+        if values.is_empty() && repo.any({ p => p.key == "location" }) {
+            let end = side_width(repo, .Right, compact)
+            let gap = if end > 0 { 5 } else { 2 }
+            if side_width(repo, .Left, compact) + gap + end + pi.tui.width(cost) <= width {
+                repo.push(Piece { key: "metrics.cost", text: cost, side: .Right, priority: 90,
+                    order: 1000000, role: "syntaxNumber" })
+                return []
+            }
+        }
+        right = wrapped(cost, theme, "syntaxNumber", width)
+    }
+    let head = if right.is_empty() { "" } else { right.remove(0) ?? "" }
+    let available = if head.is_empty() { width } else { room_after(width, pi.tui.width(pi.tui.plain(head)) + 2) }
+    let rows: Vec<str> = []
+    let current = ""
+    let length: u64 = 0
+    for value in values {
+        let sep = if current.is_empty() { "" } else if value.pair { " " } else { " · " }
+        let size = length + pi.tui.width(sep) + pi.tui.width(value.plain)
+        if size <= available {
+            if !sep.is_empty() { current.push(theme.paint("dim", sep)) }
+            current.push(value.paint)
+            length = size
+        } else {
+            if value.cache && compact && !current.is_empty() { continue }
+            if !current.is_empty() || available < width { rows.push(move current) }
+            available = width
+            let lines = wrapped(value.plain, theme, value.role, width)
+            current = lines.pop() ?? ""
+            rows.append_move(move lines)
+            length = pi.tui.width(pi.tui.plain(current))
+        }
+    }
+    if !current.is_empty() { rows.push(move current) }
+    if !head.is_empty() {
+        if rows.is_empty() { rows.push("") }
+        rows[0] = align(rows[0], head, width)
+    }
+    rows.append_move(move right)
+    rows
+}

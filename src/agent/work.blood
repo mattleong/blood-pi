@@ -1,0 +1,170 @@
+namespace pi
+
+/// Drain messages even on an output error. Dropping a receiver while a producer
+/// waits on a bounded channel can otherwise prevent the task scope from joining.
+priv fn pump(mut agent: Agent, events: std.sync.Channel<Update>,
+             cancelled: std.sync.Shared<std.sync.Atomic<bool>>, args: std.json.Value)
+    needs { Runtime, Interaction } fails { Problem } {
+    let batch = Batch {}
+    drain(mut agent, events, cancelled, args, mut batch)?
+}
+
+priv fn drain(mut agent: Agent, events: std.sync.Channel<Update>,
+              cancelled: std.sync.Shared<std.sync.Atomic<bool>>, args: std.json.Value, mut batch: Batch)
+    needs { Runtime, Interaction } fails { Problem } {
+    let input = Interaction.live_input(events)
+    defer dispose_input(move input)
+    let check_every: u64 = if input.is_some() { 1_000_000 } else { 15_000_000 }
+    let last_poll: u64 = 0
+    let problem: Option<Problem> = .None
+    loop {
+        let now = std.sys.Clock.now()
+        if (last_poll == 0 || now - last_poll >= check_every) && problem.is_none() {
+            agent.poll() catch { err => problem = .Some(err) }
+            if agent.warmer.active() { let _ = tick_warming(mut agent) }
+            last_poll = now
+        }
+        if agent.aborted || agent.shutting_down || problem.is_some() || agent.tool_deadline != 0 && now >= agent.tool_deadline {
+            cancelled.with { flag => flag.store(true, .Release) }
+        }
+        let item = match move input {
+            .Some(state) => {
+                let event = receive_live(mut state, mut last_poll)
+                input = .Some(move state)
+                event
+            },
+            .None => {
+                input = .None
+                events.recv_timeout(15_000_000)
+            },
+        }
+        if item is .Err(.Closed) { break }
+        let update = item.ok() ?? { last_poll = 0; continue }
+        if problem.is_some() { continue }
+        publish_update(mut agent, move update, args, mut batch) catch { err => problem = .Some(err) }
+    }
+    if problem is .Some(error) { fail error }
+}
+
+priv fn publish_update(mut agent: Agent, move update: Update, args: std.json.Value, mut batch: Batch) needs { Runtime, Interaction } fails { Problem } {
+    let event: Event = match move update {
+            .Billing(state) => { update_billing(mut agent, move state)?; return },
+            .Provider { .. } => return,
+            .AssistantStart(message) => .MessageStart(.Assistant(message)),
+            .Assistant { usage, delta } => .MessageUpdate { usage, assistant_message_event: delta },
+            .Widget { key, ticket, text } => {
+                if agent.native.widgets.update(key, ticket, text) is .Some(action) { Interaction.present(action)? }
+                return
+            },
+            .Tool { id, name, partial } => .ToolExecutionUpdate {
+                tool_call_id: id.clone(), tool_name: name, args: batch_arguments(batch, id, args), partial_result: partial, parent_tool_call_id: agent.tool_parent.clone(),
+            },
+            .ModelResponse { sequence, row, elapsed, result, payload, images } => {
+                model_finished(mut batch, sequence, row, elapsed, result, move payload, images)
+                batch_notify(batch, mut agent)?
+                return
+            },
+            .Finished { index, outcome, elapsed } => {
+                batch_finish(mut batch, mut agent, index, move outcome, .Some(elapsed))?
+                return
+            },
+            .Shell { chunk } => .BashExecutionUpdate { id: pi.wire.text(args, "id"), delta: chunk },
+        }
+    agent.publish(move event)?
+}
+
+priv struct ModelRequest {
+    level: ai.Thinking,
+    timestamp: u64,
+    prepared: Result<ai.Prepared, Problem>,
+}
+
+priv fn plan_request(mut agent: Agent, model: ai.Model, move t: ai.Transcript, key: Credential, timestamp: u64)
+    -> ModelRequest needs { Runtime } {
+    let level = t.level
+    let tier = t.service_tier.clone()
+    let prepared = try prepare_request(agent, model, move t, key)
+    if !tier.is_empty() && prepared is .Ok(_) {
+        agent.native.openai.last_model = model.key()
+        agent.native.openai.last_tier = tier
+    }
+    ModelRequest { level, timestamp, prepared }
+}
+
+priv fn model_turn(mut agent: Agent, model: ai.Model, move t: ai.Transcript, key: Credential, timestamp: u64, silent: bool = false)
+    -> ai.Assistant needs { Runtime, Interaction } fails { Problem } {
+    let plan = plan_request(mut agent, model, move t, key, timestamp)
+    send_turn(mut agent, model, move plan, silent)?
+}
+
+priv fn send_turn(mut agent: Agent, model: ai.Model, move plan: ModelRequest, silent: bool = false)
+    -> ai.Assistant needs { Runtime, Interaction } fails { Problem } {
+    let ModelRequest { prepared, level, timestamp } = move plan
+    let observe = ai.Observe { billing: agent.billing.is_some() || model.api == "pi-messages" }
+    if agent.native.caller.child() && agent.tool_deadline == 0 && !agent.aborted && !agent.shutting_down {
+        let ticket = agent.native.caller.ticket
+        let answer = provide { Progress.Child(ticket) } {
+            if prepared is .Ok(input) && input.request.insertion.is_some() {
+                let source = shared_input(ticket) ?? fail problem("Inherited request data is unavailable.")
+                defer source.release()
+                let pending = Option.Some(move prepared)
+                source.with { rows =>
+                    let input = std.mem.take(mut pending) ?? Result.Err(problem("Request has already been sent."))
+                    ai.complete_request(model, level, move input, timestamp, silent, observe, rows)
+                }
+            } else { ai.complete_request(model, level, move prepared, timestamp, silent, observe) }
+        }
+        agent.poll()?
+        return answer
+    }
+    let events = std.sync.Channel.new<Update>(128)
+    defer events.release()
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    scope {
+        let task = fork {
+            provide { Progress.Pipe(events.sink(), cancel.share()) } {
+                ai.complete_request(model, level, prepared.clone(), timestamp, silent, observe)
+            }
+        }
+        let sent = try pump(mut agent, events, cancel, .Null)
+        let message = task.join_ok()
+        sent?
+        message
+    }
+}
+
+priv fn run_shell(mut agent: Agent, command: str, id: str) -> tools.Execution needs { Runtime, Interaction } fails { Problem } {
+    let events = std.sync.Channel.new<Update>(64)
+    defer events.release()
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let config = agent.config.clone()
+    let args = wire.object([("id", wire.string(id))])
+    let environment = shell_environment(agent, false)
+    scope {
+        let task = fork {
+            provide { Progress.Pipe(events.sink(), cancel.share()) } {
+                try tools.bash(config, tools.Bash { command: command.clone() }, "", .Some(environment.clone()))
+            }
+        }
+        let sent = try pump(mut agent, events, cancel, args)
+        let result = task.join_ok()
+        sent?
+        result?
+    }
+}
+
+pub fn Agent.bash(mut agent: Agent, command: str, exclude: bool = false, id: str = "") -> ai.Shell
+    needs { Runtime, Interaction } fails { Problem } {
+    if agent.phase != .Idle { fail problem("Already processing a command.") }
+    agent.phase = .Shell
+    agent.aborted = false
+    let outcome = try run_shell(mut agent, command, id)
+    agent.phase = .Idle
+    let result = outcome?
+    let shell = result.message
+    if exclude { shell.exclude_from_context = .Some(true) }
+    let _ = agent.session.append(.Message(.BashExecution(shell.clone())))?
+    shell
+}

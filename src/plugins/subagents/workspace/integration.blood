@@ -1,0 +1,144 @@
+namespace pi.workspace
+
+priv fn entries(g: Git, tree: str) -> Set<str> needs { std.sys.Process } fails { pi.agents.Failure } {
+    let found: Set<str> = Set.new()
+    for p in move g.fields(["ls-tree", "--name-only", "-rz", tree.clone()])? { let _ = found.insert(move p) }
+    found
+}
+
+priv fn changed(path: str) -> pi.agents.Failure {
+    error("workspace_parent_changed", "Parent changed at ${pi.tui.line(path)}. Inspect current files and prepare again.")
+}
+
+priv fn verify_parent(g: Git, current: Capture, prepared: Preparation, rollback: bool)
+    -> Vec<str> needs { IO } fails { pi.agents.Failure } {
+    if !rollback && g.oid(["rev-parse", "--verify", "HEAD"])? != prepared.head { fail changed("HEAD") }
+    if !rollback && current.index_tree != prepared.index { fail changed("the index") }
+    verify_flags(g, prepared.paths)?
+    let drift = difference(g, prepared.base, current.tree)?
+    let differences = if rollback { difference(g, prepared.tested, current.tree)? } else { [] }
+    if difference(g, prepared.base, prepared.tested)? != prepared.paths {
+        fail error("workspace_preparation_stale", "The recorded paths do not match the tested revision.")
+    }
+    let present = entries(g, current.tree)?
+    let touched: Set<str> = Set.new()
+    for path in prepared.paths {
+        let _ = touched.insert(path.clone())
+        if drift.contains(path) && (!rollback || differences.contains(path)) { fail changed(path) }
+        real_parents(g.root, path)?
+        let stat = std.sys.Fs.lstat(std.path.join(g.root, path)) catch {
+            std.sys.IoError { kind: .NotFound, .. } => {
+                if present.contains(path) { fail changed(path) }
+                continue
+            },
+            err => fail io(err),
+        }
+        // An ignored file, directory, or untracked secret would otherwise be
+        // overwritten without ever participating in review or preparation.
+        if !present.contains(path) || !(stat.kind is .File | .Symlink) { fail changed(path) }
+    }
+    [path.clone() for path in drift if !touched.contains(path)]
+}
+
+/// Remove empty directories left by proposed deletions, stopping at the
+/// first nonempty ancestor. Never recursively erase a checkout path.
+priv fn prune(root: str, file: str) needs { std.sys.Fs } {
+    let path = std.path.parent(file) ?? return
+    while path != root && path.starts_with("$root/") {
+        if (std.sys.Fs.lstat(path) ?? return).kind != .Dir { return }
+        std.sys.Fs.remove(path) ?? return
+        path = std.path.parent(path) ?? return
+    }
+}
+
+priv fn install(g: Git, dir: str, tree: str, paths: Vec<str>) needs { IO } fails { pi.agents.Failure } {
+    let index = "$dir/index-${uuid()?}"
+    defer cleanup_index(index)
+    let scratch = Git { scratch: index.clone(), ..g.clone() }
+    let _ = scratch.run(["read-tree", tree.clone()])?
+    let present = entries(g, tree)?
+    let attributes: Vec<str> = []
+    let checkouts: Vec<str> = []
+    for path in paths {
+        real_parents(g.root, path)?
+        if present.contains(path) {
+            if path == ".gitattributes" || path.ends_with("/.gitattributes") { attributes.push(path.clone()) }
+            else { checkouts.push(path.clone()) }
+            continue
+        }
+        let dest = std.path.join(g.root, path)
+        std.sys.Fs.remove(dest) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            e => fail io(e),
+        }
+        prune(g.root, dest)
+    }
+    scratch.update(attributes, ["checkout-index", "-f"])?
+    scratch.update(checkouts, ["checkout-index", "-f"])?
+}
+
+priv fn target_lock(agent_dir: str, path: str) -> Lock needs { IO } fails { pi.agents.Failure } {
+    acquire(writer_root(agent_dir), identity(path)?) catch {
+        err => fail error("workspace_target_busy", "Cannot integrate while the target is busy. ${err.message}"),
+    }
+}
+
+pub struct Integration {
+    pub drift: Vec<str>,
+    pub trees_remain: bool = false,
+    pub lease_unconfirmed: bool = false,
+}
+
+/// Preserve the user's real index. HEAD, staged entries, hidden flags,
+/// excluded paths and both checkouts are checked again after preparation.
+/// On failure the durable integrating state authorizes only safe rollback.
+priv fn Space.publish(mut s: Space, g: Git, p: Preparation, rollback: bool) -> Vec<str>
+    needs { IO } fails { pi.agents.Failure } {
+    if !rollback {
+        let rev = s.record.revision ?? fail error("workspace_revision_stale", "Missing revision.")
+        s.validate_worker(g, rev)?
+        let dir = s.tree(p.id)
+        if !same_repo(g, dir) || identity(dir)? != p.identity { fail error("workspace_prepared_changed", "The prepared tree has been replaced.") }
+        let tested = capture(dir, s.dir, true, s.record.included_paths)?
+        if tested.tree != p.tested { fail error("workspace_prepared_changed", "The prepared checkout changed. Prepare it again.") }
+    }
+    let parent = capture(g.root, s.dir, false, [])?
+    let drift = verify_parent(g, parent, p, rollback)?
+    if !rollback {
+        s.record.status = .Integrating
+        s.write()?
+    }
+    install(g, s.dir, if rollback { p.base } else { p.tested }, p.paths) catch {
+        err => fail error("workspace_integration_unsettled", "Integration stopped. Discard to roll back untouched proposal edits. ${err.message}"),
+    }
+    s.record.status = if rollback { .Discarded } else { .Applied }
+    s.write()?
+    drift
+}
+
+pub fn Space.integrate(mut s: Space, g: Git, agent_dir: str, hooks: pi.agents.Hooks, rollback: bool)
+    -> Integration needs { IO, Writers } fails { pi.agents.Failure } {
+    s.verify_source()?
+    let p = s.record.preparation.clone() ?? fail error("workspace_not_prepared", "Prepare this workspace first.")
+    if rollback != (s.record.status == .Integrating) || !rollback && s.record.status != .Prepared {
+        fail error("workspace_finished", "Cannot integrate from ${s.record.status.label()}.")
+    }
+    if Writers.busy(g.root) { fail error("workspace_target_busy", "A writer is using the parent checkout.") }
+    let root_lock = target_lock(agent_dir, g.root)?
+    let cwd_lock: Option<Lock> = if g.root == s.record.source_cwd { .None }
+        else {
+            let lock = target_lock(agent_dir, s.record.source_cwd) catch {
+                err => { root_lock.release() ?? (); fail err },
+            }
+            .Some(move lock)
+        }
+    let result = try s.publish(g, p, rollback)
+    let uncertain = false
+    if cwd_lock is .Some(held) { uncertain = (try held.release()).is_err() }
+    if (try root_lock.release()).is_err() { uncertain = true }
+    let drift = match move result { .Ok(paths) => paths, .Err(err) => fail err }
+    // Publication is committed. Cleanup failures have a separate recovery
+    // path and must never cause a second attempt at applying the patch.
+    let trees_remain = (try s.cleanup(g, hooks)).is_err()
+    Integration { drift, trees_remain, lease_unconfirmed: uncertain }
+}

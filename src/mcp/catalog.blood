@@ -1,0 +1,99 @@
+namespace pi.mcp
+
+/// Each session owns the transport state and the set of loaded tools.
+/// When the first child arrives, transfer all schemas into one immutable
+/// snapshot in server order. Later children need only share the handle.
+priv struct Catalogs {
+    tables: Vec<Vec<Tool>>,
+}
+
+pub fn Pool.child(mut p: Pool) -> Pool {
+    let child = p.snapshot()
+    child.shared = true
+    child
+}
+
+pub fn Pool.snapshot(mut p: Pool) -> Pool {
+    if !p.servers.is_empty() && p.catalogs.is_none() {
+        let tables: Vec<Vec<Tool>> = []
+        for server in mut p.servers { tables.push(std.mem.take(mut server.tools)) }
+        let group = std.sync.Shared.new<Catalogs>(Catalogs { tables })
+        let old = std.mem.replace(mut p.catalogs, .Some(move group))
+        if move old is .Some(data) { data.release() }
+    }
+    p.duplicate()
+}
+
+pub fn Pool.duplicate(p: Pool) -> Pool {
+    let catalogs: Option<std.sync.Shared<Catalogs>> = if p.catalogs is .Some(data) { .Some(data.share()) } else { .None }
+    Pool { shared: p.shared, waited: p.waited, servers: p.servers.clone(), errors: p.errors.clone(),
+           auto_code: p.auto_code, reachability_warned: p.reachability_warned, loaded: p.loaded.clone(), catalogs }
+}
+
+pub fn Pool.release(move p: Pool) {
+    let Pool { catalogs, .. } = move p
+    if move catalogs is .Some(data) { data.release() }
+}
+
+pub fn Pool.tools<R: std.Storable>(p: Pool, index: u64, read: |Vec<Tool>| -> R from {}) -> R from {} {
+    let .Some(data) = p.catalogs else { return read(p.servers[index].tools) }
+    data.with { shared => read(shared.tables[index]) }
+}
+
+pub fn Pool.exposure(p: Pool, pair: (u64, u64)) -> Exposure {
+    p.tools(pair.0) { table => table[pair.1].exposure }
+}
+
+/// Catalog changes affect only this view. The final owner takes the
+/// original tables back without cloning. Other sessions keep their own
+/// revision until they consume the update through Connections.since.
+pub fn Pool.edit(mut p: Pool) {
+    let data = std.mem.take(mut p.catalogs) ?? return
+    let entries = match move data.try_unwrap() {
+        .Ok(value) => value.tables,
+        .Err(shared) => {
+            defer shared.release()
+            shared.with { current => current.tables.clone() }
+        },
+    }
+    let i: u64 = 0
+    for table in move entries {
+        p.servers[i].tools = move table
+        i += 1
+    }
+}
+
+priv fn sample_server(name: str) -> Server {
+    let declaration = pi.ai.Tool { name: "mcp__${name}__find", description: "Search", parameters: .Null }
+    let tool = Tool { name: "find", declaration, exposure: .Deferred }
+    Server { name: name.clone(), source: "test", scope: "user", config: Config {}, state: .Connected, tools: [move tool] }
+}
+
+test "pool snapshots preserve names, exposures and schema ownership across refresh" {
+    let parent = Pool { servers: [sample_server("one"), sample_server("two")] }
+    defer parent.release()
+    let report = parent.report()
+    let description = parent.description()
+    let child = parent.child()
+    defer child.release()
+    let grandson = child.child()
+    defer grandson.release()
+    assert parent.report() == report && child.description() == description
+    assert !parent.shared && child.shared && grandson.shared
+    if parent.catalogs is .Some(data) { assert data.strong_count() == 3 }
+    else { assert false }
+    let _ = child.loaded.insert("mcp__one__find")
+    assert parent.loaded.is_empty() && grandson.loaded.is_empty()
+    parent.edit()
+    parent.servers[0].tools.clear()
+    assert parent.lookup("mcp__one__find").is_none()
+    assert grandson.lookup("mcp__one__find") == .Some((0, 0))
+    child.edit()
+    child.servers[1].tools[0].exposure = .Hidden
+    assert child.lookup("mcp__two__find").is_none()
+    assert grandson.exposure((1, 0)) == .Deferred
+    assert parent.exposure((1, 0)) == .Deferred
+    grandson.edit()
+    assert grandson.report() == report && grandson.description() == description
+    assert grandson.catalogs.is_none()
+}

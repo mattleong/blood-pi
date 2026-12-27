@@ -1,0 +1,97 @@
+namespace pi.ai
+
+priv fn bedrock_usage(m: Model, raw: std.json.Value) -> Usage {
+    let usage = Usage {
+        input: pi.wire.count(raw, "inputTokens"), output: pi.wire.count(raw, "outputTokens"),
+        cache_read: pi.wire.count(raw, "cacheReadInputTokens"),
+        cache_write: pi.wire.count(raw, "cacheWriteInputTokens"),
+    }
+    if raw.get_view("cacheDetails").is_some() {
+        let count: u64 = 0
+        for detail in move pi.wire.items(pi.wire.field(raw, "cacheDetails")) {
+            if pi.wire.text(detail, "ttl") == "1h" { count += pi.wire.count(detail, "inputTokens") }
+        }
+        usage.long_writes = .Some(count)
+    }
+    usage.price(m.cost)
+    let total = pi.wire.count(raw, "totalTokens")
+    usage.total_tokens = if total == 0 { usage.input + usage.output } else { total }
+    usage
+}
+
+priv fn bedrock_stop(mut s: Stream, reason: str) {
+    match reason {
+        "end_turn" | "stop_sequence" => s.stop(.Stop, reason),
+        "max_tokens" | "model_context_window_exceeded" => s.stop(.Length, reason),
+        "tool_use" => s.stop(.ToolUse, reason),
+        _ => { s.stop(.Error, reason); s.message.error_message = "Provider stopped with: $reason" },
+    }
+}
+
+priv fn bedrock_delta(mut s: Stream, key: str, delta: std.json.Value, mut opaque: Map<str, Vec<u8>>)
+    needs { pi.Progress } fails { pi.Problem } {
+    if delta.get_view("text").is_some() { s.text(key, pi.wire.text(delta, "text")); return }
+    if delta.get_view("toolUse") is .Some(tool) {
+        if s.index(key).is_some() { s.call(key, .{ chunk: pi.wire.text(tool, "input") }) }
+        return
+    }
+    let reason = delta.get_view("reasoningContent") ?? return
+    s.thinking(key, pi.wire.text(reason, "text"), true)
+    let hidden = pi.wire.text(reason, "redactedContent")
+    if hidden.is_empty() {
+        if !opaque.contains(key) { s.signature(key, pi.wire.text(reason, "signature")) }
+        return
+    }
+    let bytes = std.enc.base64_decode_vec(hidden, .Standard) ?? fail pi.problem("Invalid redacted reasoning block.")
+    if !opaque.contains(key) { s.thinking(key, "[Reasoning redacted]") }
+    let chunks = opaque.remove(key) ?? []
+    chunks.append_move(move bytes)
+    opaque.insert(key.clone(), move chunks)
+}
+
+priv fn bedrock_event(mut s: Stream, m: Model, frame: pi.http.AwsEvent, mut opaque: Map<str, Vec<u8>>)
+    needs { pi.Progress } fails { pi.Problem } {
+    let value = frame.payload
+    let index = pi.wire.count(value, "contentBlockIndex")
+    let key = "block.$index"
+    match frame.name {
+        "messageStart" => {
+            if pi.wire.text(value, "role") != "assistant" {
+                fail pi.problem("Unexpected assistant message start but got user message start instead")
+            }
+            s.start()
+        },
+        "contentBlockStart" => {
+            let start = pi.wire.field(value, "start")
+            if start.get_view("toolUse") is .Some(tool) {
+                s.call(key, .{ id: pi.wire.text(tool, "toolUseId"), name: pi.wire.text(tool, "name") })
+            }
+        },
+        "contentBlockDelta" => bedrock_delta(mut s, key, pi.wire.field(value, "delta"), mut opaque)?,
+        "contentBlockStop" => {
+            if opaque.remove(key) is .Some(bytes) { s.signature(key, std.enc.base64_str(bytes, .Standard), true) }
+            s.close(key)
+        },
+        "messageStop" => bedrock_stop(mut s, pi.wire.text(value, "stopReason")),
+        "metadata" => if value.get_view("usage") is .Some(raw) { s.message.usage = bedrock_usage(m, raw) },
+        _ => {},
+    }
+}
+
+priv fn send_bedrock(mut s: Stream, m: Model, req: pi.http.Request, observe: Observe)
+    needs { pi.ws.IO } fails { pi.Problem } {
+    let decoder = pi.http.AwsEvents.new()
+    let opaque: Map<str, Vec<u8>> = Map.new()
+    provider_stream(m, req, observe, "") { _head, bytes => try {
+        for frame in move decoder.feed(bytes)? {
+            if observe.events {
+                let event = pi.wire.object([(frame.name.clone(), frame.payload.clone())])
+                observed_event(m, event)
+            }
+            bedrock_event(mut s, m, frame, mut opaque)?
+        }
+        true
+    }}?
+    decoder.end()?
+    for (key, bytes) in move opaque.into_entries() { s.signature(key, std.enc.base64_str(bytes, .Standard), true) }
+}

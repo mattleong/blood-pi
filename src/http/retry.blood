@@ -1,0 +1,64 @@
+namespace pi.http
+
+/// HTTP retries happen entirely before a successful response is handed to
+/// the stream decoder. They are separate from retrying a completed agent turn.
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RetryPolicy {
+    @std.Json(omit_empty) pub timeout_ms: Option<u64> = .None,
+    pub max_retries: u64 = 0,
+    pub max_retry_delay_ms: u64 = 60_000,
+}
+
+pub fn Head.retryable(head: Head) -> bool {
+    match head.header("x-should-retry") {
+        "true" => true,
+        "false" => false,
+        _ => head.status is 408 | 409 | 429 || head.status >= 500,
+    }
+}
+
+priv fn milliseconds_from(value: str, scale: f64) -> Option<u64> {
+    let delay = (std.num.parse_f64(value) ?? return .None) * scale
+    if !delay.is_finite() { return .None }
+    .Some(std.num.min(9_007_199_254_740_991.0, std.num.max(0.0, delay)).to_u64())
+}
+
+pub fn Head.retry_delay(head: Head, now: u64) -> Option<u64> {
+    if milliseconds_from(head.header("retry-after-ms"), 1.0) is .Some(ms) { return .Some(ms) }
+    let value = head.header("retry-after")
+    if value.is_empty() { return .None }
+    if milliseconds_from(value, 1000.0) is .Some(ms) { return .Some(ms) }
+    let until = date_ms(value)
+    if until == 0 { return .None }
+    .Some(if until > now { until - now } else { 0 })
+}
+
+pub fn retry_delay(attempt: u64) -> u64 needs { std.sys.Random } {
+    let backoff: u64 = 500 << std.num.min(attempt, 4)
+    let random = std.sys.Random.bytes(1) ?? return backoff
+    backoff - (backoff * random[0].to_u64()) / 1024
+}
+
+pub fn wait_retry(delay: u64) needs { std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    let start = std.sys.Clock.now()
+    loop {
+        if pi.Progress.cancelled() { fail pi.problem("Request was aborted.") }
+        let elapsed = (std.sys.Clock.now() - start) / 1_000_000
+        if elapsed >= delay { return }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(20, delay - elapsed).to_i64()))
+    }
+}
+
+test "provider retry timing accepts seconds, HTTP dates, millisecond overrides and vetoes" {
+    let head = Head { status: 429 }
+    assert head.retryable() && head.retry_delay(0).is_none()
+    head.headers.insert("retry-after", "Fri, 25 Dec 2026 18:31:49 GMT")
+    assert head.retry_delay(1798223508000) == .Some(1000)
+    head.headers.insert("retry-after", "0.25")
+    assert head.retry_delay(0) == .Some(250)
+    head.headers.insert("retry-after-ms", "57")
+    assert head.retry_delay(0) == .Some(57)
+    head.headers.insert("x-should-retry", "false")
+    assert !head.retryable()
+}

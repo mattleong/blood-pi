@@ -1,0 +1,220 @@
+namespace pi.openai
+
+pub struct Source {
+    pub auth: pi.Auth,
+    pub model: str,
+    pub env: std.sys.EnvMap,
+}
+
+pub shareable service Subscriptions {
+    fn submit(move source: Source) -> u64
+    fn current(ticket: u64) -> bool
+    fn take(ticket: u64) -> Option<Source>
+    fn finish(ticket: u64, move result: Check)
+    fn receive(ticket: u64) -> Option<Check>
+    fn manual(model: str, move result: Check)
+    fn pending() -> Option<(str, Check)>
+    fn trace(model: str) -> Trace
+    fn cancel()
+}
+
+priv struct Slot {
+    generation: u64 = 0,
+    pending: Option<Source> = .None,
+    ready: Option<Check> = .None,
+    manual: Option<(str, Check)> = .None,
+    trace: Trace = Trace {},
+}
+
+priv fn free_slot(move slot: std.sync.Mutex<Slot>) { let _ = std.sync.Mutex.into_inner(move slot) }
+
+pub layer Subscriptions.Local: Subscriptions needs { pi.kernel.Dispatcher, std.sys.Clock } {
+    let slot: std.sync.Mutex<Slot> = std.sync.Mutex.new<Slot>(Slot {})
+    defer free_slot(move slot)
+    fn submit(move source: Source) -> u64 {
+        let ticket = slot.with { mut s =>
+            s.generation += 1
+            s.trace.select(source.model)
+            s.pending = .Some(move source)
+            s.ready = .None
+            s.generation
+        }
+        pi.kernel.Dispatcher.schedule(.Subscription(ticket))
+        ticket
+    }
+    fn take(ticket: u64) -> Option<Source> {
+        slot.with { mut s =>
+            if ticket != s.generation { return .None }
+            std.mem.take(mut s.pending)
+        }
+    }
+    fn current(ticket: u64) -> bool { slot.with { mut s => ticket == s.generation } }
+    fn finish(ticket: u64, move result: Check) {
+        let now = pi.milliseconds()
+        slot.with { mut s =>
+            if ticket == s.generation {
+                s.trace.record(result, now)
+                s.ready = .Some(move result)
+            }
+        }
+        pi.kernel.Dispatcher.notify()
+    }
+    fn receive(ticket: u64) -> Option<Check> {
+        slot.with { mut s => if ticket == s.generation { std.mem.take(mut s.ready) } else { .None } }
+    }
+    fn manual(model: str, move result: Check) {
+        let now = pi.milliseconds()
+        slot.with { mut s =>
+            s.trace.select(model)
+            s.trace.record(result, now)
+            s.generation += 1
+            s.pending = .None
+            s.ready = .None
+            s.manual = .Some((model.clone(), move result))
+        }
+    }
+    fn pending() -> Option<(str, Check)> { slot.with { mut s => std.mem.take(mut s.manual) } }
+    fn trace(model: str) -> Trace {
+        slot.with { mut s => if s.trace.model == model { s.trace.clone() } else { Trace {} } }
+    }
+    fn cancel() {
+        slot.with { mut s => s.generation += 1; s.pending = .None; s.ready = .None }
+    }
+}
+
+priv layer Watch(ticket: u64): pi.Progress needs { Subscriptions } {
+    fn send(move _update: pi.Update) {}
+    fn cancelled() -> bool { !Subscriptions.current(ticket) }
+}
+
+pub fn refresh(ticket: u64) needs { pi.KeyCommands, pi.http.Routing, Subscriptions, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    let Source { auth, env, .. } = Subscriptions.take(ticket) ?? return
+    let result = provide { std.sys.Env.Fixed(move env), Watch(ticket) } {
+        if (try pi.sync_credentials(mut auth)).is_ok() { usage(auth) } else { unavailable("Unable to read OpenAI credentials.") }
+    }
+    Subscriptions.finish(ticket, move result)
+}
+
+/// Only a retryable failure for the *same* account and token may leave an
+/// old reading on screen. The meter itself is scoped to a model and session.
+priv struct Reading {
+    sample: Option<Snapshot> = .None,
+    identity: str = "",
+    stale: bool = false,
+}
+
+priv fn Reading.accept(mut r: Reading, move result: Check) {
+    match move result {
+        .Current { identity, sample } => r = Reading { identity, sample: .Some(move sample) },
+        .Unavailable { retry_identity, .. } => {
+            if r.sample.is_some() && retry_identity == .Some(r.identity.clone()) { r.stale = true }
+            else { r = Reading {} }
+        },
+    }
+}
+
+pub struct Meter {
+    priv source: Option<Source> = .None,
+    priv model: str = "",
+    priv session: str = "",
+    priv config: UsageConfig = UsageConfig {},
+    priv reading: Reading = Reading {},
+    priv ticket: u64 = 0,
+    priv last_attempt: u64 = 0,
+    priv next_paint: u64 = 0,
+    pub quota: Option<pi.plugins.Quota> = .None,
+    pub status: str = "",
+}
+
+pub fn Meter.new() -> Meter { Meter {} }
+
+pub fn Meter.stop(mut m: Meter) needs { Subscriptions } {
+    if m.ticket != 0 { Subscriptions.cancel() }
+    m = Meter {}
+}
+
+pub fn eligible(a: pi.Agent, usage: UsageConfig) -> bool {
+    let i = a.selected ?? return false
+    let provider = a.registry.models[i].provider
+    if !(provider is "openai-codex" | "openai") { return false }
+    !usage.show_only_on_subscription_models || a.registry.auth.is_oauth(provider)
+}
+
+pub fn Meter.activate(mut m: Meter, a: pi.Agent, visible: bool) needs { Subscriptions, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let .Some(s) = a.native.openai.settings else { m.stop(); return }
+    let manual = Subscriptions.pending()
+    if !visible || !eligible(a, s.usage) || !a.registry.auth.available("openai-codex") { m.stop(); return }
+    let selected = a.selected ?? return
+    let model = a.registry.models[selected].key()
+    let changed = m.model != model || m.session != a.session.header.id ||
+        m.config.refresh_interval_ms != s.usage.refresh_interval_ms ||
+        m.config.show_only_on_subscription_models != s.usage.show_only_on_subscription_models
+    if changed || m.source is .Some(prev) && !prev.auth.same_access(a.registry.auth) { m.stop() }
+    m.model = model.clone()
+    m.session = a.session.header.id.clone()
+    m.config = s.usage
+    if !a.options.offline && m.source.is_none() && !pi.offline_environment() {
+        m.source = .Some(Source { model: model.clone(), auth: a.registry.auth.clone(), env: std.sys.Env.snapshot() })
+    }
+    if move manual is .Some((for_model, result)) {
+        m.ticket = 0
+        if for_model == model {
+            m.last_attempt = std.sys.Clock.now()
+            m.reading.accept(move result)
+        }
+    }
+    m.next_paint = 0
+    let _ = m.tick()
+}
+
+/// The worker wakes the terminal when a pending request completes.
+pub fn Meter.deadline(m: Meter) -> u64 {
+    let paint = if m.reading.sample.is_some() { m.next_paint } else { std.u64.MAX }
+    if m.ticket != 0 || m.source.is_none() { return paint }
+    std.num.min(paint, m.last_attempt + m.config.refresh_interval_ms * 1_000_000)
+}
+
+/// Poll only the interested terminal. Background work is a single flight
+/// scoped to the displayed account and gets revoked on reset or shutdown.
+pub fn Meter.tick(mut m: Meter) -> bool needs { std.sys.Clock, Subscriptions } {
+    if m.source.is_none() && m.reading.sample.is_none() && m.quota.is_none() { return false }
+    let now = std.sys.Clock.now()
+    if m.ticket != 0 {
+        if Subscriptions.receive(m.ticket) is .Some(result) {
+            m.ticket = 0
+            m.reading.accept(move result)
+            m.next_paint = 0
+        }
+    } else if (m.last_attempt == 0 || now >= m.last_attempt + m.config.refresh_interval_ms * 1000000) && m.source is .Some(source) {
+        m.ticket = Subscriptions.submit(source.clone())
+        m.last_attempt = now
+    }
+    if now < m.next_paint { return false }
+    let .Some(reading) = m.reading.sample else {
+        let changed = m.quota.is_some()
+        m.quota = .None
+        m.status = ""
+        return changed
+    }
+    let wall = pi.milliseconds()
+    m.next_paint = now + 1000000000
+    let quota = reading.quota(m.config, wall, m.reading.stale)
+    if m.quota is .Some(previous) { if previous == quota { return false } }
+    m.status = quota.status()
+    m.quota = .Some(move quota)
+    true
+}
+
+test "transient quota failures retain only same-account readings and recovery clears the stale flag" {
+    let r = Reading {}
+    r.accept(.Current { identity: "a", sample: Snapshot { captured: 10 } })
+    r.accept(unavailable("busy", "a"))
+    assert r.stale && r.sample.is_some()
+    r.accept(.Current { identity: "a", sample: Snapshot { captured: 20 } })
+    assert !r.stale && r.sample is .Some(snapshot) && snapshot.captured == 20
+    r.accept(unavailable("different account", "b"))
+    assert r.sample.is_none() && !r.stale
+    r.accept(.Current { identity: "a", sample: Snapshot { captured: 30 } })
+    r.accept(unavailable("access denied"))
+    assert r.sample.is_none() && r.identity.is_empty()
+}

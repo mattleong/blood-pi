@@ -1,0 +1,170 @@
+namespace pi.previews
+
+/// A report is usable only when a single recognized command produced it.
+/// Reject pipelines, quoted arguments and compound commands up front.
+priv fn invocation(command: str) -> str {
+    for c in command.chars() {
+        if c > 127 || !std.text.is_ascii_alnum(c.to_u8()) && !(c is '_' | '/' | '.' | '@' | ':' | '=' | ' ' | '-') { return "" }
+    }
+    let words = std.text.split_whitespace(command)
+    if words.is_empty() { return "" }
+    let i: u64 = 0
+    if words[0] is "pnpm" | "npm" | "yarn" | "bun" {
+        i += 1
+        if i < words.len() && words[i] == "--filter" { i += 2 }
+        if i < words.len() && words[i] is "exec" | "run" { i += 1 }
+    } else if words[0] == "npx" { i += 1 }
+    if i >= words.len() { return "" }
+    std.text.join([words[j].clone() for j in i..words.len()], " ")
+}
+
+/// Repeated summaries may be different shards or separate watch runs.
+priv fn unique_line(lines: Vec<str>, pattern: str) -> Option<str> {
+    let rule = regex.Matcher.compile(pattern, .{}) ?? return .None
+    let found: Option<str> = .None
+    for line in lines {
+        if !regex.is_match(rule, line) { continue }
+        if found.is_some() { return .None }
+        found = .Some(line.clone())
+    }
+    found
+}
+
+priv fn captured(text: str, pattern: str) -> Option<regex.Captures> {
+    let rule = regex.Matcher.compile(pattern, .{}) ?? return .None
+    rule.captures(text)
+}
+
+priv fn number(row: str, captures: regex.Captures, index: u64) -> u64 {
+    let value = captures.text(row, index) ?? return 0
+    std.num.parse_u64(value) ?? 0
+}
+
+priv fn mentions(lines: Vec<str>, rule: str, except: str = "") -> bool {
+    let pattern = regex.Matcher.compile(rule, .{}) ?? return true
+    for row in lines {
+        if row != except && regex.is_match(pattern, row) { return true }
+    }
+    false
+}
+
+priv fn test_count(lines: Vec<str>, failed: bool) -> str {
+    let row = unique_line(lines, r#"^\s*Tests:?\s+.+$"#) ?? return ""
+    let c = captured(row, r#"^\s*Tests:?\s+(?:(\d{1,9}) failed(?: \| |, ))?(\d{1,9}) passed(?: \| (\d{1,9}) skipped)?(?: \((\d{1,9})\)|, (\d{1,9}) total)$"#) ?? return ""
+    let errors = number(row, c, 1)
+    let passed = number(row, c, 2)
+    let skipped = number(row, c, 3)
+    if passed + errors + skipped != number(row, c, 4) + number(row, c, 5) { return "" }
+    if failed { return if errors == 0 { "" } else { "${pi.grouped_count(errors)} failed" } }
+    if passed == 0 || errors > 0 || mentions(lines, r#"(?i)\b(?:fail|error:|[1-9]\d* errors?\b)"#) { return "" }
+    let result = "${pi.grouped_count(passed)} passed"
+    if skipped > 0 { result.push(" · ${pi.grouped_count(skipped)} skipped") }
+    result
+}
+
+priv fn lint_count(lines: Vec<str>, failed: bool) -> str {
+    let pattern = r#"^(?:Found (\d{1,9}) warnings? and (\d{1,9}) errors?\.|✖ (\d{1,9}) problems? \((\d{1,9}) errors?, (\d{1,9}) warnings?\))$"#
+    let row = unique_line(lines, pattern) ?? return ""
+    let c = captured(row, pattern) ?? return ""
+    let warnings = number(row, c, 1) + number(row, c, 5)
+    let errors = number(row, c, 2) + number(row, c, 4)
+    if c.get(3).is_some() && number(row, c, 3) != errors + warnings { return "" }
+    if errors > 0 { return if failed { counted(errors, "error") } else { "" } }
+    if failed || mentions(lines, r#"(?i)\b(?:errors?|warnings?|failed)\b"#, row) { return "" }
+    if warnings > 0 { counted(warnings, "warning") } else { "no issues" }
+}
+
+priv fn diagnostics_count(lines: Vec<str>) -> str {
+    let summary = regex.Matcher.compile(r#"^Found \d+ errors?\b"#, .{}) ?? return ""
+    let diagnostic = regex.Matcher.compile(r#"^(?:.+\(\d+,\d+\): )?error TS\d+: "#, .{}) ?? return ""
+    let total: Option<u64> = .None
+    let n: u64 = 0
+    for row in lines {
+        if regex.is_match(diagnostic, row) { n += 1 }
+        if !regex.is_match(summary, row) { continue }
+        if total.is_some() { return "" }
+        let c = captured(row, r#"^Found (\d{1,9}) errors?(?: in .+)?\.$"#) ?? return ""
+        total = .Some(number(row, c, 1))
+    }
+    let count = total ?? n
+    if count > 0 && (n == 0 || n == count) { counted(count, "error") } else { "" }
+}
+
+priv fn git_count(run: str, lines: Vec<str>) -> str {
+    if run is "git status --short" | "git status -s" | "git status --porcelain" | "git status --porcelain=v1" {
+        let rule = regex.Matcher.compile(r#"^(?:\?\?|[ MADRCUT][ MADRCUT]) .+$"#, .{}) ?? return ""
+        for row in lines { if !regex.is_match(rule, row) { return "" } }
+        return if lines.len() == 1 { "1 entry" } else { "${pi.grouped_count(lines.len())} entries" }
+    }
+    if lines.is_empty() || !matches(r#"^git diff .*--(?:short)?stat(?: |$)"#, run) { return "" }
+    let row = lines[lines.len() - 1]
+    let c = captured(row, r#"^\s*(\d{1,9}) files? changed(?:, (\d{1,9}) insertions?\(\+\))?(?:, (\d{1,9}) deletions?\(-\))?$"#) ?? return ""
+    let label = counted(number(row, c, 1), "file")
+    if c.get(2).is_some() || c.get(3).is_some() {
+        label.push(" · +${pi.grouped_count(number(row, c, 2))} −${pi.grouped_count(number(row, c, 3))}")
+    }
+    label
+}
+
+priv fn build_count(lines: Vec<str>) -> str {
+    if lines.is_empty() || !matches(r#"^✓ built in \d+(?:\.\d+)?m?s$"#, lines[lines.len() - 1]) { return "" }
+    let pattern = r#"^✓ (\d{1,9}) modules? transformed\.$"#
+    let row = unique_line(lines, pattern) ?? return ""
+    let c = captured(row, pattern) ?? return ""
+    counted(number(row, c, 1), "module")
+}
+
+priv fn command_evidence(command: str, text: str, failed: bool) -> str {
+    let run = invocation(command.trim())
+    let name = run[..run.find(" ") ?? run.len()]
+    if !(name is "test" | "vitest" | "jest" | "lint" | "eslint" | "oxlint" | "typecheck" | "tsc" | "git" | "build" |
+        "vite") || name == "vite" && run != "vite build" && !run.starts_with("vite build ") { return "" }
+    let lines = pi.tui.plain(text).trim_end().lines()
+    if lines.is_empty() || lines.len() > 50_000 { return "" }
+    if failed {
+        let status = lines.pop() ?? return ""
+        if !matches(r#"^Command exited with code [1-9]\d*$"#, status) { return "" }
+        while !lines.is_empty() && lines[lines.len() - 1].trim().is_empty() { let _ = lines.pop() ?? break }
+    }
+    if mentions(lines, r#"(?i)^(?:\[Showing .*output|Command (?:exited|timed out|aborted))"#) { return "" }
+    match name {
+        "vitest" | "test" | "jest" => test_count(lines, failed),
+        "lint" | "eslint" | "oxlint" => lint_count(lines, failed),
+        "tsc" | "typecheck" | "build" if failed => diagnostics_count(lines),
+        "build" | "vite" if !failed => build_count(lines),
+        "git" if !failed => git_count(run, lines),
+        _ => "",
+    }
+}
+
+test "shell reports require a complete invocation with one consistent result" {
+    let tests = " Test Files  4 passed (4)\n      Tests  \x1b[32m565 passed\x1b[39m (565)\n Duration 8.2s\n"
+    let lint = "Found 0 warnings and 0 errors.\nFinished in 50ms on 10 files."
+    assert command_evidence("pnpm --filter @cosmic/tools run test", tests, false) == "565 passed"
+    assert command_evidence("npx jest", "Tests: 13 passed, 13 total", false) == "13 passed"
+    assert command_evidence("vitest run", "Tests  7 passed | 1 skipped (8)", false) == "7 passed · 1 skipped"
+    assert command_evidence("pnpm lint", lint, false) == "no issues"
+    assert command_evidence("oxlint .", "Found 2 warnings and 0 errors.", false) == "2 warnings"
+    assert command_evidence("npm run build", "✓ 512 modules transformed.\ndist/index.js\n✓ built in 418ms", false) == "512 modules"
+    assert command_evidence("git diff --cached --stat", " a | 3 ++-\n 1 file changed, 2 insertions(+), 1 deletion(-)", false) == "1 file · +2 −1"
+    assert command_evidence("git status --short", " M src/file.ts\n?? data/\n", false) == "2 entries"
+    for (cmd, output) in [
+        ("cat test.log", tests.clone()), ("pnpm test || true", tests.clone()), ("vitest run", "$tests$tests"),
+        ("pnpm test", "Tests  5 passed (8)"), ("pnpm test", "${tests}1 failed"),
+        ("pnpm lint", "error: prior step failed\n$lint"), ("pnpm lint", "Found 1 warning and 0 errors.\n$lint"),
+        ("pnpm build", "✓ 512 modules transformed."), ("git status -s", " M path\nwarning: incomplete"),
+    ] { assert command_evidence(cmd, output, false).is_empty() }
+}
+
+test "a failed command needs a nonzero exit and never claims a successful count" {
+    let status = "\n\nCommand exited with code 1"
+    let diag = "a.ts(1,2): error TS2304: Cannot find name 'a'."
+    assert command_evidence("pnpm typecheck", "$diag\nFound 1 error in a.ts:1.$status", true) == "1 error"
+    assert command_evidence("tsc --noEmit", "$diag\n$diag$status", true) == "2 errors"
+    assert command_evidence("pnpm test", "Tests  3 failed | 4 passed (7)$status", true) == "3 failed"
+    assert command_evidence("eslint .", "✖ 4 problems (3 errors, 1 warning)$status", true) == "3 errors"
+    assert command_evidence("tsc", "Found 1 error.\n$diag\nFound 1 error.$status", true).is_empty()
+    assert command_evidence("pnpm test", "Tests 5 passed (5)$status", true).is_empty()
+    assert command_evidence("pnpm lint", "Found 0 warnings and 0 errors.$status", true).is_empty()
+    assert command_evidence("pnpm test", "Tests 2 failed | 1 passed (3)\nCommand aborted", true).is_empty()
+}

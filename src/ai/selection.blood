@@ -1,0 +1,314 @@
+namespace pi
+
+@derive(Copy)
+pub struct Selection {
+    pub index: u64,
+    pub level: Option<ai.Thinking> = .None,
+}
+
+priv fn split_level(text: str) -> (str, Option<ai.Thinking>) {
+    if (try text.rfind(":")) is .Ok(at) {
+        if ai.Thinking.parse(text[at + 1..]) is .Some(level) {
+            return (text[..at].clone(), .Some(level))
+        }
+    }
+    (text.clone(), .None)
+}
+
+priv fn dated_id(id: str) -> bool {
+    if id.len() < 9 || id.byte(id.len() - 9) != '-' { return false }
+    for i in id.len() - 8..id.len() {
+        if id.byte(i) < '0' || id.byte(i) > '9' { return false }
+    }
+    true
+}
+
+priv fn prefer(candidate: ai.Model, best: ai.Model) -> bool {
+    let rank = candidate.rank ?? 0
+    let current = best.rank ?? 0
+    if rank != current { return rank < current }
+    let dated = dated_id(candidate.id)
+    if dated != dated_id(best.id) { return !dated }
+    candidate.id > best.id
+}
+
+@derive(Copy, Eq)
+priv enum Lookup { Configured, InlineKey, Available }
+
+priv struct Query {
+    priv provider: str = "",
+    priv lookup: Lookup = .Configured,
+    priv exact: bool = false,
+    priv scope: Set<str> = Set.new(),
+}
+
+priv struct Prefix {
+    priv index: u64,
+    priv text: str,
+}
+
+priv fn in_pool(registry: Registry, model: ai.Model, q: Query) -> bool {
+    model.kind == .Chat && (q.provider.is_empty() || std.text.lower(model.provider) == q.provider) &&
+        (q.lookup != .Available || registry.available.contains(model.provider)) &&
+        (q.scope.is_empty() || q.scope.contains(model.key()))
+}
+
+/// Providers themselves can include slashes. Prefer the longest registered
+/// prefix and keep the remainder of the id verbatim, including any other slash.
+priv fn split_provider(registry: Registry, text: str, q: Query) -> Option<Prefix> {
+    let best: Option<Prefix> = .None
+    let length: u64 = 0
+    for i in 0..registry.models.len() {
+        let model = registry.models[i]
+        let n = model.provider.len()
+        if n <= length || n >= text.len() || !in_pool(registry, model, q) { continue }
+        let slash = n
+        while slash < text.len() && text.byte(slash) == ' ' { slash += 1 }
+        if slash >= text.len() || text.byte(slash) != '/' || !text.is_char_boundary(n) { continue }
+        if std.text.lower(text[..n]) != std.text.lower(model.provider) { continue }
+        let tail = text[slash + 1..].trim()
+        if tail.is_empty() { continue }
+        length = n
+        best = .Some(Prefix { index: i, text: tail })
+    }
+    best
+}
+
+priv fn usable(reg: Registry, i: u64, lookup: Lookup) -> bool {
+    lookup != .InlineKey && reg.available.contains(reg.models[i].provider)
+}
+
+priv fn model_candidates(registry: Registry, text: str, q: Query) -> Vec<u64> {
+    let term = std.text.lower(text.trim())
+    if term.is_empty() { return [] }
+    let prefix = split_provider(registry, text, q)
+    let named: Option<u64> = .None
+    let raw: Vec<u64> = []
+    let similar: Vec<u64> = []
+    for i in 0..registry.models.len() {
+        let m = registry.models[i]
+        if !in_pool(registry, m, q) { continue }
+        let id = std.text.lower(m.id)
+        if id == term { raw.push(i) }
+        if prefix is .Some(p) && m.provider == registry.models[p.index].provider {
+            let sub = std.text.lower(p.text)
+            if id == sub { named = .Some(i) }
+            else if id == term && (named.is_none() || std.text.lower(registry.models[named ?? i].id) != sub) {
+                named = .Some(i)
+            } else if !q.exact && (id.contains(sub) || std.text.lower(m.name).contains(sub)) {
+                let best = named ?? i
+                let previous = std.text.lower(registry.models[best].id)
+                if named.is_none() || previous != sub && previous != term && prefer(m, registry.models[best]) {
+                    named = .Some(i)
+                }
+            }
+        }
+        if !q.exact && (id.contains(term) || std.text.lower(m.name).contains(term)) { similar.push(i) }
+    }
+    if named is .Some(index) {
+        if usable(registry, index, q.lookup) { return [index] }
+        let others = [i for i in raw if i != index && usable(registry, i, q.lookup)]
+        if others.is_empty() { return [index] }
+        if others.len() == 1 { return others }
+        others.push(index)
+        return others
+    }
+    if !raw.is_empty() { return raw }
+    if similar.is_empty() { return [] }
+    let available = [i for i in similar if usable(registry, i, q.lookup)]
+    if !available.is_empty() { similar = available }
+    let best = similar[0]
+    for i in similar {
+        if prefer(registry.models[i], registry.models[best]) { best = i }
+    }
+    [i for i in similar if registry.models[i].id == registry.models[best].id]
+}
+
+priv struct Matches {
+    priv indices: Vec<u64>,
+    priv level: Option<ai.Thinking> = .None,
+    priv warning: str = "",
+}
+
+priv fn matches_for(registry: Registry, pattern: str, query: Query) -> Matches {
+    let text = pattern.trim()
+    let level: Option<ai.Thinking> = .None
+    let warning = ""
+    loop {
+        let indices = model_candidates(registry, text, query)
+        if !indices.is_empty() { return Matches { indices, level, warning } }
+        let colon = text.rfind(":") ?? break
+        let suffix = text[colon + 1..]
+        if ai.Thinking.parse(suffix) is .Some(value) {
+            if level.is_none() && warning.is_empty() { level = .Some(value) }
+        } else if query.lookup == .Available {
+            warning = "Invalid thinking level \"$suffix\" in pattern \"$text\". Using default instead."
+            level = .None
+        } else { break }
+        text = text[..colon].clone()
+    }
+    Matches { indices: [] }
+}
+
+priv fn select_one(reg: Registry, pattern: str, matches: Matches, lookup: Lookup) -> Selection fails { Problem } {
+    let level = matches.level
+    if matches.indices.is_empty() { fail problem("Model \"$pattern\" not found. Use --list-models to see available models.") }
+    if matches.indices.len() == 1 { return Selection { index: matches.indices[0], level } }
+    let available = [i for i in matches.indices if usable(reg, i, lookup)]
+    if available.len() == 1 { return Selection { index: available[0], level } }
+    let candidates = [reg.models[i].key() for i in matches.indices]
+    candidates.sort()
+    let names = std.text.join(candidates, ", ")
+    let hint = if lookup == .InlineKey { "--api-key does not choose a provider." }
+        else if available.is_empty() { "No matching provider is authenticated." }
+        else { "More than one matching provider is authenticated." }
+    fail problem("Model \"$pattern\" is ambiguous across providers: $names. $hint Use --provider or provider/model.")
+}
+
+/// A partial or ambiguous reference belongs in the interactive picker.
+priv fn exact_reference(a: Agent, text: str) -> Option<Selection> {
+    let query = Query { lookup: .Available, exact: true }
+    for entry in a.scope { let _ = query.scope.insert(a.registry.models[entry.index].key()) }
+    let candidates = model_candidates(a.registry, text.trim(), query)
+    if candidates.len() != 1 { return .None }
+    .Some(Selection { index: candidates[0] })
+}
+
+pub fn Registry.select(registry: Registry, pattern: str, provider: str = "") -> Selection fails { Problem } {
+    let q = Query { provider: std.text.lower(provider) }
+    select_one(registry, pattern, matches_for(registry, pattern, q), q.lookup)?
+}
+
+priv fn resolve_cli(mut reg: Registry, opts: Options, mut warnings: Vec<str>) -> Selection fails { Problem } {
+    let pattern = opts.model
+    let query = Query {
+        provider: std.text.lower(opts.provider), lookup: if opts.api_key.is_empty() { .Configured } else { .InlineKey },
+    }
+    let matches = matches_for(reg, pattern, query)
+    if !matches.indices.is_empty() { return select_one(reg, pattern, matches, query.lookup)? }
+
+    let prefix = split_provider(reg, pattern.trim(), query)
+    let target = if prefix is .Some(p) { p.index } else if !query.provider.is_empty() {
+        reg.models.find_index { model => in_pool(reg, model, query) } ?? fail problem("Unknown provider \"${opts.provider}\". Use --list-models to see available providers/models.")
+    } else { fail problem("Model \"$pattern\" not found. Use --list-models to see available models.") }
+    let provider = reg.models[target].provider.clone()
+    let text = if prefix is .Some(p) { p.text.clone() } else { pattern.trim() }
+    let (id, level) = if opts.thinking.is_none() { split_level(text) } else { (text, Option.None<ai.Thinking>) }
+    for (name, preferred) in ai.defaults() {
+        if name != provider { continue }
+        target = reg.models.find_index { m => m.provider == provider && m.kind == .Chat && m.id == preferred } ?? target
+        break
+    }
+    let model = reg.models[target].clone()
+    model.name = id.clone()
+    model.id = id.clone()
+    if (opts.thinking ?? level ?? .Off) != .Off { model.reasoning = true }
+    warnings.push("Model \"$id\" not found for provider \"$provider\". Using custom model id.")
+    let _ = reg.custom.insert(model.key())
+    reg.models.push(move model)
+    Selection { index: reg.models.len() - 1, level }
+}
+
+priv fn scope_patterns(a: Agent, cfg: Config) -> Vec<str> {
+    if a.live_scope is .Some(patterns) { return patterns.clone() }
+    if a.options.scope.is_empty() { cfg.effective.enabled_models.clone() } else { a.options.scope.clone() }
+}
+
+priv fn scope_pattern(registry: Registry, pattern: str) -> Matches fails { Problem } {
+    let query = Query { lookup: .Available }
+    if !(pattern.contains("*") || pattern.contains("?") || pattern.contains("[")) {
+        return matches_for(registry, pattern, query)
+    }
+    let (base, level) = split_level(pattern)
+    query.exact = true
+    let indices = model_candidates(registry, base, query)
+    if indices.is_empty() {
+        let glob = Glob.compile(base, .{ insensitive: true })?
+        for i in 0..registry.models.len() {
+            let m = registry.models[i]
+            if in_pool(registry, m, query) && (glob.matches(m.key()) || glob.matches(m.id)) { indices.push(i) }
+        }
+    }
+    Matches { indices, level }
+}
+
+priv fn scoped(registry: Registry, patterns: Vec<str>, mut warnings: Vec<str>) -> Vec<Selection> fails { Problem } {
+    let seen: Set<u64> = Set.new()
+    let selected: Vec<Selection> = []
+    for pattern in patterns {
+        let found = scope_pattern(registry, pattern)?
+        if found.indices.is_empty() { warnings.push("No models match pattern \"$pattern\"") }
+        if !found.warning.is_empty() { warnings.push(found.warning.clone()) }
+        if found.indices.len() > 1 && !(pattern.contains("*") || pattern.contains("?") || pattern.contains("[")) {
+            let names = [registry.models[i].provider.clone() for i in found.indices]
+            let text = std.text.join(names, ", ")
+            warnings.push("Pattern \"$pattern\" matches several providers: $text. Use provider/id to choose one.")
+        }
+        for index in found.indices {
+            if seen.insert(index) { selected.push(Selection { index, level: found.level }) }
+        }
+    }
+    selected
+}
+
+pub fn Registry.scope(registry: Registry, patterns: Vec<str>) -> Vec<Selection> fails { Problem } {
+    let warnings: Vec<str> = []
+    scoped(registry, patterns, mut warnings)?
+}
+
+pub fn Registry.initial(registry: Registry, opts: Options, settings: Settings, scope: Vec<Selection>)
+    -> Option<Selection> fails { Problem } {
+    if !opts.model.is_empty() { return .Some(registry.select(opts.model, opts.provider)?) }
+    if !scope.is_empty() {
+        for item in scope {
+            let model = registry.models[item.index]
+            if model.id == settings.default_model && model.provider == settings.default_provider { return .Some(item) }
+        }
+        return .Some(scope[0])
+    }
+    if exact_chat(registry, settings.default_provider, settings.default_model) is .Some(selection) {
+        return .Some(selection)
+    }
+    for (provider, id) in ai.defaults() {
+        if provider_default(registry, provider, id) is .Some(selection) { return .Some(selection) }
+    }
+    for name in registry.recommended.keys_view() {
+        if provider_default(registry, name, "") is .Some(selection) { return .Some(selection) }
+    }
+    for i in 0..registry.models.len() {
+        let m = registry.models[i]
+        if m.kind == .Chat && registry.available.contains(m.provider) { return .Some(Selection { index: i }) }
+    }
+    .None
+}
+
+priv fn token_count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let scale: u64 = if n < 1000000 { 1000 } else { 1000000 }
+    let suffix = if scale == 1000 { "K" } else { "M" }
+    let whole = n / scale
+    if n % scale == 0 { return "$whole$suffix" }
+    let tenths = ((n % scale) * 10 + scale / 2) / scale
+    "${whole + tenths / 10}.${tenths % 10}$suffix"
+}
+
+pub fn Registry.table(registry: Registry, query: str) -> str {
+    let models = registry.chat_models()
+    if models.is_empty() { return "No models available. Use /login to log into a provider via OAuth or API key.\n" }
+    models.sort_by { a, b =>
+        if a.provider == b.provider { std.text.cmp(a.id, b.id) } else { std.text.cmp(a.provider, b.provider) }
+    }
+    let rows: Vec<Vec<str>> = [["provider", "model", "context", "max-out", "thinking", "images"]]
+    for m in models {
+        if !fuzzy_contains("${m.provider} ${m.id} ${m.label}", query) { continue }
+        rows.push([m.provider.clone(), m.id.clone(), token_count(m.context_window), token_count(m.max_tokens),
+            if m.reasoning { "yes" } else { "no" }, if m.input.contains("image") { "yes   " } else { "no    " }])
+    }
+    if rows.len() == 1 { return "No models matching \"$query\"\n" }
+    let widths = std.text.column_widths(rows)
+    let result = ""
+    for row in rows {
+        std.text.push_row(mut result, row, widths)
+    }
+    result
+}

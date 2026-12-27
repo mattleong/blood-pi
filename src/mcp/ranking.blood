@@ -1,0 +1,146 @@
+namespace pi.mcp
+
+priv fn add_word(mut words: Vec<str>, move text: str) {
+    if text.is_empty() { return }
+    let word = std.text.lower(text)
+    if word is "a" | "an" | "and" | "are" | "as" | "at" | "be" | "by" | "for" | "from" | "in" | "is"
+        | "it" | "of" | "on" | "or" | "that" | "the" | "this" | "to" | "with" { return }
+    if word.len() > 4 && word.ends_with("ies") { words.push("${word[..word.len() - 3]}y"); return }
+    if word.len() > 4 {
+        for ending in ["ches", "shes", "sses", "xes", "zes"] {
+            if word.ends_with(ending) { words.push(word[..word.len() - 2].clone()); return }
+        }
+    }
+    if word.len() > 3 && word.ends_with("s") && !word.ends_with("ss") { words.push(word[..word.len() - 1].clone()) }
+    else { words.push(move word) }
+}
+
+priv fn tokenize(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let current = ""
+    let lower = false
+    for c in text.chars() {
+        let alpha = std.text.is_alphanumeric(std.text.Char(c))
+        if !alpha || lower && c >= 'A' && c <= 'Z' {
+            add_word(mut words, move current)
+            current = ""
+        }
+        if alpha { std.text.push_char(mut current, std.text.Char(c)) }
+        lower = c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+    }
+    add_word(mut words, move current)
+    words
+}
+
+priv fn schema_terms(value: std.json.Value, mut text: str, depth: u64 = 0) {
+    if depth > 32 || !value.is_object() { return }
+    if value.get_view("description").is_some() { text.push(" ${pi.wire.text(value, "description")}") }
+    if value.get_view("properties") is .Some(props) {
+        for field in pi.wire.keys(props) {
+            text.push(" $field")
+            schema_terms(pi.wire.field(props, field), mut text, depth + 1)
+        }
+    }
+    if value.get_view("items") is .Some(items) { schema_terms(items, mut text, depth + 1) }
+    for key in ["anyOf", "allOf", "oneOf"] {
+        for item in pi.wire.items(pi.wire.field(value, key)) { schema_terms(item, mut text, depth + 1) }
+    }
+}
+
+pub struct Searchable {
+    pub tool: pi.ai.Tool,
+    pub summary: str = "",
+    pub exposure: Exposure = .Direct,
+}
+
+priv struct Document {
+    pub names: Vec<str>,
+    pub local: Vec<str>,
+    pub group: Vec<str>,
+    pub terms: Map<str, u64>,
+    pub count: u64,
+}
+
+@derive(Copy)
+priv struct Match {
+    pub index: u64,
+    pub exact: bool,
+    pub score: f64,
+    pub covered: u64,
+}
+
+/// Pi's field-weighted BM25. Exact name and term coverage break ties before
+/// the score, so a long description cannot drown out a tool's name.
+pub fn rank(tools: Vec<Searchable>, query: str, limit: u64) -> Vec<pi.ai.Tool> {
+    let terms: Set<str> = Set.new()
+    for token in move tokenize(query) { let _ = terms.insert(move token) }
+    if terms.is_empty() || tools.is_empty() || limit == 0 { return [] }
+    let docs: Vec<Document> = []
+    let total: u64 = 0
+    for entry in tools {
+        let name = entry.tool.name
+        let parts = name.split("__")
+        let text = entry.tool.description.clone()
+        schema_terms(entry.tool.parameters, mut text)
+        let words = tokenize(text)
+        let counts: Map<str, u64> = Map.new()
+        for word in words { counts.insert(word.clone(), 1 + (counts.get(word) ?? 0)) }
+        total += words.len()
+        docs.push(Document {
+            names: tokenize(name), local: tokenize(parts[parts.len() - 1]), group: tokenize(entry.summary),
+            count: words.len(), terms: counts,
+        })
+    }
+    let avg = std.num.max(1.0, total.to_f64() / docs.len().to_f64())
+    let scores: Vec<(str, f64)> = []
+    let bonus = 0.0
+    for word in terms.items() {
+        let frequency: u64 = 0
+        for doc in docs {
+            if doc.names.contains(word) || doc.terms.contains(word) || doc.group.contains(word) { frequency += 1 }
+        }
+        let idf = std.f64.ln(1.0 + ((docs.len() - frequency).to_f64() + 0.5) / (frequency.to_f64() + 0.5))
+        bonus += idf
+        scores.push((word.clone(), idf))
+    }
+    let wanted = normalized(std.text.lower(query.trim()))
+    let matches: Vec<Match> = []
+    for i in 0..docs.len() {
+        let doc = docs[i]
+        let norm = 1.2 * (0.25 + 0.75 * doc.count.to_f64() / avg)
+        let score = 0.0
+        let covered: u64 = 0
+        for (word, idf) in scores {
+            let count = (doc.terms.get(word) ?? 0).to_f64()
+            let weight = 2.2 * count / (count + norm)
+            if doc.names.contains(word) { weight += 3.0 }
+            if doc.group.contains(word) { weight += 0.5 }
+            if weight > 0.0 { covered += 1 }
+            score += idf * weight
+        }
+        if covered == 0 { continue }
+        let all = !doc.local.is_empty()
+        for word in doc.local { if !terms.contains(word) { all = false } }
+        if all { score += bonus }
+        let key = normalized(std.text.lower(tools[i].tool.name))
+        matches.push(Match { index: i, score, covered, exact: key == wanted || key.ends_with("__$wanted") })
+    }
+    matches.sort_by { a, b =>
+        if a.exact != b.exact { if a.exact { .Less } else { .Greater } }
+        else if a.covered != b.covered { if a.covered > b.covered { .Less } else { .Greater } }
+        else if a.score != b.score { if a.score > b.score { .Less } else { .Greater } }
+        else if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+    }
+    [tools[matches[i].index].tool.clone() for i in 0..std.num.min(matches.len(), limit)]
+}
+
+test "BM25 ranks local names, splits identifiers and indexes schema properties" {
+    let candidates: Vec<Searchable> = [
+        Searchable { tool: pi.ai.Tool { name: "mcp__notes__fetch_note", description: "Read entries", parameters: .Null } },
+        Searchable { tool: pi.ai.Tool { name: "mcp__notes__other", description: "fetch note fetch note", parameters:
+            std.json.Value.parse(r#"{"properties":{"topicId":{"type":"string"}}}"#)? } },
+    ]
+    assert rank(candidates, "fetchNote", 2)[0].name == "mcp__notes__fetch_note"
+    assert rank(candidates, "topics", 1)[0].name == "mcp__notes__other"
+    assert rank(candidates, "the and", 1).is_empty()
+}

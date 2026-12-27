@@ -1,0 +1,294 @@
+namespace pi
+
+@derive(Copy, Eq)
+pub enum Mode { Interactive, Print, Json, Rpc }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Screen { Regular, Fullscreen }
+
+@derive(Eq)
+pub enum SessionTarget {
+    Fresh,
+    Latest,
+    Choose,
+    Resume { id: str },
+    Fork { id: str },
+}
+
+pub struct Resources {
+    pub packages: Vec<str> = [],
+    pub skills: Vec<str> = [],
+    pub templates: Vec<str> = [],
+    pub themes: Vec<str> = [],
+    pub no_extensions: bool = false,
+    pub no_mcp: bool = false,
+    pub no_skills: bool = false,
+    pub no_templates: bool = false,
+    pub no_themes: bool = false,
+    pub no_context: bool = false,
+}
+
+pub struct ToolSelection {
+    pub include: Option<Vec<str>> = .None,
+    pub exclude: Vec<str> = [],
+    pub disabled: bool = false,
+    pub no_builtin: bool = false,
+}
+
+pub struct Options {
+    pub mode: Mode = .Interactive,
+    pub plugins: plugins.Overrides = plugins.Overrides {},
+    pub screen: Option<Screen> = .None,
+    pub model: str = "",
+    pub profile_set: str = "",
+    pub speed: openai.Tier = .Normal,
+    pub provider: str = "",
+    pub scope: Vec<str> = [],
+    pub thinking: Option<pi.ai.Thinking> = .None,
+    pub api_key: str = "",
+    pub session: SessionTarget = .Fresh,
+    pub session_id: str = "",
+    pub session_dir: str = "",
+    pub agent_dir: str = "",
+    pub persist: bool = true,
+    pub resume_flags: Vec<str> = [],
+    pub name: str = "",
+    pub tools: ToolSelection = ToolSelection {},
+    pub resources: Resources = Resources {},
+    pub theme: str = "",
+    pub system_prompt: Option<str> = .None,
+    pub append: Vec<str> = [],
+    pub trust: Option<bool> = .None,
+    temporary_trust: Map<str, bool> = Map.new(),
+    pub offline: bool = false,
+    pub verbose: bool = false,
+}
+
+priv enum Action {
+    Start,
+    Help,
+    Version,
+    ListModels { search: str },
+    ListPlugins,
+    Export { source: str },
+    Manage { command: str, args: Vec<str> },
+}
+
+priv struct Args {
+    priv action: Action = .Start,
+    priv options: Options = Options {},
+    priv files: Vec<str> = [],
+    priv messages: Vec<str> = [],
+    priv warnings: Vec<str> = [],
+}
+
+pub struct Problem { pub message: str }
+
+pub fn problem(message: str) -> Problem { Problem { message: message.clone() } }
+
+priv fn csv(text: str) -> Vec<str> {
+    [item.trim() for item in text.split(",") if !item.trim().is_empty()]
+}
+
+priv fn validate_tools(names: Vec<str>) fails { Problem } {
+    let exact = false
+    let relative = false
+    for name in names {
+        if name.starts_with("+") || name.starts_with("-") {
+            if name.len() == 1 || name.contains("*") {
+                fail problem("Tool modifiers require an exact tool name.")
+            }
+            relative = true
+        } else { exact = true }
+    }
+    if exact && relative { fail problem("Cannot mix plain tool names with +name or -name modifiers.") }
+}
+
+priv fn checked_target(mut opts: Options, move target: SessionTarget) fails { Problem } {
+    if opts.session != .Fresh { fail problem("Choose only one session source.") }
+    opts.session = target
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || i + 1 == id.len() { return false }
+        if c != '.' && c != '-' && c != '_' { return false }
+    }
+    true
+}
+
+priv fn option_value(argv: Vec<str>, flag: str, mut next: u64) -> str fails { Problem } {
+    if next >= argv.len() { fail problem("$flag requires a value") }
+    let value = argv[next].clone()
+    next += 1
+    value
+}
+
+priv fn choice_value(argv: Vec<str>, flag: str, mut next: u64, choices: str) -> str fails { Problem } {
+    if next >= argv.len() || argv[next].starts_with("-") { fail problem("$flag requires $choices") }
+    option_value(argv, flag, mut next)?
+}
+
+priv fn parse_args(argv: Vec<str>, terminal: bool) -> Args fails { Problem } {
+    let rest: Vec<str> = []
+    let directory = ""
+    let i: u64 = 0
+    let literal = false
+    while i < argv.len() {
+        let item = argv[i]
+        i += 1
+        if item == "--" { literal = true }
+        if !literal && item == "--agent-dir" {
+            directory = option_value(argv, item, mut i)?
+            if directory.is_empty() { fail problem("--agent-dir requires a directory.") }
+        } else { rest.push(item.clone()) }
+    }
+    let args = parse_options(rest, terminal)?
+    args.options.agent_dir = directory
+    args
+}
+
+priv fn parse_options(argv: Vec<str>, terminal: bool) -> Args fails { Problem } {
+    let args = Args {}
+    if !argv.is_empty() && argv[0] is "install" | "remove" | "uninstall" | "update" | "list" | "config" | "auth" | "mcp" {
+        args.action = .Manage { command: argv[0].clone(), args: argv.slice(1, argv.len()) }
+        return args
+    }
+    let opts = Options {}
+    let positional = false
+    let print = !terminal
+    let next: u64 = 0
+    while next < argv.len() {
+        let begin = next
+        let arg = argv[next]
+        next += 1
+        if arg.starts_with("@") {
+            args.files.push(arg[1..].clone())
+            continue
+        }
+        if positional || !arg.starts_with("-") || arg.starts_with("---") {
+            args.messages.push(arg.clone())
+            continue
+        }
+        match arg {
+            "--" => positional = true,
+            "--help" | "-h" => args.action = .Help,
+            "--version" | "-v" => return Args { action: .Version },
+            "--print" | "-p" => print = true,
+            "--list-plugins" => args.action = .ListPlugins,
+            "--preset" => opts.plugins.preset = .Some(plugins.Preset.parse(option_value(argv, arg, mut next)?)?),
+            "--minimal" | "--no-plugins" => opts.plugins.preset = .Some(.Minimal),
+            "--plugins" => {
+                let names = csv(option_value(argv, arg, mut next)?)
+                let ids: Vec<plugins.Id> = []
+                for name in names { ids.push(plugins.Id.parse(name)?) }
+                opts.plugins.only = .Some(move ids)
+            },
+            "--plugin" | "--no-plugin" => {
+                let names = csv(option_value(argv, arg, mut next)?)
+                for name in names { opts.plugins.changes.push((plugins.Id.parse(name)?, arg == "--plugin")) }
+            },
+            "--mode" => {
+                let value = choice_value(argv, arg, mut next, "text, json, or rpc")?
+                opts.mode = match value {
+                    "text" => .Interactive,
+                    "json" => .Json,
+                    "rpc" => .Rpc,
+                    _ => fail problem("Invalid mode \"$value\". Valid values: text, json, rpc"),
+                }
+            },
+            "--provider" => opts.provider = option_value(argv, arg, mut next)?,
+            "--fast" => { if opts.speed != .Ultrafast { opts.speed = .Priority } },
+            "--ultrafast" => opts.speed = .Ultrafast,
+            "--subagents-profile-set" => opts.profile_set = option_value(argv, arg, mut next)?,
+            "--model" => opts.model = option_value(argv, arg, mut next)?,
+            "--models" => opts.scope = csv(option_value(argv, arg, mut next)?),
+            "--api-key" => opts.api_key = option_value(argv, arg, mut next)?,
+            "--thinking" => {
+                let level = option_value(argv, arg, mut next)?
+                if pi.ai.Thinking.parse(level) is .Some(value) { opts.thinking = .Some(value) }
+                else { args.warnings.push("Invalid thinking level \"$level\". Valid values: off, minimal, low, medium, high, xhigh, max") }
+            },
+            "--list-models" => {
+                let search = if next < argv.len() && !argv[next].starts_with("-") && !argv[next].starts_with("@") {
+                    option_value(argv, arg, mut next)?
+                } else { "" }
+                args.action = .ListModels(search)
+            },
+            "--export" => args.action = .Export(option_value(argv, arg, mut next)?),
+            "--session" => checked_target(mut opts, .Resume(option_value(argv, arg, mut next)?))?,
+            "--session-id" => {
+                let id = option_value(argv, arg, mut next)?
+                if !valid_id(id) { fail problem("Invalid session ID \"$id\".") }
+                opts.session_id = id
+            },
+            "--session-dir" => opts.session_dir = option_value(argv, arg, mut next)?,
+            "--continue" | "-c" => checked_target(mut opts, .Latest)?,
+            "--resume" | "-r" => checked_target(mut opts, .Choose)?,
+            "--fork" => checked_target(mut opts, .Fork(option_value(argv, arg, mut next)?))?,
+            "--no-session" => opts.persist = false,
+            "--name" | "-n" => {
+                opts.name = option_value(argv, "--name", mut next)?.trim()
+                if opts.name.is_empty() { fail problem("--name requires a non-empty value") }
+            },
+            "--tools" | "-t" => {
+                let names = csv(option_value(argv, arg, mut next)?)
+                validate_tools(names)?
+                opts.tools.include = .Some(names)
+            },
+            "--exclude-tools" | "-xt" => opts.tools.exclude = csv(option_value(argv, arg, mut next)?),
+            "--no-tools" | "-nt" => opts.tools.disabled = true,
+            "--no-builtin-tools" | "-nbt" => opts.tools.no_builtin = true,
+            "--extension" | "-e" => opts.resources.packages.push(option_value(argv, arg, mut next)?),
+            "--skill" => opts.resources.skills.push(option_value(argv, arg, mut next)?),
+            "--prompt-template" => opts.resources.templates.push(option_value(argv, arg, mut next)?),
+            "--theme" => opts.resources.themes.push(option_value(argv, arg, mut next)?),
+            "--use-theme" => opts.theme = choice_value(argv, arg, mut next, "a theme name")?,
+            "--no-extensions" | "-ne" => opts.resources.no_extensions = true,
+            "--no-mcp" => opts.resources.no_mcp = true,
+            "--no-skills" | "-ns" => opts.resources.no_skills = true,
+            "--no-prompt-templates" | "-np" => opts.resources.no_templates = true,
+            "--no-themes" => opts.resources.no_themes = true,
+            "--no-context-files" | "-nc" => opts.resources.no_context = true,
+            "--system-prompt" => opts.system_prompt = .Some(option_value(argv, arg, mut next)?),
+            "--append-system-prompt" => opts.append.push(option_value(argv, arg, mut next)?),
+            "--approve" | "-a" => opts.trust = .Some(true),
+            "--no-approve" | "-na" => opts.trust = .Some(false),
+            "--verbose" => opts.verbose = true,
+            "--offline" => opts.offline = true,
+            "--tui-mode" => {
+                let value = choice_value(argv, arg, mut next, "regular or fullscreen")?
+                opts.screen = match value {
+                    "regular" => .Some(.Regular),
+                    "fullscreen" => .Some(.Fullscreen),
+                    _ => fail problem("Invalid TUI mode \"$value\". Valid values: regular, fullscreen"),
+                }
+            },
+            _ => fail problem("Unknown option: $arg"),
+        }
+        if arg is "--tools" | "-t" | "--exclude-tools" | "-xt" | "--no-tools" | "-nt" | "--no-builtin-tools" |
+            "-nbt" | "--extension" | "-e" | "--no-extensions" | "-ne" | "--no-mcp" | "--skill" | "--no-skills" |
+            "-ns" | "--prompt-template" | "--no-prompt-templates" | "-np" | "--theme" | "--no-themes" |
+            "--no-context-files" | "-nc" | "--system-prompt" | "--append-system-prompt" | "--approve" |
+            "-a" | "--no-approve" | "-na" | "--models" | "--fast" | "--ultrafast" | "--subagents-profile-set" | "--preset" | "--minimal" | "--no-plugins" | "--plugins" | "--plugin" | "--no-plugin" {
+            opts.resume_flags.append_move(argv.slice(begin, next))
+        }
+    }
+    if opts.mode == .Interactive && print { opts.mode = .Print }
+    if opts.mode == .Rpc && !args.files.is_empty() { fail problem("RPC mode does not accept @file arguments.") }
+    if !opts.provider.is_empty() && opts.model.is_empty() { fail problem("--provider requires --model") }
+    if !opts.api_key.is_empty() && opts.model.is_empty() && opts.scope.is_empty() {
+        fail problem("--api-key requires --model or --models")
+    }
+    if !opts.session_id.is_empty() && !(opts.session is .Fresh | .Fork { .. }) {
+        fail problem("--session-id conflicts with --session, --resume or --continue.")
+    }
+    if !opts.persist && opts.session is .Fork { .. } { fail problem("--fork cannot be combined with --no-session.") }
+    args.options = opts
+    args
+}
+

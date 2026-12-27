@@ -1,0 +1,258 @@
+namespace pi
+
+priv fn queue_rpc(mut agent: Agent, move prompt: Prompt, steer: bool) -> RpcWork
+    needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    queue_input(mut agent, move prompt, steer)?
+    report_rpc(agent.queue_event())?
+    .Data(disposition("queued"))
+}
+
+priv fn rpc_apply(mut a: Agent, command: RpcCommand) -> RpcWork needs { Runtime } fails { Problem } {
+    let old = a.thinking
+    let work: RpcWork = match command {
+        .Prompt { message, images, streaming_behavior } => {
+            let input = Prompt { text: message.clone(), images: images.clone() }
+            if a.phase == .Idle || bundled_input(a, message).is_some() {
+                .Prompt(input)
+            } else if a.phase == .Compacting {
+                fail problem(COMPACT_INPUT_ERROR)
+            } else if streaming_behavior is "steer" | "followUp" {
+                queue_rpc(mut a, move input, streaming_behavior == "steer")?
+            } else {
+                fail problem("Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.")
+            }
+        },
+        .Steer { message, images } => queue_rpc(mut a, Prompt { text: message.clone(), images: images.clone() }, true)?,
+        .FollowUp { message, images } => queue_rpc(mut a, Prompt { text: message.clone(), images: images.clone() }, false)?,
+        .Abort => { if a.phase != .Idle { a.aborted = true }; .Done },
+        .AbortRetry => { if a.phase == .Retrying { a.aborted = true }; .Done },
+        .AbortBash => { cancel_shells(a); .Done },
+        .ClearQueue => {
+            let previous = wire.without(wire.value(a.queue_event()), "type")
+            a.steering.clear()
+            a.follow_up.clear()
+            report_rpc(a.queue_event())?
+            .Data(previous)
+        },
+        .NewSession(parent) => .Change(.New(parent.clone())),
+        .GetState => .Data(wire.value(a.state())),
+        .SetModel { provider, model_id } => {
+            let index = a.registry.models.find_index { m =>
+                m.kind == .Chat && m.id == model_id && m.provider == provider && a.registry.available.contains(m.provider)
+            } ?? fail problem("Model not found: $provider/$model_id")
+            a.select(Selection { index })?
+            .Data(a.registry.models[index].describe())
+        },
+        .CycleModel => {
+            if a.cycle()? {
+                .Data(wire.object([
+                    ("model", a.model()?.describe()), ("thinkingLevel", wire.value(a.thinking)), ("isScoped", .Bool(!a.scope.is_empty())),
+                ]))
+            } else { .Data(.Null) }
+        },
+        .GetAvailableModels => {
+            let models = [m.describe() for m in a.registry.models if m.kind == .Chat && a.registry.available.contains(m.provider)]
+            .Data(wire.object([("models", wire.array(move models))]))
+        },
+        .SetThinkingLevel(level) => { a.set_thinking(level)?; .Done },
+        .CycleThinkingLevel => {
+            if a.cycle_thinking()? is .Some(level) { .Data(wire.object([("level", wire.value(level))])) }
+            else { .Data(.Null) }
+        },
+        .GetAvailableThinkingLevels => .Data(wire.object([("levels", wire.value(a.levels()))])),
+        .SetSteeringMode(mode) => { save_setting(mut a, "steeringMode", wire.value(mode))?; .Done },
+        .SetFollowUpMode(mode) => { save_setting(mut a, "followUpMode", wire.value(mode))?; .Done },
+        .SetAutoCompaction(enabled) => { save_setting(mut a, "compaction.enabled", .Bool(enabled))?; .Done },
+        .SetAutoRetry(enabled) => { save_setting(mut a, "retry.enabled", .Bool(enabled))?; .Done },
+        .Compact(instructions) => .Compact(instructions.clone()),
+        .Bash { command: script, exclude_from_context } => .Bash { command: script.clone(), exclude: exclude_from_context },
+        .GetSessionStats => .Data(wire.value(a.stats())),
+        .ExportHtml(path) => .Data(wire.object([("path", .Str(a.session.export_html(path, viewer_options(a))?))])),
+        .SwitchSession(path) => .Change(.Resume(path.clone())),
+        .Fork(id) => .Change(.Fork { id: id.clone() }),
+        .Clone => {
+            let leaf = a.session.leaf.clone() ?? fail problem("Cannot clone session: no current entry selected")
+            .Change(.Fork { id: leaf, include: true })
+        },
+        .GetForkMessages => .Data(a.fork_messages()),
+        .GetEntries(since) => .Data(rpc_entries(a.session, since)?),
+        .GetTree => .Data(wire.object([("tree", a.session.tree()), ("leafId", wire.value(a.session.leaf))])),
+        .GetLastAssistantText => {
+            if a.last_text() is .Some(text) { .Data(wire.object([("text", .Str(text))])) } else { .Data(wire.object([])) }
+        },
+        .SetSessionName(name) => {
+            a.rename(name)?
+            report_rpc(.SessionInfoChanged(a.session.name()))?
+            .Done
+        },
+        .GetMessages => .Data(wire.object([("messages", wire.value(a.session.context().messages))])),
+        .GetCommands => .Data(rpc_commands(a)),
+    }
+    if old != a.thinking { report_rpc(.ThinkingLevelChanged(a.thinking))? }
+    work
+}
+
+priv fn dispatch_rpc(mut agent: Agent, line: str) -> Option<(RequestId, RpcWork)> needs { Runtime, Inbox } fails { Problem } {
+    let request = std.json.Value.parse(line) catch {
+        error => {
+            let parse = RequestId { command: "parse" }
+            parse.reject("Failed to parse command: ${error.format()}")?
+            return .None
+        },
+    }
+    let kind = wire.text(request, "type")
+    let id: Option<std.json.Value> = if (try request.get("id")) is .Ok(value) { .Some(value) } else { .None }
+    let target = RequestId { id, command: kind.clone() }
+    let command = std.json.decode<RpcCommand>(line) catch {
+        error => {
+            let detail = error.format()
+            if detail.contains("variant") || detail.contains("tag") || detail.contains("expected RpcCommand") { target.reject("Unknown command: $kind")? }
+            else { target.reject("Invalid $kind command: $detail")? }
+            return .None
+        },
+    }
+    let work = rpc_apply(mut agent, command) catch {
+        err => { target.reject(err.message)?; return .None },
+    }
+    if !agent.native.feedback.is_empty() {
+        for action in move std.mem.take(mut agent.native.feedback) { rpc_present(action)? }
+    }
+    match move work {
+        // The abort command promises idle, including all original tool-end
+        // events. Signal cancellation immediately and reply at the owner loop.
+        .Done => {
+            if command is .Abort && agent.phase != .Idle { Inbox.after_idle(move target) }
+            else { target.ok()? }
+        },
+        .Data(data) => target.ok(.Some(data))?,
+        .Prompt(input) => return .Some((target, .Prompt(move input))),
+        .Bash { command, exclude } => {
+            let id = if target.id is .Some(v) { v.as_str() ?? "" } else { "" }
+            let ticket = start_shell(mut agent, command, exclude, id)
+            Inbox.track_shell(ticket, move target)
+        },
+        .Compact(instructions) if agent.phase != .Idle => {
+            if agent.phase == .Compacting || !Inbox.defer_compaction(target, instructions) {
+                target.reject("Compaction already in progress.")?
+            } else { agent.aborted = true }
+        },
+        action => {
+            if agent.phase != .Idle { target.reject("Agent is busy.")? }
+            else { return .Some((target, action)) }
+        },
+    }
+    .None
+}
+
+priv fn rpc_question(query: ui.Query) -> std.json.Value needs { Runtime, Inbox } fails { Problem } {
+    kernel.Dispatcher.dialog(true)
+    defer kernel.Dispatcher.dialog(false)
+    let raw = wire.value(query)
+    let method = wire.text(raw, "type")
+    if method == "get_editor_text" { return .Str("") }
+    let id = rpc_ui(method, wire.without(raw, "type"))?
+    Inbox.answer(id)?
+}
+
+priv fn release_commands(move commands: std.sync.Mutex<Vec<RequestId>>) {
+    let _ = std.sync.Mutex.into_inner(move commands)
+}
+
+pub layer Interaction.Rpc: Interaction needs { Runtime, Inbox, Termination } {
+    let commands: std.sync.Mutex<Vec<RequestId>> = std.sync.Mutex.new<Vec<RequestId>>([])
+    defer release_commands(move commands)
+    fn shell_finished(ticket: u64, _command: str, result: Result<ai.Shell, Problem>) fails { Problem } {
+        let target = Inbox.finish_shell(ticket) ?? return
+        match result {
+            .Err(e) => target.reject(e.message)?,
+            .Ok(shell) => {
+                let data = wire.without(wire.without(wire.without(wire.value(shell), "timestamp"), "command"), "excludeFromContext")
+                target.ok(.Some(data))?
+            },
+        }
+    }
+    fn command_finished(error: Option<str>) fails { Problem } {
+        let next = commands.with { mut requests => try requests.pop() }
+        let target = next.ok() ?? return
+        if error is .Some(message) { target.reject(message)? }
+        else { target.ok(.Some(disposition("handled")))? }
+    }
+    fn emit(event: Event) fails { Problem } { report_rpc(event)? }
+    fn present(action: ui.Action) fails { Problem } { rpc_present(action)? }
+    fn question(query: ui.Query) -> std.json.Value fails { Problem } { rpc_question(query)? }
+    fn poll(mut agent: Agent) fails { Problem } {
+        if interrupt(mut agent) { cancel_shells(agent); return }
+        for _ in 0..32 {
+            let line = Inbox.next(false)? ?? {
+                if Inbox.ended() {
+                    agent.shutting_down = true
+                    agent.aborted = true
+                    cancel_shells(agent)
+                }
+                break
+            }
+            if dispatch_rpc(mut agent, line)? is .Some(pair) {
+                let (target, work) = pair
+                if work is .Prompt(input) && bundled_input(agent, input.text).is_some() {
+                    commands.with { mut requests => requests.push(move target) }
+                    agent.native.command = .Some(input.clone())
+                    return
+                }
+                target.reject("Agent is busy.")?
+            }
+        }
+    }
+}
+
+priv fn rpc_compact(mut agent: Agent, target: RequestId, instructions: str) needs { Runtime, Interaction } fails { Problem } {
+    let result = agent.compact(instructions) catch { e => { target.reject(e.message)?; return } }
+    target.ok(.Some(wire.value(result)))?
+}
+
+priv fn run_rpc(mut agent: Agent, mut timing: StartupTimings) -> u8 needs { Runtime, Inbox, Interaction, Termination } fails { Problem } {
+    agent.start()?
+    defer retire_services(mut agent, .None)
+    mark_startup(mut timing, "activatePlugins")
+    print_timings(timing)
+    present_feedback(mut agent)?
+    while !agent.shutting_down && !interrupt(mut agent) {
+        Inbox.idle()?
+        if Inbox.take_compaction() is .Some(request) {
+            let (target, instructions) = request
+            rpc_compact(mut agent, target, instructions)?
+            continue
+        }
+        if agent.warmer.active() { let _ = tick_warming(mut agent) }
+        if !agent.shells.is_empty() { poll_shells(mut agent)? }
+        let .Some(line) = Inbox.next(agent.shells.is_empty() && agent.native.intercom == 0 && !agent.watching() && !agent.warmer.active())? else {
+            if Inbox.ended() || interrupt(mut agent) { finish_shells(mut agent)?; break }
+            let delivered = idle_delivery(mut agent) catch { e => { std.sys.Stdio.eprintln(e.message); false } }
+            if !delivered { let _ = Termination.readable(if !agent.shells.is_empty() { 5 } else if agent.watching() { 25 } else { 80 }) }
+            continue
+        }
+        let _ = receive_catalogs(mut agent)?
+        let (target, work) = dispatch_rpc(mut agent, line)? ?? continue
+        match move work {
+            .Change(session) => {
+                finish_shells(mut agent)?
+                let result = agent.change(session) catch { e => { target.reject(e.message)?; continue } }
+                present_feedback(mut agent)?
+                target.ok(.Some(wire.value(result)))?
+            },
+            .Prompt(input) => {
+                let prepared = agent.prepare(move input) catch {
+                    err => { target.reject(err.message)?; continue },
+                }
+                let .Some(prompt) = prepared else { target.ok(.Some(disposition("handled")))?; continue }
+                let (model, batch) = admit_prompt(mut agent, move prompt) catch { e => { target.reject(e.message)?; continue } }
+                target.ok(.Some(disposition("started")))?
+                let _ = run_batch(mut agent, model, move batch) catch {
+                    e => { std.sys.Stdio.eprintln(e.message); continue },
+                }
+            },
+            .Compact(instructions) => rpc_compact(mut agent, target, instructions)?,
+            .Done | .Data(_) | .Bash { .. } => {},
+        }
+    }
+    0
+}

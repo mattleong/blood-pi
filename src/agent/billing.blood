@@ -1,0 +1,64 @@
+namespace pi
+
+@derive(Copy, Eq)
+pub enum CreditPool { Plan, PayAsYouGo }
+
+@derive(Eq)
+pub struct Billing {
+    pub provider: str,
+    pub id: str,
+    pub pool: CreditPool,
+}
+
+/// Only the selected provider and model's last successful response describes
+/// its credit pool. A failed request cannot consume membership credits.
+pub fn Billing.read(model: ai.Model, head: http.Head) -> Option<Billing> {
+    if model.api != "pi-messages" { return .None }
+    let pool: CreditPool = match head.header("x-radius-credit-pool") {
+        "plan" => .Plan,
+        "payg" => .PayAsYouGo,
+        _ => return .None,
+    }
+    .Some(Billing { provider: model.provider.clone(), id: model.id.clone(), pool })
+}
+
+priv fn exhausted(previous: Option<Billing>, next: Option<Billing>) -> bool {
+    if previous is .Some(p) && next is .Some(n) {
+        return p.provider == n.provider && p.id == n.id && p.pool == .Plan && n.pool == .PayAsYouGo
+    }
+    false
+}
+
+priv fn update_billing(mut a: Agent, move next: Option<Billing>) needs { Interaction } fails { Problem } {
+    if a.billing == next { return }
+    let warn = exhausted(a.billing, next)
+    a.billing = move next
+    Interaction.billing(a)?
+    if warn {
+        Interaction.present(.Notify {
+            level: "warning", message: "Your Radius membership credits have been used up. This model is now using pay-as-you-go credits.",
+        })?
+    }
+}
+
+pub fn Agent.billing_label(a: Agent) -> str {
+    let i = a.selected ?? return ""
+    let m = a.registry.models[i]
+    if m.api == "pi-messages" && a.billing is .Some(b) && m.provider == b.provider && m.id == b.id {
+        return if b.pool == .Plan { "(sub)" } else { "(payg)" }
+    }
+    if m.provider == "kimi-coding" { return "(sub)" }
+    if a.registry.auth.is_oauth(m.provider) && m.provider is "anthropic" | "github-copilot" | "google-ai-ultra" |
+        "meta" | "openai" | "openai-codex" | "xai" { return "(sub)" }
+    ""
+}
+
+test "a credit warning requires a transition on the same model" {
+    let plan = Billing { provider: "radius", id: "one", pool: .Plan }
+    let paid = Billing { pool: .PayAsYouGo, ..plan.clone() }
+    assert exhausted(.Some(plan.clone()), .Some(paid.clone()))
+    assert !exhausted(.None, .Some(paid.clone()))
+    assert !exhausted(.Some(paid.clone()), .Some(paid.clone()))
+    assert !exhausted(.Some(plan.clone()), .Some(Billing { id: "two", ..paid.clone() }))
+    assert !exhausted(.Some(plan), .Some(Billing { provider: "test", ..paid }))
+}

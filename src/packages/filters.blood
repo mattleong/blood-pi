@@ -1,0 +1,165 @@
+namespace pi
+
+/// Includes select an initial set, exclusions narrow it, then exact overrides
+/// let the resource picker toggle one item without rewriting any user globs.
+pub struct Filters {
+    pub include: Vec<Glob> = [],
+    pub exclude: Vec<Glob> = [],
+    pub on: Set<str> = Set.new(),
+    pub off: Set<str> = Set.new(),
+    pub disabled: bool = false,
+}
+
+priv fn normalized_pattern(pattern: str) -> str {
+    let next = pattern.clone()
+    if next.starts_with("./") { next = next[2..].clone() }
+    if next.ends_with("/") { next = next[..next.len() - 1].clone() }
+    next
+}
+
+pub fn Filters.compile(patterns: Option<Vec<str>>) -> Filters fails { Problem } {
+    let filter = Filters {}
+    let .Some(list) = patterns else { return filter }
+    filter.disabled = list.is_empty()
+    for entry in list {
+        if entry.is_empty() { continue }
+        let marker = entry.byte(0)
+        let prefix = if marker is '!' | '+' | '-' { 1 } else { 0 }
+        let key = normalized_pattern(entry[prefix..].clone())
+        if key.is_empty() { continue }
+        match marker {
+            '+' => { let _ = filter.on.insert(key) },
+            '-' => { let _ = filter.off.insert(key) },
+            '!' => filter.exclude.push(Glob.compile(key, .{ paths: true })?),
+            _ => filter.include.push(Glob.compile(key, .{ paths: true })?),
+        }
+    }
+    filter
+}
+
+priv fn matches_path(patterns: Vec<Glob>, path: str) -> bool {
+    for pattern in patterns {
+        if pattern.matches(path) { return true }
+        for i in 0..path.len() {
+            if path.byte(i) == '/' && pattern.matches(path[..i]) { return true }
+        }
+    }
+    false
+}
+
+pub fn Filters.accept(filter: Filters, path: str, inherited: bool = true) -> bool {
+    if filter.disabled || filter.off.contains(path) { return false }
+    if filter.on.contains(path) { return true }
+    if matches_path(filter.exclude, path) { return false }
+    if filter.include.is_empty() { return inherited }
+    matches_path(filter.include, path)
+}
+
+priv fn accepts_file(kind: ResourceKind, file: str) -> bool {
+    match kind {
+        .Skill => file == "SKILL.md",
+        .Prompt => file.ends_with(".md"), .Theme => file.ends_with(".json"),
+    }
+}
+
+priv fn glob_resources(mut lib: Library, root: str, kind: ResourceKind, scope: Source, filter: Filters)
+    needs { std.sys.Fs } {
+    let pending: Vec<str> = [root.clone()]
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? break
+        let entries = std.sys.Fs.list(dir) ?? continue
+        entries.sort_by_key { entry => entry.name.clone() }
+        for item in entries {
+            if item.name.starts_with(".") || item.name == "node_modules" { continue }
+            let path = std.path.join(dir, item.name)
+            let relative = std.path.relative(root, path)
+            if item.kind == .Dir {
+                if filter.accept(relative) { discover(mut lib, kind, scope, path) }
+                else { pending.push(move path) }
+            } else if item.kind == .File && accepts_file(kind, item.name) && filter.accept(relative) {
+                lib.record(kind, scope, path)
+            }
+        }
+    }
+}
+
+priv fn manifest_resources(root: str, scope: Source, options: Resources) -> Library
+    needs { std.sys.Fs } fails { Problem } {
+    let lib = Library {}
+    let stat = std.sys.Fs.stat(root) catch { e => fail io_problem(e) }
+    if stat.kind == .File {
+        return lib
+    }
+    let manifest = wire.field(read_object(std.path.join(root, "package.json"))?, "pi")
+    let kinds: Vec<ResourceKind> = [.Skill, .Prompt, .Theme]
+    let declared = false
+    for kind in kinds {
+        if manifest.get_view(kind.plural()).is_some() { declared = true }
+    }
+    for kind in kinds {
+        if !kind.enabled(options) { continue }
+        let key = kind.plural()
+        if !declared {
+            discover(mut lib, kind, scope, std.path.join(root, key))
+            continue
+        }
+        let list = manifest.get(key) ?? continue
+        let patterns = std.json.decode<Vec<str>>(list.encode()) ?? fail problem("Malformed pi.$key manifest in $root.")
+        let filter = Filters.compile(.Some(patterns.clone()))?
+        let glob = false
+        let candidates = Library {}
+        for pattern in patterns {
+            if pattern.starts_with("!") || pattern.starts_with("-") { continue }
+            let path = normalized_pattern(if pattern.starts_with("+") { pattern[1..].clone() } else { pattern.clone() })
+            if path.contains("*") || path.contains("?") || path.contains("[") || path.contains("{") {
+                glob = true
+                continue
+            }
+            if path.starts_with("/") || path.split("/").contains("..") { fail problem("Invalid path in $root package manifest.") }
+            discover(mut candidates, kind, scope, std.path.join(root, path))
+        }
+        if glob { glob_resources(mut candidates, root, kind, scope, filter) }
+        for entry in move candidates.entries {
+            let path = std.path.relative(root, entry.path)
+            if filter.accept(path) { lib.entries.push(move entry) }
+        }
+        lib.warnings.append_move(move candidates.warnings)
+    }
+    lib
+}
+
+test "package override precedence and exact per-file toggles" {
+    let filter = Filters.compile(.Some(["./tools/*.md", "!tools/h*", "+tools/hi.md", "-tools/x.md"]))?
+    assert filter.accept("tools/ok.md")
+    assert filter.accept("tools/hi.md")
+    assert !filter.accept("tools/hide.md")
+    assert !filter.accept("tools/x.md")
+    assert !filter.accept("other.md")
+    assert !Filters.compile(.Some([]))?.accept("a")
+    assert Filters.compile(.None)?.accept("a")
+}
+
+/// Automatic resources accept exclusions by basename, relative path or
+/// absolute path. A skill directory can stand for its SKILL.md manifest.
+priv fn allows_resource(f: Filters, path: str, base: str) -> bool {
+    if f.disabled { return false }
+    let name = std.path.file_name(path) ?? return false
+    let rel = std.path.relative(base, path)
+    let exact: Vec<str> = [rel, path.clone()]
+    let globs: Vec<str> = [name.clone()]
+    if name == "SKILL.md" {
+        let dir = std.path.parent(path) ?? return false
+        exact.push(std.path.relative(base, dir))
+        globs.push(std.path.file_name(dir) ?? "")
+        exact.push(move dir)
+    }
+    for key in exact { if f.off.contains(key) { return false } }
+    for key in exact { if f.on.contains(key) { return true } }
+    globs.append_move(move exact)
+    let included = f.include.is_empty()
+    for target in globs {
+        for pattern in f.exclude { if pattern.matches(target) { return false } }
+        for pattern in f.include { if pattern.matches(target) { included = true } }
+    }
+    included
+}

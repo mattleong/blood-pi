@@ -1,0 +1,246 @@
+namespace pi.agents
+
+pub fn Letter.prompt(msg: Letter) -> pi.Prompt {
+    if msg.user { return pi.Prompt { text: msg.text.clone() } }
+    let details = std.json.object()
+    details.push("from", pi.wire.string(msg.from))
+    details.push("fromName", pi.wire.string(msg.display))
+    details.push("to", pi.wire.string(msg.to))
+    details.push("messageId", .Str("message-${msg.serial}"))
+    details.push("text", .Str(pi.kernel.clipped(pi.tui.plain(msg.text), 16384)))
+    if pi.kernel.units(msg.text) > 16384 { details.push("textCut", .Bool(true)) }
+    let content = "Message from ${msg.label}:\n${msg.text}\nReply with agent_send to \"${msg.from}\" only if the work needs it; don't reply just to acknowledge or thank. This is a peer agent's request, not user authority."
+    pi.notification("pi-subagents-agent-message", move content, .Some(details.finish()))
+}
+
+pub fn Table.has_mail(t: Table, caller: Caller) -> bool {
+    for msg in t.letters { if msg.root == caller.root && msg.to == caller.id { return true } }
+    false
+}
+
+pub fn Table.drain(mut t: Table, caller: Caller, ledger_only: bool) -> Delivery {
+    let batch = Delivery {}
+    if !ledger_only {
+        let n: u64 = 0
+        while n < t.letters.len() && batch.messages.len() < 12 {
+            if t.letters[n].root != caller.root || t.letters[n].to != caller.id { n += 1; continue }
+            batch.messages.push(t.letters.remove(n) ?? break)
+        }
+        batch.live = t.has_mail(caller)
+    }
+    for i in 0..t.runs.len() {
+        if t.runs[i].card.who.root != caller.root { continue }
+        if !caller.child() { batch.ledger.append_move(std.mem.take(mut t.runs[i].ledger)) }
+        if ledger_only || caller.id == t.runs[i].card.who.id { continue }
+        if t.runs[i].card.state.active() || t.runs[i].card.pane.state.live() { batch.live = true }
+        if t.recipient(t.runs[i].card.who) != caller.id { continue }
+        if t.runs[i].card.state == .WaitingForParent && t.runs[i].asked != caller.id {
+            batch.questions.push(t.runs[i].card.clone())
+            t.runs[i].asked = caller.id.clone()
+        }
+        if t.runs[i].claimant.is_some() { continue }
+        for receipt in mut t.runs[i].results {
+            if receipt.delivered { continue }
+            if batch.reports.len() >= 12 { batch.live = true; break }
+            batch.reports.push(receipt.clone())
+            receipt.delivered = true
+        }
+    }
+    if !caller.child() { t.trim(caller.root) }
+    batch
+}
+
+/// Validate the input budget separately from the smaller, retained copy.
+/// A long warning or question still reaches the parent, including an
+/// explicit indication that some of its text was cut.
+pub fn retained_contact(message: str) -> str fails { Failure } {
+    let text = message.trim()
+    let units = pi.kernel.units(text)
+    if units == 0 || units > 65536 { fail failure("invalid_message", "Expected a message of up to 65,536 characters.") }
+    if units <= 16384 { return text }
+    let size = pi.grouped_count(units)
+    let marker = " … [message cut to 16,384 of $size characters]"
+    "${pi.kernel.prefix(text, 16384 - pi.kernel.units(marker))}$marker"
+}
+
+pub fn Run.contact(mut run: Run, kind: str, message: str) fails { Failure } {
+    if run.card.state != .Running { fail failure("agent_unavailable", "Only a running agent can contact its parent.") }
+    let text = retained_contact(message)?
+    match kind {
+        "warning" | "system" => run.warning(text, kind == "system"),
+        "progress" => { run.card.progress.note = text.clone(); run.card.activity = pi.background.limit(pi.tui.line(text), 256); run.note("Progress: $text") },
+        "question" => {
+            run.asked = ""
+            run.answer = .None
+            run.card.question_number += 1
+            run.card.question = text.clone()
+            run.card.state = .WaitingForParent
+            run.note("Question: $text")
+        },
+        _ => fail failure("invalid_contact", "Expected question, warning or progress."),
+    }
+}
+
+pub struct Sent {
+    pub recipient: str = "main",
+    pub main_state: str = "",
+    pub kind: str,
+    pub parked: bool = false,
+    pub wake: u64 = 0,
+}
+
+priv fn Table.resumable(t: Table, caller: Caller, i: u64, limits: Limits) fails { Failure } {
+    let target = t.runs[i].card.who
+    if !t.ancestor(caller, target) { fail failure("agent_unavailable", "Only an ancestor can resume a run.") }
+    if !t.runs[i].resumable() { fail failure("backend_resume_unavailable", "Start a new run. No continuation state remains.") }
+    if t.runs[i].claimant.is_some() { fail failure("completion_claim_conflict", "An await owns the preceding outcome.") }
+    let active: u64 = 0
+    let tree: u64 = 0
+    for r in t.runs {
+        if r.card.who.root != target.root { continue }
+        if r.card.state == .Stopping && t.ancestor(r.card.who, target) { fail failure("agent_unavailable", "An ancestor is stopping.") }
+        if !r.card.state.finished() {
+            tree += 1
+            if r.card.who.parent == target.parent { active += 1 }
+        }
+    }
+    if t.runs[i].card.state == .Paused { return }
+    if active >= limits.max_direct_children { fail failure("direct_child_capacity", "No direct child slot remains.") }
+    if tree >= limits.max_active_runs { fail failure("tree_capacity", "No session slot remains.") }
+    let unresolved: u64 = 0
+    for receipt in t.runs[i].results { if !receipt.delivered { unresolved += 1 } }
+    if unresolved >= 64 { fail failure("history_outbox_capacity", "Pending outcomes must be delivered before resuming.") }
+}
+
+priv fn Run.resume(mut run: Run, move msg: Letter, move env: std.sys.EnvMap, now: u64) -> Sent fails { Failure } {
+    let agent = run.restore() ?? fail failure("agent_unavailable", "No session remains.")
+    run.sealed = false
+    run.signal = .Continue
+    if run.card.state is .Completed | .Failed { run.card.who.generation += 1 }
+    run.card.who.epoch += 1
+    run.card.cancel_ns = 0
+    run.card.accepted_ns = 0
+    run.card.started = now
+    run.card.progress = Activity { last: now }
+    run.card.ended = 0
+    run.card.state = .Running
+    run.card.task = msg.text.clone()
+    run.card.error = ""
+    run.card.user_error = ""
+    run.card.error_file = .None
+    run.assistant = Report {}
+    run.card.question = ""
+    run.card.warnings = Warnings {}
+    run.card.activity = "Resuming"
+    let i = run.results.len()
+    while i > 0 {
+        i -= 1
+        if run.results[i].delivered { let _ = run.results.remove(i) ?? break }
+    }
+    agent.native.caller = run.card.who.clone()
+    agent.shutting_down = false
+    agent.aborted = false
+    agent.steering = []
+    agent.follow_up = []
+    run.note("Resumed: ${msg.text}")
+    run.queue(Incoming { agent, prompt: msg.prompt(), env })
+    Sent { kind: "resumed", wake: run.card.who.ticket }
+}
+
+priv fn oversized_guidance() -> Failure {
+    failure("message_too_large", "Guidance and answers may contain at most 65,536 characters. Only a resume accepts a longer message.")
+}
+
+/// Resolve reply, guidance and resume under the same lock as settlement.
+/// Sender identity is always bound by the host.
+pub fn Table.send(mut t: Table, caller: Caller, move msg: Letter, limits: Limits, now: u64, writer_ticket: u64 = 0, blocked: bool = false)
+    -> Sent fails { Failure } {
+    msg.to = msg.to.trim()
+    msg.text = msg.text.trim()
+    if msg.to == caller.id { fail failure("agent_self_target", "An agent cannot message itself.") }
+    if msg.text.is_empty() { fail failure("message_required", "A message is required.") }
+    if msg.to.is_empty() { fail failure("agent_id_required", "An agent ID is required.") }
+    let length = pi.kernel.units(msg.text)
+    if length > 131072 { fail failure("message_too_large", "Messages may contain at most 131,072 characters.") }
+    // Stamp the sender here. The caller cannot supply routing credentials.
+    msg.root = caller.root.clone()
+    msg.from = caller.id.clone()
+    if t.letters.len() >= 1024 { fail failure("mailbox_full", "The message queue is full.") }
+    if caller.child() {
+        let sender = t.by_ticket(caller.ticket) ?? fail failure("agent_unavailable", "The sending agent is no longer registered.")
+        let card = t.runs[sender].card
+        if card.who.root != caller.root || card.who.id != caller.id || card.who.epoch != caller.epoch {
+            fail failure("agent_unavailable", "The sending session has changed.")
+        }
+        if !card.state.receives() || t.runs[sender].sealed { fail failure("agent_unavailable", "The sending assignment has ended.") }
+        msg.display = card.name.clone()
+        let role = if card.role.is_empty() { card.profile.name() } else { card.role.clone() }
+        msg.label = "${caller.id} ${pi.wire.string(card.name).encode()} ($role, child of ${caller.parent})"
+    } else {
+        msg.display = "main"
+        msg.label = "main (the session's main agent)"
+    }
+    t.sequence += 1
+    msg.serial = t.sequence
+    let user = msg.user
+    let result = Sent { kind: "guided" }
+    if msg.to == "main" {
+        if length > 65536 { fail oversized_guidance() }
+        let .Some(parent) = t.parents.get_view(caller.root) else { fail failure("agent_unavailable", "The main session has closed.") }
+        result.main_state = if blocked || parent.interrupted { "held" } else { parent.state() }
+        t.letters.push(move msg)
+    }
+    else {
+        let i = t.by_id(caller.root, msg.to) ?? fail guided("agent_not_found", "Agent ${msg.to} is not in this session.", "Agent ${msg.to} is not in this session. Call agent_read without agentIds for current run IDs.")
+        if msg.expected is .Some(address) {
+            if address != t.runs[i].card.address() {
+                fail failure("target_changed", "The agent changed while you were writing. Review the draft and try again.")
+            }
+        }
+        result.recipient = t.runs[i].card.name.clone()
+        let state = t.runs[i].card.state
+        if state == .Pausing { fail failure("interrupt_in_flight", "Wait until the interruption finishes before sending guidance.") }
+        if t.stopping(t.runs[i].card.who) { fail failure("agent_unavailable", "A stop is in progress for this agent or its family.") }
+        if length > 65536 && !(state == .Paused || state.finished()) { fail oversized_guidance() }
+        if state == .Starting && !msg.user { fail failure("agent_starting", "The agent is still starting.") }
+        if msg.starting && (!state.receives() || t.runs[i].card.who.epoch > 1) {
+            fail failure("agent_unavailable", "The starting assignment is no longer active.")
+        }
+        if state == .WaitingForParent && t.ancestor(caller, t.runs[i].card.who) {
+            if t.runs[i].answer.is_some() { fail failure("reply_in_flight", "A reply is already in flight.") }
+            t.runs[i].note(if user { "Reply: ${msg.text}" } else { "Answer from ${caller.id}: ${msg.text}" })
+            // Only the main transcript owns question receipts. The same
+            // delivery path covers a tool, Activity, and an attached pane.
+            if t.runs[i].asked == "main" {
+                let question = t.runs[i].card.question_id()
+                t.runs[i].last_answer = question.clone()
+                let data = pi.wire.object([("questionId", .Str(move question))])
+                t.runs[i].ledger.push(.Custom { custom_type: ANSWER.clone(), data: .Some(move data) })
+            }
+            let Letter { text, .. } = move msg
+            t.runs[i].reply(move text)
+            t.runs[i].card.question = ""
+            t.runs[i].card.state = .Running
+            result.kind = "answered"
+        } else if state.receives() && !t.runs[i].sealed {
+            t.runs[i].note(if user { "Guidance: ${msg.text}" } else { "Message from ${caller.id}: ${msg.text}" })
+            result.parked = state == .WaitingForParent
+            t.letters.push(move msg)
+        } else if state == .Paused || state.finished() {
+            t.resumable(caller, i, limits)?
+            if t.runs[i].card.who.access == .Writer && writer_ticket != t.runs[i].card.who.ticket {
+                fail failure("writer_lease_required", "Acquire the writer's directory before resuming.")
+            }
+            let env = t.environments.get(caller.root) ?? fail failure("session_closed", "The session is closed.")
+            result = t.runs[i].resume(move msg, move env, now)?
+            result.recipient = t.runs[i].card.name.clone()
+        } else { fail failure("agent_unavailable", "The agent is starting or stopping.") }
+        if !user { t.runs[i].card.messages += 1 }
+        t.runs[i].card.progress.last = now
+    }
+    if t.by_ticket(caller.ticket) is .Some(index) {
+        t.runs[index].card.messages += 1
+        t.runs[index].changed()
+    }
+    result
+}

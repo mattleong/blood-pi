@@ -1,0 +1,172 @@
+namespace pi.tui
+
+priv fn add_preview(mut chat: Chat, name: str, json: str, text: str, error: bool = false, raw: str = "{}") fails { std.json.Bad } {
+    let id = "call-${chat.items.len()}"
+    let args = std.json.Value.parse(json)?
+    let msg = pi.ai.Assistant {
+        model: "lab", api: "chat", provider: "mock", timestamp: 0, content: [.ToolCall { id: id.clone(), name: name.clone(), arguments: args }],
+    }
+    chat.message(.Assistant(move msg))
+    chat.message(.ToolResult(pi.ai.ToolResult {
+        tool_call_id: id, tool_name: name.clone(), content: [pi.ai.Block.text(text.clone())], details: .Some(std.json.Value.parse(raw)?),
+        duration_ms: .Some(147), is_error: error, timestamp: 1,
+    }))
+}
+
+priv fn flat(chat: Chat) -> str { plain(std.text.join(chat.rows, "\n")) }
+
+test "compact calls hide source, timing and child arguments until requested" {
+    let chat = Chat.new()
+    let policy = pi.previews.Policy {}
+    policy.settings.tool_call_collapsed_style = "compact"
+    policy.settings.tool_call_timing = false
+    policy.aliases.insert("mcp__notes__show", pi.previews.Remote { server: "notes", tool: "show" })
+    chat.policy = .Some(move policy)
+    let theme = Theme.load("dark", .TrueColor, false)?
+    add_preview(mut chat, "read", r#"{"path":"top.blood"}"#, "let symbol = 1")?
+    add_preview(mut chat, "codemode", r#"{"code":"text(await api('mcp__notes__show'))"}"#, "the answer", false,
+        r#"{"calls":[{"id":"nested","name":"mcp__notes__show","args":"{\"id\":\"2026\"}","status":"ok","durationMs":88}]}"#)?
+    chat.layout(theme, 92)
+    let compact = flat(chat)
+    assert chat.rows.len() == 4
+    assert compact.contains("✓ read") && compact.contains("MCP discovery")
+    assert !compact.contains("2026") && !compact.contains("the answer")
+    assert !chat.toggle_at(0)
+    assert chat.toggle_at(3)
+    chat.layout(theme, 92)
+    let opened = flat(chat)
+    assert !opened.contains("symbol") && opened.contains("2026")
+    assert opened.contains("✓ MCP call notes / show")
+    assert !opened.contains("88ms") && !opened.contains("147ms")
+    chat.toggle_all()
+    chat.layout(theme, 92)
+    assert flat(chat).contains("let symbol = 1")
+    chat.toggle_all()
+    chat.layout(theme, 92)
+    assert flat(chat) == compact
+}
+
+test "replay displays bounded notice fields and no relayed procedures" {
+    let chat = Chat.new()
+    chat.policy = .Some(pi.previews.Policy {})
+    chat.message(.Custom { custom_type: "pi-subagents-completed", display: true, timestamp: 1,
+        details: .Some(std.json.Value.parse(r#"{"runs":[{"name":"Orion","state":"completed","displayReport":"Inspect **main**","runId":"agent-123"}]}"#)?),
+        content: [pi.ai.Block.text("MODEL_ONLY instructions")],
+    })
+    chat.message(.Custom { custom_type: "pi-background-task-finished", display: true, timestamp: 1,
+        content: [pi.ai.Block.text("OLD_INSTRUCTIONS")],
+    })
+    let theme = Theme.load("dark", .TrueColor, false)?
+    chat.layout(theme, 80)
+    assert !flat(chat).contains("MODEL_ONLY") && !flat(chat).contains("OLD_INSTRUCTIONS")
+    assert flat(chat).contains("Inspect main")
+    assert !flat(chat).contains("agent-123")
+    chat.toggle_all()
+    chat.layout(theme, 80)
+    assert flat(chat).contains("agent-123")
+}
+
+test "preview and compact renderers keep tool text and ANSI inside the viewport" {
+    let theme = Theme.load("dark", .TrueColor, false)?
+    for style in ["compact", "preview"] {
+        let chat = Chat.new()
+        let p = pi.previews.Policy {}
+        p.settings.tool_call_background = "border"
+        p.settings.tool_call_collapsed_style = style.clone()
+        chat.policy = .Some(move p)
+        add_preview(mut chat, "read", r#"{"path":"code/main.blood","offset":72}"#, "let 絵 = \"👩‍💻\"\n// hello\nfn greet()")?
+        add_preview(mut chat, "write", r#"{"path":"app.ts","content":"let counter = 42"}"#, "Success")?
+        add_preview(mut chat, "grep", r#"{"pattern":"TODO"}"#, "one.ts:7: // TODO\none.ts-8- next\nC:/two.ts:4: emoji ☕")?
+        add_preview(mut chat, "edit", r#"{"path":"app.ts"}"#, "", false, r#"{"diff":"-1 let x = 12\n+1 let x = 37"}"#)?
+        add_preview(mut chat, "bash", r#"{"command":"git clean -fd"}"#, "ghp_12345678901234567890")?
+        add_preview(mut chat, "codemode", r#"{"code":"text(await api())"}"#, "Failure: \x1b]52;payload\x07\nFailed.", true,
+            r#"{"calls":[null,{"name":"read","args":"{}","status":"error"}]}"#)?
+        for _ in 0..2 {
+            for n in [8u64, 14, 21, 29, 44, 57, 80, 135, 180] {
+                chat.layout(theme, n)
+                for row in chat.rows {
+                    assert width(plain(row)) <= n
+                    assert !row.contains("\x1b]52")
+                }
+            }
+            assert flat(chat).contains("Removes untracked files")
+            assert flat(chat).contains("May contain a GitHub token")
+            chat.toggle_all()
+        }
+    }
+}
+
+test "replay keeps verified edits apart from plain results and redacted write evidence" {
+    let chat = Chat.new()
+    let policy = pi.previews.Policy {}
+    policy.settings.path_icons = "off"
+    chat.policy = .Some(move policy)
+    let theme = Theme.load("dark", .TrueColor, false)?
+    add_preview(mut chat, "edit", r#"{"path":"x.c"}"#, "-3 untrusted result")?
+    add_preview(mut chat, "edit", r#"{"path":"a.c"}"#, "Successfully replaced 1 occurrence", false,
+        r#"{"diff":"-1 real\n+1 replacement"}"#)?
+    let args = r#"{"path":"x.md","content":"new\n"}"#
+    add_preview(mut chat, "write", args, "Success", false, r#"{"codePreviewBeforeWrite":{"kind":"content","byteLength":9}}"#)?
+    add_preview(mut chat, "write", args, "Success", false, r#"{"codePreviewBeforeWrite":{"kind":"content","content":"before\n"}}"#)?
+    chat.layout(theme, 95)
+    let collapsed = flat(chat)
+    assert collapsed.contains("-1 │ real") && collapsed.contains("-1 │ before")
+    assert !collapsed.contains("Successfully replaced") && !collapsed.contains("untrusted result")
+    chat.toggle_all()
+    chat.layout(theme, 95)
+    let full = flat(chat)
+    assert full.contains("Raw result") && full.contains("Successfully replaced")
+    assert full.contains("-3 untrusted result") && !full.contains("-3 │ untrusted result")
+    assert full.contains("Diff unavailable: previous contents unknown")
+}
+
+test "image result status requires an attachment and distinguishes recoverable failure causes" {
+    let chat = Chat.new()
+    let policy = pi.previews.Policy {}
+    policy.settings.tool_call_collapsed_style = "compact"
+    chat.policy = .Some(move policy)
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let args = r#"{"prompt":"quiet stream","action":"edit","images":["one.jpg","two.jpg"]}"#
+    let record = r#"{"id":"id","prompt":"quiet stream","status":"completed","model":"m","imageModel":"fast","mimeType":"image/png","action":"edit","outputFormat":"png"}"#
+    add_preview(mut chat, "openai_image", args, "", false, record)?
+    add_preview(mut chat, "openai_image", args, "", false, record.replace("completed", "cancelled"))?
+    add_preview(mut chat, "openai_image", args, "Missing openai-codex OAuth credentials. Run /login openai-codex.", true)?
+    add_preview(mut chat, "openai_image", args, "Image generation failed: Something broke. Try again later.", true)?
+    chat.layout(theme, 95)
+    let collapsed = flat(chat)
+    assert collapsed.contains("≈ OpenAI image edit quiet stream")
+    assert collapsed.contains("no image is attached") && collapsed.contains("⊘ OpenAI image")
+    assert collapsed.contains("✗ Sign-in required: /login openai-codex") && !collapsed.contains("Missing openai")
+    assert collapsed.contains("✗ Something broke") && !collapsed.contains("Image generation failed:")
+    chat.toggle_all()
+    chat.layout(theme, 95)
+    let full = flat(chat)
+    assert full.contains("Image generation failed:") && full.contains("rephrase the prompt")
+    assert full.contains("fast via m") && full.contains("one.jpg") && full.contains("two.jpg")
+}
+
+test "parent contacts preserve authorship and distinguish receipts from replies" {
+    let chat = Chat.new()
+    let policy = pi.previews.Policy {}
+    policy.settings.tool_call_collapsed_style = "compact"
+    chat.policy = .Some(move policy)
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let contact = "agent_contact_parent"
+    let ask = r#"{"kind":"question","message":"Which branch?"}"#
+    add_preview(mut chat, contact, ask, "Parent reply: 🦊 trunk")?
+    add_preview(mut chat, contact, r#"{"kind":"progress","message":"Build succeeded"}"#, "Parent received progress.")?
+    add_preview(mut chat, contact, r#"{"kind":"warning","message":"Dirty checkout"}"#, "Parent received warning.")?
+    add_preview(mut chat, contact, ask, "[cancelled] Parent question was cancelled.", true,
+        r#"{"message":"Parent question was cancelled."}"#)?
+    chat.layout(theme, 94)
+    let compact = flat(chat)
+    assert compact.contains("answered") && compact.contains("cancelled") && compact.contains("Dirty checkout")
+    assert !compact.contains("trunk") && !compact.contains("✗")
+    chat.toggle_all()
+    chat.layout(theme, 94)
+    let opened = flat(chat)
+    for text in ["Question", "Which branch?", "Reply", "🦊 trunk", "Progress", "Build succeeded", "✓ Received"] {
+        assert opened.contains(text)
+    }
+    assert !opened.contains("Parent received") && !opened.contains("Parent reply:")
+}

@@ -1,0 +1,139 @@
+namespace pi
+
+/// A browser redirect is the only input the MCP sign-in consumes. Keep the
+/// RPC input stream dedicated to client messages.
+pub layer Login.Session: Login needs { Interaction } {
+    fn ask(_title: str, _secret: bool) -> str fails { Problem } { fail problem("Interactive sign-in required.") }
+    fn select(_title: str, _items: Vec<str>) -> u64 fails { Problem } { fail problem("Interactive sign-in required.") }
+    fn inform(text: str) fails { Problem } { Interaction.present(.Notify { message: text.clone() })? }
+    fn authorize(move page: LoginPage) -> bool fails { Problem } {
+        Interaction.present(.Notify { message: page.url })?
+        true
+    }
+}
+
+priv fn mcp_action(mut server: mcp.Server, paths: Paths, auth: Auth, command: str, timeout: u64 = 300)
+    -> str needs { Runtime, Login } fails { Problem } {
+    let name = server.name.clone()
+    if command == "reconnect" {
+        server.connect(paths, auth)
+        if server.state != .Connected { fail problem("MCP server \"$name\" failed to connect: ${server.error}") }
+        return "Reconnected to MCP server \"$name\" (${server.tools.len()} tools)."
+    }
+    let url = mcp_url(server)?
+    let file = paths.global("mcp-auth.json")
+    if command == "logout" {
+        let doc = read_object(file)?
+        if !doc.get_view(grant_key(name, url)).is_some() && doc.get_view(url.href()).is_none() {
+            return "No stored credentials for MCP server \"$name\"."
+        }
+        server.retire()
+        server.tools.clear()
+        server.rejected_grant = ""
+        save_grant(file, name, url, .None)?
+        server.state = .NeedsAuth
+        return "Signed out of MCP server \"$name\"."
+    }
+    if command != "login" { fail problem("Usage: /mcp [login|logout|reconnect <server>]") }
+    if !server.config.enabled { fail problem("MCP server \"$name\" is disabled.") }
+    if server.state != .NeedsAuth { server.connect(paths, auth) }
+    if server.state == .Connected { return "Already signed in to MCP server \"$name\" (${server.tools.len()} tools)." }
+    if server.state != .NeedsAuth { fail problem("MCP server \"$name\" failed to connect: ${server.error}") }
+    Login.inform("Sign in to MCP server \"$name\" in your browser:")?
+    start_mcp_login(server, file, timeout)?
+    server.connect(paths, auth)
+    if server.state != .Connected { fail problem("Signed in, but ${server.error}") }
+    "Signed in to MCP server \"$name\" (${server.tools.len()} tools)."
+}
+
+priv const MCP_USAGE: str = "Usage: /mcp, /mcp login [server], /mcp logout [server], /mcp reconnect [server]"
+
+priv fn mcp_status(a: Agent) -> str {
+    let lines: Vec<str> = []
+    for s in a.mcp.servers {
+        let exposure = s.config.exposure.name()
+        if s.state == .NeedsAuth {
+            lines.push("${s.name}: needs sign-in, run /mcp login ${s.name} ($exposure)")
+            continue
+        }
+        let status = match s.state {
+            .Disabled => "disabled",
+            .Disconnected => "disconnected, reconnects on next call",
+            .Connecting => "connecting",
+            .Connected => "connected, ${s.tools.len()} tools",
+            .Failed => "failed",
+            .NeedsAuth => "needs sign-in",
+        }
+        let text = "${s.name}: $status ($exposure)"
+        if !s.error.is_empty() && s.state != .Connected { text.push("\n    ${s.error.replace("\n", "\n    ")}") }
+        lines.push(move text)
+    }
+    for error in a.mcp.errors { lines.push("config error: $error") }
+    if !lines.is_empty() { return std.text.join(lines, "\n") }
+    let file = a.config.paths.global("mcp.json")
+    "No MCP servers configured. Add them to $file or .blood-pi/mcp.json."
+}
+
+priv fn choose_server(pool: mcp.Pool, action: str, target: str) -> Option<u64> needs { Interaction } fails { Problem } {
+    let auth = action != "reconnect"
+    let none = if auth { "No enabled MCP server uses OAuth. Only HTTP servers without an Authorization header do." }
+        else { "No enabled MCP server to reconnect." }
+    let options: Vec<str> = []
+    let preferred: Vec<u64> = []
+    for i in 0..pool.servers.len() {
+        let server = pool.servers[i]
+        if !target.is_empty() && target != server.name { continue }
+        if !server.config.enabled || auth && !server.config.supports_oauth() {
+            if !target.is_empty() { fail problem(none) }
+            continue
+        }
+        if !target.is_empty() { return .Some(i) }
+        if auth && server.state == .NeedsAuth || !auth && (server.state is .Failed | .Disconnected) { preferred.push(i) }
+        options.push(server.name.clone())
+    }
+    if !target.is_empty() { fail problem("No MCP server named \"$target\".") }
+    if options.is_empty() {
+        Interaction.present(.Notify { message: none })?
+        return .None
+    }
+    if options.len() == 1 { return pool.find_server(options[0]) }
+    if preferred.len() == 1 { return .Some(preferred[0]) }
+    let answer = Interaction.question(.Select { title: "MCP server", options })?
+    pool.find_server(answer.as_str() ?? return .None)
+}
+
+priv fn session_mcp(mut a: Agent, args: str) -> str needs { Runtime, Login, Interaction } fails { Problem } {
+    a.connections(.All)?
+    a.mcp.edit()
+    if args.is_empty() { return mcp_status(a) }
+    let parts = [word.clone() for word in args.split(" ") if !word.is_empty()]
+    if parts.is_empty() || parts.len() > 2 || !(parts[0] is "reconnect" | "login" | "logout") { fail problem(MCP_USAGE) }
+    let i = choose_server(a.mcp, parts[0], parts.get(1) ?? "")? ?? return ""
+    let result = try mcp_action(mut a.mcp.servers[i], a.config.paths, a.registry.auth, parts[0])
+    if a.mcp.servers[i].state == .Connected && a.mcp.servers[i].job == 0 {
+        a.mcp.servers[i].job = mcp.Connections.adopt(a.mcp.servers[i].clone())
+    }
+    a.rebuild_tools()?
+    let text = result?
+    let server = a.mcp.servers[i]
+    if parts[0] == "reconnect" {
+        return "Reconnected to MCP server \"${server.name}\" (${connection_summary(server)})."
+    }
+    text
+}
+
+priv fn connection_summary(s: mcp.Server) -> str {
+    match s.state {
+        .NeedsAuth => "needs sign-in",
+        .Connecting => "connecting…",
+        .Connected => {
+            let n = s.tools.len()
+            let noun = if n == 1 { "tool" } else { "tools" }
+            let extra = if s.resources { " · resources" } else { "" }
+            "connected · $n $noun$extra"
+        },
+        .Disabled => "disabled",
+        .Disconnected => "disconnected",
+        .Failed => "failed: ${s.error.split("\n")[0]}",
+    }
+}

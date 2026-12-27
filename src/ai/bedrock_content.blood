@@ -1,0 +1,137 @@
+namespace pi.ai
+
+@derive(std.Json)
+priv struct BedrockMessage {
+    role: str,
+    content: Vec<std.json.Value>,
+}
+
+priv fn bedrock_text(text: str) -> std.json.Value { pi.wire.object([("text", pi.wire.string(text))]) }
+
+priv fn bedrock_image(mime: str, data: str) -> std.json.Value fails { pi.Problem } {
+    let format = match mime {
+        "image/jpeg" | "image/jpg" => "jpeg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => fail pi.problem("Unknown image type: $mime"),
+    }
+    let source = pi.wire.object([("bytes", pi.wire.string(data))])
+    pi.wire.object([("image", pi.wire.object([("format", .Str(format)), ("source", source)]))])
+}
+
+priv fn bedrock_content(blocks: Vec<Block>) -> Vec<std.json.Value> fails { pi.Problem } {
+    let content: Vec<std.json.Value> = []
+    for block in blocks {
+        match block {
+            .Text { text, .. } if !text.trim().is_empty() => content.push(bedrock_text(text)),
+            .Image { mime_type, data } => content.push(bedrock_image(mime_type, data)?),
+            _ => {},
+        }
+    }
+    if content.is_empty() { content.push(bedrock_text("<empty>")) }
+    content
+}
+
+priv fn bedrock_assistant(m: Model, a: Assistant, claude: bool) -> Vec<std.json.Value> {
+    let parts: Vec<std.json.Value> = []
+    for block in a.content {
+        match block {
+            .Text { text, .. } if !text.trim().is_empty() => parts.push(bedrock_text(text)),
+            .ToolCall { id, name, arguments, .. } => {
+                let call = pi.wire.object([
+                    ("toolUseId", pi.wire.string(id)), ("name", pi.wire.string(name)), ("input", arguments.clone()),
+                ])
+                parts.push(pi.wire.object([("toolUse", call)]))
+            },
+            .Thinking { thinking, thinking_signature, redacted } if m.compatible("supportsReasoningReplay", true) => {
+                let item = if redacted ?? false {
+                    if thinking_signature.is_empty() || !(try std.enc.base64_decode_vec(thinking_signature, .Standard)).is_ok() { continue }
+                    pi.wire.object([("redactedContent", pi.wire.string(thinking_signature))])
+                } else {
+                    if thinking.trim().is_empty() { continue }
+                    if claude && thinking_signature.trim().is_empty() { parts.push(bedrock_text(thinking)); continue }
+                    let fields: Vec<(str, std.json.Value)> = [("text", pi.wire.string(thinking))]
+                    if claude { fields.push(("signature", pi.wire.string(thinking_signature))) }
+                    pi.wire.object([("reasoningText", pi.wire.object(move fields))])
+                }
+                parts.push(pi.wire.object([("reasoningContent", item)]))
+            },
+            _ => {},
+        }
+    }
+    parts
+}
+
+/// Claude accepts images alongside error results, never inside them.
+priv fn bedrock_result(r: ToolResult, claude: bool, mut attachments: Vec<std.json.Value>)
+    -> std.json.Value fails { pi.Problem } {
+    let split = false
+    if r.is_error && claude {
+        for block in r.content {
+            if block is .Image { data, mime_type } {
+                if !split {
+                    attachments.push(bedrock_text("Images from the error result of tool call ${r.tool_call_id} (${r.tool_name}):"))
+                    split = true
+                }
+                attachments.push(bedrock_image(mime_type, data)?)
+            }
+        }
+    }
+    let content = if split { bedrock_content(omit_images(r.content, "(image attached after the tool results)"))? }
+        else { bedrock_content(r.content)? }
+    let value = pi.wire.object([
+        ("toolUseId", pi.wire.string(r.tool_call_id)), ("content", pi.wire.array(move content)),
+        ("status", .Str(if r.is_error { "error" } else { "success" })),
+    ])
+    pi.wire.object([("toolResult", value)])
+}
+
+priv fn bedrock_messages(m: Model, t: Transcript, claude: bool, cache: Option<std.json.Value>)
+    -> Vec<BedrockMessage> fails { pi.Problem } {
+    let rows: Vec<BedrockMessage> = []
+    let i: u64 = 0
+    while i < t.messages.len() {
+        match t.messages[i] {
+            .User { content, .. } => rows.push(BedrockMessage { role: "user", content: bedrock_content(content)? }),
+            .Assistant(a) => {
+                let content = bedrock_assistant(m, a, claude)
+                if !content.is_empty() { rows.push(BedrockMessage { role: "assistant", content }) }
+            },
+            .ToolResult(_) => {
+                let content: Vec<std.json.Value> = []
+                let images: Vec<std.json.Value> = []
+                while i < t.messages.len() && t.messages[i] is .ToolResult(r) {
+                    content.push(bedrock_result(r, claude, mut images)?)
+                    i += 1
+                }
+                content.append_move(move images)
+                rows.push(BedrockMessage { role: "user", content })
+                continue
+            },
+            _ => {},
+        }
+        i += 1
+    }
+    let n = rows.len()
+    if n > 0 && rows[n - 1].role == "user" && cache is .Some(point) {
+        rows[n - 1].content.push(point.clone())
+    }
+    rows
+}
+
+priv fn bedrock_tools(m: Model, tools: Vec<Tool>) -> Option<std.json.Value> {
+    if tools.is_empty() { return .None }
+    let declarations: Vec<std.json.Value> = []
+    for tool in tools {
+        let spec: Vec<(str, std.json.Value)> = [
+            ("name", pi.wire.string(tool.name)), ("description", pi.wire.string(tool.description)),
+            ("inputSchema", pi.wire.object([("json", tool.parameters.clone())])),
+        ]
+        if m.compatible("supportsStrictMode") && tool.strict() {
+            spec.push(("strict", .Bool(true)))
+        }
+        declarations.push(pi.wire.object([("toolSpec", pi.wire.object(move spec))]))
+    }
+    .Some(pi.wire.object([("tools", pi.wire.array(move declarations))]))
+}

@@ -1,0 +1,171 @@
+namespace pi.activity
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Kind { Question, Agent, Task }
+
+pub fn Kind.section(kind: Kind) -> str {
+    match kind { .Question => "Attention", .Agent => "Subagents", .Task => "Tasks" }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum State { Pending, Running, Paused, Stopping, Blocked, User, Parent, Done, Failed, Cancelled }
+
+pub fn State.live(status: State) -> bool { !(status is .Done | .Cancelled | .Failed) }
+
+pub fn State.label(status: State) -> str {
+    match status {
+        .Running => "running", .Paused => "paused", .Pending => "queued", .Stopping => "stopping",
+        .Blocked => "blocked", .User => "needs your input", .Parent => "waiting for reply",
+        .Done => "completed", .Failed => "failed", .Cancelled => "cancelled",
+    }
+}
+
+pub fn State.glyph(status: State) -> str {
+    match status {
+        .Running => "●", .Paused => "Ⅱ", .Pending => "◌", .Stopping => "◒",
+        .Blocked => "!", .User => "?", .Parent => "…", .Done => "✓", .Failed => "✗", .Cancelled => "–",
+    }
+}
+
+pub fn State.role(status: State) -> str {
+    match status {
+        .Running => "accent", .Done => "success", .Failed => "error", .User | .Blocked => "warning", _ => "muted",
+    }
+}
+
+/// An action is rechecked against the current item after a confirmation.
+/// Ownership includes the session to which the operation must be routed.
+@derive(Eq, std.Json)
+pub struct Action {
+    pub key: str,
+    pub label: str,
+    pub confirm: str = "",
+    pub section: bool = false,
+}
+
+@derive(Eq, std.Json)
+pub struct Item {
+    pub kind: Kind,
+    pub owner: str,
+    pub id: str,
+    pub title: str,
+    pub state: State,
+    pub revision: u64,
+    pub assignment: u64 = 0,
+    pub route: str = "",
+    pub profile: str = "",
+    pub model: str = "",
+    pub extra: str = "",
+    pub parent: str = "",
+    pub summary: str = "",
+    pub started: u64 = 0,
+    pub ended: u64 = 0,
+    pub awaited: bool = false,
+    pub in_pane: bool = false,
+    pub actions: Vec<Action> = [],
+}
+
+pub fn Item.elapsed(item: Item, now: u64) -> str {
+    if item.started == 0 { return "" }
+    let stop = if item.ended == 0 { now } else { item.ended }
+    if stop < item.started || stop - item.started > 604800000 { return "" }
+    pi.plugins.display_elapsed((stop - item.started) / 1000)
+}
+
+pub fn Item.inspection(item: Item) -> str {
+    "${item.owner}\0${item.id}\0${item.assignment}\0${item.revision}\0${item.ended}"
+}
+
+pub fn Item.can_follow(item: Item) -> bool {
+    item.kind != .Question && item.state.live() && item.state != .Pending
+}
+
+pub fn Item.matches(item: Item, filter: str) -> bool {
+    if filter.is_empty() { return true }
+    let kind = match item.kind { .Task => "task", .Agent => "subagent", .Question => "question" }
+    let terms = match item.state {
+        .Cancelled => "stopped cancelled", .Done => "done finished completed", .User => "needs input waiting",
+        .Pending if item.started > 0 && item.kind != .Question => "starting", _ => "",
+    }
+    let haystack = std.text.lower("${item.title} ${item.state.label()} ${item.summary} ${item.route} ${item.id} $kind $terms ${item.model} ${item.profile} ${item.extra}")
+    for term in std.text.lower(filter).split(" ") {
+        if !term.is_empty() && !haystack.contains(term) { return false }
+    }
+    true
+}
+
+pub struct Target {
+    pub owner: str,
+    pub kind: Kind,
+    pub id: str,
+    pub action: Action,
+    pub assignment: u64,
+}
+
+pub fn Target.valid(target: Target, item: Item) -> bool {
+    item.owner == target.owner && item.id == target.id && item.kind == target.kind &&
+        item.assignment == target.assignment && item.actions.contains(target.action)
+}
+
+pub struct Selection {
+    pub id: str = "",
+    pub focus: str = "",
+    pub history: Set<str> = Set.new(),
+    pub folded: Set<str> = Set.new(),
+    pub seen: Set<str> = Set.new(),
+}
+
+@derive(Eq)
+pub struct Counts {
+    pub total: u64 = 0,
+    pub active: u64 = 0,
+    pub input: u64 = 0,
+    pub waiting: u64 = 0,
+    pub blocked: u64 = 0,
+    pub failed: u64 = 0,
+    pub running: u64 = 0,
+    pub queued: u64 = 0,
+    pub starting: u64 = 0,
+    pub stopping: u64 = 0,
+    pub paused: u64 = 0,
+    pub stopped: u64 = 0,
+    pub awaited: u64 = 0,
+}
+
+pub fn Counts.add(mut c: Counts, state: State) {
+    c.total += 1
+    match state {
+        .User => c.input += 1,
+        .Parent => c.waiting += 1,
+        .Blocked => c.blocked += 1,
+        .Failed => c.failed += 1,
+        _ => { if state.live() { c.active += 1 } },
+    }
+}
+
+pub fn Counts.observe(mut c: Counts, item: Item) {
+    c.add(item.state)
+    if item.awaited { c.awaited += 1 }
+    match item.state {
+        .Running => c.running += 1,
+        .Pending if item.started == 0 || item.kind == .Question => c.queued += 1,
+        .Pending => c.starting += 1,
+        .Paused => c.paused += 1,
+        .Stopping => c.stopping += 1,
+        .Cancelled => c.stopped += 1,
+        _ => {},
+    }
+}
+
+pub fn Counts.describe(c: Counts) -> str {
+    let words: Vec<str> = []
+    if c.input > 0 { words.push("${c.input} need input") }
+    if c.waiting > 0 { words.push("${c.waiting} waiting") }
+    if c.blocked > 0 { words.push("${c.blocked} blocked") }
+    if c.failed > 0 { words.push("${c.failed} failed") }
+    if c.active > 0 { words.push("${c.active} live") }
+    words.push("${c.total} total")
+    std.text.join(words, " · ")
+}

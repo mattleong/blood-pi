@@ -1,0 +1,221 @@
+namespace pi.ask
+
+@derive(std.Json)
+pub struct Draft {
+    pub cursor: u64 = 0,
+    pub selected: Vec<u64> = [],
+    pub answer: Option<Answer> = .None,
+    pub note: str = "",
+    pub buffer: str = "",
+    pub visited: bool = false,
+}
+
+@derive(Copy, Eq, std.Json)
+pub enum Edit { None, Text, Custom, Note }
+
+pub enum Action { Stay, Hide, Finish { result: Outcome }, External, Exit }
+
+pub struct Form {
+    pub request: Request,
+    pub drafts: Vec<Draft>,
+    pub current: u64 = 0,
+    pub cancel: bool = false,
+    pub edit: Edit = .None,
+    pub editor: pi.tui.Editor = pi.tui.Editor.new(),
+    pub help: bool = false,
+    pub error: str = "",
+    pub top: u64 = 0,
+    pub height: u64 = 1,
+    pub limit: u64 = 0,
+    pub follow: bool = true,
+    pub dirty: bool = true,
+    pub first_key: bool = false,
+    pub editor_width: u64 = 1,
+    pub size: pi.tui.Size = pi.tui.Size { columns: 0, rows: 0 },
+}
+
+pub fn Form.new(move request: Request) -> Form {
+    let drafts = [Draft {} for _ in request.questions]
+    let f = Form { request, drafts }
+    f.visit(0)
+    f
+}
+
+priv fn Form.open(mut f: Form, kind: Edit) {
+    let d = f.drafts[f.current]
+    let saved = if d.answer is .Some(a) { a.text.clone() } else { "" }
+    let text = match kind { .Note => d.note.clone(), .Text if !d.buffer.is_empty() => d.buffer.clone(), _ => saved }
+    f.edit = kind
+    f.editor = pi.tui.Editor.new()
+    f.editor.reset(text)
+    f.follow = true
+}
+
+priv fn Form.visit(mut f: Form, i: u64) {
+    f.current = i
+    f.top = 0
+    f.follow = true
+    if i == f.drafts.len() { f.cancel = false; return }
+    if f.request.questions[i].mode == .Text && !f.drafts[i].visited {
+        f.drafts[i].visited = true
+        f.open(.Text)
+    }
+}
+
+pub fn Form.completed(f: Form) -> u64 {
+    let n: u64 = 0
+    for d in f.drafts { if d.answer.is_some() { n += 1 } }
+    n
+}
+
+pub fn Form.submit(mut f: Form) -> Action {
+    let answers: Vec<Answer> = []
+    for i in 0..f.drafts.len() {
+        let answer = f.drafts[i].answer.clone() ?? {
+            f.visit(i)
+            f.error = "Answer this question before submitting."
+            return .Stay
+        }
+        answer.note = f.drafts[i].note.clone()
+        answers.push(move answer)
+    }
+    .Finish(Outcome { outcome: "submitted", answers })
+}
+
+priv fn Form.advance(mut f: Form) -> Action {
+    if f.drafts.len() == 1 { return f.submit() }
+    f.visit(f.current + 1)
+    .Stay
+}
+
+priv fn Form.input(mut f: Form, key: str, input: pi.tui.Input, keys: pi.tui.Bindings) -> Action needs { pi.tui.Dictionary } {
+    let i = f.current
+    if key == "escape" || input is .Key(_) && keys.matches("tui.select.cancel", key) {
+        if f.edit == .Text { f.drafts[i].buffer = f.editor.value() }
+        f.edit = .None
+        return .Stay
+    }
+    if keys.matches("app.editor.external", key) { return .External }
+    if !keys.matches("tui.input.submit", key) {
+        let _ = f.editor.handle(input, keys, f.editor_width)
+        return .Stay
+    }
+    let text = checked(f.editor.value(), f.edit == .Note) catch { e => { f.error = e.message; return .Stay } }
+    if f.edit == .Note {
+        f.drafts[i].note = text
+        f.edit = .None
+        return .Stay
+    }
+    let q = f.request.questions[i]
+    let answer = q.written(text) catch { e => { f.error = e.message; return .Stay } }
+    f.drafts[i].answer = .Some(move answer)
+    f.drafts[i].selected.clear()
+    f.drafts[i].buffer = ""
+    f.edit = .None
+    f.advance()
+}
+
+priv fn Form.choose(mut f: Form, index: u64) -> Action {
+    let i = f.current
+    let q = f.request.questions[i]
+    if q.mode == .Text { f.open(.Text); return .Stay }
+    let count = q.choices.len()
+    if index == count { f.open(.Custom); return .Stay }
+    if index > count {
+        if f.drafts[i].answer.is_some() { return f.advance() }
+        f.error = "Select at least one choice or write a custom answer."
+        return .Stay
+    }
+    f.drafts[i].cursor = index
+    let selected = f.drafts[i].selected.clone()
+    if q.mode == .Single { selected = [index] }
+    else if (selected.find_index { n => n == index }) is .Some(j) { let _ = selected.remove(j) ?? return .Stay }
+    else { selected.push(index); selected.sort() }
+    f.drafts[i].answer = if selected.is_empty() { .None } else { .Some(q.selection(selected) ?? return .Stay) }
+    f.drafts[i].selected = selected
+    if q.mode == .Single { return f.advance() }
+    .Stay
+}
+
+priv fn Form.scroll(mut f: Form, down: bool, amount: u64) {
+    f.follow = false
+    f.top = if down { std.num.min(f.top + amount, f.limit) } else { f.top - std.num.min(f.top, amount) }
+}
+
+pub fn Form.handle(mut f: Form, input: pi.tui.Input, keys: pi.tui.Bindings) -> Action needs { pi.tui.Dictionary } {
+    let key = input.name()
+    if input.repeated() {
+        let action = if f.edit == .None { "tui.select.confirm" } else { "tui.input.submit" }
+        if keys.matches(action, key) { return .Stay }
+        if f.edit == .None && key.len() == 1 && key.byte(0) >= '1' && key.byte(0) <= '6' { return .Stay }
+    }
+    f.dirty = true
+    if key == "eof" { return .Exit }
+    if input is .Mouse(event) {
+        if event.button == .Up { f.scroll(false, 3) }
+        if event.button == .Down { f.scroll(true, 3) }
+        return .Stay
+    }
+    let navigation = f.edit == .None
+    let page_up = key is "pageUp" | "pageup" || navigation && keys.matches("tui.select.pageUp", key)
+    let page_down = key is "pageDown" | "pagedown" || navigation && keys.matches("tui.select.pageDown", key)
+    let initial = std.mem.take(mut f.first_key)
+    if f.limit > 0 && (page_up || page_down) {
+        let count = std.num.max(2, f.height) - 1
+        f.scroll(page_down, count)
+        return .Stay
+    }
+    if !navigation {
+        f.follow = true
+        f.error = ""
+        return f.input(key, input, keys)
+    }
+    if key == "g" && (!initial || input.repeated()) {
+        f.first_key = initial || !input.repeated()
+        return .Stay
+    }
+    if key is "home" | "g" | "end" | "G" || key is "ctrl+u" | "ctrl+d" {
+        let amount = if key is "ctrl+u" | "ctrl+d" { std.num.max(1, f.height / 2) } else { f.limit }
+        f.scroll(key is "end" | "G" | "ctrl+d", amount)
+        return .Stay
+    }
+    if key is "q" | "Q" { return .Stay }
+    if key == "b" { return if input.repeated() { .Stay } else { .Hide } }
+    if key == "?" { f.help = !f.help; return .Stay }
+    if key == "escape" || !(key is "j" | "k" | "h" | "l" | "n") && keys.matches("tui.select.cancel", key) {
+        return .Finish(Outcome {})
+    }
+    f.follow = true
+    f.error = ""
+    let i = f.current
+    let total = f.drafts.len()
+    let review = i == total
+    if total > 1 && key is "left" | "right" | "tab" | "shift+tab" | "h" | "l" {
+        let forward = key is "right" | "tab" | "l"
+        f.visit((i + if forward { 1 } else { total }) % (total + 1))
+        return .Stay
+    }
+    let up = key is "up" | "k" || key != "n" && keys.matches("tui.select.up", key)
+    if up || key is "down" | "j" || key != "n" && keys.matches("tui.select.down", key) {
+        if review { f.cancel = !f.cancel; return .Stay }
+        let q = f.request.questions[i]
+        let limit = q.choices.len() + if q.mode == .Multiple { 1 } else { 0 }
+        let n = f.drafts[i].cursor
+        f.drafts[i].cursor = if up { std.num.max(n, 1) - 1 } else { std.num.min(n + 1, limit) }
+        return .Stay
+    }
+    let confirm = keys.matches("tui.select.confirm", key)
+    if review {
+        if confirm { return if f.cancel { .Finish(Outcome {}) } else { f.submit() } }
+        return .Stay
+    }
+    if key == "n" { if !input.repeated() { f.open(.Note) }; return .Stay }
+    let q = f.request.questions[i]
+    let cursor = f.drafts[i].cursor
+    if confirm || key == "space" && q.mode == .Multiple && cursor < q.choices.len() { return f.choose(cursor) }
+    if key.len() == 1 && key.byte(0) >= '1' && key.byte(0) <= '6' {
+        let n = (key.byte(0) - '1').to_u64()
+        if n < q.choices.len() { return f.choose(n) }
+    }
+    .Stay
+}

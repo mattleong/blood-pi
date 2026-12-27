@@ -1,0 +1,56 @@
+namespace pi
+
+priv fn mcp_call(mut a: Agent, id: str, name: str, args: std.json.Value) -> tools.Outcome
+    needs { Runtime, Interaction } fails { Problem } {
+    let events = std.sync.Channel.new<Update>(64)
+    defer events.release()
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let temp = a.config.temp_dir.clone()
+    if mcp.resource_tool(name) { a.connections(.All)? }
+    if !a.tool_parent.is_empty() { publish_renderers(a) }
+    let target = a.mcp.lookup(name)
+    for i in 0..a.mcp.servers.len() {
+        if target is .Some(t) && i != t.0 { continue }
+        if a.mcp.servers[i].connection is .Stdio(pid) && !Peers.alive(pid) {
+            let label = "mcp__${mcp.normalized(a.mcp.servers[i].name)}"
+            mcp.Connections.restart(a.mcp.servers[i].job, pid)
+            a.mcp.servers[i].state = .Connecting
+            a.connections(.Server, label)?
+            if a.mcp.servers[i].state != .Connected { fail problem(a.mcp.servers[i].error) }
+        }
+        if a.mcp.servers[i].state == .Connected { a.mcp.servers[i].authorize(a.registry.auth)? }
+    }
+    let sessions = [s.session_id.clone() for s in a.mcp.servers]
+    let snapshot = a.mcp.snapshot()
+    defer snapshot.release()
+    scope {
+        let task = fork {
+            provide { Progress.Pipe(events.sink(), cancel.share()) } {
+                let pool = snapshot.duplicate()
+                let call = mcp.Call { id: id.clone(), tool: name.clone() }
+                let result = try pool.call(call, args, temp)
+                (pool, result)
+            }
+        }
+        let sent = try pump(mut a, events, cancel, args)
+        let (next, result) = task.join_ok()
+        for i in 0..next.servers.len() {
+            let s = next.servers[i]
+            if s.session_id != sessions[i] {
+                if !mcp.Connections.session(s, sessions[i]) {
+                    // A sibling may have renewed the same expired session.
+                    // Release any redundant session before taking its result.
+                    provide { Progress.Quiet } { next.servers[i].end_session() }
+                }
+            }
+        }
+        let previous = std.mem.replace(mut a.mcp, move next)
+        previous.release()
+        request_catalogs(mut a)
+        a.connections()?
+        publish_renderers(a)
+        sent?
+        result?
+    }
+}

@@ -1,0 +1,108 @@
+namespace pi.tui
+
+test "editor moves by graphemes, wraps wide characters and remembers a draft" {
+    provide { pi.tui.SystemDictionary } {
+        let e = Editor {}
+        let keys = Bindings.load()
+        e.insert("a👩‍💻猫")
+        assert e.handle(.Key("left"), keys, 20)
+        assert e.handle(.Key("backspace"), keys, 20)
+        assert e.text == "a猫" && e.at == 1
+        assert e.handle(.Key("ctrl+-"), keys, 20)
+        assert e.take() == "a👩‍💻猫"
+        e.insert("draft")
+        assert e.handle(.Key("up"), keys, 20) && e.text == "draft" && e.at == 0
+        assert e.handle(.Key("up"), keys, 20) && e.text == "a👩‍💻猫"
+        assert e.handle(.Key("down"), keys, 20) && e.text == "draft"
+        assert clip("猫猫猫", 5) == "猫猫…"
+        let text = "中文 英文 abcdef\n👩‍💻"
+        for w in 2..10 {
+            for span in wrap_ranges(text, w) { assert width(text[span.start..span.end]) <= w }
+        }
+    }
+}
+
+test "paste markers are atomic and only expand at submission" {
+    provide { pi.tui.SystemDictionary } {
+        let e = Editor {}
+        let keys = Bindings.load()
+        let lines = std.text.repeat("example\n", 11)
+        e.paste(lines)
+        assert e.text == "[paste #1 +12 lines]"
+        assert e.value() == lines
+        assert e.handle(.Key("backspace"), keys, 20)
+        assert e.text.is_empty()
+        assert e.handle(.Key("ctrl+-"), keys, 20)
+        assert e.take() == lines
+        assert plain("\x1b[31mred\x1b[0m\x1b]52;c;dGVzdA==\x07!") == "red!"
+    }
+}
+
+test "key overrides, kill ring and vertical navigation" {
+    provide { pi.tui.SystemDictionary } {
+        let e = Editor {}
+        let keys = Bindings.load(std.json.Value.parse(r#"{"tui.editor.cursorLeft":"alt+h","tui.editor.undo":[]}"#)?)
+        e.insert("short\nlonger")
+        assert e.handle(.Key("up"), keys, 40)
+        assert e.at == 5
+        assert e.handle(.Key("down"), keys, 40)
+        assert e.at == e.text.len()
+        assert !e.handle(.Key("left"), keys, 40)
+        assert e.handle(.Key("alt+h"), keys, 40)
+        assert e.handle(.Key("ctrl+w"), keys, 40)
+        assert e.text == "short\nr"
+        assert e.handle(.Key("ctrl+y"), keys, 40)
+        assert e.text == "short\nlonger"
+        assert !e.handle(.Key("ctrl+-"), keys, 40)
+    }
+}
+
+test "undoing a replacement restores paste bodies without interpreting their contents as more markers" {
+    provide { SystemDictionary } {
+        let e = Editor.new()
+        let keys = Bindings.load()
+        let one = "[paste #2 1001 chars]${std.text.repeat("a", 1000)}"
+        let two = std.text.repeat("b", 1001)
+        e.paste(one)
+        e.paste(two)
+        let original = e.text.clone()
+        assert e.value() == "$one$two"
+        e.set_text("external\r\n\treplacement")
+        assert e.text == "external\n    replacement"
+        assert e.handle(.Key("ctrl+-"), keys, 40)
+        assert e.text == original && e.value() == "$one$two"
+        assert e.handle(.Key("left"), keys, 40)
+        assert e.handle(.Key("backspace"), keys, 40)
+        assert e.text == "[paste #1 1001 chars]" && e.value() == two
+        assert e.handle(.Key("ctrl+-"), keys, 40) && e.value() == "$one$two"
+        assert e.handle(.Key("ctrl+shift+-"), keys, 40) && e.value() == two
+    }
+}
+
+test "history is trimmed, unique and capped and restores the draft and caret" {
+    provide { SystemDictionary } {
+        let e = Editor.new()
+        let keys = Bindings.load()
+        for i in 0..120 { e.remember(" $i ") }
+        e.remember("23")
+        e.remember(" \t ")
+        assert e.history.len() == 100 && e.history[0] == "20"
+        e.insert("draft")
+        assert e.handle(.Key("up"), keys, 80) && e.at == 0
+        assert e.handle(.Key("up"), keys, 80) && e.text == "23" && e.at == 0
+        assert e.handle(.Key("up"), keys, 80) && e.text == "119" && e.at == 0
+        assert e.handle(.Key("down"), keys, 80) && e.text == "23" && e.at == 2
+        assert e.handle(.Key("down"), keys, 80) && e.text == "draft" && e.at == 0
+    }
+}
+
+test "draft scrolling keeps the cursor in view and bounds indicators on very narrow terminals" {
+    let e = Editor.new()
+    e.insert("012345\n678901\n234567\n890123\n456789\né👩‍💻")
+    let window = e.prompt(6, 15)
+    assert window.above == 1 && window.below == 0
+    assert window.frame.cursor.x == 3 && window.frame.cursor.y == 4
+    for columns in 0..40 {
+        for count in [0u64, 1u64, 500u64] { assert width(prompt_border(columns, count, true)) == columns }
+    }
+}

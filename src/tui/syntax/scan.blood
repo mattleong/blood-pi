@@ -1,0 +1,119 @@
+namespace pi.tui
+
+/// Delimiters that can span lines. Only ASCII delimiters are used, so the
+/// byte scanner may skip UTF-8 payloads without splitting a character.
+priv struct CodeRegion {
+    end: str,
+    role: str = "syntaxString",
+    escape: bool = false,
+    doubled: bool = false,
+    nest: str = "",
+    depth: u64 = 0,
+    multiline: bool = true,
+}
+
+@derive(Copy, Eq)
+priv enum TagPhase { Text, Name, Attributes }
+
+pub struct Highlighter {
+    lang: CodeLanguage,
+    span: Option<CodeRegion> = .None,
+    tag: TagPhase = .Text,
+    regex: bool = true,
+    declaration: str = "",
+}
+
+pub fn Highlighter.new(lang: str) -> Highlighter {
+    Highlighter { lang: syntax_language(lang) }
+}
+
+priv fn CodeRegion.scan(mut span: CodeRegion, code: str, mut pos: u64) -> bool {
+    while pos < code.len() {
+        let c = code.byte(pos)
+        if span.escape && c == '\\' {
+            if pos + 1 == code.len() { pos += 1; return false }
+            pos += 2
+        } else if c == span.end.byte(0) && code[pos..].starts_with(span.end) {
+            pos += span.end.len()
+            if span.doubled && code[pos..].starts_with(span.end) { pos += span.end.len(); continue }
+            if span.depth == 0 { return true }
+            span.depth -= 1
+        } else if !span.nest.is_empty() && c == span.nest.byte(0) && code[pos..].starts_with(span.nest) {
+            span.depth += 1
+            pos += span.nest.len()
+        } else { pos += 1 }
+    }
+    !span.multiline
+}
+
+priv fn consume_span(mut h: Highlighter, code: str, mut pos: u64, move span: CodeRegion) -> str {
+    let closed = span.scan(code, mut pos)
+    if closed && h.lang == .Json && span.role == "syntaxString" {
+        let after = skip_spaces(code, pos)
+        if after < code.len() && code.byte(after) == ':' { return "syntaxVariable" }
+    }
+    let role = span.role.clone()
+    if !closed { h.span = .Some(move span) }
+    role
+}
+
+priv fn skip_spaces(code: str, at: u64) -> u64 {
+    let i = at
+    while i < code.len() && std.text.is_ascii_space(code.byte(i)) { i += 1 }
+    i
+}
+
+priv fn name_end(code: str, at: u64, extended: bool = false) -> u64 {
+    let i = at
+    while i < code.len() {
+        let c = code.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '_' || c >= 128 || extended && (c == '-' || c == '.') { i += 1 }
+        else { break }
+    }
+    i
+}
+
+priv fn scan_number(code: str, at: u64, css: bool) -> u64 {
+    let pos = at
+    let hex = code[at..].starts_with("0x") || code[at..].starts_with("0X")
+    if hex || code[at..].starts_with("0o") || code[at..].starts_with("0b") { pos += 2 }
+    let dot = false
+    let exponent = false
+    while pos < code.len() {
+        let c = code.byte(pos)
+        if std.text.is_ascii_digit(c) || c == '_' || hex && std.text.is_ascii_hexdigit(c) { pos += 1 }
+        else if c == '.' && !dot && !exponent && pos + 1 < code.len() && std.text.is_ascii_digit(code.byte(pos + 1)) {
+            pos += 1
+            dot = true
+        } else if (c == 'e' || c == 'E') && !exponent {
+            let n = pos + 1
+            if n < code.len() && (code.byte(n) == '-' || code.byte(n) == '+') { n += 1 }
+            if n == code.len() || !std.text.is_ascii_digit(code.byte(n)) { break }
+            pos = n
+            exponent = true
+        } else { break }
+    }
+    if css {
+        while pos < code.len() && (std.text.is_ascii_alpha(code.byte(pos)) || code.byte(pos) == '%') { pos += 1 }
+    }
+    pos
+}
+
+/// Only a slash in expression position can start a JavaScript regexp.
+/// Escapes and character classes can both contain literal slashes.
+priv fn regexp_end(code: str, at: u64) -> Option<u64> {
+    let i = at + 1
+    let bracket = false
+    while i < code.len() {
+        let c = code.byte(i)
+        i += 1
+        if c == '\\' { i += 1 }
+        else if c == '[' { bracket = true }
+        else if c == ']' { bracket = false }
+        else if c == '/' && !bracket {
+            while i < code.len() && std.text.is_ascii_alpha(code.byte(i)) { i += 1 }
+            return .Some(i)
+        }
+    }
+    .None
+}

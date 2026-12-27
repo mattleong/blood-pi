@@ -1,0 +1,162 @@
+namespace pi.workspace
+
+priv struct Pool {
+    key: str,
+    root: str,
+    cwd: str,
+    lock: Lock,
+    tickets: Set<u64> = Set.new(),
+    quarantine: bool = false,
+}
+
+pub shareable service Writers {
+    /// Shared-checkout writers in one session coordinate by task scope.
+    /// An integration must acquire exclusive leases instead.
+    fn enter(root: str, agent_dir: str, cwd: str, ticket: u64) fails { pi.agents.Failure }
+    fn ownership(base: str, root: str) -> str fails { pi.agents.Failure }
+    fn owns(root: str, token: str) -> bool
+    fn leave(ticket: u64) fails { pi.agents.Failure }
+    fn busy(cwd: str) -> bool
+    fn enqueue(move work: Sweep) -> u64
+    fn take_sweep(ticket: u64) -> Option<Sweep>
+    fn scanning(ticket: u64) -> bool
+    fn swept(ticket: u64, move message: str)
+    fn receive(ticket: u64) -> Option<str>
+    fn cancel(ticket: u64)
+    fn retire(root: str) fails { pi.agents.Failure }
+}
+
+pub fn overlaps(left: str, right: str) -> bool {
+    left == right || left.starts_with("$right/") || right.starts_with("$left/")
+}
+
+priv fn drop_pools(move slots: std.sync.Mutex<Vec<Pool>>) { let _ = std.sync.Mutex.into_inner(move slots) }
+
+priv fn close_pool(mut pools: Vec<Pool>, i: u64) needs { std.sys.Fs } fails { pi.agents.Failure } {
+    pools[i].quarantine = true
+    pools[i].lock.release()?
+    let _ = pools.swap_remove(i) ?? fail error("writer_lease_release", "Writer pool is missing.")
+}
+
+pub fn writer_root(agent_dir: str) -> str { std.path.join(agent_dir, "subagents/writer-leases-v3") }
+
+pub layer Writers.Local: Writers needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    let slots: std.sync.Mutex<Vec<Pool>> = std.sync.Mutex.new<Vec<Pool>>([])
+    defer drop_pools(move slots)
+    let owners: std.sync.Mutex<Vec<SessionLease>> = std.sync.Mutex.new<Vec<SessionLease>>([])
+    defer drop_owners(move owners)
+    let sweeps: std.sync.Mutex<Sweeps> = std.sync.Mutex.new<Sweeps>(Sweeps {})
+    defer drop_sweeps(move sweeps)
+
+    fn enqueue(move work: Sweep) -> u64 {
+        sweeps.with { mut s =>
+            s.counter += 1
+            s.requested.insert(s.counter, move work)
+            s.results.insert(s.counter, .None)
+            s.counter
+        }
+    }
+    fn take_sweep(ticket: u64) -> Option<Sweep> {
+        sweeps.with { mut s => s.requested.remove(ticket) }
+    }
+    fn scanning(ticket: u64) -> bool { sweeps.with { mut s => s.results.contains(ticket) } }
+    fn swept(ticket: u64, move message: str) {
+        sweeps.with { mut s =>
+            if s.results.contains(ticket) { s.results.insert(ticket, .Some(move message)) }
+        }
+    }
+    fn receive(ticket: u64) -> Option<str> {
+        sweeps.with { mut s =>
+            let result = s.results.get(ticket) ?? return .None
+            if result.is_none() { return .None }
+            s.results.remove(ticket) ?? .None
+        }
+    }
+    fn cancel(ticket: u64) {
+        sweeps.with { mut s =>
+            let _ = s.results.remove(ticket)
+            let _ = s.requested.remove(ticket)
+        }
+    }
+
+    fn ownership(base: str, root: str) -> str fails { pi.agents.Failure } {
+        owners.with { mut leases =>
+            for item in leases { if item.root == root { return item.token.clone() } }
+            let lease = take_owner(base, root)?
+            let token = lease.token.clone()
+            leases.push(move lease)
+            token
+        }
+    }
+    fn owns(root: str, token: str) -> bool {
+        owners.with { mut leases =>
+            for item in leases { if item.root == root && item.token == token { return true } }
+            false
+        }
+    }
+
+    fn enter(root: str, agent_dir: str, cwd: str, ticket: u64) fails { pi.agents.Failure } {
+        let path = std.sys.Fs.resolve(cwd) catch { e => fail io(e) }
+        let key = identity(path)?
+        slots.with { mut pools =>
+            for pool in mut pools {
+                if pool.key != key { continue }
+                if pool.root != root || pool.quarantine || pool.tickets.contains(ticket) {
+                    fail error("writer_lease_conflict", "Another writer owns this directory or its cleanup is pending.")
+                }
+                let _ = pool.tickets.insert(ticket)
+                return
+            }
+            let lock = acquire(writer_root(agent_dir), key)?
+            let pool = Pool { key: key.clone(), cwd: path.clone(), root: root.clone(), lock }
+            let _ = pool.tickets.insert(ticket)
+            pools.push(move pool)
+        }
+    }
+    fn leave(ticket: u64) fails { pi.agents.Failure } {
+        slots.with { mut pools =>
+            let i = pools.find_index { pool => pool.tickets.contains(ticket) } ?? return
+            let _ = pools[i].tickets.remove(ticket)
+            if pools[i].tickets.is_empty() { close_pool(mut pools, i)? }
+        }
+    }
+    fn busy(cwd: str) -> bool {
+        let path = std.sys.Fs.resolve(cwd) ?? return true
+        slots.with { mut pools =>
+            for pool in pools { if overlaps(pool.cwd, path) { return true } }
+            false
+        }
+    }
+    fn retire(root: str) fails { pi.agents.Failure } {
+        owners.with { mut leases =>
+            if (leases.find_index { item => item.root == root }) is .Some(i) {
+                let lease = leases.swap_remove(i) ?? return
+                close_owner(move lease)
+            }
+        }
+        slots.with { mut pools =>
+            let i = pools.len()
+            while i > 0 {
+                i -= 1
+                if pools[i].root == root && !pools[i].quarantine { close_pool(mut pools, i)? }
+            }
+        }
+    }
+}
+
+/// Cross-process readers of workspace records must also observe the writer
+/// lease of the worker itself, including a writer started from another root.
+pub fn Space.guard_worker(s: Space, agent_dir: str) -> Option<Lock> needs { IO } fails { pi.agents.Failure } {
+    let worker = s.worker()
+    let stat = std.sys.Fs.lstat(worker) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        err => fail io(err),
+    }
+    if stat.kind != .Dir || identity(worker)? != s.record.worker_identity || identity(s.cwd())? != s.record.worker_cwd_identity {
+        fail error("workspace_worker_changed", "The worker directory is missing or replaced.")
+    }
+    let lock = acquire(writer_root(agent_dir), s.record.worker_cwd_identity) catch {
+        err => fail error("workspace_process_unsettled", "Cannot take the worker lease. ${err.message}"),
+    }
+    .Some(move lock)
+}

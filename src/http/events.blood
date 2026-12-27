@@ -1,0 +1,99 @@
+namespace pi.http
+
+/// Split on bytes. A scalar, a CRLF, a field name or a data record can span reads.
+pub struct Events {
+    pub max_size: u64 = 67_108_864,
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv data: str = "",
+    priv continued: bool = false,
+    priv after_cr: bool = false,
+    priv first: bool = true,
+    priv event: str = "",
+    pub id: str = "",
+}
+
+pub fn Events.new() -> Events { Events {} }
+
+priv fn Events.dispatch(mut events: Events, consume: |str, str| -> bool fails E) -> bool fails E {
+    let ok = !events.continued || consume(events.event, events.data)?
+    events.data = ""
+    events.event = ""
+    events.continued = false
+    ok
+}
+
+priv fn Events.finish_line(mut events: Events, consume: |str, str| -> bool fails E) -> bool fails E {
+    let line = std.text.from_utf8_lossy(events.line.view_of())
+    events.line.clear()
+    if events.first {
+        events.first = false
+        if line.starts_with("﻿") { line = line[3..].clone() }
+    }
+    if line.is_empty() { return events.dispatch(consume)? }
+    if line.starts_with(":") { return true }
+    let end = line.find(":") ?? line.len()
+    let at = if end == line.len() { end } else { end + 1 }
+    if at < line.len() && line.byte(at) == ' ' { at += 1 }
+    let value = line[at..]
+    match line[..end] {
+        "event" => events.event = value.clone(),
+        "data" => {
+            if events.continued { events.data.push("\n") }
+            events.continued = true
+            events.data.push(value)
+        },
+        "id" if !value.contains("\0") => events.id = value.clone(),
+        _ if line.starts_with("{") || line.starts_with("[") => return consume("", line)?,
+        _ => {},
+    }
+    true
+}
+
+pub fn Events.feed(mut events: Events, bytes: [u8], consume: |str, str| -> bool fails E)
+    -> bool fails { pi.Problem, E } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        if events.after_cr {
+            events.after_cr = false
+            if bytes[at] == '\n' { at += 1; continue }
+        }
+        let lf = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        let end = std.bytes.find_byte(bytes, at, lf, '\r')
+        if events.data.len() + events.line.len() + end - at > events.max_size {
+            fail pi.problem("Event exceeds ${events.max_size / 1048576} MiB.")
+        }
+        events.line.push_bytes(bytes[at..end])
+        if end == bytes.len() { break }
+        events.after_cr = bytes[end] == '\r'
+        at = end + 1
+        if !events.finish_line(consume)? { return false }
+    }
+    true
+}
+
+pub fn Events.end(mut events: Events, consume: |str, str| -> bool fails E) -> bool fails E {
+    if events.line.len() > 0 && !events.finish_line(consume)? { return false }
+    events.dispatch(consume)?
+}
+
+test "SSE frames survive every byte boundary including a split CRLF and a UTF-8 scalar" {
+    let source = "﻿: ping\r\nid: a\r\nevent: delta\r\ndata: hé\r\ndata: ✓\r\n\r\ndata: [DONE]"
+    for cut in 0..source.len() {
+        let events = Events.new()
+        let seen: Vec<str> = []
+        for i in 0..2 {
+            let from = if i == 0 { 0 } else { cut }
+            let end = if i == 0 { cut } else { source.len() }
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str(source)
+            let more = events.feed(bytes.view_of()[from..end]) { kind, data =>
+                seen.push("$kind:$data")
+                true
+            }?
+            assert more
+        }
+        let ok = events.end { kind, data => seen.push("$kind:$data"); true }
+        assert ok && events.id == "a"
+        assert seen.len() == 2 && seen[0] == "delta:hé\n✓" && seen[1] == ":[DONE]"
+    }
+}

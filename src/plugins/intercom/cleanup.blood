@@ -1,0 +1,99 @@
+namespace pi.intercom
+
+/// Only a missing PID or a different, comparable process birth time is
+/// conclusive. EPERM, an unsupported platform or a failed ps are inconclusive.
+pub fn dead(pid: u64, started: str, compare_birth: bool = true) -> bool needs { std.sys.ProcSys, Unix } {
+    if pid == 0 || pid > 2147483647 { return false }
+    let _ = std.sys.ProcSys.send_signal(pid.to_i32(), 0) catch { e => return e.code == std.os.ESRCH }
+    if !compare_birth || started.is_empty() { return false }
+    let current = Unix.start_time(pid)
+    let end = started.find(":") ?? return false
+    !current.is_empty() && current.starts_with(started[..end + 1]) && current != started
+}
+
+priv fn unlink(path: str, kind: std.sys.FileKind, uid: u32) -> bool needs { Unix, std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? return false) { return true }
+    if !private_entry(path, kind, uid) { return false }
+    std.sys.Fs.remove(path) ?? return false
+    true
+}
+
+priv fn clear_socket(reg: Registry, r: Record) -> bool needs { Unix, std.sys.Fs } {
+    if !hex(r.instance, 32) || r.socket != reg.socket(r.instance) { return false }
+    if r.socket == reg.preferred(r.instance) {
+        if !private_entry("${reg.root}/s", .Dir, reg.uid) { return !(std.sys.Fs.exists("${reg.root}/s") ?? true) }
+        return unlink(r.socket, .Other, reg.uid)
+    }
+    let dir = "${reg.fallback()}/${r.instance}"
+    if !(std.sys.Fs.exists(dir) ?? return false) { return true }
+    if !private_entry(reg.fallback(), .Dir, reg.uid) || !private_entry(dir, .Dir, reg.uid) { return false }
+    let raw = reg.read("$dir/owner.json", 1024) ?? return false
+    if (std.json.decode<Owner>(raw) ?? return false) != r.owner() { return false }
+    for entry in (std.sys.Fs.list(dir) ?? return false) {
+        if !(entry.name is "intercom.sock" | "owner.json") { return false }
+    }
+    unlink(r.socket, .Other, reg.uid) && unlink("$dir/owner.json", .File, reg.uid) && unlink(dir, .Dir, reg.uid)
+}
+
+pub fn Registry.retire(reg: Registry, r: Record) needs { Unix, std.sys.Fs } {
+    if !private_entry(reg.root, .Dir, reg.uid) || !private_entry("${reg.root}/sessions", .Dir, reg.uid) { return }
+    if !clear_socket(reg, r) { return }
+    let path = reg.at(r.instance)
+    let record = reg.decode(reg.read(path) ?? return, r.instance) ?? return
+    if record.same(r) { let _ = unlink(path, .File, reg.uid) }
+}
+
+@derive(std.Json)
+priv struct PartialOwner {
+    pid: u64,
+    @std.Json(omit_empty) started: str = "",
+}
+
+priv fn reclaim(reg: Registry, id: str, path: str, claimed: bool) needs { Unix, std.sys.Fs, std.sys.Random, std.sys.ProcSys, std.sys.Clock } {
+    let stat = std.sys.Fs.lstat(path) ?? return
+    let raw = reg.read(path) ?? return
+    let record = reg.decode(raw, id)
+    if record is .Some(r) {
+        if !dead(r.pid, r.started, false) { return }
+    } else {
+        if std.sys.Clock.wall().ns - 86400000000000 < stat.modified.ns { return }
+        if (try std.json.decode<PartialOwner>(raw)) is .Ok(p) && !dead(p.pid, p.started) { return }
+    }
+    // Claim before unlinking. A new writer or another sweeper can win the
+    // race, in which case the newer data must survive intact.
+    let suffix = random(8) ?? return
+    let target = if claimed { path.clone() } else { "${reg.root}/sessions/.$id.json.$suffix.tombstone" }
+    if !claimed { std.sys.Fs.rename(path, target) ?? return }
+    let now = std.sys.Fs.lstat(target) ?? return
+    if stat.file_id() != now.file_id() || reg.read(target) != .Some(raw) {
+        if !claimed {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(target), std.path.OsPath.from_str(path)) ?? return
+            std.sys.Fs.remove(target) ?? ()
+        }
+        return
+    }
+    if record is .Some(r) && !clear_socket(reg, r) { return }
+    let _ = unlink(target, .File, reg.uid)
+}
+
+/// Sweep this registry only. Fallback paths are recovered from their
+/// corresponding records, never inferred from unrelated agent directories.
+pub fn Registry.sweep(reg: Registry, exclude: str, ticket: u64) needs { Hub, Unix, std.sys.Fs, std.sys.Random, std.sys.ProcSys, std.sys.Clock } {
+    if !private_entry(reg.root, .Dir, reg.uid) || !private_entry("${reg.root}/sessions", .Dir, reg.uid) { return }
+    let until = std.sys.Clock.now() + 2000000000
+    let entries = std.sys.Fs.list("${reg.root}/sessions") ?? return
+    let count = 0u64
+    for e in entries {
+        if count >= 256 || std.sys.Clock.now() >= until { break }
+        let name = e.name
+        if e.kind != .File { continue }
+        let claimed = name.len() == 65 && name.starts_with(".") && name.ends_with(".tombstone") &&
+            name.is_char_boundary(33) && name[33..].starts_with(".json.") && name.is_char_boundary(55) && hex(name[39..55], 16)
+        if !claimed && !(name.len() == 37 && name.ends_with(".json")) { continue }
+        let id = if claimed { name[1..33].clone() } else { name[..32].clone() }
+        if !hex(id, 32) || id == exclude { continue }
+        if !Hub.current(ticket) { break }
+        count += 1
+        reclaim(reg, id, "${reg.root}/sessions/$name", claimed)
+    }
+}

@@ -1,0 +1,115 @@
+namespace pi
+
+/// An MCP server can log without a request in flight. Drain its stderr on a
+/// separate event-driven reader so a full pipe can never stall the protocol.
+/// The reader holds only its own descriptor, never the child or JSON-RPC lock.
+priv struct ErrorStream {
+    fd: i32,
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new(),
+    wake: Option<std.sys.Waker> = .None,
+    ended: bool = false,
+}
+
+priv fn ErrorStream.close(move stream: ErrorStream) needs { std.os.Libc } {
+    if stream.fd >= 0 { std.sys.close_raw(stream.fd) }
+    if move stream.wake is .Some(wake) { wake.release() }
+}
+
+priv fn ErrorStream.stop(mut stream: ErrorStream) {
+    stream.ended = true
+    if stream.wake is .Some(wake) { wake.wake() }
+}
+
+priv fn ErrorStream.read(mut stream: ErrorStream) -> bool needs { std.os.Libc } {
+    if stream.ended { return false }
+    let count = std.sys.read_fd_within(stream.fd, "MCP stderr", mut stream.bytes, 0, false) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return false,
+        std.sys.IoError { .. } => { stream.stop(); return false },
+    }
+    if stream.bytes.len() > 8192 {
+        let extra = stream.bytes.len() - 8192
+        stream.bytes.consume(extra)
+    }
+    if count == 0 { stream.stop() }
+    count != 0
+}
+
+priv fn ErrorStream.tail(mut stream: ErrorStream) -> str needs { std.os.Libc } {
+    // stdout EOF may arrive in the same poll cycle as the final diagnostic.
+    // Read already-pending data without waiting for the process to exit.
+    for _ in 0..16 { if !stream.read() { break } }
+    let text = tui.plain(std.text.from_utf8_lossy(stream.bytes.view_of())).trim()
+    let units = kernel.units(text)
+    if units <= 2000 { return text }
+    let offset = kernel.prefix_bytes(text, units - 2000)
+    // Skip the whole scalar if a UTF-16 cut falls between its two units.
+    let extra: u64 = if text.byte(offset) >= 240 && kernel.units(text[offset..]) > 2000 { 4 } else { 0 }
+    text[offset + extra..].clone()
+}
+
+priv struct Journal {
+    ticket: u64,
+    pid: u32,
+    stream: std.sync.Shared<std.sync.Mutex<ErrorStream>>,
+}
+
+priv fn release_journal(move log: Journal) needs { std.os.Libc } {
+    log.stream.release_mutex_with { move stream => stream.close() }
+}
+
+priv fn stop_journal(log: Journal) { log.stream.with_mutex { mut stream => stream.stop() } }
+
+priv fn listen_journal(log: Journal) needs { std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    // A poll setup failure must never leave an undrained writer.
+    errdefer log.stream.with_mutex { mut stream =>
+        stream.stop()
+        std.sys.close_raw(stream.fd)
+        stream.fd = -1
+    }
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    let wake = poller.waker(.{ raw: 2 })?
+    defer wake.release()
+    let fd = log.stream.with_mutex { mut stream =>
+        if stream.ended || stream.wake.is_some() { return -1i32 }
+        if move std.mem.replace(mut stream.wake, .Some(wake.share())) is .Some(old) { old.release() }
+        stream.fd
+    }
+    if fd < 0 { return }
+    std.sys.Poll.register(mut poller, fd, .{ raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let (more, ended) = log.stream.with_mutex { mut stream =>
+            let more = stream.read()
+            (more, stream.ended)
+        }
+        if ended { return }
+        if more { continue }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .None)?
+    }
+}
+
+priv struct Journals {
+    closed: bool = false,
+    items: Vec<Journal> = [],
+}
+
+priv fn journal_for(logs: Journals, ticket: u64) -> Option<Journal> {
+    if logs.closed { return .None }
+    for log in logs.items {
+        if log.ticket == ticket { return .Some(Journal { ticket, pid: log.pid, stream: log.stream.share() }) }
+    }
+    .None
+}
+
+priv fn take_journal(mut logs: Journals, pid: u32) -> Option<Journal> {
+    let index = logs.items.find_index { log => log.pid == pid } ?? return .None
+    (try logs.items.swap_remove(index)).ok()
+}
+
+priv fn close_journals(move logs: std.sync.Mutex<Journals>) needs { std.os.Libc } {
+    let all = std.sync.Mutex.into_inner(move logs)
+    all.items.drain_with { move log => release_journal(move log) }
+}
+
+priv fn journal_tail(log: Journal) -> str needs { std.os.Libc } { log.stream.with_mutex { mut stream => stream.tail() } }

@@ -1,0 +1,181 @@
+namespace pi
+
+// The editor stays interactive during these checks. A cold tmux client
+// can take longer than one frame to start. Exit cancels any pending probe.
+priv const TMUX_PROBE_NS: u64 = 2_000_000_000
+
+priv enum Check {
+    Release { custom: bool },
+    Keyboard { cwd: str },
+    Hyperlinks { cwd: str },
+    Package { index: u64, source: PackageProbe },
+}
+
+priv struct Announcement {
+    text: str,
+    level: str = "warning",
+}
+
+priv enum StartupEvent { Note(Announcement), Hyperlinks }
+
+priv struct Checks {
+    jobs: Vec<Check> = [],
+    packages: u64 = 0,
+    updates: Vec<(u64, str)> = [],
+    notices: Vec<StartupEvent> = [],
+    cancelled: bool = false,
+}
+
+priv fn Checks.for_session(a: Agent) -> Checks needs { std.sys.Env, std.sys.Fs } {
+    let checks = Checks {}
+    if std.sys.Env.var_non_empty("TMUX").is_some() {
+        checks.jobs.push(.Keyboard { cwd: a.config.paths.cwd.clone() })
+    }
+    if tui.needs_tmux_probe() && a.config.effective.terminal.hyperlinks.is_none() {
+        checks.jobs.push(.Hyperlinks { cwd: a.config.paths.cwd.clone() })
+    }
+    if a.options.offline || offline_environment() { return checks }
+    if std.sys.Env.var_non_empty("PI_SKIP_VERSION_CHECK").is_none() {
+        let custom = !a.config.global.self_update_command.is_empty() || std.sys.Env.var_non_empty("PI_SELF_UPDATE_COMMAND").is_some()
+        checks.jobs.push(.Release { custom })
+    }
+    let resources = a.options.resources
+    if !(resources.no_skills && resources.no_templates && resources.no_themes) {
+        for source in move update_probes(a.config) {
+            checks.jobs.push(.Package { index: checks.packages, source })
+            checks.packages += 1
+        }
+    }
+    checks.jobs.reverse()
+    checks
+}
+
+/// Keep one ordered package announcement even if the faster checks finish
+/// first. The terminal can display tmux and release notices immediately.
+priv fn Checks.finish_package(mut s: Checks, index: u64, name: str) {
+    if !name.is_empty() { s.updates.push((index, name.clone())) }
+    s.packages -= 1
+    if s.packages != 0 || s.updates.is_empty() { return }
+    s.updates.sort_by { a, b => if a.0 < b.0 { .Less } else { .Greater } }
+    let message = "## Package Updates Available\n\nRun `bpi update --extensions` to update these packages.\n"
+    for (_, pkg) in s.updates { message.push("\n- `$pkg`") }
+    s.notices.push(.Note(Announcement { text: message, level: "markdown" }))
+}
+
+priv shareable service StartupChecks {
+    fn take() -> Option<Check>
+    fn announce(move note: StartupEvent)
+    fn inspected(index: u64, name: str)
+    fn drain() -> Vec<StartupEvent>
+    fn stop()
+    fn stopped() -> bool
+}
+
+priv fn release_checks(move state: std.sync.Mutex<Checks>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+priv layer StartupChecks.Local(move state: std.sync.Mutex<Checks>): StartupChecks needs { kernel.Dispatcher } {
+    defer release_checks(move state)
+    fn take() -> Option<Check> {
+        state.with { mut s =>
+            if s.cancelled { return .None }
+            .Some(s.jobs.pop() ?? return .None)
+        }
+    }
+    fn announce(move note: StartupEvent) {
+        state.with { mut s => s.notices.push(move note) }
+        kernel.Dispatcher.notify()
+    }
+    fn inspected(index: u64, name: str) {
+        let publish = state.with { mut s =>
+            s.finish_package(index, name)
+            s.packages == 0 && !s.updates.is_empty()
+        }
+        if publish { kernel.Dispatcher.notify() }
+    }
+    fn drain() -> Vec<StartupEvent> { state.with { mut s => std.mem.take(mut s.notices) } }
+    fn stop() { state.with { mut s => s.cancelled = true } }
+    fn stopped() -> bool { state.with { mut s => s.cancelled } }
+}
+
+priv layer CheckProgress: Progress needs { StartupChecks } {
+    fn send(move _update: Update) {}
+    fn cancelled() -> bool { StartupChecks.stopped() }
+}
+
+priv fn check_keyboard(cwd: str) -> Option<Announcement> needs { ProbeIO } {
+    let mode = probe_output("tmux", cwd, ["show", "-gv", "extended-keys"], TMUX_PROBE_NS) ?? return .None
+    if !(mode is "on" | "always") {
+        return .Some(Announcement { text: "tmux extended-keys is off. Modified Enter keys may not work. Add `set -g extended-keys on` to ~/.tmux.conf and restart tmux." })
+    }
+    let format = probe_output("tmux", cwd, ["show", "-gv", "extended-keys-format"], TMUX_PROBE_NS) ?? return .None
+    if format != "xterm" { return .None }
+    .Some(Announcement { text: "tmux extended-keys-format is xterm. Add `set -g extended-keys-format csi-u` to ~/.tmux.conf and restart tmux." })
+}
+
+priv fn version_note(data: std.json.Value, custom: bool) -> Option<Announcement> {
+    let version = wire.text(data, "version").trim()
+    if !semver.newer(version, PI_VERSION) { return .None }
+    let text = "## Upstream Pi release\n\nUpstream Pi $version is available. $APP_NAME v$VERSION targets Pi $PI_VERSION."
+    if custom { text.push(" Run `bpi update --self` to use your configured update command.") }
+    let note = wire.text(data, "note").trim()
+    if !note.is_empty() { text.push("\n\n${link_release(note, release_number(version) ?? return .None)}") }
+    text.push("\n\n[Changelog](https://pi.dev/changelog)")
+    .Some(Announcement { text, level: "markdown" })
+}
+
+priv fn check_startup() needs { StartupChecks, ProbeIO, http.Routing } {
+    loop {
+        let job = StartupChecks.take() ?? break
+        match move job {
+            .Keyboard(cwd) => if check_keyboard(cwd) is .Some(note) { StartupChecks.announce(.Note(move note)) },
+            .Hyperlinks(cwd) => {
+                let features = probe_output("tmux", cwd, ["display-message", "-p", "#{client_termfeatures}"], TMUX_PROBE_NS) ?? continue
+                if features.split(",").any({ s => s.trim() == "hyperlinks" }) {
+                    StartupChecks.announce(.Hyperlinks)
+                }
+            },
+            .Release(custom) => {
+                let data = latest_release() ?? continue
+                if version_note(data, custom) is .Some(note) { StartupChecks.announce(.Note(move note)) }
+            },
+            .Package { index, source } => {
+                let found = package_changed(source)
+                StartupChecks.inspected(index, if found { source.name } else { "" })
+            },
+        }
+    }
+}
+
+/// Terminal startup owns these probes. No session, agent, provider or
+/// terminal handle moves to a worker, and leaving the UI cancels the group.
+priv fn start_checks(mut a: Agent, move prompts: Vec<Prompt>) -> u8 needs { App } fails { Problem } {
+    let jobs = Checks.for_session(a)
+    let count = std.num.min(6, jobs.jobs.len())
+    let state = std.sync.Mutex.new<Checks>(move jobs)
+    provide { StartupChecks.Local(move state) } {
+        if count == 0 { return run_interactive(mut a, move prompts, false)? }
+        let env = std.sys.Env.snapshot()
+        scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..count {
+                let task = fork { provide { std.sys.Env.Fixed(env.clone()), CheckProgress } { check_startup() } }
+                workers.push(move task)
+            }
+            let result = try run_interactive(mut a, move prompts, true)
+            StartupChecks.stop()
+            for worker in move workers { worker.join_ok() }
+            match move result { .Ok(code) => code, .Err(e) => fail e }
+        }
+    }
+}
+
+test "version notices distinguish upstream releases from an installed bpi update" {
+    let data = wire.object([("version", .Str("99.0.1")), ("note", .Str("See [instructions](docs/cli.md)"))])
+    let note = version_note(data, false) ?? fail problem("Missing release note.")
+    assert note.text.contains("Upstream Pi 99.0.1")
+    assert !note.text.contains("bpi update")
+    assert note.text.contains("blob/v99.0.1/packages/coding-agent/docs/cli.md")
+    let configured = version_note(data, true) ?? fail problem("Missing release note.")
+    assert configured.text.contains("bpi update --self")
+    assert version_note(wire.object([("version", .Str("1.0.0"))]), true).is_none()
+}

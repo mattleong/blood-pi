@@ -1,0 +1,80 @@
+namespace pi.tui
+
+/// Direct Kitty transfer. Continuation packets are at most 4096 base64
+/// bytes. The image and each placement have their own independent lifetime.
+priv fn transmit_kitty(mut out: str, p: Picture) {
+    let offset: u64 = 0
+    while offset < p.base64.len() {
+        let end = std.num.min(offset + 4096, p.base64.len())
+        let more: u8 = if end < p.base64.len() { 1 } else { 0 }
+        if offset == 0 { out.push("\x1b_Ga=t,f=100,q=2,i=${p.id},m=$more;") }
+        else { out.push("\x1b_Gq=2,m=$more;") }
+        out.push(p.base64[offset..end])
+        out.push("\x1b\\")
+        offset = end
+    }
+}
+
+priv fn place_kitty(mut out: str, p: Picture, box: Placement) {
+    out.push("\x1b_Ga=p,i=${p.id},p=${box.instance},q=2,C=1,c=${box.columns},r=${box.rows}")
+    if box.rows != box.height {
+        let start = p.height * box.hidden / box.height
+        let end = (p.height * (box.hidden + box.rows) + box.height - 1) / box.height
+        out.push(",x=0,y=$start,w=${p.width},h=${end - start}")
+    }
+    out.push(";\x1b\\")
+}
+
+priv fn place_iterm(mut out: str, p: Picture, box: Placement) {
+    out.push("\x1b]1337;File=inline=1;size=${p.length};width=${box.columns};height=${box.rows}:")
+    out.push(p.base64)
+    out.push("\x07")
+}
+
+priv fn clear_placements(mut out: str, before: Vec<Placement>, after: Vec<Placement>) {
+    for box in before {
+        if box.protocol != .Kitty || after.contains(box) { continue }
+        let keep = after.any { next => next.id == box.id }
+        if keep { out.push("\x1b_Ga=d,d=i,i=${box.id},p=${box.instance},q=2;\x1b\\") }
+        else { out.push("\x1b_Ga=d,d=I,i=${box.id},q=2;\x1b\\") }
+    }
+}
+
+priv fn render_pictures(mut out: str, before: Frame, after: Frame, gallery: Gallery, resized: bool) {
+    clear_placements(mut out, before.pictures, after.pictures)
+    for box in after.pictures {
+        let unchanged = before.pictures.contains(box) && !resized
+        if unchanged {
+            let clean = for y in box.y..box.y + box.rows {
+                if y >= before.rows.len() || before.rows[y] != after.rows[y] { break false }
+            } else { true }
+            if clean { continue }
+        }
+        let p = gallery.pictures[box.index]
+        out.push("\x1b[${box.y + 1};${box.x + 1}H")
+        if box.protocol == .Kitty {
+            if !(before.pictures.any { previous => previous.id == box.id }) { transmit_kitty(mut out, p) }
+            place_kitty(mut out, p, box)
+        } else { place_iterm(mut out, p, box) }
+    }
+}
+
+/// In normal scrollback, reserve all rows first. Draw from the last row so
+/// the terminal never scrolls an extra screen when the image is inserted.
+pub fn Gallery.inline(g: Gallery, pictures: Vec<Placement>, row: u64) -> str {
+    let out = ""
+    for box in pictures {
+        if row + 1 != box.y + box.rows { continue }
+        let p = g.pictures[box.index]
+        let up = box.rows - 1
+        out.push("\r")
+        if up > 0 { out.push("\x1b[${up}A") }
+        if box.x > 0 { out.push("\x1b[${box.x}C") }
+        if box.protocol == .Kitty {
+            transmit_kitty(mut out, p)
+            place_kitty(mut out, p, box)
+            if up > 0 { out.push("\x1b[${up}B") }
+        } else { place_iterm(mut out, p, box) }
+    }
+    out
+}

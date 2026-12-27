@@ -1,0 +1,465 @@
+namespace pi
+
+/// Keep the terminal, editor and scrollback on the owner task. No rendering
+/// state is captured by workers or held across calls back into the agent.
+pub service Display {
+    fn account(a: Agent)
+    fn tmux_links()
+    fn provider_start()
+    fn subscription_warning()
+    fn authenticating(title: Option<str>)
+    fn login_page(move page: LoginPage) fails { Problem }
+    fn login_info(text: str) fails { Problem }
+    fn login_reply() -> Option<str> fails { Problem }
+    fn next(busy: bool) -> UserAction fails { Problem }
+    fn pulse(a: Agent)
+    fn open_tree(a: Agent, target: str, initial: str)
+    fn tree(mut a: Agent, wait: u64) -> TreeStep fails { Problem }
+    fn preview_writes() -> pi.previews.WritePolicy
+    fn take_timings() -> Vec<FrameTiming>
+    fn registrations(pool: mcp.Pool)
+    fn overwrite(id: str, move diff: pi.previews.WriteReview)
+    fn later(move action: UserAction)
+    fn resume_input(steering: bool)
+    fn refresh(agent: Agent, reset: bool) fails { Problem }
+    fn models(agent: Agent)
+    fn event(event: Event) fails { Problem }
+    fn configure(agent: Agent) fails { Problem }
+    fn present(action: ui.Action) fails { Problem }
+    fn choose(move menu: tui.Menu) -> tui.Decision fails { Problem }
+    fn step_menu(mut menu: tui.Menu) -> tui.Decision fails { Problem }
+    fn show_activity(visible: bool)
+    fn activity(mut view: activity.Manager, wait: u64, paint: bool) -> activity.Decision fails { Problem }
+    fn conversation(mut view: agents.Viewer, wait: u64) -> agents.ViewAction fails { Problem }
+    fn form(mut view: ask.Form, wait: u64, mount: bool) -> ask.Action fails { Problem }
+    fn dismiss_form()
+    fn style(cfg: Config, picker: bool) fails { Problem }
+    fn ask(title: str, initial: str, masked: bool) -> Option<str> fails { Problem }
+    fn query(query: ui.Query) -> std.json.Value fails { Problem }
+    fn editor() -> str
+    fn summarizing(active: bool) fails { Problem }
+    fn debug_lines() -> str
+    fn attach(move image: ai.Block)
+    fn begin_shell(command: str, exclude: bool)
+    fn start_side(command: str, exclude: bool)
+    fn wait_side()
+    fn binding(action: str) -> str
+    fn finish_side(move shell: ai.Shell)
+    fn finish_shell(shell: ai.Shell)
+    fn handoff(leave: bool) fails { Problem }
+    fn interrupt_editor() -> bool
+    fn hidden() -> bool
+    fn key_help() -> str
+    fn drain_replies(ms: u64) fails { Problem }
+    fn finish(agent: Agent)
+}
+
+priv fn close_panel(move panel: std.sync.Mutex<Panel>) needs { tui.Console, kernel.Dispatcher, clipboard.Reader } {
+    kernel.Dispatcher.listen(.None)
+    let p = std.sync.Mutex.into_inner(move panel)
+    cancel_paste(mut p)
+    let transcript = tui.Frame {}
+    if p.finished && p.full && p.settings.fullscreen_exit_output == "transcript" {
+        let size = p.tty.size()
+        p.full = false
+        p.hardware = true
+        p.completion.close()
+        let block = editor_block(mut p, size, std.sys.Clock.now())
+        transcript = compose(mut p, size, move block)
+    }
+    p.tty.close()
+    for i in 0..transcript.rows.len() {
+        let image = p.chat.gallery.inline(transcript.pictures, i)
+        std.sys.Stdio.write_out_no_sigpipe("${transcript.rows[i]}${tui.RESET}$image\n") ?? return
+    }
+    if p.hint is .Some(hint) { std.sys.Stdio.write_out_no_sigpipe("To resume this session:\n$hint\n") ?? () }
+}
+
+pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Console, Runtime } {
+    defer close_panel(move ui)
+    fn key_help() -> str { ui.with { mut p => hotkeys(p.keys, p.full) } }
+    fn later(move action: UserAction) {
+        ui.with { mut p =>
+            if action is .Navigate(_) {
+                let actions: Vec<UserAction> = [move action]
+                actions.append_move(std.mem.take(mut p.after_turn))
+                p.after_turn = move actions
+            } else { p.after_turn.push(move action) }
+        }
+    }
+    fn resume_input(steering: bool) {
+        ui.with { mut p => if p.resume_input.is_none() { p.resume_input = .Some(steering) } }
+    }
+    fn registrations(pool: mcp.Pool) {
+        ui.with { mut p =>
+            let policy = std.mem.take(mut p.chat.policy) ?? return
+            policy.register(pool)
+            p.chat.policy = .Some(move policy)
+        }
+    }
+    fn take_timings() -> Vec<FrameTiming> { ui.with { mut p => std.mem.take(mut p.timings) } }
+    fn preview_writes() -> pi.previews.WritePolicy { ui.with { mut p => p.chat.preview_writes() } }
+    fn overwrite(id: str, move diff: pi.previews.WriteReview) { ui.with { mut p => p.chat.overwrite(id, move diff) } }
+    fn authenticating(title: Option<str>) {
+        ui.with { mut p =>
+            if title is .Some(name) {
+                p.tty.program.block(.Auth, name)
+                p.login = .Some(sign_in(name))
+            } else {
+                p.login = .None
+                p.pending.clear()
+                p.index = 0
+                if p.tty.end_private_input() { p.exiting = true }
+                p.dirty = true
+                // A terminal may send the next command as soon as it sees
+                // the unblocked status. Finish draining private bytes first.
+                p.tty.program.unblock()
+            }
+        }
+    }
+    fn login_page(move page: LoginPage) fails { Problem } {
+        ui.with { mut p => mount_login(mut p, move page)? }
+    }
+    fn login_info(text: str) fails { Problem } {
+        ui.with { mut p => login_note(mut p, text)? }
+    }
+    fn login_reply() -> Option<str> fails { Problem } {
+        ui.with { mut p => read_login(mut p)? }
+    }
+    fn provider_start() { ui.with { mut p => if p.cosmic { p.working.provider_start(std.sys.Clock.now()) } } }
+    fn subscription_warning() { ui.with { mut p => p.subscription_warning() } }
+    fn account(a: Agent) { ui.with { mut p => live_charge(mut p, a) } }
+    fn pulse(a: Agent) {
+        ui.with { mut p =>
+            if !p.cosmic { return }
+            let now = std.sys.Clock.now()
+            if now - p.activity_tick >= 85_000_000 { p.refresh_activity(a) }
+        }
+    }
+    fn open_tree(a: Agent, target: str, initial: str) {
+        let opened = ui.with { mut p =>
+            if p.tree.is_some() { return false }
+            p.tree = .Some(tree_dialog(a, target, initial))
+            true
+        }
+        if opened { kernel.Dispatcher.dialog(true) }
+    }
+    fn tree(mut a: Agent, wait: u64) -> TreeStep fails { Problem } {
+        let result = ui.with { mut p => try tick_tree(mut p, mut a, wait) }
+        if !(result is .Ok(.Absent) | .Ok(.Pending)) { kernel.Dispatcher.dialog(false) }
+        result?
+    }
+    fn next(busy: bool) -> UserAction fails { Problem } {
+        let action = ui.with { mut p => p.next(busy)? }
+        if action is .Copy(text) {
+            if (try copy_to_clipboard(text)) is .Err(e) { ui.with { mut p => p.chat.note(e.message, "error") } }
+            return .None
+        }
+        action
+    }
+    fn models(agent: Agent) {
+        ui.with { mut p => model_completions(agent, mut p.source) }
+    }
+    fn refresh(agent: Agent, reset: bool) fails { Problem } {
+        ui.with { mut p =>
+            if reset {
+                update_theme(mut p, agent)?
+                p.keys = tui.Bindings.read(agent.config.paths.global("keybindings.json"))
+            }
+            sync_panel(mut p, agent, reset)
+            if agent.phase == .Idle {
+                if p.chat.report_due { p.chat.complete_reports(session_info(agent)) }
+                if !reset { p.chat.settle_shells() }
+            }
+            p.refresh_activity(agent)
+            p.resume.update(agent)
+            p.draw(true)?
+        }
+    }
+    fn tmux_links() {
+        ui.with { mut p =>
+            p.tmux_links = true
+            p.terminal_settings()
+            p.chat.invalidate()
+            p.dirty = true
+        }
+    }
+    fn configure(agent: Agent) fails { Problem } {
+        ui.with { mut p =>
+            p.footer_width = 0
+            p.settings = agent.config.effective.clone()
+            check_subscription(mut p, agent)
+            update_theme(mut p, agent)?
+            p.hardware = p.settings.show_hardware_cursor
+            p.header = startup(agent, p.keys)
+            p.terminal_settings()
+            p.chat.padding = p.settings.output_pad
+            p.chat.hide_thinking = p.settings.hide_thinking_block
+            p.chat.invalidate()
+            p.source = completion_source(agent)
+            p.dirty = true
+        }
+    }
+    fn event(event: Event) fails { Problem } {
+        ui.with { mut p =>
+            if event is .EntryAppended(_) && p.resume.active.is_empty() { p.resume.report() }
+            p.event(event)
+            p.draw()?
+        }
+    }
+    fn present(action: ui.Action) fails { Problem } {
+        ui.with { mut p => p.present(action)? }
+    }
+    fn style(cfg: Config, picker: bool) fails { Problem } {
+        ui.with { mut p =>
+            if picker { p.pick_style(cfg)? }
+            else { p.reload_style(cfg) }
+        }
+    }
+    fn form(mut view: ask.Form, wait: u64, mount: bool) -> ask.Action fails { Problem } {
+        let opening = ui.with { mut p => !p.presenting_form && !p.exiting }
+        if opening { kernel.Dispatcher.dialog(true) }
+        ui.with { mut p =>
+            if p.exiting { return ask.Action.Exit }
+            if !p.presenting_form {
+                p.working.pause(std.sys.Clock.now())
+                let title = if view.request.questions.is_empty() { "Question" } else { view.request.questions[0].title.clone() }
+                p.tty.program.block(.Question, title)
+                p.presenting_form = true
+            }
+            let size = p.tty.size()
+            let dock = tui.Size { columns: size.columns, rows: std.num.max(1, size.rows * 3 / 5) }
+            let now = std.sys.Clock.now()
+            if mount || view.dirty || view.size != dock || size != p.size ||
+                (p.dirty || !p.busy.is_empty()) && now - p.painted >= 85_000_000 {
+                p.draw_question(mut view, size, dock, now)?
+            }
+            if mount { return ask.Action.Stay }
+            let key = p.read(wait)? ?? return ask.Action.Stay
+            // A read may deliver an entire line. Coalesce that burst into one
+            // frame while bounding work for a streaming provider.
+            let start = std.sys.Clock.now()
+            loop {
+                let action = view.handle(key, p.keys)
+                if !(action is .Stay) || p.index >= p.pending.len() || std.sys.Clock.now() - start >= 3_000_000 {
+                    return action
+                }
+                key = p.read(0)? ?? return ask.Action.Stay
+            }
+        }
+    }
+    fn dismiss_form() {
+        let closed = ui.with { mut p =>
+            if !p.presenting_form { return false }
+            p.working.resume(std.sys.Clock.now())
+            p.tty.program.unblock()
+            p.presenting_form = false
+            p.dirty = true
+            true
+        }
+        if closed { kernel.Dispatcher.dialog(false) }
+    }
+    fn conversation(mut view: agents.Viewer, wait: u64) -> agents.ViewAction fails { Problem } {
+        ui.with { mut p =>
+            if p.exiting { return agents.ViewAction.Close }
+            let (size, cells) = p.tty.geometry()
+            let reflow = view.chat.update_cells(cells)
+            if view.dirty || size != view.size || reflow {
+                let frame = view.frame(p.theme, size, p.hardware)
+                p.tty.draw(move frame, size, view.chat.gallery)?
+                p.dirty = true
+            }
+            let input = p.read(wait)? ?? return agents.ViewAction.Continue
+            view.handle(input, p.keys)
+        }
+    }
+    fn show_activity(visible: bool) {
+        let changed = ui.with { mut p =>
+            if p.presenting_activity == visible { return false }
+            p.presenting_activity = visible
+            p.dirty = true
+            true
+        }
+        if changed { kernel.Dispatcher.dialog(visible) }
+    }
+    fn activity(mut view: activity.Manager, wait: u64, paint: bool) -> activity.Decision fails { Problem } {
+        ui.with { mut p =>
+            if p.exiting { return activity.Decision.Close }
+            let size = p.tty.size()
+            if paint { p.tty.draw(view.frame(p.theme, size, milliseconds()), size)? }
+            let key = p.read(wait)? ?? return activity.Decision.Continue
+            view.refresh_at = 0
+            view.key(key, p.keys, size.columns)
+        }
+    }
+    fn step_menu(mut menu: tui.Menu) -> tui.Decision fails { Problem } {
+        ui.with { mut p => p.step_menu(mut menu)? }
+    }
+    fn choose(move menu: tui.Menu) -> tui.Decision fails { Problem } {
+        kernel.Dispatcher.dialog(true)
+        defer kernel.Dispatcher.dialog(false)
+        ui.with { mut p => p.choose(move menu)? }
+    }
+    fn ask(title: str, initial: str, masked: bool) -> Option<str> fails { Problem } {
+        kernel.Dispatcher.dialog(true)
+        defer kernel.Dispatcher.dialog(false)
+        ui.with { mut p => p.ask(title, initial, masked)? }
+    }
+    fn query(query: ui.Query) -> std.json.Value fails { Problem } {
+        kernel.Dispatcher.dialog(true)
+        defer kernel.Dispatcher.dialog(false)
+        ui.with { mut p =>
+            p.working.pause(std.sys.Clock.now())
+            let answer = try p.question(query)
+            p.working.resume(std.sys.Clock.now())
+            answer?
+        }
+    }
+    fn debug_lines() -> str {
+        ui.with { mut p =>
+            let size = p.tty.size()
+            p.chat.layout(p.theme, size.columns)
+            let rows = title_rows(mut p, size)
+            for row in p.chat.rows { rows.push(row.clone()) }
+            let field = editor_block(mut p, size, std.sys.Clock.now())
+            rows.append_move(move field.rows)
+            rows.append_move(bottom_rows(mut p, size.columns))
+            let log = "Terminal: ${size.columns}x${size.rows}\nTotal lines: ${rows.len()}\n\n=== All rendered lines with visible widths ===\n"
+            for i in 0..rows.len() {
+                let row = rows[i]
+                log.push("[$i] (w=${tui.width(tui.plain(row))}) ${std.json.encode(row)}\n")
+            }
+            log
+        }
+    }
+    fn summarizing(active: bool) fails { Problem } {
+        ui.with { mut p =>
+            p.busy = if active { "Summarizing branch…" } else { "" }
+            p.started = std.sys.Clock.now()
+            p.dirty = true
+            p.draw(true)?
+        }
+    }
+    fn editor() -> str { ui.with { mut p => p.editor.value() } }
+    fn attach(move image: ai.Block) { ui.with { mut p => p.attached.push(move image); p.dirty = true } }
+    fn start_side(command: str, exclude: bool) {
+        ui.with { mut p => p.chat.begin_shell(command, exclude, .Concurrent); p.dirty = true }
+    }
+    fn binding(action: str) -> str { ui.with { mut p => shortcut(p.keys, action) } }
+    fn wait_side() {
+        ui.with { mut p => p.chat.wait_shell(); p.dirty = true }
+    }
+    fn finish_side(move shell: ai.Shell) {
+        ui.with { mut p =>
+            p.chat.finish_shell(shell, true)
+            p.dirty = true
+        }
+    }
+    fn begin_shell(command: str, exclude: bool) {
+        ui.with { mut p =>
+            p.busy = "Running shell…"
+            p.started = std.sys.Clock.now()
+            p.chat.begin_shell(command, exclude)
+            p.dirty = true
+        }
+    }
+    fn finish_shell(shell: ai.Shell) {
+        ui.with { mut p => p.chat.finish_shell(shell); p.busy = ""; p.dirty = true }
+    }
+    fn interrupt_editor() -> bool { ui.with { mut p => p.tty.interrupt_editor() } }
+    fn handoff(leave: bool) fails { Problem } {
+        ui.with { mut p =>
+            if leave { p.tty.leave() }
+            else { p.tty.resume()?; p.resume.report(true); p.dirty = true }
+        }
+    }
+    fn hidden() -> bool { ui.with { mut p => p.chat.hide_thinking } }
+    fn drain_replies(ms: u64) fails { Problem } {
+        ui.with { mut p =>
+            let until = std.sys.Clock.now() + ms * 1_000_000
+            while !p.exiting {
+                let now = std.sys.Clock.now()
+                if now >= until { break }
+                let _ = p.read((until - now + 999_999) / 1_000_000)?
+            }
+        }
+    }
+    fn finish(agent: Agent) {
+        ui.with { mut p =>
+            p.quota_meter.stop()
+            if !p.exiting {
+                p.resume.clear()
+                p.finished = true
+                p.hint = resume_hint(agent)
+            }
+        }
+    }
+}
+
+priv fn restore_queue(mut a: Agent) needs { Display } fails { Problem } {
+    let rows = [text.text.clone() for text in a.steering]
+    for prompt in a.follow_up { rows.push(prompt.text.clone()) }
+    if rows.is_empty() { return }
+    for prompt in a.steering { for image in prompt.images { Display.attach(image.clone()) } }
+    for prompt in a.follow_up { for image in prompt.images { Display.attach(image.clone()) } }
+    a.steering.clear()
+    a.follow_up.clear()
+    let draft = Display.editor()
+    if !draft.is_empty() { rows.push(draft) }
+    Display.present(.SetEditorText(std.text.join(rows, "\n")))?
+    Display.event(a.queue_event())?
+}
+
+pub layer Interaction.Terminal: Interaction needs { Display, Runtime } {
+    fn replay_events() -> bool { false }
+    fn form(mut agent: Agent, mount: bool, wait: u64) fails { Problem } { present_question(mut agent, wait, mount)? }
+    fn dismiss_form() { Display.dismiss_form() }
+    fn account(agent: Agent) { Display.account(agent) }
+    fn provider_start() { Display.provider_start() }
+    fn subscription_warning() { Display.subscription_warning() }
+    fn billing(agent: Agent) fails { Problem } { Display.refresh(agent, false)? }
+    fn registrations(pool: mcp.Pool) { Display.registrations(pool) }
+    fn preview_writes() -> pi.previews.WritePolicy { Display.preview_writes() }
+    fn overwrite(id: str, move diff: pi.previews.WriteReview) { Display.overwrite(id, move diff) }
+    fn emit(event: Event) fails { Problem } { Display.event(event)? }
+    fn question(query: ui.Query) -> std.json.Value fails { Problem } { Display.query(query)? }
+    fn present(action: ui.Action) fails { Problem } { Display.present(action)? }
+    fn live_input(events: std.sync.Channel<Update>) -> Option<LiveInput> { open_input(events) }
+    fn shell_finished(_ticket: u64, command: str, result: Result<ai.Shell, Problem>) {
+        match result {
+            .Ok(shell) => Display.finish_side(shell.clone()),
+            .Err(e) => Display.finish_side(ai.Shell {
+                command: command.clone(), output: e.message.clone(), timestamp: milliseconds(), exit_code: .Some(1),
+            }),
+        }
+    }
+    fn command_finished(error: Option<str>) fails { Problem } {
+        if error is .Some(message) { notice(message, "error")? }
+    }
+    fn poll(mut agent: Agent) fails { Problem } {
+        if agent.native.questions.watching { agent.native.questions.route(agent.native.caller.root) }
+        if agent.native.questions.visible().is_some() { present_question(mut agent, 0, false)?; return }
+        if agent.native.manager.is_some() { step_activity(mut agent, 0)?; return }
+        if agent.watching() { Display.pulse(agent) }
+        if poll_tree(mut agent, 0) catch { e => { notice(e.message, "error")?; true } } { return }
+        let action = Display.next(true)?
+        match move action {
+            .Quit => { agent.shutting_down = true; agent.aborted = true },
+            .Abort => { agent.aborted = true; restore_queue(mut agent)? },
+            .RestoreQueue => dequeue_input(mut agent)?,
+            .Submit { prompt, follow } => {
+                active_input(mut agent, move prompt, follow) catch { e => notice(e.message, "error")? }
+            },
+            .Command("tree") => tree_menu(agent, "")?,
+            .Command("toggle-thinking") => agent.config.effective.hide_thinking_block = Display.hidden(),
+            .None => {},
+            other => Display.later(move other),
+        }
+    }
+}
+
+pub bundle App = { Runtime, Interaction, Display }
+
+priv fn notice(message: str, level: str = "info") needs { Display } fails { Problem } {
+    Display.present(.Notify { message: message.clone(), level: level.clone() })?
+}

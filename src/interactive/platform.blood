@@ -1,0 +1,80 @@
+namespace pi
+
+priv fn copy_to_clipboard(text: str) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    clipboard.copy(text)?
+}
+
+/// Keep the editor in the foreground terminal group and hold its process
+/// handle until it exits. No terminal input is consumed on this side.
+priv fn edit_file(argv: Vec<str>, cwd: str) -> Option<std.sys.Exit>
+    needs { std.sys.Process, Display } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    cmd.args = [argv[i].clone() for i in 1..argv.len()]
+    cmd.cwd = cwd.clone()
+    let options = std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, options)?
+    loop {
+        let done = child.wait_within(50_000_000) catch { e => { child.abort(); fail e } }
+        if done.is_some() { return .Some(child.close_exit()?) }
+        if Display.interrupt_editor() { child.abort(); return .None }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Draft { Prompt, Answer }
+
+priv fn editor_command(cfg: Config) -> str needs { std.sys.Env } {
+    let preferred = cfg.effective.external_editor.trim()
+    if !preferred.is_empty() { return preferred }
+    std.sys.Env.var_non_empty("VISUAL") ?? std.sys.Env.var_non_empty("EDITOR") ?? "nano"
+}
+
+/// The terminal regains its previous mode before reporting any error,
+/// including an editor that failed to start. Leave the old draft untouched.
+priv fn edit_draft(cfg: Config, target: Draft, current: str) -> str needs { Runtime, Display } fails { Problem } {
+    let command = editor_command(cfg)
+    let args = command_args(command)
+    if args.is_empty() { fail problem("Set externalEditor, VISUAL or EDITOR to an editor command.") }
+    let prefix = if target == .Answer { "pi-ask-user" } else { "pi-editor" }
+    let directory = scratch_path(cfg.temp_dir, prefix, "")?
+    std.sys.Fs.create_dir_mode(directory, 0o700) catch { e => fail io_problem(e) }
+    defer std.sys.Fs.remove_tree(directory) ?? ()
+    let file = std.path.join(directory, if target == .Prompt { "prompt.md" } else { "answer.md" })
+    write_private(file, current) catch { e => fail io_problem(e) }
+    args.push(file.clone())
+    Display.handoff(true)?
+    let result = try edit_file(args, cfg.paths.cwd)
+    Display.handoff(false)?
+    let status = match move result {
+        .Ok(.Some(value)) => value,
+        .Ok(.None) => fail problem("External editor was interrupted. Kept your draft."),
+        .Err(_) if target == .Answer => fail problem("External editor execution failed."),
+        .Err(_) => fail problem("Failed to launch external editor: ${tui.line(command)}"),
+    }
+    if status is .Code(code) && code != 0 && target == .Answer { fail problem("External editor exited with status $code.") }
+    if status is .Code(code) && code != 0 { fail problem("External editor exited with code $code; prompt unchanged") }
+    if status != .Code(0) { fail problem("External editor was interrupted. Kept your draft.") }
+    let limit: u64 = if target == .Answer { 1_048_576 } else { 67_108_864 }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, limit) catch { e => fail io_problem(e) }
+    let text = strip_bom(bytes.into_str() ?? fail problem("Editor did not return valid UTF-8."))
+    if target == .Answer { text = tui.strip_controls(text) }
+    if text.ends_with("\r\n") { return text[..text.len() - 2].clone() }
+    if text.ends_with("\n") { return text[..text.len() - 1].clone() }
+    text
+}
+
+priv fn external_editor(a: Agent) needs { App } fails { Problem } {
+    let text = edit_draft(a.config, .Prompt, Display.editor())?
+    Display.present(.SetEditorText(move text))?
+}
+
+priv fn suspend() needs { App } fails { Problem } {
+    let command = std.sys.command("/bin/kill")
+    command.args = ["-STOP", "${std.sys.Process.pid()}"]
+    Display.handoff(true)?
+    let result = try std.sys.Process.run_status(command)
+    Display.handoff(false)?
+    let _ = match move result { .Ok(value) => value, .Err(e) => fail io_problem(e) }
+}

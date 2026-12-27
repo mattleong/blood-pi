@@ -1,0 +1,269 @@
+namespace pi
+
+priv fn save_message(mut agent: Agent, mut emitted: Vec<ai.Message>, move message: ai.Message, started: bool = false)
+    needs { Runtime, Interaction } fails { Problem } {
+    let replay = Interaction.replay_events()
+    // Assignment hosts do not replay system messages. Record the update
+    // once, retaining its complete tool set for model requests and resume.
+    if !replay && agent.native.caller.child() && message is .System(_) {
+        let _ = agent.session.append(.Message(move message))?
+        return
+    }
+    if !started && replay { agent.publish(.MessageStart(message.clone()))? }
+    let record = if message is .Custom { custom_type, content, display, details, .. } {
+        let data = if content.len() == 1 && content[0] is .Text { text, .. } { wire.string(text) } else { wire.value(content) }
+        Record.CustomMessage { custom_type: custom_type.clone(), content: data, display, details: details.clone() }
+    } else { Record.Message(message.clone()) }
+    let _ = agent.session.append(move record)?
+    message_saved(mut agent.native, message)
+    let assistant = message is .Assistant(_)
+    if replay {
+        agent.publish(.MessageEnd(message.clone()))?
+        emitted.push(move message)
+    } else { agent.publish(.MessageEnd(move message))? }
+    let notices = agent.config.effective.notices
+    if assistant && ((notices.get("cacheMisses") ?? false) || (notices.get("reasoningDrops") ?? false)) {
+        Interaction.account(agent)
+    }
+}
+
+priv fn enabled(agent: Agent, name: str) -> bool {
+    agent.active.contains(name)
+}
+
+pub fn Retry.delay(policy: Retry, attempt: u64) -> u64 {
+    let limit = std.num.min(policy.max_agent_delay_ms, 86_400_000)
+    let delay = std.num.min(policy.base_delay_ms, limit)
+    for _ in 1..std.num.min(attempt, 64) { delay = std.num.min(limit, delay * 2) }
+    delay
+}
+
+priv fn pause(mut agent: Agent, ms: u64) needs { Runtime, Interaction } fails { Problem } {
+    let start = std.sys.Clock.now()
+    while !agent.aborted && !agent.shutting_down {
+        let elapsed = (std.sys.Clock.now() - start) / 1_000_000
+        if elapsed >= ms { break }
+        agent.poll()?
+        std.sys.Clock.sleep(std.time.millis(std.num.min(ms - elapsed, 25).to_i64()))
+    }
+}
+
+pub fn Agent.project_context(a: Agent, mut transcript: ai.Transcript) {
+    if a.config.effective.images.block_images { transcript.block_images() }
+    a.project_tools(mut transcript)
+}
+
+/// Credentials are resolved before acquiring a projection slot. Return it
+/// as soon as the request is encoded, before any stream or retry begins.
+priv fn prepare_turn(mut agent: Agent, model: ai.Model, move history: Context, key: Credential)
+    -> Option<ModelRequest> needs { Runtime, Interaction } fails { Problem } {
+    if agent.session.inherited && move agents.Supervisor.projection(agent.native.caller.ticket) is .Some(permit) {
+        defer agents.Supervisor.projected(move permit)
+        while !permit.ready(1000000) {
+            agent.poll()?
+            if agent.aborted || agent.shutting_down { return .None }
+        }
+        agent.poll()?
+        if agent.aborted || agent.shutting_down { return .None }
+        return .Some(project_turn(mut agent, model, move history, key)?)
+    }
+    .Some(project_turn(mut agent, model, move history, key)?)
+}
+
+priv fn project_turn(mut agent: Agent, model: ai.Model, move local: Context, key: Credential)
+    -> ModelRequest needs { Runtime } fails { Problem } {
+    let prefix = inherited_input(agent, mut local, model, key)
+    let history = if prefix.is_some() { move local } else { extend_history(agent, move local)? }
+    let transcript = if history.checkpoint is .Some(at) {
+        openai.project(agent, model, openai.restore(agent.session, at)?, history.checkpoint, key)
+    } else { ai.Transcript.from_history(move history.messages, agent.model_tools(), agent.session.header.id, agent.thinking) }
+    transcript.encoded_history = move prefix
+    agent.project_context(mut transcript)
+    if std.sys.Env.var("PI_CACHE_RETENTION") is .Some("long") { transcript.cache_retention = .Long }
+    if agent.native.openai.speed != .Normal { transcript.service_tier = agent.native.openai.speed.effective(model).name() }
+    transcript.retry = agent.config.effective.retry.provider
+    transcript.thinking_budgets = agent.config.effective.thinking_budgets
+    transcript.idle_ms = agent.config.effective.http_idle_timeout_ms
+    let timestamp = milliseconds()
+    begin_warming(mut agent, model, transcript)
+    plan_request(mut agent, model, move transcript, key, timestamp)
+}
+
+/// Configuration is checked before admitting an RPC prompt. Resolving a
+/// shell command or renewing OAuth belongs to the turn. Once admitted,
+/// even a failed renewal produces a complete assistant message and turn.
+priv fn preflight(mut agent: Agent) -> ai.Model needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    if agent.phase != .Idle { fail problem("Agent is already processing a prompt.") }
+    let model = agent.model()?
+    sync_credentials(mut agent.registry.auth)?
+    if model.api == "bedrock-converse-stream" && aws_available() { return model }
+    if !agent.registry.auth.available(model.provider) {
+        fail problem("No API key found for ${model.provider}.\n\nUse /login to log into a provider via OAuth or API key.")
+    }
+    model
+}
+
+priv fn aborted_turn(a: Agent, model: ai.Model) -> ai.Assistant needs { std.sys.Clock, Interaction } fails { Problem } {
+    let reply = ai.Assistant.begin(model, a.thinking, milliseconds())
+    reply.stop_reason = .Aborted
+    reply.error_message = "Request was aborted."
+    a.publish(.MessageStart(.Assistant(reply.clone())))?
+    reply
+}
+
+priv fn authenticated_turn(mut a: Agent, model: ai.Model, move history: Context)
+    -> ai.Assistant needs { Runtime, Interaction } fails { Problem } {
+    if a.aborted || a.shutting_down { return aborted_turn(a, model)? }
+    // More precise than the first streamed event. This includes credential
+    // renewal, request preparation and the wait for the first token.
+    if a.config.plugins.has(.CosmicUI) { Interaction.provider_start() }
+    let key = a.registry.auth.for_model(model) catch {
+        error => {
+            let reply = ai.Assistant.begin(model, a.thinking, milliseconds())
+            let kind = if a.registry.auth.is_oauth(model.provider) { "OAuth" } else { "API key" }
+            reply.stop_reason = .Error
+            reply.error_message = "$kind auth failed for provider ${model.provider}: ${error.message}"
+            a.publish(.MessageStart(.Assistant(reply.clone())))?
+            return reply
+        },
+    }
+    if model.provider == "anthropic" && key.secret.starts_with("sk-ant-oat") { Interaction.subscription_warning() }
+    let plan = prepare_turn(mut a, model, move history, key)? ?? return aborted_turn(a, model)?
+    send_turn(mut a, model, move plan)?
+}
+
+priv fn run_turns(mut agent: Agent, move prompts: Vec<Prompt>, model: ai.Model)
+    -> ai.Assistant needs { Runtime, Interaction } fails { Problem } {
+    agent.connections(.Direct)?
+    publish_renderers(agent)
+    if agent.native.tasks.settings.is_none() && enabled(agent, "background_task") { let _ = agent.task_settings() }
+    let system = system_sections(agent, model)
+    plugin_sections(mut agent, model, mut system)
+    let emitted: Vec<ai.Message> = []
+    let retry = agent.config.effective.retry
+    let attempts: u64 = 0
+    agent.publish(.AgentStart)?
+    loop {
+        agent.phase = .Streaming
+        agent.publish(.TurnStart)?
+        system.timestamp = milliseconds()
+        if move system_update(agent.session.prior_system(), system, .Some(agent.model_tools(true))) is .Some(update) {
+            save_message(mut agent, mut emitted, .System(move update))?
+        }
+        // Peer changes add context to the next real turn. They must never
+        // start a turn or revive a settled assignment on their own.
+        if agent.native.caller.child() {
+            if agents.Supervisor.coordination(agent.native.caller) is .Some(peers) {
+                prompts.push(peers.prompt())
+            }
+        }
+        for prompt in move prompts {
+            if !prompt.images.is_empty() { tools.prepare_prompt(mut prompt, agent.config.effective.images, model) }
+            save_message(mut agent, mut emitted, prompt.message(milliseconds()))?
+        }
+        // Project changes from tools and compaction on every turn. Keep the
+        // inherited prefix out of the local context until encoding a request.
+        let context = agent.session.model_context()
+        if !agent.aborted && !agent.shutting_down && agent.config.effective.compaction.enabled &&
+            threshold(agent.config.effective.compaction, model, context, prior_history(agent)?.usage) {
+            let inherited = agent.session.inherited
+            let compacted = (try perform_compaction(mut agent, "", "threshold", false)).is_ok()
+            // Even a failed summary may have detached an inherited branch.
+            if compacted || inherited && !agent.session.inherited { context = agent.session.model_context() }
+        }
+        let answer = authenticated_turn(mut agent, model, move context)?
+        save_message(mut agent, mut emitted, .Assistant(answer.clone()), true)?
+        let results: Vec<ai.Message> = []
+        let used_tools = !(answer.stop_reason is .Error | .Aborted) && answer.has_calls()
+        if used_tools {
+            agent.phase = .Executing
+            results = execute_batch(mut agent, answer.content, mut emitted)?
+        }
+        agent.publish(.TurnEnd { message: .Assistant(answer.clone()), tool_results: results })?
+        if !agent.aborted && retry.enabled && attempts < retry.max_retries
+            && answer.retryable() && !overflow_error(answer.provider, answer.error_message) {
+            attempts += 1
+            let delay = retry.delay(attempts)
+            agent.phase = .Retrying
+            agent.publish(.AgentEnd { messages: std.mem.take(mut emitted), will_retry: true })?
+            agent.publish(.AutoRetryStart {
+                attempt: attempts, max_attempts: retry.max_retries, delay_ms: delay, error_message: answer.error_message.clone(),
+            })?
+            pause(mut agent, delay)?
+            if !agent.aborted && !agent.shutting_down {
+                agent.publish(.AgentStart)?
+                prompts = []
+                continue
+            }
+            agent.publish(.AutoRetryEnd { success: false, attempt: attempts, final_error: "Retry cancelled" })?
+            return answer
+        }
+        if attempts > 0 {
+            agent.publish(.AutoRetryEnd {
+                success: answer.stop_reason != .Error && !agent.aborted, attempt: attempts, final_error: answer.error_message.clone(),
+            })?
+            attempts = 0
+        }
+        if !agent.aborted && !agent.shutting_down && !(answer.stop_reason is .Error | .Aborted | .Deferred) {
+            prompts = take_queue(mut agent, true)?
+            prompts.append_move(collect_notices(mut agent)?)
+            if !prompts.is_empty() || used_tools { continue }
+            prompts = take_queue(mut agent, false)?
+            if !prompts.is_empty() { continue }
+        }
+        agent.publish(.AgentEnd { messages: std.mem.take(mut emitted), will_retry: false })?
+        return answer
+    }
+}
+
+pub fn Agent.prompt(mut agent: Agent, move input: Prompt, expand: bool = true) -> Option<ai.Assistant>
+    needs { Runtime, Interaction } fails { Problem } {
+    let prepared = agent.prepare(move input, expand)? ?? return .None
+    .Some(agent.submit(move prepared)?)
+}
+
+priv fn drive(mut agent: Agent, move prompts: Vec<Prompt>, model: ai.Model)
+    -> ai.Assistant needs { Runtime, Interaction } fails { Problem } {
+    let _ = check_compaction(mut agent, model, false, true)?
+    let answer = run_turns(mut agent, move prompts, model)?
+    if check_compaction(mut agent, model, false)? {
+        answer = run_turns(mut agent, [], model)?
+        let _ = check_compaction(mut agent, model, true)?
+    }
+    answer
+}
+
+pub fn Agent.submit(mut agent: Agent, move prompt: Prompt) -> ai.Assistant
+    needs { Runtime, Interaction } fails { Problem } {
+    let (model, prompts) = admit_prompt(mut agent, move prompt)?
+    run_batch(mut agent, model, move prompts)?
+}
+
+priv fn admit_prompt(mut agent: Agent, move prompt: Prompt) -> (ai.Model, Vec<Prompt>)
+    needs { Runtime } fails { Problem } {
+    let model = preflight(mut agent)?
+    if prompt.notice.is_none() { signal_turn(agent.native, .Resume) }
+    let batch = collect_notices(mut agent)?
+    batch.push(move prompt)
+    (model, batch)
+}
+
+priv fn submit_batch(mut agent: Agent, move batch: Vec<Prompt>) -> ai.Assistant
+    needs { Runtime, Interaction } fails { Problem } {
+    let model = preflight(mut agent)?
+    run_batch(mut agent, model, move batch)?
+}
+
+priv fn run_batch(mut agent: Agent, model: ai.Model, move batch: Vec<Prompt>) -> ai.Assistant
+    needs { Runtime, Interaction } fails { Problem } {
+    agent.aborted = false
+    agent.phase = .Streaming
+    signal_turn(agent.native, .Started)
+    let result = try drive(mut agent, move batch, model)
+    agent.phase = .Idle
+    signal_turn(agent.native, .Settled(agent.aborted))
+    if !agent.finished_shells.is_empty() { flush_shells(mut agent)? }
+    settle_warming(mut agent)
+    agent.publish(.AgentSettled { aborted: agent.aborted })?
+    result?
+}

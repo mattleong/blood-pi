@@ -1,0 +1,149 @@
+namespace pi.background
+
+priv const LINE_UNITS: u64 = 400
+
+/// Each wait owns its scan position. Only a small suffix per stream is
+/// needed to recognize a phrase split across events. A gap breaks both.
+pub struct Scan {
+    after: Option<u64> = .None,
+    skipped: u64 = 0,
+    lower_bound: bool = false,
+    recent: [str; 2] = ["", ""],
+    cut: [bool; 2] = [false, false],
+}
+
+priv fn display_line(text: str) -> str from {} {
+    std.text.join(std.text.split_whitespace(text), " ")
+}
+
+/// Leave a quarter of the window for the lead-in. Never clip away the
+/// word that made the wait return, even on a long, unbroken status line.
+priv fn matched_line(text: str, pos: u64, size: u64, clipped: bool) -> str from {} {
+    let left = if (try text[..pos].rfind("\n")) is .Ok(i) { i + 1 } else { 0 }
+    let end = pos + size
+    let right = end + (text[end..].find("\n") ?? text.len() - end)
+    let line = text[left..right]
+    let width = pi.kernel.units(line)
+    let partial = clipped && left == 0
+    if width < LINE_UNITS || width == LINE_UNITS && !partial {
+        return if partial { "…${display_line(line)}" } else { display_line(line) }
+    }
+    let space = LINE_UNITS - 2
+    let before = pi.kernel.units(text[left..pos])
+    let start = std.num.min(std.num.max(before, space / 4) - space / 4, width - space)
+    let first = pi.kernel.prefix_bytes(line, start)
+    let stop = first + pi.kernel.prefix_bytes(line[first..], space)
+    let prefix = if partial || first > 0 { "…" } else { "" }
+    let suffix = if stop < line.len() { "…" } else { "" }
+    "$prefix${display_line(line[first..stop])}$suffix"
+}
+
+priv fn Scan.feed(mut scan: Scan, chunk: Chunk, alternatives: Vec<str>) -> Option<Hit> {
+    let stream: u64 = if chunk.stderr { 1 } else { 0 }
+    let text = std.mem.take(mut scan.recent[stream])
+    text.push(chunk.text)
+    let earliest = text.len()
+    let matched = ""
+    for word in alternatives {
+        if word.is_empty() { continue }
+        let pos = text.find(word) ?? continue
+        if pos < earliest { earliest = pos; matched = word.clone() }
+    }
+    if !matched.is_empty() {
+        let line = matched_line(text, earliest, matched.len(), scan.cut[stream])
+        return .Some(Hit { cursor: chunk.cursor, text: matched, line })
+    }
+    let length = pi.kernel.units(text)
+    if length > LINE_UNITS {
+        let drop = pi.kernel.prefix_bytes(text, length - LINE_UNITS)
+        if drop > 0 { scan.cut[stream] = text.byte(drop - 1) != 10 }
+        scan.recent[stream] = text[drop..].clone()
+    } else { scan.recent[stream] = move text }
+    .None
+}
+
+/// The cursor returned to the caller advances past the whole batch. A
+/// match keeps its own event cursor for callers interested in its origin.
+pub fn Scan.search(mut scan: Scan, log: Log, after: Option<u64>, alternatives: Vec<str>) -> Option<Hit> {
+    let floor = log.cursor - log.chunks.len()
+    let start = scan.after ?? after ?? floor
+    let position = log.position(.Some(start))
+    if scan.after.is_none() {
+        scan.cut = [floor != 0, floor != 0]
+        let seen = [false, false]
+        let i = std.num.min(log.chunks.len(), std.num.max(start, floor) - floor)
+        while i > 0 && !(seen[0] && seen[1]) {
+            i -= 1
+            let previous = log.chunks.get(i) ?? break
+            let s: u64 = if previous.stderr { 1 } else { 0 }
+            if !seen[s] { scan.cut[s] = !previous.text.ends_with("\n"); seen[s] = true }
+        }
+    }
+    if start < floor {
+        scan.recent = ["", ""]
+        scan.cut = [true, true]
+        scan.skipped += position.skipped_bytes
+        scan.lower_bound = scan.lower_bound || position.skipped_bytes_is_lower_bound
+    }
+    scan.after = .Some(log.cursor)
+    if alternatives.is_empty() || start >= log.cursor { return .None }
+    for i in std.num.max(start, floor) - floor..log.chunks.len() {
+        let chunk = log.chunks.get(i) ?? continue
+        if scan.feed(chunk, alternatives) is .Some(hit) { return .Some(hit.clone()) }
+    }
+    .None
+}
+
+pub fn Scan.position(scan: Scan, log: Log) -> Position {
+    Position { skipped_bytes: scan.skipped, skipped_bytes_is_lower_bound: scan.lower_bound, ..log.position(.None) }
+}
+
+test "a wait keeps the matching word in view and advances through all output it inspected" {
+    let log = Log {}
+    log.append(std.text.repeat("0", 900), false, 1, 4096)
+    log.append("needle${std.text.repeat("x", 800)}done", false, 1, 4096)
+    log.append("later\n", false, 1, 4096)
+    let scan = Scan {}
+    let .Some(hit) = scan.search(log, .None, ["done", "needle", "need"]) else { assert false; return }
+    assert hit.cursor == 2 && scan.position(log).next_cursor == 3
+    assert hit.text == "needle"
+    assert hit.line == "…${std.text.repeat("0", 99)}needle${std.text.repeat("x", 293)}…"
+    let ocean = std.text.repeat("🌊", 500)
+    let large = "${ocean}READY$ocean"
+    let middle = matched_line(large, ocean.len(), 5, false)
+    assert pi.kernel.units(middle) <= LINE_UNITS && middle.contains("READY")
+    assert middle.starts_with("…") && middle.ends_with("…")
+}
+
+test "matches span reads on one stream but never a missing event" {
+    let log = Log {}
+    let active = Scan {}
+    let distant = Scan {}
+    log.append("incomplete: rea", false, 1, 4096)
+    assert active.search(log, .None, ["ready"]).is_none()
+    assert distant.search(log, .None, ["ready"]).is_none()
+    log.append("dy\n", true, 2, 4096)
+    assert active.search(log, .None, ["ready"]).is_none()
+    let _ = log.drop_one()
+    let _ = log.drop_one()
+    log.append("dy\n", false, 3, 4096)
+    assert active.search(log, .None, ["ready"]) is .Some(hit) && hit.line == "incomplete: ready"
+    assert active.position(log).skipped_bytes == 0
+    assert distant.search(log, .None, ["ready"]).is_none()
+    assert distant.position(log).skipped_bytes == 3
+    assert distant.search(log, .None, ["ready"]).is_none()
+    assert distant.position(log).skipped_bytes == 3
+}
+
+test "a cursor inside a line marks the missing prefix but a new line has no ellipsis" {
+    let log = Log {}
+    log.append("Compiling... ", false, 1, 4096)
+    log.append("done, ready\n", false, 2, 4096)
+    log.append("ready again\n", false, 3, 4096)
+    let scan = Scan {}
+    assert scan.search(log, .Some(1), ["ready"]) is .Some(h) && h.line == "…done, ready"
+    let later = Scan {}
+    assert later.search(log, .Some(2), ["ready"]) is .Some(h) && h.line == "ready again"
+    let first = Scan {}
+    assert first.search(log, .None, ["ready"]) is .Some(h) && h.line == "Compiling... done, ready"
+}

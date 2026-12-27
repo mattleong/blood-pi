@@ -1,0 +1,122 @@
+namespace pi.tools
+
+/// Paths use canonical decomposition. Edits additionally need compatibility
+/// decomposition and recomposition. ASCII-only operations load no tables.
+priv struct Forms {
+    priv parts: Map<str, str> = Map.new(),
+    priv order: Map<str, u64> = Map.new(),
+    priv compatibility: Map<str, str> = Map.new(),
+    priv pairs: Map<str, str> = Map.new(),
+}
+
+priv fn canonical_forms() -> Forms {
+    Forms {
+        parts: std.json.decode<Map<str, str>>(DECOMPOSITIONS) ?? Map.new(),
+        order: std.json.decode<Map<str, u64>>(COMBINING_ORDER) ?? Map.new(),
+    }
+}
+
+priv fn edit_forms() -> Forms {
+    Forms {
+        compatibility: std.json.decode<Map<str, str>>(COMPATIBILITY) ?? Map.new(),
+        pairs: std.json.decode<Map<str, str>>(COMPOSITIONS) ?? Map.new(),
+        ..canonical_forms()
+    }
+}
+
+priv fn expand_scalar(forms: Forms, c: u32) -> str {
+    if c >= 0xac00 && c < 0xac00 + 11172 {
+        let index = c - 0xac00
+        let result = std.text.from_scalar(0x1100 + index / 588)
+        std.text.push_scalar(mut result, 0x1161 + index % 588 / 28)
+        if index % 28 != 0 { std.text.push_scalar(mut result, 0x11a7 + index % 28) }
+        return result
+    }
+    let key = std.text.from_scalar(c)
+    forms.compatibility.get(key) ?? forms.parts.get(key) ?? key
+}
+
+priv fn combining_class(forms: Forms, c: u32) -> u64 {
+    if c < 0x300 { return 0 }
+    forms.order.get(std.text.from_scalar(c)) ?? 0
+}
+
+priv fn flush_marks(mut result: str, mut marks: Vec<(u64, std.text.Char)>) {
+    if marks.is_empty() { return }
+    if marks.len() > 1 { marks.sort_by_key { mark => mark.0 } }
+    for (_, c) in marks { std.text.push_scalar(mut result, c) }
+    marks.clear()
+}
+
+priv fn decompose(name: str, forms: Forms) -> str {
+    let result = ""
+    let marks: Vec<(u64, std.text.Char)> = []
+    for c in name.chars() {
+        if c < 128 {
+            flush_marks(mut result, mut marks)
+            result.push_char(c)
+            continue
+        }
+        let expanded = expand_scalar(forms, c)
+        for part in expanded.chars() {
+            let rank = combining_class(forms, part)
+            if rank == 0 {
+                flush_marks(mut result, mut marks)
+                result.push_char(part)
+            } else { marks.push((rank, part)) }
+        }
+    }
+    flush_marks(mut result, mut marks)
+    result
+}
+
+priv fn combine(forms: Forms, starter: u32, c: u32) -> Option<u32> {
+    if c < 128 { return .None }
+    if starter >= 0x1100 && starter < 0x1113 && c >= 0x1161 && c < 0x1176 {
+        return .Some(0xac00 + (starter - 0x1100) * 588 + (c - 0x1161) * 28)
+    }
+    if starter >= 0xac00 && starter < 0xac00 + 11172 && (starter - 0xac00) % 28 == 0 && c > 0x11a7 && c < 0x11c3 {
+        return .Some(starter + c - 0x11a7)
+    }
+    let pair = std.text.from_scalar(starter)
+    std.text.push_scalar(mut pair, c)
+    let combined = forms.pairs.get_view(pair) ?? return .None
+    if combined.is_empty() { return .None }
+    .Some(std.text.decode_char(combined, 0).c)
+}
+
+priv fn compatibility_form(text: str, forms: Forms) -> str {
+    if is_plain(text) { return text.clone() }
+    let decomposed = decompose(text, forms)
+    let result = ""
+    let starter: Option<u32> = .None
+    let marks = ""
+    let last: u64 = 0
+    for c in decomposed.chars() {
+        let rank = combining_class(forms, c)
+        if starter is .Some(prev) && (last < rank || last == 0) && combine(forms, prev, c) is .Some(merged) {
+            starter = .Some(merged)
+            continue
+        }
+        if rank == 0 {
+            if starter is .Some(prev) { std.text.push_scalar(mut result, prev) }
+            result.push(marks)
+            marks.clear()
+            starter = .Some(c)
+        } else { marks.push_char(c) }
+        last = rank
+    }
+    if starter is .Some(prev) { std.text.push_scalar(mut result, prev) }
+    result.push(marks)
+    result
+}
+
+test "file and fuzzy normalization respect combining order, ligatures and Hangul" {
+    let forms = edit_forms()
+    assert compatibility_form("Å ﬁle ＿ １２３ ℃", forms) == "Å file _ 123 °C"
+    assert compatibility_form("한글", forms) == "한글"
+    assert compatibility_form("é", forms) == "é"
+    assert compatibility_form("ạ́", forms) == "ạ́"
+    assert compatibility_form("각", forms) == "각"
+    assert decompose("é", canonical_forms()) == "é"
+}

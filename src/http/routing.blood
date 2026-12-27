@@ -1,0 +1,65 @@
+namespace pi.http
+
+/// Capture the process and user policy once. A project cannot redirect
+/// provider traffic by placing an httpProxy key in .blood-pi/settings.json.
+pub struct Routes {
+    plain: str = "",
+    secure: str = "",
+    exclusions: Vec<str> = [],
+    force_external: bool = false,
+}
+
+pub fn Routes.read(configured: str) -> Routes needs { std.sys.Env } {
+    let fallback = configured.trim()
+    let plain = std.sys.Env.var("http_proxy") ?? std.sys.Env.var("HTTP_PROXY") ?? fallback.clone()
+    let secure = std.sys.Env.var("https_proxy") ?? std.sys.Env.var("HTTPS_PROXY") ?? fallback.clone()
+    let bypass = std.sys.Env.var("no_proxy") ?? std.sys.Env.var("NO_PROXY") ?? ""
+    // An inherited catch-all proxy must stay with curl, including its
+    // matching rules for exclusions and proxy-specific schemes.
+    let force_external = std.sys.Env.var("BPI_LOCAL_HTTP") == .Some("curl") ||
+        std.sys.Env.var_non_empty("ALL_PROXY").is_some() || std.sys.Env.var_non_empty("all_proxy").is_some()
+    Routes { plain, secure, force_external, exclusions: [std.text.lower(s.trim()) for s in bypass.split(",") if !s.trim().is_empty()] }
+}
+
+priv fn resolve(r: Routes, url: str) -> str {
+    let proxy = if url.starts_with("https://") { r.secure } else { r.plain }
+    if proxy.is_empty() || r.exclusions.is_empty() { return proxy.clone() }
+    let uri = std.url.parse(url) ?? return proxy.clone()
+    let host = std.text.lower(uri.host)
+    let port = uri.port ?? if uri.scheme == "https" { 443 } else { 80 }
+    for pattern in r.exclusions {
+        if pattern == "*" { return "" }
+        let name = if pattern.ends_with(":$port") { pattern[..pattern.len() - ":$port".len()].clone() } else { pattern.clone() }
+        if name.starts_with("*.") { name = name[2..].clone() }
+        if name.starts_with(".") { name = name[1..].clone() }
+        if host == name || host.ends_with(".$name") { return "" }
+    }
+    proxy.clone()
+}
+
+pub shareable service Routing {
+    fn configure(move routes: Routes)
+    fn proxy(url: str) -> str
+    fn local(url: str) -> bool
+}
+
+priv fn free_routes(move state: std.sync.Mutex<Routes>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+pub layer Routing.Local: Routing {
+    let state: std.sync.Mutex<Routes> = std.sync.Mutex.new<Routes>(Routes {})
+    defer free_routes(move state)
+    fn configure(move routes: Routes) { state.with { mut saved => saved = move routes } }
+    fn proxy(url: str) -> str { state.with { mut saved => resolve(saved, url) } }
+    fn local(url: str) -> bool {
+        state.with { mut saved => !saved.force_external && resolve(saved, url).is_empty() }
+    }
+}
+
+test "proxy bypass lists match hostnames on label boundaries and support ports" {
+    let r = Routes { plain: "a", secure: "b", exclusions: ["localhost", "internal.net", "local.net:8080"] }
+    assert resolve(r, "http://localhost:9000/a") == ""
+    assert resolve(r, "https://foo.internal.net/") == ""
+    assert resolve(r, "https://notinternal.net/") == "b"
+    assert resolve(r, "http://local.net:8080") == ""
+    assert resolve(r, "http://local.net:7080") == "a"
+}

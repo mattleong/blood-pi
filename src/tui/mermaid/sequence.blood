@@ -1,0 +1,238 @@
+namespace pi.mermaid
+
+@derive(Copy, Eq)
+priv enum Phase { Message, Divider, Over, Left, Right, Begin, End }
+
+priv struct Step {
+    priv phase: Phase,
+    priv a: u64 = 0,
+    priv b: u64 = 0,
+    priv text: str = "",
+    priv dashed: bool = false,
+    priv cross: bool = false,
+    priv activate: bool = false,
+    priv deactivate: bool = false,
+    priv y: u64 = 0,
+}
+
+priv struct Sequence {
+    priv keys: Map<str, u64> = Map.new(),
+    priv names: Vec<str> = [],
+    priv steps: Vec<Step> = [],
+    priv warnings: Vec<str> = [],
+    priv number: u64 = 0,
+}
+
+priv fn Sequence.actor(mut seq: Sequence, id: str, label: str = "") -> u64 {
+    if (try seq.keys.get(id)) is .Ok(index) {
+        if !label.is_empty() { seq.names[index] = clean(label) }
+        return index
+    }
+    let index = seq.names.len()
+    seq.keys.insert(id.clone(), index)
+    seq.names.push(if label.is_empty() { clean(id) } else { clean(label) })
+    index
+}
+
+priv fn Sequence.message(mut seq: Sequence, line: str) -> bool {
+    let (exchange, description) = divide(line, ":")
+    for op in ["-->>", "->>", "--x", "-x", "--)", "-)", "-->", "->"] {
+        if !exchange.contains(op) { continue }
+        let (source, target) = divide(exchange, op)
+        let activate = target.starts_with("+")
+        let deactivate = target.starts_with("-")
+        if activate || deactivate { target = target[1..].trim() }
+        if source.is_empty() || target.is_empty() { return false }
+        let a = seq.actor(source)
+        let b = seq.actor(target)
+        let text = clean(description)
+        if seq.number > 0 { text = "${seq.number}. $text"; seq.number += 1 }
+        seq.steps.push(Step {
+            phase: .Message, a, b, text, activate, deactivate,
+            dashed: op.starts_with("--"), cross: op.ends_with("x"),
+        })
+        return true
+    }
+    false
+}
+
+priv fn Sequence.note(mut seq: Sequence, args: str) -> bool {
+    let (scope, text) = divide(args, ":")
+    let (keyword, targets) = words(scope)
+    let phase: Phase = match std.text.lower(keyword) {
+        "over" => .Over, "right" => .Right, "left" => .Left, _ => return false,
+    }
+    if phase != .Over { targets = words(targets).1 }
+    if targets.is_empty() || text.is_empty() { return false }
+    let (first, last) = divide(targets, ",")
+    let a = seq.actor(first)
+    let b = if last.is_empty() { a } else { seq.actor(last) }
+    seq.steps.push(Step { phase, a: std.num.min(a, b), b: std.num.max(a, b), text: clean(text) })
+    true
+}
+
+priv fn messages(source: Vec<str>) -> Sequence {
+    let seq = Sequence {}
+    for i in 1..source.len() {
+        if seq.steps.len() >= 512 || seq.names.len() >= 128 {
+            seq.warnings.push("diagram truncated: sequence size cap reached")
+            break
+        }
+        let line = source[i].trim()
+        let (cmd, rest) = words(line)
+        let key = std.text.lower(cmd)
+        match key {
+            "participant" | "actor" => {
+                let (id, label) = divide(rest, " as ")
+                let _ = seq.actor(divide(id, "@{").0, label)
+            },
+            "autonumber" => seq.number = if rest == "off" { 0 } else { 1 },
+            "activate" | "deactivate" => {
+                let id = seq.actor(rest)
+                seq.steps.push(Step { phase: if key == "activate" { .Begin } else { .End }, a: id })
+            },
+            "note" => { if !seq.note(rest) { seq.warnings.push(problem(line)) } },
+            "alt" | "else" | "loop" | "opt" | "critical" | "break" | "par" | "and" | "option" | "end" | "rect" | "box" => {
+                seq.steps.push(Step { phase: .Divider, text: clean(line) })
+            },
+            "title" | "link" | "links" | "properties" | "acctitle:" | "accdescr:" => {},
+            _ => { if !seq.message(line) { seq.warnings.push(problem(line)) } },
+        }
+    }
+    seq
+}
+
+priv fn position(mut seq: Sequence) -> (Vec<u64>, u64, u64) {
+    let sizes = [std.num.max(5, width(name) + 4) for name in seq.names]
+    let gaps = [(sizes[i - 1] + 1) / 2 + (sizes[i] + 1) / 2 + 1 for i in 1..sizes.len()]
+    let pad: u64 = 0
+    let right: u64 = 0
+    let min_width: u64 = 0
+    let y: u64 = 4
+    for step in mut seq.steps {
+        step.y = y
+        let w = width(step.text)
+        let a = std.num.min(step.a, step.b)
+        let b = std.num.max(step.a, step.b)
+        match step.phase {
+            .Message if a != b => {
+                let span: u64 = 0
+                for j in a..b { span += gaps[j] }
+                if span < w + 2 { gaps[b - 1] += w + 2 - span }
+                y += if w > 0 { 3 } else { 2 }
+            },
+            .Message => {
+                if a < gaps.len() { gaps[a] = std.num.max(gaps[a], 7 + w) }
+                else { right = std.num.max(right, 5 + w) }
+                y += 4
+            },
+            .Left | .Right | .Over => {
+                let half = (w + 5) / 2
+                if step.phase != .Right {
+                    let space = if step.phase == .Left { w + 6 } else { half }
+                    if a > 0 { gaps[a - 1] = std.num.max(gaps[a - 1], space + 2) }
+                    else { pad = std.num.max(pad, space) }
+                }
+                if step.phase != .Left {
+                    let space = if step.phase == .Right { w + 6 } else { half }
+                    if b < gaps.len() { gaps[b] = std.num.max(gaps[b], space + 2) }
+                    else { right = std.num.max(right, space) }
+                }
+                y += 4
+            },
+            .Divider => { min_width = std.num.max(min_width, w + 5); y += 2 },
+            _ => {},
+        }
+    }
+    let x = std.num.max(pad, sizes[0] / 2)
+    let centers: Vec<u64> = [x]
+    for gap in gaps { x += gap; centers.push(x) }
+    let columns = std.num.max(min_width, x + std.num.max(right, (sizes[sizes.len() - 1] + 1) / 2))
+    (centers, columns, y + 3)
+}
+
+priv fn sequence_arrow(mut c: Canvas, line: Step, from: u64, to: u64) {
+    let stroke = if line.dashed { "╌" } else { "─" }
+    let head = if line.cross { "×" } else if from < to { "▶" } else { "◄" }
+    if from == to {
+        c.across(from, from + 1, line.y)
+        c.put(from + 1, line.y, "$stroke${stroke}╮", .Edge)
+        c.put(from + 3, line.y + 1, "│", .Edge)
+        c.put(from + 5, line.y + 1, line.text)
+        c.put(from + 1, line.y + 2, "$head${stroke}╯", .Edge)
+        return
+    }
+    let left = std.num.min(from, to)
+    let right = std.num.max(from, to)
+    let at = line.y
+    if !line.text.is_empty() {
+        c.put(left + 1 + (right - left - 1 - width(line.text)) / 2, at, line.text)
+        at += 1
+    }
+    let dest = if from < to { to - 1 } else { to + 1 }
+    c.across(from, dest, at)
+    c.put(left + 1, at, std.text.repeat(stroke, right - left - 1), .Edge)
+    c.put(dest, at, head, .Edge)
+}
+
+priv fn sequence_note(mut c: Canvas, line: Step, left: u64, right: u64) {
+    let w = width(line.text) + 4
+    let x = right + 2
+    if line.phase == .Left { x = left - w - 2 }
+    if line.phase == .Over {
+        w = std.num.max(w, right - left + 5)
+        x = std.num.max((left + right) / 2, w / 2) - w / 2
+        w = std.num.min(w, c.w - x)
+    }
+    let b = Box { x, y: line.y, w }
+    c.put(x, b.y, "┌${std.text.repeat("─", w - 2)}┐", .Outline)
+    c.put(x, b.y + 1, "│${spaces(w - 2)}│", .Outline)
+    c.put(x + (w - width(line.text)) / 2, b.y + 1, line.text, .Label)
+    c.put(x, b.y + 2, "└${std.text.repeat("─", w - 2)}┘", .Outline)
+}
+
+priv fn sequence(source: Vec<str>, theme: pi.tui.Theme, available: u64) -> Option<Art> {
+    let seq = messages(source)
+    if seq.names.is_empty() { return .None }
+    let (xs, w, h) = position(mut seq)
+    let c = Canvas.new(w, h, available)
+    if c.visible() {
+        for i in 0..seq.names.len() {
+            let name = seq.names[i]
+            let box = std.num.max(width(name) + 4, 5)
+            let x = xs[i] - box / 2
+            for y in [0u64, h - 3] {
+                c.frame(Box { x, y, w: box })
+                c.put(x + 2, y + 1, name)
+            }
+            c.down(xs[i], 2, h - 3)
+        }
+        let start: Vec<Option<u64>> = [.None for _ in xs]
+        for step in seq.steps {
+            let y = if step.phase == .Message && !step.text.is_empty() { step.y + 1 } else { step.y }
+            if step.activate { start[step.b] = .Some(y) }
+            if step.phase == .Begin { start[step.a] = .Some(y) }
+            if (step.phase == .End || step.deactivate) && start[step.a] is .Some(top) {
+                c.down(xs[step.a], top, y, .Outline, false, .Double)
+                start[step.a] = .None
+            }
+        }
+        for i in 0..start.len() {
+            if start[i] is .Some(top) { c.down(xs[i], top, h - 4, .Outline, false, .Double) }
+        }
+        for step in seq.steps {
+            match step.phase {
+                .Message => sequence_arrow(mut c, step, xs[step.a], xs[step.b]),
+                .Left | .Right | .Over => sequence_note(mut c, step, xs[step.a], xs[step.b]),
+                .Divider => {
+                    c.put(0, step.y, std.text.repeat("─", w), .Edge)
+                    c.put(2, step.y, " ${step.text} ", .Note)
+                },
+                _ => {},
+            }
+        }
+    }
+    let art = c.finish(theme)
+    art.warnings = move seq.warnings
+    .Some(art)
+}

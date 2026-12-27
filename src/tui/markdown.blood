@@ -1,0 +1,259 @@
+namespace pi.tui
+
+priv fn table_cells(row: str) -> Vec<str> {
+    let text = row.trim()
+    let result: Vec<str> = []
+    let start: u64 = if text.starts_with("|") { 1 } else { 0 }
+    let literal = false
+    for i in start..text.len() {
+        let c = text.byte(i)
+        if c == '`' { literal = !literal }
+        if c != '|' || literal || i > 0 && text.byte(i - 1) == '\\' { continue }
+        result.push(text[start..i].trim())
+        start = i + 1
+    }
+    if start < text.len() { result.push(text[start..].trim()) }
+    result
+}
+
+priv fn table_rule(s: str) -> bool { s.contains("|") && plain_table_rule(s) }
+
+priv fn plain_table_rule(s: str) -> bool {
+    if !s.contains("-") { return false }
+    for c in s.chars() { if c != 32 && c != 45 && c != 124 && c != 58 { return false } }
+    true
+}
+
+priv fn render_table(theme: Theme, rows: Vec<str>, from: u64, cells: u64, format: MarkdownStyle, mut out: Vec<str>) -> u64 {
+    let titles = table_cells(rows[from])
+    let count = titles.len()
+    if count == 0 || cells <= count * 4 + 1 { return from }
+    let widths = [std.num.max(2, width(title)) for title in titles]
+    let data: Vec<Vec<str>> = [titles]
+    let end = from + 2
+    while end < rows.len() && rows[end].contains("|") {
+        let fields = table_cells(rows[end])
+        if fields.len() != count { break }
+        for j in 0..count { widths[j] = std.num.max(widths[j], width(fields[j])) }
+        data.push(move fields)
+        end += 1
+    }
+    let room = cells - 3 * count - 1
+    let allocated: u64 = 0
+    for i in 0..count {
+        widths[i] = std.num.min(widths[i], (room - allocated) / (count - i))
+        allocated += widths[i]
+    }
+    let border = theme.paint("mdHr", "│")
+    let bars = [std.text.repeat("─", w + 2) for w in widths]
+    out.push(theme.paint("mdHr", "┌${std.text.join(bars, "┬")}┐"))
+    for i in 0..data.len() {
+        let columns: Vec<Vec<str>> = []
+        let height: u64 = 1
+        for j in 0..count {
+            let rich = Rich {}
+            inline(mut rich, data[i][j], format, if i == 0 { "mdHeading" } else { "text" }, if i == 0 { BOLD } else { "" })
+            let lines = rich.rows(theme, widths[j])
+            height = std.num.max(lines.len(), height)
+            columns.push(move lines)
+        }
+        for y in 0..height {
+            let line = border.clone()
+            for j in 0..count {
+                let cell = columns[j].get(y) ?? ""
+                let n = width(plain(cell))
+                let spaces = std.text.repeat(" ", std.num.max(widths[j], n) - n)
+                line.push(" $cell$spaces $border")
+            }
+            out.push(move line)
+        }
+        if i == 0 { out.push(theme.paint("mdHr", "├${std.text.join(bars, "┼")}┤")) }
+    }
+    out.push(theme.paint("mdHr", "└${std.text.join(bars, "┴")}┘"))
+    end
+}
+
+priv fn paragraph(text: str, theme: Theme, cells: u64, format: MarkdownStyle) -> Vec<str> {
+    let body = text.trim_start()
+    let indentation = text.len() - body.len()
+    let prefix = std.text.repeat(" ", std.num.min(indentation, cells / 2))
+    let role = "text"
+    let style = ""
+    let marker = "mdListBullet"
+    if body.starts_with("#") {
+        let n: u64 = 0
+        while n < body.len() && body.byte(n) == '#' { n += 1 }
+        if n <= 6 && n < body.len() && body.byte(n) == ' ' {
+            body = body[n + 1..].clone()
+            role = "mdHeading"
+            style = BOLD.clone()
+        }
+    } else if body.starts_with(">") {
+        role = "mdQuote"
+        marker = "mdQuoteBorder"
+        prefix.push("│ ")
+        style = ITALIC.clone()
+        body = body[1..].trim_start()
+    } else if body.starts_with("- ") || body.starts_with("* ") || body.starts_with("+ ") {
+        prefix.push("- ")
+        body = body[2..].clone()
+    } else {
+        let n: u64 = 0
+        while n < body.len() && std.text.is_ascii_digit(body.byte(n)) { n += 1 }
+        if n > 0 && n + 2 <= body.len() && body[n..].starts_with(". ") {
+            prefix.push(body[..n + 2])
+            body = body[n + 2..].clone()
+        }
+    }
+    let rich = Rich {}
+    inline(mut rich, body, format, role, style)
+    if width(prefix) >= cells { prefix = "" }
+    let extra = width(prefix)
+    let rows = rich.rows(theme, cells - extra)
+    if !prefix.is_empty() {
+        for i in 0..rows.len() {
+            let left = if i == 0 { theme.paint(marker, prefix) } else { std.text.repeat(" ", extra) }
+            rows[i] = "$left${rows[i]}"
+        }
+    }
+    rows
+}
+
+@derive(Copy, Eq)
+pub enum MarkdownContext { Transcript, Streaming, Notice }
+
+priv fn code_block(rows: Vec<str>, at: u64, theme: Theme, format: MarkdownStyle, cells: u64,
+    context: MarkdownContext, mut out: Vec<str>) -> u64 {
+    let heading = rows[at].trim()
+    let n: u64 = 3
+    while n < heading.len() && heading.byte(n) == heading.byte(0) { n += 1 }
+    let fence = heading[..n].clone()
+    let info = std.text.split_whitespace(heading[n..])
+    let lang = if info.is_empty() { "" } else { std.text.lower(info[0]) }
+    let end = at + 1
+    while end < rows.len() {
+        let row = rows[end].trim()
+        if row.starts_with(fence) {
+            let length = n
+            while length < row.len() && row.byte(length) == heading.byte(0) { length += 1 }
+            if length == row.len() { break }
+        }
+        end += 1
+    }
+    let after = if end < rows.len() { end + 1 } else { end }
+    let warning = ""
+    let streaming = context == .Streaming
+    if context != .Notice && lang == "mermaid" && format.mermaid != "off" && (!streaming || format.mermaid == "streaming") {
+        let source = ""
+        for i in at + 1..end {
+            source.push(rows[i])
+            source.push("\n")
+            if source.len() > 65536 { break }
+        }
+        match pi.mermaid.render(source, theme, .{ available: cells, links: format.links, streaming }) {
+            .Drawing(lines) => { out.append_move(lines); return after },
+            .Warning(description) => warning = description,
+            .Source => {},
+        }
+    }
+    out.push(theme.paint("mdCodeBlockBorder", clip(heading, cells)))
+    let indent = clip(line(format.indent), cells - 1, "")
+    let painter = Highlighter.new(lang)
+    for i in at + 1..end {
+        for code in move painter.line(rows[i]).rows(theme, cells - width(indent), .Cells) { out.push("$indent$code") }
+    }
+    if end < rows.len() { out.push(theme.paint("mdCodeBlockBorder", clip(fence, cells))) }
+    for span in wrap_ranges(warning, cells) {
+        if span.end > span.start { out.push(theme.paint("warning", warning[span.start..span.end].clone())) }
+    }
+    after
+}
+
+/// Notices are read-only prose without automatic diagram rendering.
+pub fn notice_markdown(text: str, theme: Theme, cells: u64) -> Vec<str> {
+    markdown(text, theme, cells, MarkdownStyle {}, .Notice)
+}
+
+/// Render complete or still-streaming Markdown. Unterminated code fences stay
+/// in code mode until the matching closing delimiter arrives.
+pub fn markdown(text: str, theme: Theme, cells: u64, format: MarkdownStyle = MarkdownStyle {},
+    context: MarkdownContext = .Transcript) -> Vec<str> {
+    let clean = plain(text)
+    let rows = clean.split("\n")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    let limit = std.num.max(cells, 1)
+    while i < rows.len() {
+        let row = rows[i]
+        let trimmed = row.trim()
+        if (trimmed.starts_with("$$$$") || trimmed.starts_with("\\[")) &&
+            display_math(rows, i, theme, limit, mut out) is .Some(end) {
+            i = end
+            continue
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            i = code_block(rows, i, theme, format, limit, context, mut out)
+            continue
+        } else if trimmed is "---" | "***" | "___" {
+            out.push(theme.paint("mdHr", std.text.repeat("─", limit)))
+        } else if i + 1 < rows.len() && row.contains("|") && plain_table_rule(rows[i + 1]) {
+            let end = render_table(theme, rows, i, limit, format, mut out)
+            if end > i { i = end; continue }
+            out.append_move(paragraph(row, theme, limit, format))
+        } else { out.append_move(paragraph(row, theme, limit, format)) }
+        i += 1
+    }
+    out
+}
+
+test "Markdown retains visible data while wrapping styled text, tables, code and links" {
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let raw = "# Demo\n- **hello** [web](https://pi.dev)\n\n```blood\npub fn serve() { }\n```\n| first | second |\n|---|---|\n| 猫 | 🐈🐈 |"
+    let rows = markdown(raw, theme, 19)
+    let result = plain(std.text.join(rows, "\n"))
+    assert result.starts_with("Demo\n- hello web")
+    assert result.contains("pub fn serve()")
+    assert result.contains("猫") && result.contains("🐈")
+    for row in rows { assert width(plain(row)) <= 19 }
+}
+
+test "Mermaid respects surface, streaming mode, width and warning precedence" {
+    let t = Theme.load("dark", .None, false)?
+    let style = MarkdownStyle { mermaid: "streaming" }
+    let source = "```mermaid\nflowchart LR\n  A[Start] --> B[Done]"
+    let text = "Before\n$source\n```\nAfter"
+    let result = markdown(text, t, 21, style)
+    assert result.len() == 5 && result[2] == "│ Start ├───▶│ Done │" && result[4] == "After"
+    assert markdown(source, t, 21, style, .Streaming)[0].starts_with("┌")
+    assert markdown(source, t, 40, style, .Notice)[0] == "```mermaid"
+    let narrow = std.text.join(markdown(text, t, 10, style), "")
+    assert narrow.contains("needs 21 columns, 10 available")
+    let errors = "$source\nC-->\nD!\n```"
+    let bad = std.text.join(markdown(errors, t, 95, style), "\n")
+    assert bad.contains("dropped, link has no target") && bad.contains("(+1 more)")
+    assert !std.text.join(markdown(errors, t, 10, style, .Streaming), "").contains("warning")
+    style.mermaid = "final"
+    assert markdown(source, t, 40, style, .Streaming)[0] == "```mermaid"
+    assert markdown(source, t, 40, style)[0].starts_with("┌")
+    style.mermaid = "off"
+    assert markdown(source, t, 40, style)[0] == "```mermaid"
+}
+
+test "Mermaid limits hyperlinks to labels and maps author colors through the terminal depth" {
+    let t = Theme.load("dark", .TrueColor, false)?
+    let style = MarkdownStyle { mermaid: "streaming", links: true }
+    let diagram = "~~~mermaid\nflowchart LR\n A[Hot]:::highlight --> B[Plain]\n classDef highlight fill:#f96,stroke:#333,color:#000,font-weight:bold\n click A \"https://example.com/docs\"\n~~~"
+    let text = std.text.join(markdown(diagram, t, 80, style), "\n")
+    assert text.contains("\x1b[1;38;2;51;51;51;48;2;255;153;102m")
+    assert text.contains("\x1b[1;38;2;0;0;0;48;2;255;153;102m")
+    assert text.split("\x1b]8;;https://example.com/docs\x1b\\").len() == 2
+    style.links = false
+    assert !std.text.join(markdown(diagram, t, 80, style), "\n").contains("example.com")
+}
+
+test "indented code wraps at a cell boundary without an indentation-only row" {
+    let theme = Theme.load("dark", .None, false)?
+    let rows = markdown("~~~\n   A[Prompt]-->B{Ready?}\n~~~", theme, 19)
+    assert rows.len() == 4
+    assert !rows[1].trim().is_empty()
+}

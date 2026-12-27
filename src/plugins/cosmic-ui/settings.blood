@@ -1,0 +1,79 @@
+namespace pi.cosmic
+
+pub const FILE: str = "extensions/pi-cosmic-ui.json"
+
+pub fn ids() -> Vec<str> {
+    ["model", "effort", "location", "openai.fast", "branch", "pullRequest", "subagents", "git", "context", "session", "metrics", "openai.usage", "extensions"]
+}
+
+@derive(std.Json, Eq)
+pub struct Settings {
+    pub enabled: bool = true,
+    pub density: str = "auto",
+    pub order: Vec<str> = ids(),
+    pub hidden: Vec<str> = [],
+}
+
+pub fn Settings.visible(settings: Settings, key: str) -> bool {
+    if settings.hidden.contains(key) { return false }
+    if key.starts_with("metrics.") && settings.hidden.contains("metrics") { return false }
+    if key.starts_with("git.") && settings.hidden.contains("git") { return false }
+    true
+}
+
+pub fn Settings.compact(s: Settings, width: u64) -> bool {
+    s.density == "compact" || s.density == "auto" && width < 72
+}
+
+priv fn list(doc: std.json.Value, key: str, default: Vec<str>) -> Vec<str> {
+    let data = doc.get(key) ?? return default.clone()
+    if !(data is .List { .. }) { return default.clone() }
+    let items = pi.wire.items(move data)
+    let kept: Vec<str> = []
+    for entry in move items {
+        let .Str(item) = move entry else { continue }
+        if item.is_empty() || item.len() > 160 || kept.contains(item) { continue }
+        kept.push(move item)
+        if kept.len() >= 256 { break }
+    }
+    kept
+}
+
+pub fn Settings.apply(s: Settings, value: std.json.Value) -> Settings {
+    let document = pi.wire.field(value, "footer")
+    let density = pi.wire.text(document, "density")
+    let order = list(document, "order", s.order)
+    for id in move ids() { if !order.contains(id) { order.push(move id) } }
+    Settings {
+        enabled: pi.wire.flag(document, "enabled", s.enabled),
+        density: if density is "auto" | "comfortable" | "compact" { density } else { s.density.clone() },
+        order, hidden: list(document, "hidden", s.hidden),
+    }
+}
+
+pub fn Settings.load(cfg: pi.Config) -> Settings needs { std.sys.Fs, std.sys.Stdio } {
+    let s = Settings {}.apply(pi.optional_object(cfg.paths.global(FILE)))
+    if cfg.trusted { s.apply(pi.optional_object(cfg.paths.project(FILE))) } else { s }
+}
+
+pub fn Checkout.open(cfg: pi.Config, s: Settings, offline: bool = false) -> Checkout needs { std.sys.Env, std.sys.Fs } {
+    let changes = s.visible("git")
+    let pr = !offline && s.visible("pullRequest") && !pi.offline_environment()
+    if !s.enabled || !changes && !pr && !s.visible("branch") { return Checkout {} }
+    let cwd = cfg.paths.cwd
+    let root = for dir in pi.ancestors(cwd) {
+        let dot = std.path.join(dir, ".git")
+        if std.sys.Fs.exists(dot) ?? false { break dot }
+    } else { return Checkout {} }
+    let info = Probe { cwd: cwd.clone(), changes }
+    // Reading HEAD is sufficient for the first frame. Only run repository
+    // tools for a trusted workspace and after showing that frame.
+    let path = std.path.join(root, "HEAD")
+    let head = pi.read_text(path) ?? ""
+    if head.starts_with("ref: refs/heads/") { info.repo.branch = pi.tui.line(head[16..].trim()) }
+    if cfg.trusted {
+        info.git = std.sys.which("git", .BinaryOnly) ?? ""
+        if pr { info.gh = std.sys.which("gh", .BinaryOnly) ?? "" }
+    }
+    Checkout { probe: info }
+}

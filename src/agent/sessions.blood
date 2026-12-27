@@ -1,0 +1,67 @@
+namespace pi
+
+/// Validate the new project, registry and resources before retiring the old
+/// session. Command-line overrides remain in force across replacements.
+pub fn Agent.use_session(mut agent: Agent, move session: Session, fresh: bool = false)
+    needs { Runtime } fails { Problem } {
+    if agent.phase != .Idle { fail problem("Cannot switch sessions while the agent is running.") }
+    let options = agent.options.clone()
+    options.name = ""
+    options.session = if fresh { .Fresh } else { .Resume(session.header.id.clone()) }
+    let moved = changes_directory(session, agent.config.paths.cwd)
+    if moved && options.trust == .Some(true) { options.trust = .None }
+    let config = if moved { agent.config.clone() } else { agent.config.reread(options) }
+    let next = open_session(move config, move options, move session, .Some(agent.reported.clone()))?
+    next.launch_dir = agent.launch_dir.clone()
+    let previous = std.mem.replace(mut agent, move next)
+    previous.close()
+    http.Routing.configure(http.Routes.read(agent.config.global.http_proxy))
+    agent.start()?
+}
+
+pub fn Agent.rename(mut agent: Agent, name: str) needs { intercom.Hub, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let label = session_name(name)
+    if label.is_empty() { fail problem("Session name cannot be empty") }
+    let _ = agent.session.append(.SessionInfo(label.clone()))?
+    if agent.native.intercom != 0 { intercom.Hub.rename(agent.native.intercom, label) }
+}
+
+pub enum SessionChange {
+    New { parent: str = "" },
+    Resume { path: str },
+    Fork { id: str, include: bool = false },
+}
+
+@derive(std.Json)
+pub struct SessionResult {
+    pub cancelled: bool = false,
+    @std.Json(omit_empty) pub text: Option<str> = .None,
+}
+
+priv fn resume_target(a: Agent, path: str) -> Session needs { std.sys.Fs } fails { Problem } {
+    Session.open(locate_session(a.config, path)?, a.options.persist)?
+}
+
+pub fn Agent.change(mut a: Agent, change: SessionChange) -> SessionResult
+    needs { Runtime } fails { Problem } {
+    if a.phase != .Idle { fail problem("Cannot switch sessions while the agent is running.") }
+    let result = SessionResult {}
+    // Construct and validate the replacement before switching. An
+    // invalid path or branch must leave the active session usable.
+    let next = match change {
+        .New(parent) => Session.create(a.config, a.options.persist, "", parent)?,
+        .Resume(path) => resume_target(a, path)?,
+        .Fork { id, include } => {
+            let i = a.session.index(id) ?? fail problem("Invalid entry ID for forking")
+            let entry = a.session.entries[i]
+            if !include {
+                let .Message(.User { content, .. }) = entry.record else { fail problem("Invalid entry ID for forking") }
+                result.text = .Some(ai.text_content(content))
+            }
+            let leaf: Option<str> = if include { .Some(id.clone()) } else { entry.parent_id.clone() }
+            a.session.fork(a.config, leaf, a.options.persist)?
+        },
+    }
+    a.use_session(move next, change is .New(_))?
+    result
+}

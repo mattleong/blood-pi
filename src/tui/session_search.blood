@@ -1,0 +1,107 @@
+namespace pi.tui
+
+@derive(Copy, Eq)
+pub enum SessionSort { Threaded, Recent, Relevance }
+
+pub fn SessionSort.next(mode: SessionSort) -> SessionSort {
+    match mode { .Threaded => .Recent, .Recent => .Relevance, .Relevance => .Threaded }
+}
+
+pub fn SessionSort.label(mode: SessionSort) -> str {
+    match mode { .Threaded => "threaded", .Recent => "recent", .Relevance => "relevance" }
+}
+
+pub struct SessionFields {
+    pub id: str,
+    pub cwd: str,
+    pub name: str,
+    pub messages: str,
+    pub modified: i64,
+}
+
+priv struct Term {
+    text: str,
+    exact: bool,
+}
+
+priv fn normalized(text: str) -> str { std.text.join(std.text.split_whitespace(text), " ") }
+
+priv fn parse_terms(query: str) -> Vec<Term> {
+    let tokens: Vec<Term> = []
+    let quoted = false
+    let parts = std.text.lower(query).split("\"")
+    if parts.len() % 2 == 0 {
+        return [Term { text: word.clone(), exact: false } for word in std.text.split_whitespace(std.text.lower(query))]
+    }
+    for part in parts {
+        if quoted {
+            let phrase = normalized(part)
+            if !phrase.is_empty() { tokens.push(Term { text: phrase, exact: true }) }
+        } else {
+            for word in move std.text.split_whitespace(part) { tokens.push(Term { text: word, exact: false }) }
+        }
+        quoted = !quoted
+    }
+    tokens
+}
+
+priv const TIER: i64 = 10_000_000
+
+priv fn session_match(fields: SessionFields, terms: Vec<Term>) -> Option<i64> {
+    let score: i64 = 0
+    for term in terms {
+        let q = term.text
+        if fields.name.contains(q) { score += fuzzy_lower(q, fields.name) ?? 0; continue }
+        if fields.id.contains(q) || fields.cwd.contains(q) || fields.messages.contains(q) { score += TIER; continue }
+        if term.exact {
+            if normalized(fields.name).contains(q) { continue }
+            if normalized(fields.cwd).contains(q) || normalized(fields.messages).contains(q) { score += TIER; continue }
+            return .None
+        }
+        let by_name = fuzzy_lower(q, fields.name) ?? std.i64.MAX
+        let by_path = fuzzy_lower(q, fields.cwd) ?? std.i64.MAX
+        let best = std.num.min(by_name, by_path)
+        if best == std.i64.MAX { return .None }
+        score += TIER * 2 + best
+    }
+    .Some(score)
+}
+
+priv fn filter_sessions(records: Vec<SessionFields>, query: str, order: SessionSort) -> Vec<u64> {
+    if query.trim().is_empty() { return [i for i in 0..records.len()] }
+    let trimmed = query.trim()
+    let terms = parse_terms(trimmed)
+    let pattern: Option<regex.Matcher> = .None
+    if trimmed.starts_with("re:") {
+        let expression = trimmed[3..].trim()
+        if expression.is_empty() { return [] }
+        pattern = .Some(regex.Matcher.compile("(?i)$expression", .{}) ?? return [])
+    }
+    let hits: Vec<(i64, i64, u64)> = []
+    for i in 0..records.len() {
+        let doc = records[i]
+        let score: i64 = if pattern is .Some(re) {
+            if regex.is_match(re, doc.name) { 0 }
+            else if regex.is_match(re, doc.cwd) || regex.is_match(re, doc.id) || regex.is_match(re, doc.messages) { TIER }
+            else { continue }
+        } else { session_match(doc, terms) ?? continue }
+        hits.push((if order == .Recent { 0 } else { score }, -doc.modified, i))
+    }
+    if order != .Recent { hits.sort() }
+    [i for (_, _, i) in hits]
+}
+
+test "session search distinguishes phrase, exact message, regex and name tiers" {
+    let rows: Vec<SessionFields> = [
+        .{ id: "a-111", name: "", messages: "rebuild   the network\nfilter", cwd: "/projects/flight", modified: 2 },
+        .{ id: "b-222", name: "network", messages: "investigation", cwd: "/projects/tools", modified: 1 },
+    ]
+    assert filter_sessions(rows, "NETWORK", .Relevance) == [1, 0]
+    assert filter_sessions(rows, "network", .Recent) == [0, 1]
+    assert filter_sessions(rows, "\"THE network filter\"", .Threaded) == [0]
+    assert filter_sessions(rows, "nwrk", .Recent) == [1]
+    assert filter_sessions(rows, "re:^b-\\d+", .Recent) == [1]
+    assert filter_sessions(rows, "re:(", .Recent).is_empty()
+    assert filter_sessions(rows, "a-111 flight", .Recent) == [0]
+    assert filter_sessions(rows, "111b", .Recent).is_empty()
+}

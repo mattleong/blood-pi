@@ -1,0 +1,143 @@
+namespace pi.llama
+
+/// Polling the catalog decides readiness. Some routers also stream intermediate
+/// load stages and transfer updates, while older versions lack /models/sse.
+pub enum Observation {
+    Progress(str),
+    Loaded,
+    Downloaded,
+    Catalog(Option<Status>),
+    Failure(str),
+}
+
+pub struct Monitor {
+    pub action: Action,
+    pub polls: u64 = 0,
+    pub loaded: bool = false,
+    pub downloaded: bool = false,
+    pub downloading: bool = false,
+    pub detail: str = "",
+}
+
+priv fn transfer(files: Map<str, Transfer>) -> str {
+    let done: u64 = 0
+    let total: u64 = 0
+    for key in files.keys_view() {
+        let value = files.get(key) ?? continue
+        if value.done > 9_007_199_254_740_991 - done || value.total > 9_007_199_254_740_991 - total { return "" }
+        done += value.done
+        total += value.total
+    }
+    if total == 0 { return "" }
+    "Downloading model · ${format_bytes(done)} / ${format_bytes(total)}"
+}
+
+pub fn Monitor.observe(mut m: Monitor, observation: Observation) -> bool fails { pi.Problem } {
+    match observation {
+        .Progress(message) => { if !message.is_empty() { m.detail = message.clone() } },
+        .Failure(message) => fail pi.problem(message),
+        .Loaded => m.loaded = true,
+        .Downloaded => m.downloaded = true,
+        .Catalog(entry) => {
+            m.polls += 1
+            let .Some(status) = entry else {
+                return match m.action { .Load => m.loaded, .Unload => true, .Download => m.downloaded }
+            }
+            if m.action == .Unload { return status.value == "unloaded" }
+            if status.failed {
+                if status.exit_code is .Some(code) { fail pi.problem("Model exited with code $code") }
+                fail pi.problem(if m.action == .Load { "Model failed to load" } else { "Download failed" })
+            }
+            if m.action == .Load { return status.value == "loaded" }
+            if status.value == "downloading" {
+                m.downloading = true
+                let detail = transfer(status.progress)
+                if !detail.is_empty() { m.detail = detail }
+            } else { return m.downloaded || m.downloading || m.polls >= 2 }
+        },
+    }
+    false
+}
+
+priv fn load_stage(data: std.json.Value) -> str {
+    let progress = pi.wire.field(data, "progress")
+    let stage = pi.wire.text(progress, "current", pi.wire.text(progress, "stage"))
+    let title = if stage.is_empty() { "Loading model" } else { "Loading ${stage.replace("_", " ")}" }
+    let value = pi.wire.field(progress, "value").as_f64()
+    let ratio = std.num.min(1.0, std.num.max(0.0, value ?? 0.0))
+    let stages = pi.wire.items(pi.wire.field(progress, "stages"))
+    if (stages.find_index { item => item.as_str() == .Some(stage.clone()) }) is .Some(i) {
+        ratio = (i.to_f64() + ratio) / stages.len().to_f64()
+    } else if value.is_none() { return title }
+    "$title · ${std.text.fmt_f64_fixed(ratio * 100.0, 0)}%"
+}
+
+priv fn read_event(id: str, action: Action, raw: str) -> Option<Observation> {
+    let entry = std.json.Value.parse(raw) ?? return .None
+    if pi.wire.text(entry, "model") != id { return .None }
+    let data = pi.wire.field(entry, "data")
+    match pi.wire.text(entry, "event") {
+        "model_status" | "status_change" if action == .Load => {
+            match pi.wire.text(data, "status") {
+                "loaded" => .Some(.Loaded),
+                "unloaded" => .Some(.Failure("Model failed to load")),
+                _ => .Some(.Progress(load_stage(data))),
+            }
+        },
+        "download_finished" if action == .Download => .Some(.Downloaded),
+        "download_failed" if action == .Download => {
+            let message = pi.wire.text(pi.wire.field(data, "error"), "message", "Download failed")
+            .Some(.Failure(message))
+        },
+        "download_progress" if action == .Download => {
+            let batch = data.get("progress") ?? data
+            let files = std.json.decode<Map<str, Transfer>>(batch.encode()) ?? return .None
+            .Some(.Progress(transfer(files)))
+        },
+        _ => .None,
+    }
+}
+
+pub fn Router.watch(r: Router, action: Action, id: str, send: |move Observation| -> ())
+    needs { Network } fails { pi.Problem } {
+    if action == .Unload { return }
+    let req = pi.http.Request { url: "${r.url}/models/sse" }
+    if !r.secret.is_empty() { req.header("Authorization", "Bearer ${r.secret}") }
+    let events = pi.http.Events.new()
+    let _ = pi.http.stream(req) { head, chunk =>
+        if !head.success() { return false }
+        events.feed(chunk) { _name, raw =>
+            if read_event(id, action, raw) is .Some(observation) { send(observation.clone()) }
+            !pi.Progress.cancelled()
+        }?
+    }?
+}
+
+pub fn Router.poll(r: Router, action: Action, id: str, send: |move Observation| -> ())
+    needs { Network } fails { pi.Problem } {
+    r.start(action, id)?
+    let ticks: u64 = match action { .Unload => 4, .Load => 10, .Download => 20 }
+    while !pi.Progress.cancelled() {
+        let catalog = r.list()?
+        let status: Option<Status> = .None
+        for info in move catalog {
+            if info.id == id { status = .Some(info.status); break }
+        }
+        send(.Catalog(status))
+        for _ in 0..ticks {
+            if pi.Progress.cancelled() { return }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+    }
+}
+
+test "router event progress combines stages and ignores other models" {
+    let raw = r#"{"model":"mine","event":"status_change","data":{"progress":{"current":"load_tensors","value":0.5,"stages":["init","load_tensors"]}}}"#
+    assert read_event("other", .Load, raw).is_none()
+    let observed = read_event("mine", .Load, raw) ?? .Failure("missing")
+    let monitor = Monitor { action: .Load }
+    assert !monitor.observe(observed)?
+    assert monitor.detail == "Loading load tensors · 75%"
+    assert !monitor.observe(.Loaded)?
+    assert monitor.observe(.Catalog(.None))?
+}

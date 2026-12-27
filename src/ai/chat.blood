@@ -1,0 +1,316 @@
+namespace pi.ai
+
+/// OpenAI Chat Completions and hosts with compatible chat templates.
+@derive(Eq)
+priv struct ChatOptions {
+    priv developer: bool,
+    priv store: bool,
+    priv tokens: str,
+    priv thinking: str,
+    priv effort: bool,
+    priv replay: bool,
+    priv bridge: bool,
+    priv nonnull: bool,
+    priv tool_names: bool,
+    priv cache: bool,
+    priv strict: bool,
+}
+
+priv fn chat_options(m: Model) -> ChatOptions {
+    let p = m.provider
+    let url = std.text.lower(m.base_url)
+    let openai = p == "openai" || url.contains("api.openai.com")
+    let deepseek = p == "deepseek" || url.contains("deepseek.com")
+    let zai = p is "zai" | "zai-coding-cn" || url.contains("api.z.ai") || url.contains("open.bigmodel.cn")
+    let together = p == "together" || url.contains("api.together.")
+    let moonshot = p is "moonshotai" | "moonshotai-cn" || url.contains("api.moonshot.")
+    let router = p == "openrouter" || url.contains("openrouter.ai")
+    let cloudflare = p == "cloudflare-ai-gateway" || url.contains("gateway.ai.cloudflare.com")
+    let nvidia = p == "nvidia" || url.contains("integrate.api.nvidia.com")
+    let ant = p == "ant-ling" || url.contains("api.ant-ling.com")
+    let grok = p == "xai" || url.contains("api.x.ai")
+    let effort = !(grok || zai || together || moonshot || cloudflare || nvidia || ant)
+    let legacy = !effort && !grok || deepseek || url.contains("chutes.ai")
+    let standard = !legacy && !grok && !(p is "opencode" | "cerebras" | "cloudflare-workers-ai")
+        && !url.contains("opencode.ai") && !url.contains("cerebras.ai") && !url.contains("api.cloudflare.com")
+    let thinking = if deepseek || ant { "deepseek" }
+        else if zai { "zai" } else if together { "together" }
+        else if router { "openrouter" } else { "openai" }
+    let bridge = m.compatible("requiresAssistantAfterToolResult")
+    ChatOptions {
+        developer: m.reasoning && m.compatible("supportsDeveloperRole", openai),
+        store: m.compatible("supportsStore", standard),
+        tokens: m.setting("maxTokensField", if legacy { "max_tokens" } else { "max_completion_tokens" }),
+        thinking: m.setting("thinkingFormat", thinking),
+        effort: m.compatible("supportsReasoningEffort", effort),
+        replay: m.compatible("requiresReasoningContentOnAssistantMessages", deepseek),
+        bridge, nonnull: bridge || m.compatible("requiresNonNullAssistantContent"),
+        tool_names: m.compatible("requiresToolResultName"),
+        cache: m.setting("cacheControlFormat") == "anthropic" || (router && m.id.starts_with("anthropic/")),
+        strict: m.compatible("supportsStrictMode"),
+    }
+}
+
+priv fn role_content(role: str, move content: std.json.Value) -> std.json.Value {
+    pi.wire.object([("role", pi.wire.string(role)), ("content", content)])
+}
+
+priv fn chat_image(data: str, mime: str) -> std.json.Value {
+    pi.wire.object([
+        ("type", .Str("image_url")),
+        ("image_url", pi.wire.object([("url", .Str(image_url(data, mime)))])),
+    ])
+}
+
+priv fn prompt_text(text: str, kind: str = "text") -> std.json.Value {
+    pi.wire.object([("type", pi.wire.string(kind)), ("text", pi.wire.string(text))])
+}
+
+priv fn function_call(name: str, arguments: std.json.Value, id: str) -> std.json.Value {
+    pi.wire.object([
+        ("id", .Str(call_id(id))), ("type", .Str("function")),
+        ("function", pi.wire.object([("name", pi.wire.string(name)), ("arguments", .Str(arguments.encode()))])),
+    ])
+}
+
+priv fn chat_assistant(m: Model, a: Assistant, options: ChatOptions, grammars: Map<str, Grammar>) -> std.json.Value {
+    let calls: Vec<std.json.Value> = []
+    let thoughts: Vec<str> = []
+    let field = if options.replay { "reasoning_content" } else { "" }
+    for block in a.content {
+        match block {
+            .ToolCall { name, arguments, id, .. } => {
+                if grammars.get_view(name) is .Some(rule) {
+                    let custom = pi.wire.object([
+                        ("name", pi.wire.string(name)), ("input", pi.wire.field(arguments, rule.property)),
+                    ])
+                    calls.push(pi.wire.object([("id", pi.wire.string(id)), ("type", .Str("custom")), ("custom", custom)]))
+                } else { calls.push(function_call(name, arguments, id)) }
+            },
+            .Thinking { thinking, thinking_signature, redacted, .. } => {
+                if redacted ?? false { continue }
+                thoughts.push(thinking.clone())
+                if thinking_signature is "reasoning_content" | "reasoning" | "reasoning_text" {
+                    field = thinking_signature.clone()
+                }
+            },
+            _ => {},
+        }
+    }
+    let text = text_content(a.content, "")
+    let parts: Vec<(str, std.json.Value)> = [("role", .Str("assistant"))]
+    let thinking = std.text.join(thoughts, "\n\n")
+    if m.compatible("requiresThinkingAsText") && !thinking.is_empty() {
+        let messages: Vec<std.json.Value> = [prompt_text(thinking)]
+        if !text.is_empty() { messages.push(prompt_text(text)) }
+        parts.push(("content", pi.wire.array(move messages)))
+    } else {
+        if !field.is_empty() { parts.push((field, .Str(thinking))) }
+        let value: std.json.Value = if !options.nonnull && text.is_empty() { .Null } else { .Str(text) }
+        parts.push(("content", value))
+    }
+    if !calls.is_empty() { parts.push(("tool_calls", pi.wire.array(move calls))) }
+    pi.wire.object(move parts)
+}
+
+priv fn chat_messages(m: Model, t: Transcript, options: ChatOptions) -> Vec<std.json.Value> {
+    let messages: Vec<std.json.Value> = []
+    let instructions = if options.developer { "developer" } else { "system" }
+    if !t.system.is_empty() { messages.push(role_content(instructions, pi.wire.string(t.system))) }
+    let previous_tool = false
+    let attachments: Vec<std.json.Value> = []
+    for i in 0..t.messages.len() {
+        let message = t.messages[i]
+        match message {
+            .User { content, .. } => {
+                if previous_tool && options.bridge {
+                    messages.push(role_content("assistant", .Str("I have processed the tool results.")))
+                }
+                let parts: Vec<std.json.Value> = []
+                for block in content {
+                    match block {
+                        .Text { text, .. } if !text.is_empty() => parts.push(prompt_text(text)),
+                        .Image { data, mime_type } if m.images() => parts.push(chat_image(data, mime_type)),
+                        _ => {},
+                    }
+                }
+                if !parts.is_empty() { messages.push(role_content("user", pi.wire.array(move parts))) }
+            },
+            .Assistant(a) => messages.push(chat_assistant(m, a, options, t.grammars)),
+            .ToolResult(tool) => {
+                let text = text_content(tool.content)
+                let images = false
+                for block in tool.content {
+                    if block is .Image { data, mime_type } {
+                        images = true
+                        if m.images() { attachments.push(chat_image(data, mime_type)) }
+                    }
+                }
+                if text.trim().is_empty() { text = if images { "(see attached image)" } else { "(no tool output)" } }
+                let row: Vec<(str, std.json.Value)> = [
+                    ("role", .Str("tool")), ("content", .Str(text)), ("tool_call_id", .Str(call_id(tool.tool_call_id))),
+                ]
+                if options.tool_names { row.push(("name", pi.wire.string(tool.tool_name))) }
+                messages.push(pi.wire.object(move row))
+                if !attachments.is_empty() && (i + 1 == t.messages.len() || !(t.messages[i + 1] is .ToolResult(_))) {
+                    if options.bridge { messages.push(role_content("assistant", .Str("I have processed the tool results."))) }
+                    let images: Vec<std.json.Value> = [prompt_text("Attached image(s) from tool result:")]
+                    images.append_move(move attachments)
+                    attachments = []
+                    messages.push(role_content("user", pi.wire.array(move images)))
+                }
+            },
+            .System(s) => {
+                if !s.tools_added.is_empty() {
+                    let definitions = chat_tools(t, s.tools_added, options.strict)
+                    messages.push(pi.wire.object([("role", .Str("system")), ("tools", definitions)]))
+                }
+                let text = if i == 0 { s.render() } else { s.render_update() }
+                if !text.is_empty() { messages.push(role_content(instructions, .Str(text))) }
+            },
+            _ => {},
+        }
+        previous_tool = message is .ToolResult(_)
+    }
+    messages
+}
+
+priv fn function_definition(tool: Tool, strict: bool, flat: bool) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("name", pi.wire.string(tool.name)), ("description", pi.wire.string(tool.description)),
+        ("parameters", tool.parameters.clone()),
+    ]
+    if flat { fields.push(("type", .Str("function"))) }
+    if strict {
+        fields.push(("strict", .Bool(tool.strict())))
+    }
+    let function = pi.wire.object(move fields)
+    if flat { return function }
+    pi.wire.object([("type", .Str("function")), ("function", function)])
+}
+
+priv fn chat_template(m: Model, t: Transcript, key: str, max: u64) -> Option<std.json.Value> {
+    let level = t.level
+    let compat = m.compat.clone() ?? return .None
+    let template = pi.wire.field(compat, key)
+    let fields: Vec<(str, std.json.Value)> = []
+    for name in pi.wire.keys(template) {
+        let value = pi.wire.field(template, name)
+        if level == .Off && pi.wire.flag(value, "omitWhenOff") { continue }
+        let resolved: std.json.Value = match pi.wire.text(value, "$$var") {
+            "thinking.enabled" => std.json.Value.Bool(level != .Off),
+            "thinking.budget" => {
+                if level == .Off || max <= 1024 || t.thinking_budget() == 0 { continue }
+                pi.wire.number(std.num.min(max - 1024, t.thinking_budget()))
+            },
+            "thinking.effort" => {
+                let mapping = m.thinking_level_map.get(level.name()) ?? if level == .Off { .None } else { .Some(level.name()) }
+                .Str(mapping ?? continue)
+            },
+            _ => value,
+        }
+        fields.push((name.clone(), resolved))
+    }
+    if fields.is_empty() { .None } else { .Some(pi.wire.object(move fields)) }
+}
+
+priv fn chat_reasoning(m: Model, t: Transcript, opts: ChatOptions, max: u64, mut params: Vec<(str, std.json.Value)>) {
+    if !m.reasoning { return }
+    let enabled = t.level != .Off
+    let effort = if enabled { m.effort(t.level) } else { (m.thinking_level_map.get("off") ?? .None) ?? "none" }
+    let send_effort = opts.effort && (enabled || m.thinking_level_map.contains("off"))
+    match opts.thinking {
+        "zai" | "deepseek" => {
+            let data: Vec<(str, std.json.Value)> = [("type", .Str(if enabled { "enabled" } else { "disabled" }))]
+            if opts.thinking == "zai" && enabled { data.push(("clear_thinking", .Bool(false))) }
+            params.push(("thinking", pi.wire.object(move data)))
+            send_effort = send_effort && enabled
+        },
+        "qwen" => params.push(("enable_thinking", .Bool(enabled))),
+        "qwen-chat-template" => {
+            let kwargs = pi.wire.object([("enable_thinking", .Bool(enabled)), ("preserve_thinking", .Bool(true))])
+            params.push(("chat_template_kwargs", kwargs))
+            send_effort = false
+        },
+        "chat-template" | "baseten" => {
+            let baseten = opts.thinking == "baseten"
+            let field = if baseten { "chat_template_args" } else { "chat_template_kwargs" }
+            let compat = if baseten { "chatTemplateArgs" } else { "chatTemplateKwargs" }
+            if chat_template(m, t, compat, max) is .Some(args) { params.push((field, args.clone())) }
+            send_effort = send_effort && baseten
+        },
+        "openrouter" => {
+            params.push(("reasoning", pi.wire.object([("effort", pi.wire.string(effort))])))
+            send_effort = false
+        },
+        "together" => params.push(("reasoning", pi.wire.object([("enabled", .Bool(enabled))]))),
+        "string-thinking" => { params.push(("thinking", pi.wire.string(effort))); send_effort = false },
+        _ => {},
+    }
+    if send_effort { params.push(("reasoning_effort", .Str(effort))) }
+    let budget = m.setting("thinkingTokenBudgetField", if m.compatible("supportsThinkingTokenBudget") { "thinking_token_budget" } else { "" })
+    if enabled && !budget.is_empty() && max > 1024 && t.thinking_budget() > 0 {
+        params.push((budget, pi.wire.number(std.num.min(max - 1024, t.thinking_budget()))))
+    }
+}
+
+priv fn chat_tools(t: Transcript, list: Vec<Tool>, strict: bool) -> std.json.Value {
+    let tools: Vec<std.json.Value> = []
+    for tool in list {
+        if t.grammars.get_view(tool.name) is .Some(rule) {
+            tools.push(grammar_definition(tool, rule, false))
+        } else { tools.push(function_definition(tool, strict, false)) }
+    }
+    pi.wire.array(move tools)
+}
+
+pub fn chat_request(m: Model, t: Transcript, credential: pi.Credential) -> pi.http.Request {
+    let options = chat_options(m)
+    let messages = chat_messages(m, t, options)
+    let cache = if options.cache { anthropic_cache(m, t) } else { std.json.Value.Null }
+    cache_messages(mut messages, cache)
+    let max = t.token_limit(m)
+    let fields: Vec<(str, std.json.Value)> = [
+        ("model", .Str(credential.route.deployment(m))), ("messages", pi.wire.array(move messages)),
+        ("stream", .Bool(true)), (options.tokens.clone(), pi.wire.number(max)),
+    ]
+    if !t.service_tier.is_empty() { fields.push(("service_tier", pi.wire.string(t.service_tier))) }
+    if m.compatible("supportsUsageInStreaming", true) {
+        fields.push(("stream_options", pi.wire.object([("include_usage", .Bool(true))])))
+    }
+    if options.store { fields.push(("store", .Bool(false))) }
+    let cache_mode = m.setting("promptCacheKeyMode", "auto")
+    let long = t.cache_retention == .Long && m.compatible("supportsLongCacheRetention",
+        !(m.provider is "together" | "cloudflare-workers-ai" | "cloudflare-ai-gateway" | "nvidia" | "ant-ling"))
+    if !t.session_id.is_empty() && t.cache_retention != .None &&
+        (cache_mode == "enabled" || cache_mode == "auto" && (m.base_url.contains("api.openai.com") || long)) {
+        fields.push(("prompt_cache_key", .Str(prompt_key(t.session_id))))
+    }
+    if long { fields.push(("prompt_cache_retention", .Str("24h"))) }
+    let inherited = t.encoded_history is .Some(prior) && prior.has_tools()
+    let history = m.compatible("requiresToolsWithToolHistory") && (inherited || (t.messages.find_index { message =>
+        if message is .Assistant(a) { a.has_calls() } else { message is .ToolResult(_) }
+    }).is_some())
+    if !t.tools.is_empty() || history {
+        let tools = pi.wire.items(chat_tools(t, t.tools, options.strict))
+        cache_last(mut tools, cache)
+        fields.push(("tools", pi.wire.array(move tools)))
+        if m.compatible("zaiToolStream") { fields.push(("tool_stream", .Bool(true))) }
+    }
+    chat_reasoning(m, t, options, max, mut fields)
+    if m.compat is .Some(compat) {
+        if (try compat.get("openRouterRouting")) is .Ok(routing) { fields.push(("provider", routing)) }
+        if (try compat.get("vllmPriority")) is .Ok(priority) { fields.push(("priority", priority)) }
+    }
+    let request = m.request(m.endpoint("/chat/completions"), with_sampling(m, t, move fields), credential, t)
+    if !t.session_id.is_empty() && m.compatible("sendSessionAffinityHeaders", options.thinking == "openrouter") {
+        if m.setting("sessionAffinityFormat", options.thinking) == "openrouter" {
+            request.header("X-Session-ID", t.session_id)
+        } else {
+            if m.setting("sessionAffinityFormat", "openai") == "openai" { request.header("session_id", t.session_id) }
+            request.header("x-client-request-id", t.session_id)
+            request.header("x-session-affinity", t.session_id)
+        }
+    }
+    request
+}

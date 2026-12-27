@@ -1,0 +1,63 @@
+namespace pi
+
+test "trust gates project resources while context files still follow directory ancestry" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("project")?
+        defer temp.close()?
+        let root = temp.path()
+        let cfg = memory_config()
+        cfg.paths = Paths { cwd: "$root/project", agent: "$root/agent", home: root.clone() }
+        let opts = Options {}
+        std.sys.Fs.make_dir_all("$root/project/.blood-pi/prompts")?
+        std.sys.Fs.make_dir_all("$root/agent/skills/demo")?
+        std.sys.Fs.write_atomic("$root/project/AGENTS.md", "shadowed")?
+        std.sys.Fs.write_atomic("$root/project/AGENTS.override.md", "preferred")?
+        std.sys.Fs.write_atomic("$root/agent/skills/demo/SKILL.md", "---\nname: demo\ndescription: Try this\n---\nSay hello.")?
+        std.sys.Fs.write_atomic("$root/project/.blood-pi/prompts/test.md", "---\ndescription: Demo\n---\nHello $$1")?
+        let lib = Library.load(cfg, opts)
+        assert lib.project_context[lib.project_context.len() - 1].1 == "preferred"
+        assert lib.get(.Skill, "demo").is_some() && lib.get(.Prompt, "test").is_none()
+        assert lib.expand("/skill:demo name")?.ends_with("Say hello.\n</skill>\n\nname")
+        cfg.trusted = true
+        let trusted = Library.load(cfg, opts)
+        assert trusted.expand("/test 'two words'")? == "Hello two words"
+        opts.resources.no_skills = true
+        opts.resources.no_templates = true
+        opts.resources.templates.push("$root/project/.blood-pi/prompts/test.md")
+        let manual = Library.load(cfg, opts)
+        assert manual.get(.Skill, "demo").is_none() && manual.get(.Prompt, "test").is_some()
+    }
+}
+
+test "model declarations compare by name and omit local script metadata" {
+    let one = ai.Tool { name: "find", scope: "files", description: "search", parameters: .Null, output_schema: .Some(.Null) }
+    let old = ai.System { timestamp: 0, tools_added: [one.clone()] }
+    let candidate = ai.System { timestamp: 1, tools_added: [one.clone()] }
+    candidate.tools_added[0].scope = "another"
+    candidate.tools_added[0].output_schema = .None
+    assert system_update(old, candidate).is_none()
+    candidate.tools_added[0].description = "changed"
+    let changed = system_update(old, candidate) ?? fail problem("Expected a declaration change")
+    assert changed.tools_removed.len() == 1 && changed.tools_removed[0].name == "find"
+    assert changed.tools_added.len() == 1 && changed.tools_added[0].description == "changed"
+    assert changed.tools_added[0].scope.is_empty() && changed.tools_added[0].output_schema.is_none()
+    old.patch(changed)
+    assert system_update(old, candidate).is_none()
+}
+
+test "bulk tool removal and readdition preserve order without duplicate names" {
+    let previous = ai.System { timestamp: 1 }
+    let change = ai.System { timestamp: 2 }
+    for i in 0..256 {
+        previous.tools_added.push(ai.Tool { name: "lookup_$i", description: "original", parameters: .Null })
+        if i % 2 == 0 { change.tools_removed.push(ai.ToolReference { name: "lookup_$i" }) }
+    }
+    for name in ["lookup_4", "lookup_5", "lookup_4"] {
+        change.tools_added.push(ai.Tool { name: name.clone(), description: "new", parameters: .Null, scope: "local" })
+    }
+    previous.patch(change)
+    assert previous.tools_added.len() == 129
+    for i in 0..128 { assert previous.tools_added[i].name == "lookup_${i * 2 + 1}" }
+    assert previous.tools_added[2].name == "lookup_5" && previous.tools_added[2].description == "new"
+    assert previous.tools_added[128].name == "lookup_4"
+}

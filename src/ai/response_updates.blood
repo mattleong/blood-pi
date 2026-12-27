@@ -1,0 +1,76 @@
+namespace pi.ai
+
+priv struct Instructions {
+    priv role: str,
+    priv declared: bool = false,
+    priv unavailable: Vec<str> = [],
+    priv baseline: str = "",
+    priv previous: str = "",
+}
+
+priv fn effort_marker(mut state: Instructions, mut input: Vec<std.json.Value>, value: str, codex: bool) {
+    if value.is_empty() { return }
+    if codex {
+        if state.previous == value { return }
+        state.previous = value.clone()
+        if state.baseline.is_empty() {
+            state.baseline = value.clone()
+            return
+        }
+    }
+    input.push(pi.wire.object([
+        ("type", .Str("configuration_update")), ("reasoning", pi.wire.object([("effort", pi.wire.string(value))])),
+    ]))
+}
+
+priv fn response_instructions(mut state: Instructions, mut input: Vec<std.json.Value>, s: System, m: Model,
+                            t: Transcript, leading: bool, index: u64) {
+    let changes = m.compatible("supportsAdditionalTools")
+    if !s.tools_added.is_empty() {
+        let names = [tool.name.clone() for tool in s.tools_added]
+        let tools = responses_tools(m, t, s.tools_added)
+        if changes {
+            state.unavailable = [name.clone() for name in state.unavailable if !names.contains(name)]
+            if state.declared {
+                let notice = "This is an incremental tools update. Previously declared tools remain available unless explicitly marked unavailable. A tool declared again here is available again, and its latest definition replaces the earlier one."
+                if !state.unavailable.is_empty() {
+                    let unavailable = std.text.join(state.unavailable, ", ")
+                    notice.push("\nStill unavailable: $unavailable.")
+                }
+                input.push(role_content(state.role, .Str(notice)))
+            }
+            state.declared = true
+            input.push(pi.wire.object([
+                ("type", .Str("additional_tools")), ("role", .Str("developer")), ("tools", pi.wire.array(move tools)),
+            ]))
+        } else if m.compatible("supportsToolSearch") {
+            search_declarations(mut input, index, names, move tools)
+        }
+    }
+    let text = if leading { s.render() } else { s.render_update() }
+    let removed = s.removals()
+    if !removed.is_empty() {
+        if !text.is_empty() { text.push("\n\n") }
+        text.push("The following tools are no longer available. Do not call them:")
+        for name in removed {
+            text.push("\n- $name")
+            if !state.unavailable.contains(name) { state.unavailable.push(name.clone()) }
+        }
+    }
+    if !text.is_empty() { input.push(role_content(state.role, .Str(text))) }
+}
+
+priv fn search_declarations(mut input: Vec<std.json.Value>, index: u64, names: Vec<str>, move tools: Vec<std.json.Value>) {
+    let labels = std.text.join(names, ",")
+    let hash = short_hash("system:$index:$labels")
+    let common = pi.wire.object([
+        ("call_id", .Str("pi_tool_load_$hash")), ("execution", .Str("client")), ("status", .Str("completed")),
+    ])
+    let args = pi.wire.object([
+        ("query", .Str(std.text.join(names, " "))), ("limit", pi.wire.number(names.len())),
+    ])
+    let delayed = pi.wire.object([("defer_loading", .Bool(true))])
+    for tool in mut tools { tool = pi.wire.overlay(tool, delayed) }
+    input.push(pi.wire.overlay(common, pi.wire.object([("type", .Str("tool_search_call")), ("arguments", args)])))
+    input.push(pi.wire.overlay(common, pi.wire.object([("type", .Str("tool_search_output")), ("tools", pi.wire.array(move tools))])))
+}

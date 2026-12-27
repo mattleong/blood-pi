@@ -1,0 +1,104 @@
+"""Live configuration and legacy Pi shortcut names."""
+import json
+import time
+import unittest
+
+from cli import Harness
+import terminal
+
+
+class Keybindings(Harness):
+    terminal = terminal.TerminalTests.terminal
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.agent / "keybindings.json"
+
+    def test_configurable_split_alt_chord(self):
+        self.env["PI_TUI_ESC_TIMEOUT"] = "400"
+        with self.terminal("--no-session") as tty:
+            tty.send("alpha")
+            tty.wait("alpha")
+            tty.send("\x1b")
+            time.sleep(0.050)
+            tty.send("bZ\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.requests[0][-1]["messages"][-1]["content"][0]["text"], "Zalpha")
+
+    def test_guide_shortcuts_and_tui_theme(self):
+        from documentation import blocks
+        keys, theme = map(json.loads, blocks("tui", "json"))
+        self.path.write_text(json.dumps(keys))
+        folder = self.agent / "themes"
+        folder.mkdir()
+        (folder / "harbor.json").write_text(json.dumps(theme))
+        self.settings({"theme": "harbor", "terminal": {"trueColor": True}})
+        with self.terminal("--no-session", columns=120, rows=100) as tty:
+            tty.send("/hotkeys\r")
+            tty.wait("Ctrl+Q")
+            self.assertIn(b"38;2;89;197;200m", tty.log)
+            tty.send("\x11")
+            tty.wait("Only showing models from configured providers")
+            tty.send("\x1b[B\r")
+            tty.wait("Model: demo-alpha")
+
+    def test_legacy_precedence_and_reload(self):
+        self.path.write_text(json.dumps({"expandTools": "ctrl+y", "app.tools.expand": "ctrl+e",
+                                        "toggleThinking": "ctrl+h", "unrelated": "alt+d"}))
+        with self.terminal("--no-session", columns=120, rows=100) as tty:
+            tty.wait("ctrl+e more")
+            tty.send("/hotkeys\r")
+            tty.wait("Keyboard Shortcuts")
+            tty.wait("Ctrl+E")
+            tty.wait("Open model selector")
+            tty.send("\x05")
+            tty.wait("Tool output: expanded")
+            self.path.write_text(json.dumps({"app.tools.expand": "ctrl+y", "app.model.select": "ctrl+q",
+                                            "app.message.copy": []}))
+            tty.send("/reload\r")
+            tty.wait("Reloaded skills")
+            tty.send("/hotkeys\r")
+            tty.wait("Ctrl+Q")
+            tty.wait("Unbound")
+            tty.send("\x11")
+            tty.wait("demo-alpha [lab]")
+            tty.send("\x03")
+
+    def test_invalid_file_warning_recovers_after_reload(self):
+        self.path.write_text('{"app.exit": ["ctrl+q"],}')
+        with self.terminal("--no-session", rows=36, columns=120) as tty:
+            tty.wait("Invalid keybindings file")
+            self.path.write_text('{"app.exit": "ctrl+q"}')
+            tty.send("/reload\r")
+            tty.wait("Reloaded skills")
+            tty.send("\x11")
+            tty.shutdown()
+
+    def test_only_the_bound_save_key_persists_model_selection(self):
+        self.path.write_text(json.dumps({"app.models.save": "ctrl+y", "tui.select.confirm": "ctrl+t"}))
+        with self.terminal("--no-session", rows=40) as tty:
+            tty.send("/model\r")
+            tty.wait("Ctrl+Y to set as default")
+            tty.wait("Ctrl+T to select")
+            tty.send("\x13demo-alpha")
+            tty.wait("demo-alpha")
+            tty.send("\x19")
+            tty.wait("Default model: lab/demo-alpha")
+            settings = json.loads((self.agent / "settings.json").read_text())
+            self.assertEqual((settings["defaultProvider"], settings["defaultModel"]), ("lab", "demo-alpha"))
+
+    def test_custom_submit_and_disabled_hotkey(self):
+        self.path.write_text(json.dumps({"submit": ["ctrl+j"], "app.tools.expand": [], "app.clear": 42}))
+        with self.terminal("--no-session") as tty:
+            tty.send("temporary")
+            tty.wait("temporary")
+            tty.send("\x03")
+            tty.send("hello\x0f\n")
+            tty.wait("Done ✓")
+            self.assertNotIn(b"Tool output:", tty.log)
+            request = self.requests[0][-1]["messages"][-1]
+            self.assertEqual(request["content"][0]["text"], "hello")
+
+
+if __name__ == "__main__":
+    unittest.main()

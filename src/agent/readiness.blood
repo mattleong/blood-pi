@@ -1,0 +1,49 @@
+namespace pi
+
+/// During a live turn a quiet model must not delay an editor keystroke,
+/// and a quiet editor must not delay a provider. Use one OS wait for both.
+pub struct LiveInput {
+    input: std.os.Fd,
+    slot: std.sync.IoSlot,
+    editor: std.sync.WaitSource,
+    messages: std.sync.ChanSource<Update>,
+}
+
+priv fn open_input(events: std.sync.Channel<Update>) -> Option<LiveInput> from {} needs { std.sys.Poll, std.sys.Fs } {
+    // Watch the same device the decoder reads. Darwin's /dev/tty opens a
+    // forwarding device that rejects EVFILT_READ with EINVAL.
+    let input = std.sys.Fs.open("/dev/stdin", .Read) ?? return .None
+    let slot = std.sync.IoSlot.new()
+    let editor = slot.io(input.borrow(), std.sys.Interest.of(.Readable)) ?? {
+        slot.close() ?? ()
+        std.sys.Fs.close_quiet(move input)
+        return .None
+    }
+    let messages = events.with_receiver { rx => slot.chan(rx) }
+    .Some(LiveInput { input, slot, editor, messages })
+}
+
+priv fn dispose_input(move state: Option<LiveInput>) needs { std.sys.Poll, std.sys.Fs } {
+    match move state {
+        .None => {},
+        .Some(LiveInput { input, slot, messages, .. }) => {
+            let _ = slot.remove_chan(move messages)
+            slot.close() ?? ()
+            std.sys.Fs.close_quiet(move input)
+        },
+    }
+}
+
+priv fn receive_live(mut input: LiveInput, mut last_poll: u64) -> Result<Update, std.sync.RecvTimeoutError> needs { std.sys.Poll } {
+    let deadline = std.sync.wait_clock_ns() + 15000000
+    let sources = [input.editor, input.messages.source()]
+    // A deadline also gives the host a tick for redraws, signals, timeouts
+    // and background status. A failed OS wait still drains queued updates.
+    let selected = std.sync.wait_any(mut input.slot, sources, .Some(deadline)) ?? .None
+    // Both sources can be ready. Drain the provider below and check the
+    // editor on the very next turn, even within the normal poll interval.
+    if selected == .Some(0) { last_poll = 0 }
+    input.slot.chan_recv(input.messages).map_err { move reason =>
+        match reason { .Closed => std.sync.RecvTimeoutError.Closed, .Empty => std.sync.RecvTimeoutError.Timeout }
+    }
+}

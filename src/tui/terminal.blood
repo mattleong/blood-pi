@@ -1,0 +1,205 @@
+namespace pi.tui
+
+pub bundle Console = { Dictionary, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Signals, WindowEvents }
+
+pub bundle SystemConsole = { std.os.Libc, SystemDictionary, WindowEvents.Local }
+
+pub struct Terminal {
+    priv fd: std.os.Fd,
+    priv saved: std.sys.TtyMode,
+    priv signals: std.sys.SignalWatcher,
+    priv poller: std.sys.Poller,
+    priv window: Option<WindowWatch> = .None,
+    priv decoder: Decoder = Decoder.new(),
+    priv notified: bool = false,
+    priv hangup: bool = false,
+    priv last_byte: u64 = 0,
+    priv escape_ns: u64,
+    priv query_program: bool,
+    priv renderer: Renderer,
+    priv progress_at: u64 = 0,
+    pub colors: TerminalColors = TerminalColors {},
+    priv new_colors: bool = false,
+    pub program: Program = Program {},
+}
+
+priv fn enter(fullscreen: bool, query_program: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let control = "\x1b[?25l\x1b[?2004h\x1b[?1004h\x1b[>1u"
+    if fullscreen { control.push("\x1b[?1049h\x1b[?1000h\x1b[?1002h\x1b[?1006h") }
+    control.push("\x1b[?2031h")
+    control.push(color_query())
+    if query_program { control.push(STATUS_QUERY) }
+    std.sys.Stdio.write_out(control)?
+}
+
+pub fn Terminal.open(fullscreen: bool) -> Terminal needs { Console, std.sys.Env } fails { pi.Problem } {
+    try {
+        let fd = std.sys.Fs.open("/dev/tty", .ReadWrite)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        let poller = std.sys.Poll.open()?
+        errdefer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register(mut poller, 0, .{ raw: 1 }, std.sys.Interest.of(.Readable))?
+        let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit])?
+        errdefer { std.sys.Signals.close(move signals) ?? () }
+        let saved = std.sys.Tty.raw_mode(fd)?
+        errdefer { std.sys.Tty.restore(fd, saved) ?? () }
+        let mode = std.sys.Env.var("PI_PROGRAM_STATUS") ?? ""
+        let query_program = !(mode is "0" | "1")
+        enter(fullscreen, query_program)?
+        let program = Program {}
+        if mode == "1" { program.supported() }
+        Terminal { fd, saved, signals, poller, program, query_program, escape_ns: escape_timeout_ns(), renderer: Renderer { fullscreen } }
+    } catch { e => fail pi.io_problem(e) }
+}
+
+pub fn Terminal.waker(mut t: Terminal) -> Option<std.sys.Waker> needs { WindowEvents } {
+    let wake = t.poller.waker(.{ raw: 2 }) ?? return .None
+    if t.window.is_none() {
+        let target = WindowEvents.watch(mut t.poller)
+        if std.mem.replace(mut t.window, move target) is .Some(old) { WindowEvents.close(mut t.poller, move old) }
+    }
+    .Some(move wake)
+}
+
+pub fn Terminal.wakes_on_resize(t: Terminal) -> bool { t.window.is_some() }
+
+/// Wake for an external source. Its owner retains the descriptor and
+/// drains it on return from read, without consuming any terminal bytes.
+pub fn Terminal.watch(mut t: Terminal, fd: std.os.Fd) needs { std.sys.Poll } fails { pi.Problem } {
+    std.sys.Poll.register(mut t.poller, fd.borrow().raw_fd(), .{ raw: 3 }, std.sys.Interest.of(.Readable)) catch { e => fail pi.io_problem(e) }
+}
+
+pub fn Terminal.size(t: Terminal) -> Size needs { std.sys.Tty } {
+    t.geometry().0
+}
+
+pub fn Terminal.clear_on_shrink(mut t: Terminal, enabled: bool) {
+    t.renderer.clear_on_shrink = enabled
+}
+
+/// Keep tab progress alive from the existing render loop. Idle terminals
+/// without progress need neither a second timer nor any writes.
+pub fn Terminal.progress(mut t: Terminal, active: bool, now: u64) needs { std.sys.Stdio } {
+    if active {
+        if t.progress_at != 0 && now - t.progress_at < 1_000_000_000 { return }
+        t.progress_at = now
+        std.sys.Stdio.write_out_no_sigpipe("\x1b]9;4;3\x07") ?? ()
+    } else if t.progress_at != 0 {
+        t.progress_at = 0
+        std.sys.Stdio.write_out_no_sigpipe("\x1b]9;4;0\x07") ?? ()
+    }
+}
+
+pub fn Terminal.leave(t: Terminal) needs { std.sys.Stdio, std.sys.Tty } {
+    t.program.clear()
+    if t.progress_at != 0 { std.sys.Stdio.write_out_no_sigpipe("\x1b]9;4;0\x07") ?? () }
+    let reset = "$RESET\x1b[?2031l\x1b[<u\x1b[?1004l\x1b[?2004l${t.renderer.end()}\x1b[?7h\x1b[?25h"
+    std.sys.Stdio.write_out_no_sigpipe(reset) ?? ()
+    std.sys.Tty.restore(t.fd, t.saved) ?? ()
+}
+
+pub fn Terminal.resume(mut t: Terminal) needs { std.sys.Stdio, std.sys.Tty } fails { pi.Problem } {
+    t.saved = std.sys.Tty.raw_mode(t.fd) catch { e => fail pi.io_problem(e) }
+    t.progress_at = 0
+    t.program.restore()
+    t.renderer = Renderer { fullscreen: t.renderer.fullscreen, clear_on_shrink: t.renderer.clear_on_shrink }
+    enter(t.renderer.fullscreen, t.query_program) catch { e => fail pi.io_problem(e) }
+}
+
+pub fn Terminal.close(move t: Terminal) needs { Console } {
+    t.leave()
+    if move t.window is .Some(watch) { WindowEvents.close(mut t.poller, move watch) }
+    std.sys.Signals.close(move t.signals) ?? ()
+    std.sys.Poll.close(mut t.poller) ?? ()
+    std.sys.Fs.close_quiet(move t.fd)
+}
+
+pub fn Terminal.draw(mut t: Terminal, move frame: Frame, size: Size, gallery: Gallery = Gallery {}) needs { std.sys.Stdio } fails { pi.Problem } {
+    let text = t.renderer.draw(move frame, size, gallery)
+    if !text.is_empty() { std.sys.Stdio.write_out_no_sigpipe(text) catch { e => fail pi.io_problem(e) } }
+}
+
+pub fn Terminal.take_notification(mut t: Terminal) -> bool { std.mem.take(mut t.notified) }
+
+pub fn Terminal.colors_changed(mut t: Terminal) -> bool { std.mem.take(mut t.new_colors) }
+
+/// Coalesce replies from each read. Terminal reports are never editor input.
+priv fn Terminal.filter(mut t: Terminal, move events: Vec<Input>) -> Vec<Input> needs { std.sys.Stdio } {
+    if !(events.any { key => key is .Color | .ProgramStatus }) { return events }
+    let keys: Vec<Input> = []
+    for event in move events {
+        match move event {
+            .ProgramStatus => if t.query_program { t.program.supported() },
+            .Color(report) => {
+                if report_color(mut t.colors, report) { t.new_colors = true }
+                if report is .Scheme { std.sys.Stdio.write_out_no_sigpipe(color_query()) ?? () }
+            },
+            other => keys.push(move other),
+        }
+    }
+    keys
+}
+
+/// Never read from stdin while a foreground editor owns it. An interrupt
+/// cancels the editor. Other termination signals also close the session.
+pub fn Terminal.interrupt_editor(mut t: Terminal) -> bool needs { std.sys.Signals } {
+    let signal = (std.sys.Signals.try_recv(t.signals) ?? .None) ?? return false
+    if signal != .Int { t.hangup = true }
+    true
+}
+
+pub fn Terminal.read(mut t: Terminal, wait_ms: u64) -> Vec<Input> needs { Console } fails { pi.Problem } {
+    if t.hangup { return [.Key("eof")] }
+    let pending = t.decoder.pending()
+    let timeout = wait_ms * 1_000_000
+    if pending {
+        let elapsed = std.sys.Clock.now() - t.last_byte
+        if elapsed >= t.escape_ns {
+            let keys = t.decoder.feed("", true)
+            return t.filter(move keys)
+        }
+        timeout = std.num.min(timeout, t.escape_ns - elapsed)
+    }
+    let signal = std.sys.Signals.try_recv(t.signals) catch { e => fail pi.io_problem(e) }
+    if signal is .Some(s) { return [.Key(if s == .Int { "ctrl+c" } else { "eof" })] }
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut t.poller, mut events, .Some(timeout)) catch { e => fail pi.io_problem(e) }
+    if count == 0 {
+        if pending && std.sys.Clock.now() - t.last_byte >= t.escape_ns {
+            let keys = t.decoder.feed("", true)
+            return t.filter(move keys)
+        }
+        return []
+    }
+    if events.any({ e => e.token.raw == 2 }) { t.notified = true }
+    if events.any({ e => e.token.raw == SIGNAL_TOKEN }) && t.window is .Some(watch) {
+        if !WindowEvents.drain(watch) { clear_signal_watch(mut t) }
+        // A signal and a key can become ready in the same wait. Cancel
+        // first, leaving the new bytes queued for the next read.
+        let received = std.sys.Signals.try_recv(t.signals) catch { e => fail pi.io_problem(e) }
+        if received is .Some(s) { return [.Key(if s == .Int { "ctrl+c" } else { "eof" })] }
+    }
+    // A background notification never implies that reading stdin is safe.
+    if !(events.any { e => e.token.raw == 1 }) { return [] }
+    let data = std.bytes.Bytes.new()
+    let n = std.sys.Stdio.read_in(mut data) catch { e => fail pi.io_problem(e) }
+    if n == 0 { return [.Key("eof")] }
+    t.last_byte = std.sys.Clock.now()
+    let keys = t.decoder.feed(data.view_of())
+    t.filter(move keys)
+}
+
+/// Consume any remaining input from a completed sign-in before presenting
+/// the normal editor. Preserve hangup and terminal capability events. Work
+/// is bounded so a continuously writing terminal cannot prevent exit.
+pub fn Terminal.end_private_input(mut t: Terminal) -> bool needs { Console } {
+    let closed = false
+    for _ in 0..64 {
+        let last = t.last_byte
+        let input = t.read(0) ?? break
+        if input.contains(.Key("eof")) { closed = true; break }
+        if input.is_empty() && last == t.last_byte { break }
+    }
+    t.decoder.end_private_input()
+    closed
+}

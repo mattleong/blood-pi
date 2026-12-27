@@ -1,0 +1,161 @@
+namespace pi
+
+priv const COPILOT_BASE: str = "https://api.individual.githubcopilot.com"
+
+priv fn enterprise_domain(input: str) -> str fails { Problem } {
+    let domain = input.trim()
+    if domain.is_empty() { return "" }
+    let text = if domain.contains("://") { domain } else { "https://$domain" }
+    let err = "Invalid GitHub Enterprise URL/domain"
+    let parsed = std.url.parse(text) ?? fail problem(err)
+    if parsed.scheme != "https" || !parsed.userinfo.is_empty() || !tenant_segment(parsed.host) {
+        fail problem(err)
+    }
+    parsed.host
+}
+
+priv fn copilot_base(access: str, enterprise: str) -> str {
+    for entry in access.split(";") {
+        if !entry.starts_with("proxy-ep=") { continue }
+        let host = entry[9..]
+        if !tenant_segment(host) { break }
+        if !(host.ends_with(".githubcopilot.com") || !enterprise.is_empty() && host.ends_with(".$enterprise")) { break }
+        if host.starts_with("proxy.") { return "https://api.${host[6..]}" }
+        return "https://$host"
+    }
+    if !enterprise.is_empty() { "https://copilot-api.$enterprise" } else { COPILOT_BASE.clone() }
+}
+
+priv fn copilot_request(url: str, token: str) -> http.Request {
+    let req = http.Request { url: url.clone() }
+    req.header("Authorization", "Bearer $token")
+    req.header("User-Agent", "GitHubCopilotChat/0.35.0")
+    req.header("Editor-Version", "vscode/1.107.0")
+    req.header("Editor-Plugin-Version", "copilot-chat/0.35.0")
+    req.header("Copilot-Integration-Id", "vscode-chat")
+    req
+}
+
+@derive(std.Json)
+priv struct Capabilities {
+    @std.Json(rename: "type") priv kind: str = "",
+    priv supports: std.json.Value = .Null,
+}
+
+@derive(std.Json)
+priv struct CopilotModel {
+    priv id: str,
+    priv model_picker_enabled: bool = false,
+    priv policy: std.json.Value = .Null,
+    priv capabilities: Capabilities = Capabilities {},
+}
+
+priv struct AccountModels {
+    priv chat: Vec<str> = [],
+    priv classifiers: Vec<str> = [],
+    priv pending: Vec<str> = [],
+}
+
+priv fn account_models(catalog: std.json.Value, individual: bool) -> AccountModels fails { Problem } {
+    if !wire.field(catalog, "data").is_array() { fail problem("Invalid Copilot models response") }
+    let list: Vec<CopilotModel> = []
+    let any_selected = false
+    for entry in move wire.items(wire.field(catalog, "data")) {
+        let m = std.json.decode<CopilotModel>(entry.encode()) ?? continue
+        if !wire.flag(m.capabilities.supports, "tool_calls", true) || wire.text(m.policy, "state") == "disabled" { continue }
+        if m.model_picker_enabled { any_selected = true }
+        list.push(move m)
+    }
+    let policies = individual && !any_selected
+    let result = AccountModels {}
+    for m in list {
+        let state = wire.text(m.policy, "state")
+        if m.capabilities.kind == "decisions" { result.classifiers.push(m.id.clone()) }
+        if m.model_picker_enabled || policies && state == "enabled" { result.chat.push(m.id.clone()) }
+        if state == "unconfigured" && (m.model_picker_enabled || policies) { result.pending.push(m.id.clone()) }
+    }
+    result
+}
+
+priv fn copilot_catalog(base: str, access: str) -> AccountModels
+    needs { pi.http.Routing, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let request = copilot_request("$base/models", access)
+    request.header("X-GitHub-Api-Version", "2026-06-01")
+    let remaining: u64 = 5
+    for attempt in 0..3 {
+        let response = auth_http(request.clone())?
+        if response.head.status == 429 && attempt < 2 {
+            let wait = std.num.parse_u64(response.head.header("retry-after")) ?? 1
+            if wait <= remaining {
+                remaining -= wait
+                std.sys.Clock.sleep(std.time.millis(wait.to_i64() * 1000))
+                continue
+            }
+        }
+        return account_models(auth_payload(response)?, base == COPILOT_BASE)?
+    }
+    fail problem("Could not load the GitHub Copilot model catalog.")
+}
+
+priv fn enable_copilot_model(base: str, id: str, access: str) -> bool needs { pi.http.Routing, std.sys.Clock, std.sys.Process } {
+    let url = "$base/models/"
+    std.enc.push_percent(mut url, id, .Component)
+    url.push("/policy")
+    let request = copilot_request(url, access)
+    request.method = "POST"
+    request.body = r#"{"state":"enabled"}"#
+    request.header("Content-Type", "application/json")
+    request.header("openai-intent", "chat-policy")
+    request.header("x-interaction-type", "chat-policy")
+    let response = auth_http(move request) ?? return false
+    response.head.success()
+}
+
+priv fn copilot_grant(token: str, domain: str, login: bool) -> std.json.Value
+    needs { pi.http.Routing, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let enterprise = enterprise_domain(domain)?
+    let server = if enterprise.is_empty() { "github.com" } else { enterprise.clone() }
+    let req = copilot_request("https://api.$server/copilot_internal/v2/token", token)
+    let reply = auth_payload(auth_http(move req)?)?
+    let access = required_field(reply, "token")?
+    let expires = wire.count(reply, "expires_at")
+    if expires < 300 || expires > 9_007_199_254_740 { fail problem("Invalid Copilot token expiry.") }
+    let base = copilot_base(access, enterprise)
+    let models = copilot_catalog(base, access)?
+    if login && !models.pending.is_empty() {
+        let known = ai.bundled() ?? fail problem("Could not load the built-in model catalog.")
+        for id in models.pending {
+            if (known.find_index { m => m.provider == "github-copilot" && m.id == id }).is_none() { continue }
+            if enable_copilot_model(base, id, access) && !models.chat.contains(id) { models.chat.push(id.clone()) }
+        }
+    }
+    let fields = std.json.object()
+    if !enterprise.is_empty() { fields.push("enterpriseUrl", .Str(enterprise)) }
+    fields.push("availableModelIds", wire.value(models.chat))
+    fields.push("availableClassifierModelIds", wire.value(models.classifiers))
+    wire.overlay(oauth_record(access, token, expires * 1000 - 300000), fields.finish())
+}
+
+priv fn filter_copilot(mut models: Vec<ai.Model>, auth: Auth) {
+    let .Some(.OAuth { available_model_ids, available_classifier_model_ids, .. }) =
+        auth.stored.get_view("github-copilot") else { return }
+    if available_model_ids.is_none() && available_classifier_model_ids.is_none() { return }
+    let all = std.mem.take(mut models)
+    for model in move all {
+        if model.provider == "github-copilot" {
+            let available = if model.kind == .Classifier { available_classifier_model_ids } else { available_model_ids }
+            if available is .Some(ids) && !ids.contains(model.id) { continue }
+        }
+        models.push(move model)
+    }
+}
+
+test "Copilot proxy selection and policy fallback are account-specific" {
+    assert copilot_base("tid=x;proxy-ep=proxy.business.githubcopilot.com;exp=1", "") == "https://api.business.githubcopilot.com"
+    assert copilot_base("proxy-ep=proxy.individual.githubcopilot.com.evil.invalid", "") == COPILOT_BASE
+    assert copilot_base("", enterprise_domain("https://code.example/path")?) == "https://copilot-api.code.example"
+    let data = std.json.Value.parse(r#"{"data":[{"id":"chat","policy":{"state":"enabled"}},{"id":"decision","capabilities":{"type":"decisions"}},{"id":"old","model_picker_enabled":true,"capabilities":{"supports":{"tool_calls":false}}}]}"#)?
+    assert account_models(data, true)?.chat == ["chat"]
+    assert account_models(data, false)?.chat.is_empty()
+    assert account_models(data, false)?.classifiers == ["decision"]
+}

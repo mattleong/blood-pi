@@ -1,0 +1,125 @@
+namespace pi
+
+/// The active fork cannot change. Only the provider counts and termination
+/// metadata on its last assistant affect decisions about a new turn.
+/// Compute these once on demand, outside both admission and supervisor locks.
+pub struct Inherited {
+    pub log: ForkLog,
+    priv summary: std.sync.Mutex<Option<HistorySummary>>,
+}
+
+priv struct HistorySummary {
+    usage: Estimate = Estimate {},
+    last: Option<ai.Assistant> = .None,
+}
+
+pub fn Inherited.new(move log: ForkLog) -> std.sync.Shared<Inherited> {
+    let summary = std.sync.Mutex.new<Option<HistorySummary>>(.None)
+    std.sync.Shared.new(Inherited { log, summary })
+}
+
+pub fn Inherited.take(move source: Inherited) -> ForkLog {
+    let _ = std.sync.Mutex.into_inner(move source.summary)
+    move source.log
+}
+
+pub fn release_history(move source: std.sync.Shared<Inherited>) {
+    source.release_with { move snapshot => snapshot.take().release() }
+}
+
+priv fn HistorySummary.read(ctx: Context) -> HistorySummary {
+    let info = HistorySummary { usage: estimate_after(ctx, Estimate {}) }
+    if recent_assistant(ctx) is .Some(i) && ctx.messages[i] is .Assistant(reply) {
+        info.last = .Some(ai.Assistant {
+            model: reply.model.clone(), provider: reply.provider.clone(), api: reply.api.clone(),
+            stop_reason: reply.stop_reason, usage: reply.usage.clone(), timestamp: reply.timestamp,
+            error_message: reply.error_message.clone(),
+        })
+    }
+    info
+}
+
+priv fn prior_history(a: Agent) -> HistorySummary needs { agents.Supervisor } fails { Problem } {
+    if !a.session.inherited { return HistorySummary {} }
+    let source = agents.Supervisor.history(a.native.caller.ticket) ?? fail problem("Inherited history is unavailable.")
+    defer release_history(move source)
+    source.with { snapshot =>
+        snapshot.summary.with { mut summary =>
+            if summary is .Some(info) { return info.clone() }
+            let info = HistorySummary.read(snapshot.log.context())
+            summary = .Some(info.clone())
+            info
+        }
+    }
+}
+
+test "inherited token estimates match projecting the entire active path" {
+    let note = Prompt { text: "First paragraph" }.message(1)
+    let message = ai.Message.Assistant(ai.Assistant {
+        api: "demo", model: "example", provider: "lab", timestamp: 2, content: [ai.Block.text("reply")],
+        stop_reason: .Stop, usage: ai.Usage { input: 130, output: 4, total_tokens: 134 },
+    })
+    let summary = ai.Message.CompactionSummary { summary: "last week", tokens_before: 3000, timestamp: 3 }
+    let paths = [
+        Context {},
+        Context { messages: [note.clone()] },
+        Context { messages: [note.clone(), message.clone(), note.clone()] },
+        Context { messages: [summary.clone(), message.clone(), note.clone()], usage_floor: 2 },
+        Context { messages: [summary.clone(), message.clone(), note.clone()], usage_floor: 1 },
+    ]
+    let first = ai.System { timestamp: 5 }
+    section(mut first, "rules", "Old instructions.")
+    let next = ai.System { timestamp: 6 }
+    section(mut next, "rules", "Updated instructions for this turn.")
+    for prior in paths {
+        let info = HistorySummary.read(prior)
+        let suffix = Context {}
+        for msg in [ai.Message.System(first.clone()), note.clone(), ai.Message.System(next.clone()), message.clone(), note.clone()] {
+            suffix.messages.push(msg.clone())
+            let full = prior.clone()
+            full.messages.append_move(suffix.messages.clone())
+            assert estimate_after(suffix, info.usage) == estimate_after(full, Estimate {})
+        }
+    }
+}
+
+test "a fork retains the recovery reason without caching a parent's response body" {
+    let answer = ai.Assistant {
+        api: "demo", model: "example", provider: "lab", timestamp: 2,
+        content: [ai.Block.text("large response")], stop_reason: .Error, error_message: "prompt is too long",
+    }
+    let ctx = Context { messages: [.Assistant(move answer)] }
+    let saved = HistorySummary.read(ctx).last ?? fail problem("Missing previous assistant.")
+    assert saved.content.is_empty() && saved.stop_reason == .Error && saved.error_message == "prompt is too long"
+    ctx.usage_floor = 1
+    assert HistorySummary.read(ctx).last.is_none()
+}
+
+/// A child always opens with a local assignment. Restrict reuse to that
+/// boundary and to formats whose historical rows are self-contained.
+priv fn inherited_input(a: Agent, mut suffix: Context, model: ai.Model, key: Credential)
+    -> Option<ai.EncodedHistory> needs { agents.Supervisor } {
+    if !a.session.inherited || a.tool_deadline != 0 || suffix.checkpoint.is_some() ||
+       !(key.route is .Default) || model.prompt_cache.is_some() && a.config.global.cache_warming != "off" {
+        return .None
+    }
+    let start = suffix.messages.find_index { m => !(m is .System(_)) } ?? return .None
+    if !(suffix.messages[start] is .User { .. }) { return .None }
+    let source = agents.Supervisor.history(a.native.caller.ticket) ?? return .None
+    defer release_history(move source)
+    let (encoded, tail) = source.with { snapshot => snapshot.log.project(model) } ?? return .None
+    if !tail.messages.is_empty() {
+        join_context(mut tail, std.mem.replace(mut suffix, Context {}))
+        suffix = move tail
+    }
+    .Some(move encoded)
+}
+
+/// Keep the bytes alive through all transport retries, without holding
+/// the supervisor or cache mutex during I/O. A ticket never migrates
+/// between branches and a cache entry is immutable once published.
+priv fn shared_input(ticket: u64) -> Option<std.sync.Shared<str>> needs { agents.Supervisor } {
+    let source = agents.Supervisor.history(ticket) ?? return .None
+    defer release_history(move source)
+    source.with { snapshot => snapshot.log.lease() }
+}

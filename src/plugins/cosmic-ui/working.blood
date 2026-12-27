@@ -1,0 +1,99 @@
+namespace pi.cosmic
+
+/// Report model throughput separately from wall time spent waiting on
+/// tools or the user. Live estimates and reported averages never mix.
+pub struct Working {
+    priv began: u64 = 0,
+    priv paused: Option<u64> = .None,
+    priv excluded: u64 = 0,
+    priv current: Option<u64> = .None,
+    priv units: u64 = 0,
+    priv total: f64 = 0.0,
+    priv duration: f64 = 0.0,
+}
+
+pub fn Working.provider_start(mut w: Working, now: u64) {
+    w.current = .Some(now)
+    w.units = 0
+}
+
+pub fn Working.update(mut w: Working, event: pi.Event, now: u64) {
+    match event {
+        .AgentStart => w = Working { began: now },
+        .MessageStart(.Assistant(_)) if w.current.is_none() => w.provider_start(now),
+        .MessageUpdate { assistant_message_event, .. } => {
+            if w.current.is_none() { return }
+            match assistant_message_event {
+                .TextDelta { delta, .. } | .ThinkingDelta { delta, .. } | .ToolcallDelta { delta, .. } => {
+                    for scalar in delta.chars() { w.units += if scalar > 65535 { 2 } else { 1 } }
+                },
+                _ => {},
+            }
+        },
+        .MessageEnd(.Assistant(answer)) => {
+            let start = w.current ?? return
+            w.current = .None
+            if answer.stop_reason is .Stop | .Length | .ToolUse && answer.usage.output > 0 && now > start {
+                w.total += answer.usage.output.to_f64()
+                w.duration += (now - start).to_f64()
+            }
+        },
+        .CompactionStart { .. } if w.began == 0 => w.began = now,
+        .AgentEnd { .. } | .AgentSettled { .. } => w = Working {},
+        _ => {},
+    }
+}
+
+pub fn Working.pause(mut w: Working, now: u64) { if w.paused.is_none() { w.paused = .Some(now) } }
+
+pub fn Working.resume(mut w: Working, now: u64) {
+    if w.paused is .Some(t) && t < now { w.excluded += now - t }
+    w.paused = .None
+}
+
+priv fn speed(rate: f64) -> str {
+    let raw = std.text.fmt_f64_fixed(rate, if rate >= 10.0 { 0 } else { 1 })
+    if raw.ends_with(".0") { raw[..raw.len() - 2].clone() } else { raw }
+}
+
+pub fn Working.label(w: Working, now: u64) -> str {
+    if w.paused.is_some() { return "Needs your input" }
+    let start = w.began + w.excluded
+    let ms = (std.num.max(now, start) - start) / 1000000
+    let time = if ms < 1000 { "0s" } else { pi.plugins.display_elapsed(ms / 1000) }
+    let heading = "Working · $time"
+    let at = w.current ?? return heading
+    if now >= at + 1000000000 && w.units > 0 {
+        let rate = w.units.to_f64() / 4.0 * 1e9 / (now - at).to_f64()
+        return "$heading · ~${speed(rate)} tokens/s"
+    }
+    if w.duration > 0.0 { return "$heading · ${speed(w.total * 1e9 / w.duration)} tokens/s" }
+    heading
+}
+
+test "throughput observes surrogate pairs, pauses and completed reported usage independently" {
+    let w = Working { began: 1, current: .Some(1) }
+    w.update(.MessageUpdate { usage: pi.ai.Usage {}, assistant_message_event: .TextDelta { content_index: 0, delta: "ab😀" } }, 25)
+    assert w.label(900000001) == "Working · 0s"
+    assert w.label(1000000001) == "Working · 1s · ~1 tokens/s"
+    w.pause(1000000001)
+    assert w.label(2500000001) == "Needs your input"
+    w.resume(3000000001)
+    let answer = pi.ai.Assistant {
+        timestamp: 0, model: "demo", provider: "lab", api: "mock", stop_reason: .ToolUse,
+        usage: pi.ai.Usage { output: 84 },
+    }
+    w.update(.MessageEnd(.Assistant(answer.clone())), 4000000001)
+    assert w.label(4000000001) == "Working · 2s"
+    w.provider_start(5000000001)
+    w.update(.MessageStart(.Assistant(answer.clone())), 5500000001)
+    assert w.label(5600000001) == "Working · 3s · 21 tokens/s"
+    w.update(.MessageUpdate { usage: pi.ai.Usage {}, assistant_message_event: .ThinkingDelta { content_index: 0, delta: "abcdefgh" } }, 5600000001)
+    assert w.label(6000000001) == "Working · 4s · ~2 tokens/s"
+    answer.stop_reason = .Error
+    w.update(.MessageEnd(.Assistant(answer)), 6000000001)
+    w.provider_start(7000000001)
+    assert w.label(7500000001) == "Working · 5s · 21 tokens/s"
+}
+
+pub fn Working.new() -> Working { Working {} }

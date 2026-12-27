@@ -1,0 +1,92 @@
+namespace pi
+
+/// A gateway can recommend a model based on the signed-in account. The
+/// recommendation is ephemeral; the authenticated catalog is cached only
+/// against the gateway origin that supplied it.
+priv fn discover_default(mut registry: Registry, id: str)
+    needs { CatalogIO } fails { Problem } {
+    let origin = gateway_origin(registry.auth, id)
+    let key = registry.auth.resolve(id, true, 0)?
+    if Progress.cancelled() { fail problem("Timed out") }
+    let started = milliseconds()
+    let publication = gateway_catalog(id, origin, key.secret)?
+    if Progress.cancelled() { fail problem("Timed out") }
+    publish_catalog(registry.auth, id, started, publication)?
+    let .Update { models, preferred, .. } = move publication else { return }
+    let next = move models
+    if registry.auth.providers.get_view(id) is .Some(spec) { configure_provider(mut next, id, spec)? }
+    if !preferred.is_empty() { registry.recommended.insert(id.clone(), preferred.clone()) }
+    merge_catalog(mut registry.models, id, move next, true)
+    registry.refresh()
+}
+
+priv fn configured_gateway(auth: Auth, id: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if id != "radius" && !(auth.providers.get_view(id) is .Some(p) && p.oauth == "radius") { return false }
+    auth.available(id) && !gateway_origin(auth, id).is_empty()
+}
+
+priv fn consult(mut registry: Registry, id: str, until: u64, mut warnings: Vec<str>) needs { Runtime } {
+    if registry.consulted.contains(id) || !configured_gateway(registry.auth, id) || std.sys.Clock.now() >= until { return }
+    registry.consulted.insert(id.clone())
+    let outcome = provide { TimedCatalog(until) } { try discover_default(mut registry, id) }
+    if outcome.is_err() {
+        let name = provider_title(id)
+        if std.sys.Clock.now() >= until { warnings.push("The $name model catalog refresh timed out.") }
+        else { warnings.push("Could not refresh the $name model catalog.") }
+    }
+}
+
+priv fn exact_chat(registry: Registry, provider: str, id: str) -> Option<Selection> {
+    if id.is_empty() || !registry.available.contains(provider) { return .None }
+    let index = registry.models.find_index { m => m.kind == .Chat && m.provider == provider && m.id == id } ?? return .None
+    .Some(Selection { index })
+}
+
+priv fn provider_default(registry: Registry, provider: str, fallback: str) -> Option<Selection> {
+    if registry.recommended.get_view(provider) is .Some(id) && exact_chat(registry, provider, id) is .Some(selection) {
+        return .Some(selection)
+    }
+    exact_chat(registry, provider, fallback)
+}
+
+/// Keep cached, explicit and scoped starts off the network. Discovery
+/// shares a single five-second deadline across all possible gateways.
+priv fn initial_discovery(mut registry: Registry, config: Config, opts: Options, context: Context) -> Vec<str>
+    needs { Runtime } {
+    let warnings: Vec<str> = []
+    if !opts.model.is_empty() || !opts.scope.is_empty() || !config.effective.enabled_models.is_empty() ||
+        !opts.api_key.is_empty() { return warnings }
+    let online = !opts.offline && !offline_environment()
+    let dynamic = online && (configured_gateway(registry.auth, "radius") ||
+        registry.auth.providers.keys_view().any { id => configured_gateway(registry.auth, id) })
+    if !dynamic && context.model.is_none() { return warnings }
+    let until = std.sys.Clock.now() + 5_000_000_000
+    if context.model is .Some(pair) {
+        let (provider, id) = pair
+        if exact_chat(registry, provider, id).is_some() { return warnings }
+        if dynamic {
+            consult(mut registry, provider, until, mut warnings)
+            if exact_chat(registry, provider, id).is_some() { return warnings }
+        }
+        warnings.push("Could not restore model $provider/$id.")
+    }
+    if !dynamic { return warnings }
+    let provider = config.effective.default_provider
+    let id = config.effective.default_model
+    if !provider.is_empty() && !id.is_empty() {
+        if exact_chat(registry, provider, id).is_some() { return warnings }
+        consult(mut registry, provider, until, mut warnings)
+        if exact_chat(registry, provider, id).is_some() { return warnings }
+    }
+    for (candidate, fallback) in ai.defaults() {
+        consult(mut registry, candidate, until, mut warnings)
+        if provider_default(registry, candidate, fallback).is_some() { return warnings }
+    }
+    // Take just the candidate IDs. Loading a provider can reorder the registry.
+    let gateways = [name.clone() for name in registry.auth.providers.keys_view() if configured_gateway(registry.auth, name)]
+    for name in gateways {
+        consult(mut registry, name, until, mut warnings)
+        if provider_default(registry, name, "").is_some() { return warnings }
+    }
+    warnings
+}

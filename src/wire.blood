@@ -1,0 +1,149 @@
+namespace pi.wire
+
+/// Dynamic fields live only at protocol boundaries. Normal records use std.Json.
+pub fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys = Vec.with_capacity<str>(fields.len())
+    let values = Vec.with_capacity<std.json.Value>(fields.len())
+    for (key, value) in move fields {
+        keys.push(move key)
+        values.push(move value)
+    }
+    .Object { keys: keys.items, values: values.items }
+}
+
+pub fn array(move items: Vec<std.json.Value>) -> std.json.Value {
+    .List { items: items.items }
+}
+
+pub fn string(s: str) -> std.json.Value { .Str(s.clone()) }
+
+pub fn number(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+pub fn field(obj: std.json.Value, key: str) -> std.json.Value {
+    obj.get(key) ?? .Null
+}
+
+pub fn text(obj: std.json.Value, key: str, fallback: str = "") -> str {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_str() ?? fallback.clone()
+    }
+    fallback.clone()
+}
+
+pub fn flag(obj: std.json.Value, key: str, fallback: bool = false) -> bool {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_bool() ?? fallback
+    }
+    fallback
+}
+
+pub fn count(obj: std.json.Value, key: str, fallback: u64 = 0) -> u64 {
+    if obj.get_view(key) is .Some(v) {
+        return v.as_u64() ?? fallback
+    }
+    fallback
+}
+
+pub fn items(move value: std.json.Value) -> Vec<std.json.Value> {
+    match move value {
+        .List { items } => Vec { items },
+        _ => [],
+    }
+}
+
+pub fn keys_view(obj: std.json.Value) -> Option<[str]> {
+    if obj is .Object { keys, .. } { return .Some(keys.slice(0, keys.len())) }
+    .None
+}
+
+pub fn list_view(obj: std.json.Value, key: str) -> Option<[std.json.Value]> from { obj } {
+    let list = obj.get_view(key) ?? return .None
+    if list is .List { items } { return .Some(items.slice(0, items.len())) }
+    .None
+}
+
+pub fn keys(obj: std.json.Value) -> Vec<str> {
+    if obj is .Object { keys, .. } {
+        return [keys.get(i).clone() for i in 0..keys.len()]
+    }
+    []
+}
+
+priv fn overlay_prefix(base: std.json.Value, patch: std.json.Value) -> std.json.ObjectBuilder {
+    let builder = std.json.object()
+    if base is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if patch.get_view(keys.get(i)).is_none() {
+                builder.push(keys.get(i), values.get(i))
+            }
+        }
+    }
+    builder
+}
+
+pub fn overlay(base: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let builder = overlay_prefix(base, patch)
+    if patch is .Object { keys, values } {
+        for i in 0..keys.len() {
+            builder.push(keys.get(i), values.get(i))
+        }
+    }
+    builder.finish()
+}
+
+/// Prefix a consumed result with default fields in the same order as
+/// overlay. Moving the patch avoids copying entire nested tool payloads.
+pub fn overlay_owned(base: std.json.Value, move patch: std.json.Value) -> std.json.Value {
+    let builder = overlay_prefix(base, patch)
+    if move patch is .Object { keys, values } {
+        let names = Vec { items: builder.keys }
+        let fields = Vec { items: builder.values }
+        names.append_move(Vec { items: keys })
+        fields.append_move(Vec { items: values })
+        return .Object { keys: names.items, values: fields.items }
+    }
+    builder.finish()
+}
+
+test "moving a result preserves overlay ordering, overrides and repeated keys" {
+    let header = object([("version", number(2)), ("action", .Str("start"))])
+    for patch in [
+        std.json.Value.parse(r#"{"action":"read","entry":{"text":"🦋"},"entry":[1,2,3]}"#)?,
+        object([]), std.json.Value.Null, .Str("no fields"),
+    ] {
+        for base in [header.clone(), object([]), .Null] {
+            assert overlay_owned(base, patch.clone()) == overlay(base, patch)
+        }
+    }
+}
+
+pub fn value<T: std.Json>(record: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(record)) ?? .Null
+}
+
+test "wire overlay replaces inherited values without duplicating keys" {
+    let base = object([("count", number(7)), ("label", .Str("old"))])
+    let merged = overlay(base, object([("label", .Str("new"))]))
+    assert text(merged, "label") == "new"
+    assert count(merged, "count") == 7
+    assert keys(merged).len() == 2
+    assert items(array([.Bool(true)])).len() == 1
+}
+
+pub fn without(obj: std.json.Value, name: str) -> std.json.Value {
+    let result = std.json.object()
+    if obj is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) != name { result.push(keys.get(i), values.get(i)) }
+        }
+    }
+    result.finish()
+}
+
+pub fn only_keys(value: std.json.Value, allowed: Vec<str>) -> bool {
+    if !value.is_object() { return false }
+    for key in keys(value) {
+        if !allowed.contains(key) { return false }
+    }
+    true
+}

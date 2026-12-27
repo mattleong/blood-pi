@@ -1,0 +1,140 @@
+namespace pi.background
+
+/// Decode the display contract once, as a tool result or a session message
+/// arrives. It is separate from the command result presented to the model.
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Skipped {
+    pub bytes: u64,
+    pub at_least: bool = false,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Side { Earlier, Later }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Truncation {
+    pub omitted: Side,
+    pub omitted_bytes: u64,
+    pub resume_after_cursor: u64,
+    pub cut_bytes: Option<u64> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct LogInfo {
+    pub id: str,
+    pub state: State,
+    pub next_cursor: u64,
+    pub earliest_available_cursor: u64,
+    pub dropped_bytes: u64,
+    pub skipped: Option<Skipped> = .None,
+}
+
+@derive(std.Json)
+pub struct Identity {
+    pub name: str = "",
+    pub command: str,
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Outcome { Matched, Completed, Timeout }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Wait {
+    pub id: str,
+    pub outcome: Outcome,
+    pub snapshot: Snapshot,
+    pub next_cursor: u64,
+    pub earliest_available_cursor: u64,
+    pub dropped_bytes: u64,
+    pub skipped: Option<Skipped> = .None,
+    pub match_cursor: Option<u64> = .None,
+    pub matched_text: str = "",
+    pub matched_line: str = "",
+    pub tail: str = "",
+}
+
+@derive(std.Json)
+@std.Json(tag: "action", rename_all: "snake_case", rename_all_fields: "camelCase")
+pub enum Receipt {
+    Start { snapshot: Snapshot },
+    Status { snapshot: Snapshot },
+    Stop { snapshot: Snapshot, already_finished: bool },
+    List { tasks: Vec<Snapshot> },
+    StopAll { tasks: Vec<Snapshot> },
+    Clear { removed: u64 },
+    Logs { task: Identity, logs: LogInfo, truncation: Option<Truncation> },
+    Wait { wait: Wait, applied_wait_seconds: f64 },
+}
+
+@derive(std.Json)
+pub struct Notice {
+    pub task: Snapshot,
+    pub tail: str = "",
+}
+
+pub enum Evidence {
+    Result(Receipt),
+    Rejected(Fault),
+    Notice(Notice),
+}
+
+priv fn valid_id(id: str) -> bool { !id.is_empty() && pi.kernel.units(id) <= 256 }
+
+priv fn verified(task: Snapshot, data: std.json.Value) -> bool {
+    valid_id(task.id) && pi.kernel.units(task.command) <= 2048 && pi.kernel.units(task.name) <= 256 &&
+        pi.kernel.units(task.cwd) <= 1024 && pi.kernel.units(task.failure_cause) <= 2048 &&
+        pi.kernel.units(task.error) <= 2048 && pi.kernel.units(task.signal) <= 256 &&
+        data.get_view("state").is_some() && data.get_view("droppedLogBytes").is_some() &&
+        data.get_view("logCursor").is_some() && task.pid != .Some(0) &&
+        !(task.timeout_seconds is .Some(seconds) && (!seconds.is_finite() || seconds <= 0.0))
+}
+
+priv fn correct(result: Receipt, details: std.json.Value) -> bool {
+    match result {
+        .Start { snapshot } | .Status { snapshot } | .Stop { snapshot, .. } => {
+            let data = details.get_view("snapshot") ?? return false
+            verified(snapshot, data)
+        },
+        .List { tasks } | .StopAll { tasks } => {
+            let .Some(.List { items }) = details.get_view("tasks") else { return false }
+            if tasks.len() > 600 || tasks.len() != items.len() { return false }
+            for i in 0..tasks.len() { if !verified(tasks[i], items[i]) { return false } }
+            true
+        },
+        .Clear { .. } => true,
+        .Logs { task, logs, .. } => valid_id(logs.id) && pi.kernel.units(task.name) <= 256 && pi.kernel.units(task.command) <= 2048,
+        .Wait { wait, applied_wait_seconds } => {
+            let data = details.get_view("wait") ?? return false
+            let snapshot = data.get_view("snapshot") ?? return false
+            wait.id == wait.snapshot.id && verified(wait.snapshot, snapshot) && wait.tail.len() <= 4096 &&
+                pi.kernel.units(wait.matched_line) <= 400 && pi.kernel.units(wait.matched_text) <= 256 &&
+                applied_wait_seconds >= 0.0 && applied_wait_seconds <= 3600.0
+        },
+    }
+}
+
+pub fn Evidence.event(details: std.json.Value) -> Option<std.Box<Evidence>> {
+    let data = details.get_view("task") ?? return .None
+    let notice = std.json.decode<Notice>(details.encode()) ?? return .None
+    if !verified(notice.task, data) || !notice.task.state.finished() || notice.tail.len() > 4096 { return .None }
+    .Some(std.Box.new(Evidence.Notice(move notice)))
+}
+
+pub fn Evidence.read(args: std.json.Value, details: std.json.Value, error: bool) -> Option<std.Box<Evidence>> {
+    if error {
+        let raw = details.get_view("failure") ?? return .None
+        let fault = std.json.decode<Fault>(raw.encode()) ?? return .None
+        return .Some(std.Box.new(Evidence.Rejected(move fault)))
+    }
+    if pi.wire.text(details, "action") != pi.wire.text(args, "action") { return .None }
+    if details.get_view("tasks") is .Some(.List { items }) && items.len() > 600 { return .None }
+    let result = std.json.decode<Receipt>(details.encode()) ?? return .None
+    if !correct(result, details) { return .None }
+    .Some(std.Box.new(Evidence.Result(move result)))
+}

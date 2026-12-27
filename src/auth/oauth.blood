@@ -1,0 +1,194 @@
+namespace pi
+
+priv struct OAuthClient {
+    pub provider: str,
+    pub client_id: str,
+    pub token: str,
+    pub authorize: str = "",
+    pub device: str = "",
+    pub scopes: str = "",
+    pub port: u16 = 0,
+    pub host: str = "127.0.0.1",
+    pub path: str = "/callback",
+    pub margin: u64 = 0,
+    pub enterprise: str = "",
+    pub gateway: str = "",
+}
+
+priv const RADIUS_ORIGIN: str = "https://radius.pi.dev"
+priv const DEVICE_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+
+priv fn oauth_client(id: str, origin: str = "") -> OAuthClient needs { std.sys.Env } fails { Problem } {
+    let provider = if origin.is_empty() { id.clone() } else { "radius" }
+    let gateway = if origin.is_empty() { RADIUS_ORIGIN.clone() } else { origin.clone() }
+    match provider {
+        "google-ai-ultra" => google_client()?,
+        "anthropic" => OAuthClient {
+            provider, client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            authorize: "https://claude.ai/oauth/authorize", token: "https://platform.claude.com/v1/oauth/token",
+            host: "localhost", port: 53692, margin: 300000,
+            scopes: "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload",
+        },
+        "openai-codex" => OAuthClient {
+            provider, client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+            authorize: "https://auth.openai.com/oauth/authorize", token: "https://auth.openai.com/oauth/token",
+            device: "https://auth.openai.com/api/accounts/deviceauth/usercode",
+            host: "localhost", port: 1455, path: "/auth/callback", scopes: "openid profile email offline_access",
+        },
+        "openai" => OAuthClient {
+            provider, client_id: "dynamic_agent_client",
+            authorize: "https://auth.openai.com/api/accounts/authorize", token: "https://auth.openai.com/api/accounts/oauth/token",
+            port: 1455, path: "/auth/callback", margin: 180000,
+            scopes: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+        },
+        "github-copilot" => OAuthClient {
+            provider, client_id: "Iv1.b507a08c87ecfe98", device: "https://github.com/login/device/code",
+            token: "https://github.com/login/oauth/access_token", scopes: "read:user",
+        },
+        "kimi-coding" => {
+            let server = std.sys.Env.var("KIMI_CODE_OAUTH_HOST") ?? std.sys.Env.var("KIMI_OAUTH_HOST") ?? "https://auth.kimi.com"
+            let end = server.len()
+            while end > 0 && server.byte(end - 1) == '/' { end -= 1 }
+            let base = server[..end].clone()
+            OAuthClient {
+                provider, client_id: "17e5f671-d194-4dfb-9706-5516cb48c098",
+                token: "$base/api/oauth/token", device: "$base/api/oauth/device_authorization",
+            }
+        },
+        "meta" => OAuthClient {
+            provider, client_id: "1031625952748946", device: "https://auth.meta.com/oidc/device/authorization/",
+            token: "https://auth.meta.com/oidc/device/token/",
+        },
+        "openrouter" => OAuthClient {
+            provider, client_id: "", authorize: "https://openrouter.ai/auth", token: "https://openrouter.ai/api/v1/auth/keys",
+        },
+        "radius" => OAuthClient {
+            provider, client_id: "pi-gateway", device: "$gateway/v1/oauth/device",
+            token: "$gateway/v1/oauth/token", scopes: "gateway offline_access", port: 1456, path: "/oauth/callback",
+            margin: 60000, gateway,
+        },
+        "xai" => OAuthClient {
+            provider, client_id: "b1a00492-073a-47ea-816f-4c329264a828", scopes: "openid profile email offline_access grok-cli:access api:access",
+            device: "https://auth.x.ai/oauth2/device/code", token: "https://auth.x.ai/oauth2/token", margin: 300000,
+        },
+        _ => fail problem("No OAuth client configured for $id."),
+    }
+}
+
+pub fn form_body(fields: Vec<(str, str)>) -> str {
+    let text = ""
+    for (key, value) in fields {
+        if !text.is_empty() { text.push("&") }
+        std.enc.push_percent(mut text, key, .Form)
+        text.push("=")
+        std.enc.push_percent(mut text, value, .Form)
+    }
+    text
+}
+
+pub fn form_request(url: str, move fields: Vec<(str, str)>) -> http.Request {
+    let r = http.Request { url: url.clone(), method: "POST", body: form_body(fields), timeout_ms: 30000 }
+    r.header("Content-Type", "application/x-www-form-urlencoded")
+    r
+}
+
+priv fn oauth_post(client: OAuthClient, url: str, move params: Vec<(str, str)>) -> http.Request {
+    if client.provider is "anthropic" | "openrouter" || url == client.device && client.provider == "openai-codex" {
+        return http.Request.json(url, wire.object([(key.clone(), wire.string(value)) for (key, value) in params]))
+    }
+    form_request(url, move params)
+}
+
+priv fn auth_http(move request: http.Request) -> http.Reply
+    needs { pi.http.Routing, std.sys.Clock, std.sys.Process } fails { Problem } {
+    request.timeout_ms = 30000
+    request.header("Accept", "application/json")
+    provide { Progress.Quiet } { http.fetch(request, 1_048_576)? }
+}
+
+/// Do not print an untrusted authorization response body, which can contain credentials.
+priv fn auth_payload(response: http.Reply) -> std.json.Value fails { Problem } {
+    if !response.head.success() { fail problem("Authorization failed (HTTP ${response.head.status}).") }
+    std.json.Value.parse(response.body) ?? fail problem("Invalid authorization response.")
+}
+
+priv fn required_field(obj: std.json.Value, name: str) -> str fails { Problem } {
+    let value = wire.text(obj, name)
+    if value.is_empty() { fail problem("Missing $name in authorization response.") }
+    value
+}
+
+priv fn expiry(seconds: u64, margin: u64) -> u64 needs { std.sys.Clock } fails { Problem } {
+    if seconds == 0 || seconds > 31_536_000 * 100 { fail problem("Invalid authorization lifetime.") }
+    let ttl = seconds * 1000
+    milliseconds() + ttl - std.num.min(margin, ttl / 2)
+}
+
+priv fn jwt_claims(token: str) -> std.json.Value fails { Problem } {
+    let parts = token.split(".")
+    if parts.len() != 3 { fail problem("Invalid JWT format.") }
+    let data = std.enc.base64_decode_vec(parts[1], .UrlNoPad) ?? fail problem("Invalid JWT data.")
+    let text = std.text.from_utf8(data) ?? fail problem("Invalid JWT data.")
+    std.json.Value.parse(text) ?? fail problem("Invalid JWT payload.")
+}
+
+priv fn oauth_record(access: str, refresh: str, expires: u64) -> std.json.Value {
+    wire.object([("type", .Str("oauth")), ("access", wire.string(access)), ("refresh", wire.string(refresh)), ("expires", wire.number(expires))])
+}
+
+priv fn meta_key(token: str) -> std.json.Value needs { pi.http.Routing, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let req = http.Request.json("https://api.meta.ai/muse-code/key", wire.object([]))
+    req.header("Authorization", "Bearer $token")
+    req.header("x-api-version", "1.0.0")
+    let reply = auth_payload(auth_http(move req)?)?
+    oauth_record(required_field(reply, "api_key")?, token, expiry(86400, 0)?)
+}
+
+priv fn token_result(client: OAuthClient, payload: std.json.Value, previous: str = "") -> std.json.Value
+    needs { pi.http.Routing, std.sys.Process, std.sys.Clock } fails { Problem } {
+    if client.provider == "openrouter" {
+        return oauth_record(required_field(payload, "key")?, "", 9_007_199_254_740_991)
+    }
+    let access = required_field(payload, "access_token")?
+    if client.provider == "meta" { return meta_key(access)? }
+    if client.provider == "github-copilot" { return copilot_grant(access, client.enterprise, true)? }
+    let refresh = wire.text(payload, "refresh_token", previous)
+    if refresh.is_empty() { fail problem("Missing refresh_token in authorization response.") }
+    let lifetime = wire.count(payload, "expires_in", if client.provider == "xai" { 3600 } else { 0 })
+    let base = oauth_record(access, refresh, expiry(lifetime, client.margin)?)
+    let extra = std.json.object()
+    match client.provider {
+        "openai-codex" => {
+            let account = wire.field(jwt_claims(access)?, "https://api.openai.com/auth")
+            extra.push("accountId", .Str(required_field(account, "chatgpt_account_id")?))
+        },
+        "openai" => {
+            let scopes = std.text.split_whitespace(required_field(payload, "scope")?)
+            if !scopes.contains("chatgpt.tokens.use.direct") { fail problem("Missing direct token scope in OpenAI response.") }
+            if previous.is_empty() { let _ = required_field(payload, "id_token")? }
+            extra.push("scopes", wire.value(scopes))
+            extra.push("clientId", wire.string(client.client_id))
+        },
+        "radius" => {
+            extra.push("gateway", wire.string(client.gateway))
+            extra.push("scope", wire.field(payload, "scope"))
+        },
+        _ => {},
+    }
+    wire.overlay(base, extra.finish())
+}
+
+priv fn exchange_code(client: OAuthClient, code: str, grant: Authorization)
+    -> std.json.Value needs { pi.http.Routing, std.sys.Process, std.sys.Clock } fails { Problem } {
+    let fields: Vec<(str, str)> = [("code", code.clone()), ("code_verifier", grant.verifier.clone())]
+    if client.provider == "openrouter" { fields.push(("code_challenge_method", "S256")) }
+    else {
+        fields.push(("client_id", client.client_id.clone()))
+        fields.push(("grant_type", "authorization_code"))
+        fields.push(("redirect_uri", grant.redirect.clone()))
+        if client.provider == "anthropic" { fields.push(("state", grant.state.clone())) }
+        if client.provider == "openai" { fields.push(("resource", "https://api.openai.com/v1")) }
+    }
+    let response = auth_http(oauth_post(client, client.token, move fields))?
+    token_result(client, auth_payload(response)?)?
+}

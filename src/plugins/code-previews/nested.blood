@@ -1,0 +1,107 @@
+namespace pi.previews
+
+pub fn program_header(content: Vec<pi.ai.Block>) -> Header {
+    if content.is_empty() { return .Missing }
+    let .Text { text, .. } = content[0] else { return .Missing }
+    if text.len() > 256 || !text.ends_with("\nOutput:\n") ||
+        !matches(r#"^Script (?:completed|failed)\nWall time \d+(?:\.\d+)? seconds\nOutput:\n$"#, text) { return .Missing }
+    if text.starts_with("Script completed") { .Completed } else { .Failed }
+}
+
+pub fn Tree.complete(tree: Tree) -> bool { tree.available && tree.omitted == 0 && tree.rejected == 0 }
+
+priv fn record_text(item: std.json.Value, key: str) -> Option<str> {
+    let .Some(.Str(value)) = item.get_view(key) else { return .None }
+    if value.len() > 16_384 || pi.kernel.units(value) > 4096 { return .None }
+    .Some(value.clone())
+}
+
+priv fn child_record(item: std.json.Value) -> Option<Child> {
+    if record_text(item, "id").is_none() { return .None }
+    let name = record_text(item, "name") ?? return .None
+    if name.is_empty() || name.len() > 256 || name != pi.tui.line(name) || name.trim() != name { return .None }
+    let state: State = match pi.wire.text(item, "status") {
+        "ok" => .Ok, "error" => .Error, "running" => .Running, "cancelled" => .Cancelled,
+        _ => return .None,
+    }
+    let duration: Option<u64> = .None
+    if item.get_view("durationMs") is .Some(value) {
+        let ms = value.as_f64() ?? return .None
+        if !ms.is_finite() || ms < 0.0 || ms > 9007199254740991.0 { return .None }
+        duration = .Some(ms.round().to_u64())
+    }
+    let cost = if item.get_view("cost") is .Some(value) { value.as_f64() ?? return .None } else { 0.0 }
+    if cost < 0.0 || !cost.is_finite() || cost >= 1e12 { return .None }
+    let error = if item.get_view("error").is_none() { "" } else { record_text(item, "error") ?? return .None }
+    let args = record_text(item, "args") ?? return .None
+    let routine = item.get_view("error").is_none() && item.get_view("cost").is_none() &&
+        (duration ?? 0) < 1000 && name is "read" | "grep" | "find" | "ls"
+    let preview = Arguments.read(args)
+    let shown = if preview is .Some(value) { value.text.clone() }
+        else if args.is_empty() { "" }
+        else if name is "models.classify" | "models.generateImages" && !sensitive_text(args, true) { pi.tui.line(args) }
+        else { "unavailable" }
+    .Some(Child { name, state, duration, cost, args: shown, error: pi.plugins.redact(error), routine, preview })
+}
+
+pub fn Tree.decode(data: std.json.Value) -> Tree {
+    let tree = Tree {}
+    let .Some(.List { items }) = data.get_view("calls") else {
+        if data.get_view("calls").is_some() { tree.rejected = 1 }
+        return tree
+    }
+    tree.available = true
+    if items.len() > 256 { tree.omitted = items.len() - 256 }
+    let budget: u64 = 1_048_576
+    for index in tree.omitted..items.len() {
+        let child = child_record(items[index]) ?? { tree.rejected += 1; continue }
+        let size = child.args.len() + child.error.len()
+        if size > budget { tree.rejected += 1; continue }
+        budget -= size
+        if child.state is .Running | .Cancelled { tree.unsettled = true }
+        if child.state == .Error { tree.failures += 1 }
+        tree.children.push(move child)
+    }
+    tree
+}
+
+test "invalid child evidence cannot erase neighboring calls or prove success" {
+    let item = pi.wire.object([("id", .Str("call")), ("name", .Str("read")), ("status", .Str("ok")), ("args", .Str("{}")), ("durationMs", pi.wire.number(0))])
+    let calls = [item.clone() for _ in 0..261]
+    calls[255] = .Null
+    calls[256] = pi.wire.object([("name", .Str("read")), ("status", .Str("invented"))])
+    calls[257] = pi.wire.overlay(item, pi.wire.object([("name", .Str("write")), ("status", .Str("error"))]))
+    calls[258] = pi.wire.overlay(item, pi.wire.object([("status", .Str("cancelled"))]))
+    let tree = Tree.decode(pi.wire.object([("calls", pi.wire.array(move calls))]))
+    assert tree.omitted == 5
+    assert tree.rejected == 2
+    assert tree.unsettled && tree.failures == 1
+    assert tree.children.len() == 254
+    assert tree.children[0].duration == .Some(0)
+}
+
+/// Strip only a footer reproduced exactly from native call records. The
+/// opaque exception itself can contain fabricated headers or filenames.
+pub fn script_error(body: str, tree: Tree) -> (str, str) {
+    let marker = "Script error:\n"
+    let end = body.trim_end()
+    if tree.omitted == 0 && tree.rejected == 0 && !tree.children.is_empty() {
+        let suffix = "\n\nTool calls before the error:"
+        for c in tree.children {
+            let status = match c.state {
+                .Ok => "ok", .Error => "error", .Running => "running", .Cancelled => "cancelled", _ => "",
+            }
+            suffix.push("\n- ${c.name}: $status")
+        }
+        if end.ends_with(suffix) { end = end[..end.len() - suffix.len()].clone() }
+    }
+    let start = if (try end.rfind("\n$marker")) is .Ok(pos) { pos + 1 } else if end.starts_with(marker) { 0 } else { return ("", end) }
+    (end[..start].trim_end(), end[start + marker.len()..].trim())
+}
+
+test "script failure rendering keeps guest text and strips only the verified native trailer" {
+    let tree = Tree { children: [Child { name: "read", state: .Ok, args: "{}" }] }
+    let (out, cause) = script_error("ok\n\nScript error:\nBad input\n\nTool calls before the error:\n- read: ok", tree)
+    assert out == "ok" && cause == "Bad input"
+    assert script_error("Script error:\nBad input\n\nTool calls before the error:\n- write: error", tree).1.contains("write: error")
+}

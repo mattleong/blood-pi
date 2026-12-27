@@ -1,0 +1,126 @@
+namespace pi
+
+/// The session owner submits an immutable auth/environment snapshot. The
+/// worker publishes by generation so a reload or logout retires older jobs.
+pub shareable service Catalogs {
+    fn submit(move plan: CatalogPlan) -> u64
+    fn take(ticket: u64) -> Option<CatalogPlan>
+    fn current(ticket: u64) -> bool
+    fn finish(ticket: u64, move results: Vec<CatalogResult>)
+    fn receive(ticket: u64) -> Option<Vec<CatalogResult>>
+    fn cancel(ticket: u64)
+}
+
+priv struct CatalogSlot {
+    generation: u64 = 0,
+    plan: Option<CatalogPlan> = .None,
+    ready: Option<Vec<CatalogResult>> = .None,
+}
+
+priv fn release_catalogs(move slot: std.sync.Mutex<CatalogSlot>) { let _ = std.sync.Mutex.into_inner(move slot) }
+
+pub layer Catalogs.Local: Catalogs needs { kernel.Dispatcher } {
+    let slot: std.sync.Mutex<CatalogSlot> = std.sync.Mutex.new<CatalogSlot>(CatalogSlot {})
+    defer release_catalogs(move slot)
+    fn submit(move plan: CatalogPlan) -> u64 {
+        let ticket = slot.with { mut state =>
+            state.generation += 1
+            state.plan = .Some(move plan)
+            state.ready = .None
+            state.generation
+        }
+        kernel.Dispatcher.schedule(.Catalog(ticket))
+        ticket
+    }
+    fn take(ticket: u64) -> Option<CatalogPlan> {
+        slot.with { mut state => if state.generation == ticket { std.mem.take(mut state.plan) } else { .None } }
+    }
+    fn current(ticket: u64) -> bool { slot.with { mut state => state.generation == ticket } }
+    fn finish(ticket: u64, move results: Vec<CatalogResult>) {
+        slot.with { mut state => if state.generation == ticket { state.ready = .Some(move results) } }
+        kernel.Dispatcher.notify()
+    }
+    fn receive(ticket: u64) -> Option<Vec<CatalogResult>> {
+        slot.with { mut state => if state.generation == ticket { std.mem.take(mut state.ready) } else { .Some([]) } }
+    }
+    fn cancel(ticket: u64) {
+        slot.with { mut state =>
+            if state.generation == ticket { state.generation += 1; state.plan = .None; state.ready = .None }
+        }
+    }
+}
+
+priv layer WatchCatalog(ticket: u64, until: u64): Progress needs { Catalogs, std.sys.Clock } {
+    fn send(move _update: Update) {}
+    fn cancelled() -> bool { std.sys.Clock.now() >= until || !Catalogs.current(ticket) }
+}
+
+pub fn catalog_worker(ticket: u64) needs { Catalogs, CatalogWorker } {
+    let plan = Catalogs.take(ticket) ?? return
+    let results = provide { WatchCatalog(ticket, std.sys.Clock.now() + 15_000_000_000) } { refresh_catalogs(plan) }
+    Catalogs.finish(ticket, move results)
+}
+
+priv fn catalog_online(options: Options) -> bool needs { std.sys.Env } {
+    options.mode is .Interactive | .Rpc && !options.offline && !offline_environment()
+}
+
+priv fn cancel_catalogs(mut a: Agent) needs { Catalogs } {
+    a.login_provider = ""
+    if a.catalog_ticket == 0 { return }
+    Catalogs.cancel(a.catalog_ticket)
+    a.catalog_ticket = 0
+}
+
+priv fn schedule_catalogs(mut a: Agent, only: str = "") needs { Catalogs, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if a.catalog_ticket != 0 || a.native.caller.ticket != 0 || !catalog_online(a.options) { return }
+    let plan = plan_catalogs(a.registry.auth, !only.is_empty(), only) ?? return
+    if !a.registry.consulted.is_empty() {
+        plan.jobs.retain { job => !a.registry.consulted.contains(job.provider) }
+        a.registry.consulted.clear()
+        if plan.jobs.is_empty() { return }
+    }
+    a.catalog_ticket = Catalogs.submit(move plan)
+}
+
+/// Apply refreshed definitions only at idle boundaries. A streaming turn or
+/// a running tool may still be referring to the previous model indices.
+priv fn receive_catalogs(mut a: Agent) -> bool needs { Runtime, Interaction } fails { Problem } {
+    let unused: Vec<str> = []
+    collect_catalogs(mut a, mut unused)?
+}
+
+priv fn collect_catalogs(mut a: Agent, mut failures: Vec<str>) -> bool needs { Runtime, Interaction } fails { Problem } {
+    if a.phase != .Idle || a.catalog_ticket == 0 { return false }
+    let results = Catalogs.receive(a.catalog_ticket) ?? return false
+    a.catalog_ticket = 0
+    let login = std.mem.take(mut a.login_provider)
+    let changed: Set<str> = Set.new()
+    let recommendation = ""
+    for result in move results {
+        match move result {
+            .Changed { id, preferred } => {
+                if id == login { recommendation = preferred }
+                let _ = changed.insert(move id)
+            },
+            .Warning { id, .. } | .Failed { id, .. } => {
+                if login.is_empty() { failures.push(move id) }
+                else {
+                    Interaction.present(.Notify {
+                        message: "The ${provider_title(login)} model catalog could not be refreshed. Using cached models.",
+                        level: "warning",
+                    })?
+                }
+            },
+            _ => {},
+        }
+    }
+    if !changed.is_empty() {
+        let models = ai.provider_groups { id => changed.contains(id) } ?? fail problem("Invalid bundled model catalog.")
+        restore_catalogs(mut models, a.registry.auth, changed, true)
+        filter_copilot(mut models, a.registry.auth)
+        apply_provider_updates(mut a, changed, move models)?
+    }
+    if !login.is_empty() && a.selected.is_none() { select_after_login(mut a, login, recommendation)? }
+    true
+}

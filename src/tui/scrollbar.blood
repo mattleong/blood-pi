@@ -1,0 +1,104 @@
+namespace pi.tui
+
+@derive(Copy)
+priv struct Wheel {
+    accelerated: bool = false,
+    last: u64 = 0,
+    direction: Button = .Release,
+    average: f64 = 0.0,
+    carry: f64 = 0.0,
+}
+
+priv fn Wheel.lines(mut w: Wheel, event: Mouse, now: u64, config: std.json.Value) -> u64 {
+    if config.as_u64() is .Some(n) { return std.num.clamp(n, 1, 100) }
+    if !w.accelerated { return 1 }
+    let gap = (now - w.last) / 1_000_000
+    let same = w.direction == event.button && gap <= 200
+    w.last = now
+    w.direction = event.button
+    if !same { w.average = 0.0; w.carry = 0.0; return 1 }
+    if gap < 5 { return 1 }
+    w.average = if w.average == 0.0 { gap.to_f64() } else { (w.average + gap.to_f64()) / 2.0 }
+    let lines = std.num.clamp(100.0 / w.average, 1.0, 6.0) + w.carry
+    w.carry = lines - lines.floor()
+    lines.floor().to_u64()
+}
+
+@derive(Copy)
+priv struct Scrollbar {
+    grab: Option<u64> = .None,
+    until: u64 = 0,
+}
+
+priv fn thumb(v: Viewport) -> Span {
+    if v.total <= v.height { return Span { start: 0, end: v.height } }
+    let size = std.num.clamp((v.height * v.height + v.total / 2) / v.total, std.num.min(2, v.height), v.height)
+    let start = (v.top * (v.height - size) + v.limit() / 2) / v.limit()
+    Span { start, end: start + size }
+}
+
+pub fn Viewport.fading(v: Viewport) -> bool { v.bar.until != 0 }
+
+pub fn Viewport.tick(mut v: Viewport, now: u64) -> bool {
+    if v.bar.until == 0 || v.bar.until > now { return false }
+    v.bar.until = 0
+    true
+}
+
+priv fn draw_bar(v: Viewport, mode: str, theme: Theme, mut rows: Vec<str>) {
+    if v.height == 0 || v.columns == 0 { return }
+    if mode != "always" && (mode != "auto" || v.limit() == 0 || v.bar.until == 0 && v.bar.grab.is_none()) { return }
+    let grip = thumb(v)
+    let track = theme.paint("dim", "│")
+    let handle = theme.paint("accent", if v.bar.grab.is_some() { "█" } else { "┃" })
+    for i in 0..v.height {
+        let glyph = if i >= grip.start && i < grip.end { handle } else { track }
+        stamp(mut rows[i], v.columns, v.columns - 1, glyph)
+    }
+}
+
+priv fn drag_bar(mut v: Viewport, event: Mouse, mode: str, now: u64) -> bool {
+    if v.bar.grab.is_none() {
+        if event.button != .Left || event.y >= v.height || event.x + 1 != v.columns { return false }
+        if mode != "always" && (mode != "auto" || v.limit() == 0) { return false }
+        let grip = thumb(v)
+        v.bar.grab = .Some(if event.y >= grip.start && event.y < grip.end { event.y - grip.start } else { (grip.end - grip.start) / 2 })
+    }
+    if event.button == .Release { v.bar.grab = .None; return true }
+    let grip = thumb(v)
+    let distance = v.height - (grip.end - grip.start)
+    if distance > 0 {
+        let grab = v.bar.grab ?? 0
+        let y = std.num.min(std.num.max(event.y, grab) - grab, distance)
+        v.top = (y * v.limit() + distance / 2) / distance
+        v.follow = v.top == v.limit()
+        v.bar.until = now + 1_000_000_000
+    }
+    true
+}
+
+pub fn Viewport.mouse(mut v: Viewport, event: Mouse, chat: Chat, settings: pi.Settings, now: u64) -> Option<str> {
+    if event.button is .Up | .Down {
+        let lines = v.wheel.lines(event, now, settings.fullscreen_wheel_scroll_lines)
+        v.scroll(event.button == .Up, if event.alt { lines * 5 } else { lines })
+        v.bar.until = now + 1_000_000_000
+        return .None
+    }
+    if event.button == .Left {
+        if v.jump is .Some(label) && event.y + 2 == v.height && event.x >= label.start && event.x < label.end {
+            v.bottom()
+            return .None
+        }
+        if v.search.is_some() && v.columns >= 33 && event.y == 3 {
+            let x = v.columns - 33
+            if event.x > x + 4 && event.x <= x + 30 {
+                let search = std.mem.take(mut v.search) ?? return .None
+                search.navigate(event.x < x + 19)
+                v.search = .Some(move search)
+                return .None
+            }
+        }
+    }
+    if drag_bar(mut v, event, settings.fullscreen_scrollbar, now) { return .None }
+    select_cells(mut v, event, chat, now, settings.fullscreen_copy_on_select)
+}

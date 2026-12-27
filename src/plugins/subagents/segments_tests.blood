@@ -1,0 +1,125 @@
+namespace pi
+
+test "advancing a fork shares raw entries and keeps old projections immutable" {
+    provide { std.sys.Host } {
+        let s = Session.create(memory_config(), false)?
+        let one = s.append(user_entry("first"))?
+        let prior = ForkLog.start(s.clone())
+        defer prior.release()
+        let second = s.append(user_entry("second"))?
+        let _ = s.append(.ModelChange { provider: "p", model_id: "demo" })?
+        let _ = s.append(.ThinkingLevelChange(.Low))?
+        let pair = prior.share().append(s, s.path(), 1)
+        assert pair.parts.len() == 2 && pair.parts[0].strong_count() == 2
+        let before = prior.context()
+        let after = pair.context()
+        assert before.messages.len() == 1 && before.model.is_none()
+        assert after.messages.len() == 2 && after.messages[1].text() == "second"
+        assert after.origins == [one.clone(), second.clone()]
+        assert after.model is .Some((provider, id)) && provider == "p" && id == "demo"
+        assert after.thinking == .Some(.Low)
+        let recovered = pair.materialize(s.header)
+        assert recovered.jsonl() == s.jsonl() && recovered.path() == s.path()
+        assert prior.parts[0].strong_count() == 1
+    }
+}
+
+test "inherited edits and checkpoints apply across a former segment boundary" {
+    provide { std.sys.Host } {
+        let s = Session.create(memory_config(), false)?
+        let _ = s.append(user_entry("old"))?
+        let kept = s.append(user_entry("original"))?
+        let prior = ForkLog.start(s.clone())
+        defer prior.release()
+        let _ = s.append(.Compaction { summary: "checkpoint", first_kept_entry_id: kept.clone(), tokens_before: 55 })?
+        let _ = s.append(.ContextEdit { target_id: kept.clone(), replacement: .Some(wire.object([("content", .Str("edited"))])) })?
+        let current = prior.share().append(s, s.path(), 2)
+        assert current.parts.len() == 1
+        let visible = current.context()
+        assert visible.usage_floor == s.model_context().usage_floor
+        assert visible.messages.len() == 2 && visible.messages[0].text() == "checkpoint"
+        assert visible.messages[1].text() == "edited" && prior.context().messages[1].text() == "original"
+        assert current.materialize(s.header).jsonl() == s.jsonl()
+    }
+}
+
+test "an earlier questionnaire receipt authorizes only its matching inherited result" {
+    provide { std.sys.Host } {
+        let s = Session.create(memory_config(), false)?
+        let key = std.json.Value.parse(r#"{"version":1,"generation":"g","deliveryId":"right"}"#)?
+        let other = std.json.Value.parse(r#"{"version":1,"generation":"g","deliveryId":"wrong"}"#)?
+        let _ = s.append(.Custom { custom_type: ask.RECEIPT.clone(), data: .Some(key.clone()) })?
+        let original = s.clone()
+        for details in [key.clone(), other.clone()] {
+            let _ = s.append(.CustomMessage {
+                custom_type: ask.RESULT.clone(), display: true, content: .Str("answer"), details: .Some(details.clone()),
+            })?
+        }
+        let joined = ForkLog.start(move original).append(s, s.path(), 1)
+        defer joined.release()
+        assert joined.context(false).messages.len() == 2
+        assert joined.context(true).messages.len() == 1
+    }
+}
+
+test "later prompts reuse encoded rows without swallowing a following tool result" {
+    provide { std.sys.Host } {
+        let s = Session.create(memory_config(), false)?
+        for i in 0..128 { let _ = s.append(user_entry("question $i"))? }
+        let model = ai.Model { provider: "lab", api: "openai-completions", base_url: "https://example.invalid", id: "demo" }
+        let first = ForkLog.start(s.clone())
+        defer first.release()
+        let seen = first.project(model) ?? fail problem("Expected a cacheable model.")
+        assert seen.1.messages.is_empty()
+        let bytes = first.lease() ?? fail problem("Missing prefix.")
+        defer bytes.release()
+        let id = s.leaf.clone() ?? fail problem("Missing leaf.")
+        let _ = s.append(user_entry("follow-up"))?
+        let after = first.share().append(s, s.path(), 128)
+        defer after.release()
+        let (_, suffix) = after.project(model) ?? fail problem("Lost the shared prefix.")
+        assert suffix.messages.len() == 1 && suffix.messages[0].text() == "follow-up"
+        let second = after.lease() ?? fail problem("Lost shared bytes.")
+        defer second.release()
+        assert bytes.strong_count() == 3
+        s.branch(id)?
+        let _ = s.append(.Message(.ToolResult(ai.ToolResult {
+            tool_call_id: "tool1", tool_name: "read", content: [ai.Block.text("response")],
+            is_error: false, timestamp: 1,
+        })))?
+        let with_tool = first.share().append(s, s.path(), 128)
+        defer with_tool.release()
+        if move with_tool.lease() is .Some(wrong) {
+            wrong.release()
+            fail problem("Tool result borrowed an incompatible prefix.")
+        }
+        assert with_tool.context().messages[128] is .ToolResult(_)
+    }
+}
+
+test "a launch made by a pending tool keeps the current exchange out of the saved bytes" {
+    provide { std.sys.Host } {
+        let s = Session.create(memory_config(), false)?
+        for i in 0..128 { let _ = s.append(user_entry("earlier $i"))? }
+        let _ = s.append(user_entry("delegate"))?
+        let _ = s.append(.Message(.Assistant(ai.Assistant {
+            provider: "lab", api: "openai-completions", model: "demo", timestamp: 4, stop_reason: .ToolUse,
+            content: [.ToolCall { id: "c", name: "agent_start", arguments: wire.object([]) }],
+        })))?
+        let model = ai.Model { provider: "lab", api: "openai-completions", base_url: "https://example.invalid", id: "demo" }
+        let first = ForkLog.empty().append(s, s.path(), 0)
+        defer first.release()
+        let (_, before) = first.project(model) ?? fail problem("The previous 128 messages should be reusable.")
+        assert before.messages.len() == 2 && before.messages[0].text() == "delegate"
+        let _ = s.append(.Message(.ToolResult(ai.ToolResult {
+            tool_call_id: "c", tool_name: "agent_start", content: [ai.Block.text("started first")],
+            is_error: false, timestamp: 5,
+        })))?
+        let _ = s.append(user_entry("next launch"))?
+        let second = first.share().append(s, s.path(), 130)
+        defer second.release()
+        let (_, after) = second.project(model) ?? fail problem("The previous 128 messages should still be reusable.")
+        assert after.messages.len() == 4 && after.messages[2].text() == "started first"
+        assert second.share().materialize(s.header).jsonl() == s.jsonl()
+    }
+}

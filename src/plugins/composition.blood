@@ -1,0 +1,69 @@
+namespace pi
+
+pub struct NativeState {
+    command: Option<Prompt> = .None,
+    widgets: ui.Rows = ui.Rows.new(),
+    intercom: u64 = 0,
+    directory: Option<directory.Location> = .None,
+    directory_warning: str = "",
+    feedback: Vec<ui.Action> = [],
+    caller: agents.Caller = agents.Caller {},
+    agents: AgentFamily = AgentFamily {},
+    questions: ask.Queue = ask.Queue {},
+    tasks: background.Session = background.Session {},
+    openai: openai.Service = openai.Service {},
+    activity: activity.Selection = activity.Selection {},
+    manager: Option<std.Box<activity.Manager>> = .None,
+}
+
+priv fn activate(mut a: Agent) needs { Runtime } {
+    if offers_questions(a) { question_hints(mut a.library) }
+    if a.config.plugins.has(.BackgroundTask) {
+        if a.native.tasks.started() { a.refresh_tasks() }
+        else { task_hints(mut a.library) }
+    }
+    a.native.openai = openai.Service.start(a.config, a.options.speed)
+    if a.config.plugins.has(.BetterOpenAI) { image_hints(mut a.library) }
+    if offers_intercom(a) { intercom_hints(mut a.library); start_intercom(mut a) }
+    start_agents(mut a)
+    scan_worktrees(mut a)
+    if a.mcp_enabled() { open_mcp(mut a) }
+    if a.config.plugins.has(.CodeMode) { code_hints(mut a.library) }
+}
+
+priv fn contribute_tools(a: Agent, mut tools: Vec<ai.Tool>) {
+    if a.options.tools.disabled { return }
+    let plan = a.config.plugins
+    question_tools(a, mut tools)
+    if plan.has(.BackgroundTask) { tools.append_move(background.declarations()) }
+    if a.native.openai.images() { tools.append_move(openai.declarations()) }
+    if offers_intercom(a) { tools.append_move(intercom.declarations()) }
+    agent_tools(a, mut tools)
+}
+
+/// Reload replaces every registration. Only the session's background jobs
+/// may survive it, and only if their owner will be enabled after the swap.
+/// The new library installs fresh settings and prompt hints on activation.
+priv fn deactivate(mut a: Agent, next: Option<plugins.Plan> = .None) needs { Runtime } {
+    stop_intercom(mut a)
+    let _ = stop_agents(mut a, if next.is_some() { .Reload } else { .Session })
+    a.close_connections()
+    let retained = background.Session {}
+    if next is .Some(plan) && plan.has(.BackgroundTask) {
+        retained.jobs = a.native.tasks.jobs
+    } else { a.stop_tasks(a.session.header.id) }
+    a.native = NativeState { tasks: move retained }
+}
+
+/// Contribute dynamic sections at agent-start time. Passive system prompt
+/// inspection and exports must not advance plugin state.
+priv fn plugin_sections(mut a: Agent, model: ai.Model, mut system: ai.System) needs { agents.Supervisor } {
+    if a.native.agents.policy is .Some(policy) && enabled(a, "agent_start") {
+        if !a.native.caller.child() && policy.delegation != "normal" {
+            section(mut system, "subagent_delegation", policy.delegation_section())
+        }
+        if !a.native.agents.started { return }
+        let text = active_section(mut a, model)
+        if !text.is_empty() { section(mut system, "active_subagents", text) }
+    }
+}

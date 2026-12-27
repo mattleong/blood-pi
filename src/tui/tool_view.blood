@@ -1,0 +1,253 @@
+namespace pi.tui
+
+/// Keep input-derived presentation separate from streaming output. Tool calls
+/// can finish out of order and CodeMode may replace its list of nested calls.
+priv enum ToolView {
+    Read { lang: str },
+    Write { lang: str, code: str },
+    Edit,
+    Bash,
+    Listing { preview: u64 },
+    Script { code: str },
+    Background,
+    Custom { arguments: str },
+}
+
+priv struct ToolCard {
+    title: Rich,
+    view: ToolView,
+    duration: Option<u64> = .None,
+    calls: Vec<pi.codemode.Call> = [],
+    file: str = "",
+    unsupported: str = "",
+    native: Option<std.Box<pi.previews.Entry>> = .None,
+}
+
+priv fn language(path: str) -> str {
+    let dot = path.rfind(".") ?? return ""
+    std.text.lower(path[dot + 1..])
+}
+
+priv fn tool_card(name: str, args: std.json.Value, optional: Option<pi.previews.Policy> = .None,
+                  names: pi.intercom.Names = pi.intercom.Names.new()) -> ToolCard {
+    if optional is .Some(policy) && pi.previews.Entry.begin(policy, name, args) is .Some(e) {
+        if e.renderer == .Session {
+            let target = names.lookup(pi.wire.text(args, "to"))
+            if !target.is_empty() { e.session = .Some(std.Box.new(pi.intercom.Report.Pending(move target))) }
+        }
+        return ToolCard { title: Rich {}, view: .Custom(""), native: .Some(std.Box.new(move e)) }
+    }
+    let title = Rich {}
+    let path = line(pi.wire.text(args, "file_path", pi.wire.text(args, "path")))
+    let location = if path.is_empty() { "." } else { path.clone() }
+    let limit = pi.wire.count(args, "limit")
+    if name != "bash" && name != "powershell" && name != "background_task" { title.add(line(name), "toolTitle", BOLD) }
+    let view: ToolView = match name {
+        "read" => {
+            title.add(" $path", "accent")
+            let first = pi.wire.count(args, "offset", 1)
+            if limit > 0 && first <= std.u64.MAX - limit { title.add(":${first}-${first + limit - 1}", "warning") }
+            else if first > 1 { title.add(":$first", "warning") }
+            .Read(source_language(path))
+        },
+        "write" => {
+            title.add(" $path", "accent")
+            .Write { lang: source_language(path), code: plain(pi.wire.text(args, "content")) }
+        },
+        "edit" => { title.add(" $path", "accent"); .Edit },
+        "bash" | "powershell" => {
+            let prompt = if name == "bash" { "$$" } else { "PS>" }
+            title.add("$prompt ${plain(pi.wire.text(args, "command", "..."))}", "toolTitle", BOLD)
+            let timeout = pi.wire.count(args, "timeout")
+            if timeout > 0 { title.add(" (timeout ${timeout}s)", "muted") }
+            .Bash
+        },
+        "grep" => {
+            title.add(" /${line(pi.wire.text(args, "pattern"))}/", "accent")
+            title.add(" in $location", "toolOutput")
+            let glob = line(pi.wire.text(args, "glob"))
+            if !glob.is_empty() { title.add(" ($glob)", "toolOutput") }
+            if limit > 0 { title.add(" limit $limit", "toolOutput") }
+            .Listing(15)
+        },
+        "find" | "ls" => {
+            if name == "find" {
+                title.add(" ${line(pi.wire.text(args, "pattern"))}", "accent")
+                title.add(" in", "toolOutput")
+            }
+            title.add(" $location", "accent")
+            if limit > 0 { title.add(" (limit $limit)", "toolOutput") }
+            .Listing(20)
+        },
+        "background_task" => {
+            let action = line(pi.wire.text(args, "action"))
+            let display = pi.wire.text(args, "name", pi.wire.text(args, "command", pi.wire.text(args, "id")))
+            title.add("Task $action", "toolTitle", BOLD)
+            if !display.is_empty() { title.add(" ${pi.plugins.redact(line(display))}", "accent") }
+            .Background
+        },
+        "codemode" => {
+            let code = plain(pi.wire.text(args, "code"))
+            .Script(if code.contains("background_task") { pi.plugins.redact(code) } else { code })
+        },
+        _ => .Custom(if args is .Null { "" } else { std.json.format_pretty(args.encode()) ?? "" }),
+    }
+    ToolCard { title, view }
+}
+
+priv fn tool_time(ms: u64) -> str {
+    if ms < 60_000 { return "${std.text.fmt_f64_fixed(ms.to_f64() / 1000.0, 1)}s" }
+    let seconds = ms / 1000
+    let minutes = seconds / 60
+    let remainder = "${minutes % 60}m ${seconds % 60}s"
+    if minutes < 60 { remainder } else { "${minutes / 60}h $remainder" }
+}
+
+priv fn price(cost: f64) -> str {
+    let n: u64 = 2
+    let value = cost
+    if cost > 0.0 && cost < 0.01 {
+        while n < 12 && value < 1.0 { value *= 10.0; n += 1 }
+        n -= 1
+    }
+    "$$${std.text.fmt_f64_fixed(cost, n)}"
+}
+
+priv fn nested_calls(calls: Vec<pi.codemode.Call>, theme: Theme, cells: u64, expanded: bool, hint: str, mut rows: Vec<str>) {
+    if calls.is_empty() { return }
+    rows.push("")
+    let first = if expanded { 0 } else { std.num.max(calls.len(), 8) - 8 }
+    if first > 0 { rows.push(theme.paint("muted", clip("... ($first earlier calls$hint)", cells))) }
+    let total: f64 = 0.0
+    let priced: u64 = 0
+    for i in 0..calls.len() {
+        let call = calls[i]
+        if call.cost is .Some(cost) && cost > 0.0 { total += cost; priced += 1 }
+        if i < first { continue }
+        let row = Rich {}
+        match call.status {
+            "ok" => row.add("✓", "success"),
+            "cancelled" => row.add("⊘", "muted"),
+            "error" => row.add("✗", "error"),
+            _ => row.add("…", "warning"),
+        }
+        row.add(" ${line(call.name)}", "toolTitle")
+        if !call.args.is_empty() {
+            let args = if call.name.contains("background_task") { pi.plugins.redact(line(call.args)) } else { line(call.args) }
+            let text = if expanded { args.clone() } else { clip(args, 80, "...") }
+            row.add(" $text", "muted")
+        }
+        if call.duration_ms is .Some(ms) && ms >= 0.0 {
+            let value = if ms < 1000.0 { "${ms.round().to_u64()}ms" } else { "${std.text.fmt_f64_fixed(ms / 1000.0, 1)}s" }
+            row.add(" $value", "dim")
+        }
+        if call.cost is .Some(cost) && cost > 0.0 { row.add(" ${price(cost)}", "dim") }
+        if expanded && !call.error.is_empty() { row.add("\n    ${plain(call.error).replace("\n", "\n    ")}", "error") }
+        rows.append_move(row.rows(theme, cells))
+    }
+    if priced > 1 { rows.push(theme.paint("muted", clip("Model calls: ${price(total)}", cells))) }
+}
+
+priv fn code_lines(text: str, lang: str, theme: Theme, cells: u64, max: u64, hint: str, mut rows: Vec<str>) {
+    let lines = text.trim_end().lines()
+    let count = std.num.min(max, lines.len())
+    let painter = Highlighter.new(lang)
+    for i in 0..count {
+        if lang.is_empty() {
+            let rich = Rich {}
+            rich.add(lines[i], "toolOutput")
+            rows.append_move(rich.rows(theme, cells))
+        } else { rows.append_move(painter.line(lines[i]).rows(theme, cells)) }
+    }
+    if count < lines.len() {
+        let more = "... (${lines.len() - count} more lines, ${lines.len()} total$hint)"
+        rows.push(theme.paint("muted", clip(more, cells)))
+    }
+}
+
+priv fn preview(text: str, count: u64, tail: bool, theme: Theme, cells: u64, role: str, hint: str, mut rows: Vec<str>) {
+    for row in move compact_output(text, cells, count, tail, hint) { rows.push(theme.paint(role, clip(row, cells))) }
+}
+
+priv fn render_tool(card: ToolCard, item: Bubble, theme: Theme, cells: u64, expanded: bool, gallery: Gallery, hint: str) -> Vec<str> {
+    let rows = card.title.rows(theme, cells)
+    let code_limit = if expanded { std.u64.MAX } else { 10 }
+    let output_limit = if expanded { std.u64.MAX } else { 5 }
+    let error = item.kind == .Error
+    let text = plain(item.body).trim_end()
+    if !gallery.enabled || gallery.protocol == .None {
+        for index in item.images {
+            if !text.is_empty() { text.push("\n") }
+            text.push(gallery.pictures[index].label)
+        }
+    }
+    let role = if error { "error" } else { "toolOutput" }
+    match card.view {
+        .Read(lang) => {
+            if !card.unsupported.is_empty() {
+                rows.push("")
+                let warning = Rich {}
+                warning.add("[${line(card.unsupported)} does not support images; it saw a placeholder instead]", "warning")
+                rows.append_move(warning.rows(theme, cells))
+            }
+            if !text.is_empty() && (expanded || error) {
+                rows.push("")
+                if error { preview(text, code_limit, false, theme, cells, role, hint, mut rows) }
+                else { code_lines(text, lang, theme, cells, code_limit, hint, mut rows) }
+            }
+        },
+        .Write { lang, code } => {
+            if !code.is_empty() { rows.push(""); code_lines(code, lang, theme, cells, code_limit, hint, mut rows) }
+            if error { rows.push(""); preview(text, code_limit, false, theme, cells, role, hint, mut rows) }
+        },
+        .Edit => {
+            if !text.is_empty() {
+                rows.push("")
+                if error { preview(text, code_limit, false, theme, cells, role, hint, mut rows) }
+                else { code_lines(text, "diff", theme, cells, std.u64.MAX, hint, mut rows) }
+            }
+        },
+        .Bash | .Script { .. } => {
+            if card.view is .Script(code) {
+                let code_rows: Vec<str> = []
+                code_lines(code, "js", theme, cells, std.u64.MAX, hint, mut code_rows)
+                if !expanded && code_rows.len() > 10 {
+                    let hidden = code_rows.len() - 10
+                    code_rows.truncate(10)
+                    code_rows.push(theme.paint("muted", clip("... ($hidden more lines$hint)", cells)))
+                }
+                rows.append_move(move code_rows)
+                nested_calls(card.calls, theme, cells, expanded, hint, mut rows)
+            }
+            if !text.is_empty() {
+                rows.push("")
+                preview(text.trim(), output_limit, card.view is .Bash, theme, cells, role, hint, mut rows)
+            }
+            if !card.file.is_empty() && (!expanded || card.view is .Bash) {
+                rows.push(theme.paint("muted", clip("Full output: ${line(card.file)}", cells)))
+            }
+            if card.duration is .Some(ms) {
+                rows.push("")
+                rows.push(theme.paint("muted", clip("Took ${tool_time(ms)}", cells)))
+            }
+        },
+        .Listing(preview_lines) => {
+            if !text.is_empty() {
+                rows.push("")
+                code_lines(text.trim(), "", theme, cells, if expanded { std.u64.MAX } else { preview_lines }, hint, mut rows)
+            }
+        },
+        .Background => {
+            if !text.is_empty() {
+                rows.push("")
+                preview(pi.plugins.redact(text), if expanded { std.u64.MAX } else { 8 }, false, theme, cells, role, hint, mut rows)
+            }
+        },
+        .Custom(args) => {
+            rows.push("")
+            if !args.is_empty() { code_lines(args, "json", theme, cells, std.u64.MAX, hint, mut rows) }
+            preview(text, std.u64.MAX, false, theme, cells, role, hint, mut rows)
+        },
+    }
+    rows
+}

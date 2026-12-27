@@ -1,0 +1,131 @@
+namespace pi.tui.latex
+
+/// Substitute a complete expression only. Unknown notation, incomplete
+/// streams and excessive nesting should remain visible as typed.
+pub fn render(source: str, display: bool = false) -> Option<str> {
+    if source.len() > 16384 { return .None }
+    for c in source.chars() {
+        if c < 32 && !(c is '\n' | '\r' | '\t') || c >= 127 && c < 160 || c >= BOX && c < BOX_LIMIT { return .None }
+    }
+    let p = Parser { source: source.clone() }
+    let line = normalize(sequence(mut p, Context { display }, false) ?? return .None)
+    if p.boxes.is_empty() { return .Some(line.replace(PAD, " ")) }
+    let text = flatten(arrange(p, line) ?? return .None)
+    for c in text.chars() { if c >= BOX && c < BOX_LIMIT { return .None } }
+    .Some(move text)
+}
+
+priv fn deeper(ctx: Context) -> Context fails { Unsupported } {
+    if ctx.depth >= 48 { fail Unsupported {} }
+    Context { depth: ctx.depth + 1, ..ctx }
+}
+
+priv fn skip(text: str, start: u64, horizontal: bool = false) -> u64 {
+    let pos = start
+    while pos < text.len() {
+        if horizontal && !(text.byte(pos) is ' ' | '\t') { break }
+        if !std.text.is_whitespace(std.text.decode_char(text, pos).c) { break }
+        pos += std.text.scalar_len(text.byte(pos))
+    }
+    pos
+}
+
+priv fn advance(mut p: Parser) -> str fails { Unsupported } {
+    let start = p.at
+    if start >= p.source.len() { fail Unsupported {} }
+    p.at += std.text.scalar_len(p.source.byte(start))
+    p.source[start..p.at].clone()
+}
+
+priv fn eat(mut p: Parser, desired: u8) -> bool {
+    if p.at >= p.source.len() || p.source.byte(p.at) != desired { return false }
+    p.at += 1
+    true
+}
+
+priv fn unpad(mut text: str) {
+    if text.ends_with(" ") || text.ends_with("\n") { text = text.trim_end() }
+}
+
+priv fn sequence(mut p: Parser, ctx: Context, group: bool) -> str fails { Unsupported } {
+    let result = ""
+    while p.at < p.source.len() {
+        let c = p.source.byte(p.at)
+        p.at += 1
+        match c {
+            '}' => { if !group { fail Unsupported {} }; return result },
+            '{' => result.push(sequence(mut p, deeper(ctx)?, true)?),
+            '\\' => {
+                let token = command(mut p, deeper(ctx)?)?
+                if token == SQUEEZE {
+                    unpad(mut result)
+                    if result.ends_with(CLOSE) { result = result[..result.len() - 1].clone() }
+                } else { result.push(token) }
+            },
+            '^' | '_' => {
+                unpad(mut result)
+                let script = scripts(mut p, ctx, c)?
+                if result.ends_with(CLOSE) {
+                    result = result[..result.len() - 1].clone()
+                    result.push(script)
+                    result.push(CLOSE)
+                } else { result.push(script) }
+            },
+            '=' | '>' | '<' => {
+                unpad(mut result)
+                result.push(" ")
+                result.push(p.source[p.at - 1..p.at])
+                result.push(" ")
+            },
+            '&' => {},
+            '~' => result.push(" "),
+            '.' => { if !punctuation(mut p, result) { result.push(".") } },
+            _ => {
+                p.at -= 1
+                let next = skip(p.source, p.at)
+                if next > p.at { p.at = next; result.push(" ") }
+                else {
+                    let begin = p.at
+                    p.at += std.text.scalar_len(c)
+                    result.push(p.source[begin..p.at])
+                }
+            },
+        }
+    }
+    if group { fail Unsupported {} }
+    result
+}
+
+priv fn argument(mut p: Parser, context: Context, stack: bool = true) -> str fails { Unsupported } {
+    let ctx = deeper(context)?
+    ctx.stack = ctx.stack && stack
+    p.at = skip(p.source, p.at)
+    if eat(mut p, '{') { return sequence(mut p, ctx, true)? }
+    if eat(mut p, '\\') { return command(mut p, ctx)? }
+    advance(mut p)?
+}
+
+priv fn nested(mut p: Parser, ctx: Context, move value: str, stack: bool = true) -> str fails { Unsupported } {
+    let old = std.mem.take(mut p.source)
+    let at = p.at
+    p.at = 0
+    p.source = move value
+    let child = deeper(ctx)?
+    child.display = child.display && stack
+    child.stack = true
+    child.script = false
+    let result = sequence(mut p, child, false)?
+    p.source = move old
+    p.at = at
+    normalize(result)
+}
+
+priv fn degree(mut p: Parser, ctx: Context) -> str fails { Unsupported } {
+    p.at = skip(p.source, p.at, true)
+    if !eat(mut p, '[') { return "2" }
+    let start = p.at
+    let end = start + (p.source[start..].find("]") ?? fail Unsupported {})
+    let raw = p.source[start..end].clone()
+    p.at = end + 1
+    nested(mut p, ctx, move raw)?
+}

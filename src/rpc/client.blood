@@ -1,0 +1,255 @@
+namespace pi.rpc
+
+/// Settings for a separate bpi (or pi) process. Environment overrides are
+/// applied to the inherited environment, exactly once at spawn.
+pub struct Options {
+    pub executable: str = "bpi",
+    pub cwd: str = "",
+    pub provider: str = "",
+    pub model: str = "",
+    pub args: Vec<str> = [],
+    pub env: Map<str, str> = Map.new(),
+}
+
+/// Keep the ticket to wait for a particular request. Other replies and
+/// unsolicited events stay queued until the caller takes them.
+pub struct Ticket {
+    pub id: str,
+    pub command: str,
+}
+
+pub struct Client {
+    priv child: std.sys.IoChild,
+    priv output: pi.kernel.Lines = pi.kernel.Lines.new(),
+    priv errors: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv serial: u64 = 0,
+    priv pending: Set<str> = Set.new(),
+    priv replies: Map<str, std.json.Value> = Map.new(),
+    priv events: std.VecDeque<std.json.Value> = std.VecDeque.new<std.json.Value>(),
+    priv terminated: str = "",
+}
+
+pub fn Client.start(options: Options = Options {}) -> Client needs { std.sys.Env, std.sys.Process } fails { pi.Problem } {
+    let cmd = std.sys.command(options.executable)
+    cmd.args = ["--mode", "rpc"]
+    if !options.provider.is_empty() { cmd.args.push("--provider"); cmd.args.push(options.provider.clone()) }
+    if !options.model.is_empty() { cmd.args.push("--model"); cmd.args.push(options.model.clone()) }
+    cmd.args.append_move(options.args.clone())
+    if !options.cwd.is_empty() { cmd.cwd = options.cwd.clone() }
+    if !options.env.is_empty() {
+        let entries: Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            if !options.env.contains(key) { entries.push("$key=$value") }
+        }
+        for key in options.env.keys_view() { entries.push("$key=${options.env.get(key) ?? ""}") }
+        cmd.env = .Some(move entries)
+    }
+    let streams = std.sys.SpawnOptions.piped()
+    streams.own_group = true
+    let child = std.sys.spawn_io(cmd, streams) catch { err => fail pi.io_problem(err) }
+    Client { child }
+}
+
+pub fn Client.pid(client: Client) -> u32 { client.child.pid() }
+
+/// Closing stdin gives the session a chance to release tasks and save state.
+/// The child and its group cannot outlive a failed or unresponsive shutdown.
+pub fn Client.close(move client: Client) needs { std.sys.Process } {
+    client.child.close_stdin()
+    if (client.child.wait_within(1_000_000_000) ?? .None).is_some() {
+        let _ = client.child.close_exit() ?? return
+    } else { client.child.abort() }
+}
+
+pub fn Client.stderr(mut client: Client) -> str {
+    for _ in 0..64 {
+        let count = client.child.read_stderr_within(mut client.errors, 0) ?? break
+        if count == 0 { break }
+        let n = client.errors.len()
+        if n > 1_048_576 { client.errors.consume(n - 1_048_576) }
+    }
+    std.text.from_utf8_lossy(client.errors.view_of())
+}
+
+priv fn Client.exited(mut client: Client) -> pi.Problem {
+    if !client.terminated.is_empty() { return pi.problem(client.terminated) }
+    let status = client.child.wait_within(50_000_000) ?? .None
+    let text = match status {
+        .Some(.Code(code)) => "Agent process exited (code=$code signal=null)",
+        .Some(.Signal(signal)) => "Agent process exited (code=null signal=$signal)",
+        _ => "Agent process closed its output stream",
+    }
+    let errors = client.stderr().trim()
+    if !errors.is_empty() { text.push("\n$errors") }
+    client.terminated = text.clone()
+    pi.problem(text)
+}
+
+priv fn Client.write(mut client: Client, frame: std.json.Value) fails { pi.Problem } {
+    if !client.terminated.is_empty() || (client.child.try_wait() ?? .None).is_some() { fail client.exited() }
+    client.child.write_all("${frame.encode()}\n") catch {
+        err => {
+            if (client.child.try_wait() ?? .None).is_some() { fail client.exited() }
+            fail pi.io_problem(err)
+        },
+    }
+}
+
+pub fn Client.send(mut client: Client, command: pi.RpcCommand) -> Ticket fails { pi.Problem } {
+    let data = payload(command)
+    client.serial += 1
+    let id = "req_${client.serial}"
+    client.write(pi.wire.overlay(data, pi.wire.object([("id", pi.wire.string(id))])))?
+    let _ = client.pending.insert(id.clone())
+    Ticket { id, command: pi.wire.text(data, "type") }
+}
+
+pub enum Answer {
+    Cancelled,
+    Confirm { confirmed: bool },
+    Value { value: str },
+}
+
+pub fn Client.respond(mut client: Client, id: str, answer: Answer) fails { pi.Problem } {
+    let detail = match answer {
+        .Cancelled => ("cancelled", std.json.Value.Bool(true)),
+        .Confirm(yes) => ("confirmed", std.json.Value.Bool(yes)),
+        .Value(text) => ("value", pi.wire.string(text)),
+    }
+    client.write(pi.wire.object([("type", .Str("extension_ui_response")), ("id", pi.wire.string(id)), detail]))?
+}
+
+priv fn until(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + std.num.min(timeout_ms, 86_400_000) * 1_000_000
+}
+
+/// Handle one complete frame. The child API drains both pipes while reading
+/// stdout. Collect its stderr too for diagnostics and bound the retained tail.
+priv fn Client.read(mut client: Client, deadline: u64) -> bool needs { std.sys.Clock } fails { pi.Problem } {
+    loop {
+        if client.output.take("RPC frame")? is .Some(line) {
+            let data = std.json.Value.parse(line) ?? continue
+            let kind = pi.wire.text(data, "type")
+            if kind.is_empty() { continue }
+            if kind == "response" {
+                let id = pi.wire.text(data, "id")
+                if client.pending.contains(id) { client.replies.insert(move id, move data) }
+            } else { client.events.push_back(move data) }
+            return true
+        }
+        if client.output.eof || !client.terminated.is_empty() { fail client.exited() }
+        let now = std.sys.Clock.now()
+        let ns = if now < deadline { deadline - now } else { 0 }
+        let count = client.child.read_stdout_within(mut client.output.pending, ns) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return false,
+            err => fail pi.io_problem(err),
+        }
+        if count == 0 { client.output.eof = true }
+    }
+}
+
+pub fn Client.ready(client: Client, ticket: Ticket) -> bool { client.replies.contains(ticket.id) }
+
+pub fn Client.poll(mut client: Client, timeout_ms: u64 = 0) -> bool needs { std.sys.Clock } fails { pi.Problem } {
+    client.read(until(timeout_ms))?
+}
+
+pub fn Client.take_event(mut client: Client) -> Option<std.json.Value> { client.events.pop_front() }
+
+pub fn Client.next(mut client: Client, timeout_ms: u64 = 0) -> Option<std.json.Value>
+    needs { std.sys.Clock } fails { pi.Problem } {
+    let deadline = until(timeout_ms)
+    loop {
+        if client.events.pop_front() is .Some(event) { return .Some(move event) }
+        if !client.read(deadline)? { return .None }
+        if client.events.len() == 0 && std.sys.Clock.now() >= deadline { return .None }
+    }
+}
+
+/// A timeout leaves the request pending for a later wait or an explicit
+/// abort. A received reply is consumed once, for success and failure alike.
+pub fn Client.wait(mut client: Client, ticket: Ticket, timeout_ms: u64 = 60_000) -> std.json.Value
+    needs { std.sys.Clock } fails { pi.Problem } {
+    if !client.pending.contains(ticket.id) { fail pi.problem("No pending request ${ticket.id}.") }
+    let deadline = until(timeout_ms)
+    while !client.ready(ticket) {
+        if !client.read(deadline)? || !client.ready(ticket) && std.sys.Clock.now() >= deadline {
+            fail pi.problem("Timeout waiting for ${ticket.command}. Stderr: ${client.stderr()}")
+        }
+    }
+    let _ = client.pending.remove(ticket.id)
+    let reply = client.replies.remove(ticket.id) ?? fail pi.problem("Missing RPC response.")
+    if !pi.wire.flag(reply, "success") {
+        fail pi.problem(pi.wire.text(reply, "error", "RPC command failed: ${ticket.command}"))
+    }
+    reply.get("data") ?? .Null
+}
+
+pub fn Client.call(mut client: Client, command: pi.RpcCommand, timeout_ms: u64 = 60_000) -> std.json.Value
+    needs { std.sys.Clock } fails { pi.Problem } {
+    let ticket = client.send(command)?
+    client.wait(ticket, timeout_ms)?
+}
+
+pub fn Client.collect(mut client: Client, timeout_ms: u64 = 60_000) -> Vec<std.json.Value>
+    needs { std.sys.Clock } fails { pi.Problem } {
+    let deadline = until(timeout_ms)
+    let result: Vec<std.json.Value> = []
+    loop {
+        if client.events.pop_front() is .Some(event) {
+            let settled = pi.wire.text(event, "type") == "agent_settled"
+            result.push(move event)
+            if settled { return result }
+        } else if std.sys.Clock.now() >= deadline || !client.read(deadline)? {
+            fail pi.problem("Timeout waiting for agent to become idle. Stderr: ${client.stderr()}")
+        }
+    }
+}
+
+pub fn Client.prompt_and_wait(mut client: Client, message: str, images: Vec<pi.ai.Block> = [], timeout_ms: u64 = 60_000)
+    -> Vec<std.json.Value> needs { std.sys.Clock } fails { pi.Problem } {
+    let deadline = until(timeout_ms)
+    let result = client.call(.Prompt { message: message.clone(), images: images.clone() }, timeout_ms)?
+    if pi.wire.text(result, "disposition") == "handled" {
+        let events: Vec<std.json.Value> = []
+        while !client.events.is_empty() { events.push(client.take_event() ?? break) }
+        return events
+    }
+    let now = std.sys.Clock.now()
+    client.collect(if now < deadline { (deadline - now + 999999) / 1000000 } else { 0 })?
+}
+
+pub fn Client.wait_for_idle(mut client: Client, timeout_ms: u64 = 60_000)
+    needs { std.sys.Clock } fails { pi.Problem } {
+    let deadline = until(timeout_ms)
+    loop {
+        if client.take_event() is .Some(event) {
+            if pi.wire.text(event, "type") == "agent_settled" { return }
+        } else if std.sys.Clock.now() >= deadline || !client.read(deadline)? {
+            fail pi.problem("Timeout waiting for agent to become idle. Stderr: ${client.stderr()}")
+        }
+    }
+}
+
+pub fn Client.state(mut client: Client) -> pi.State needs { std.sys.Clock } fails { pi.Problem } {
+    let data = client.call(.GetState)?
+    std.json.decode<pi.State>(data.encode()) catch { err => fail pi.problem("Invalid state: ${err.format()}") }
+}
+
+pub fn Client.stats(mut client: Client) -> pi.Stats needs { std.sys.Clock } fails { pi.Problem } {
+    let data = client.call(.GetSessionStats)?
+    std.json.decode<pi.Stats>(data.encode()) catch { err => fail pi.problem("Invalid session statistics: ${err.format()}") }
+}
+
+pub fn Client.last_text(mut client: Client) -> Option<str> needs { std.sys.Clock } fails { pi.Problem } {
+    let data = client.call(.GetLastAssistantText)?
+    pi.wire.field(data, "text").as_str()
+}
+
+@inline
+pub fn with_client<T>(options: Options, run: |mut Client| -> T from {} fails E)
+    -> T from {} needs { std.sys.Env, std.sys.Process } fails { pi.Problem, E } {
+    let client = Client.start(options)?
+    defer client.close()
+    run(mut client)?
+}

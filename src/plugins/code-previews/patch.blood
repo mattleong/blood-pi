@@ -1,0 +1,168 @@
+namespace pi.previews
+
+/// Project the native line script into the short, numbered format used
+/// by previews. Keep the newline itself in the comparison. A CRLF-only
+/// change needs visible evidence even when both lines look identical.
+priv fn physical_line(lines: Vec<str>, index: u64) -> (str, str) {
+    let line = lines[index]
+    if index + 1 == lines.len() { return (line.clone(), "") }
+    if line.ends_with("\r") { return (line[..line.len() - 1].clone(), "␍␊") }
+    (line.clone(), "␊")
+}
+
+priv fn changed_line(lines: Vec<str>, index: u64, other: Vec<str>, offset: u64, paired: bool) -> str {
+    let (text, ending) = physical_line(lines, index)
+    if paired && !ending.is_empty() {
+        let (value, suffix) = physical_line(other, offset)
+        if value == text && suffix != ending { return "$text$ending" }
+    }
+    text
+}
+
+priv fn surrounding(run: diff.Edit, next: Vec<str>, leading: bool, trailing: bool, mut rows: Vec<str>) {
+    let left = if leading { std.num.min(run.b_len, 3) } else { 0 }
+    let right = if trailing { run.b_len - std.num.min(run.b_len, 3) } else { run.b_len }
+    for i in 0..left {
+        let index = run.b_start + i
+        rows.push(" ${index + 1} ${physical_line(next, index).0}")
+    }
+    if leading && trailing && right > left { rows.push("...") }
+    for i in std.num.max(left, right)..run.b_len {
+        let index = run.b_start + i
+        rows.push(" ${index + 1} ${physical_line(next, index).0}")
+    }
+}
+
+pub fn difference(before: str, after: str, heading: bool = true) -> str {
+    if before == after { return "" }
+    let old = before.split("\n")
+    let next = after.split("\n")
+    let edits = diff.diff_lines(before, after)
+    let rows: Vec<str> = []
+    let first: u64 = 0
+    let i: u64 = 0
+    while i < edits.len() {
+        let run = edits[i]
+        if run.op == .Equal {
+            surrounding(run, next, first != 0, i + 1 < edits.len(), mut rows)
+            i += 1
+            continue
+        }
+        if first == 0 { first = run.b_start + 1 }
+        let removed: u64 = 0
+        let added: u64 = 0
+        while i < edits.len() && edits[i].op != .Equal {
+            removed += edits[i].a_len
+            added += edits[i].b_len
+            i += 1
+        }
+        for j in 0..removed {
+            let index = run.a_start + j
+            let text = changed_line(old, index, next, run.b_start + j, j < added)
+            rows.push("-${index + 1} $text")
+        }
+        for j in 0..added {
+            let index = run.b_start + j
+            let text = changed_line(next, index, old, run.a_start + j, j < removed)
+            rows.push("+${index + 1} $text")
+        }
+    }
+    if first == 0 { return "" }
+    let body = std.text.join(rows, "\n")
+    if heading { "@@ $first @@\n$body" } else { body }
+}
+
+@derive(Copy)
+pub struct Delta {
+    pub additions: u64 = 0,
+    pub removals: u64 = 0,
+    pub hunks: u64 = 0,
+    pub replacements: u64 = 0,
+    pub insertions: u64 = 0,
+    pub deletions: u64 = 0,
+}
+
+priv fn Delta.group(mut d: Delta, added: u64, removed: u64) {
+    if added == 0 && removed == 0 { return }
+    d.hunks += 1
+    d.additions += added
+    d.removals += removed
+    if added > 0 && removed > 0 { d.replacements += 1 }
+    if added > removed { d.insertions += added - removed }
+    else { d.deletions += removed - added }
+}
+
+pub fn Delta.read(text: str) -> Delta {
+    let d = Delta {}
+    let added: u64 = 0
+    let removed: u64 = 0
+    for row in text.lines() {
+        if row.starts_with("+") && !row.starts_with("+++") { added += 1 }
+        else if row.starts_with("-") && !row.starts_with("---") { removed += 1 }
+        else if added + removed != 0 {
+            d.group(added, removed)
+            added = 0
+            removed = 0
+        }
+    }
+    d.group(added, removed)
+    d
+}
+
+pub fn Delta.label(d: Delta) -> str {
+    if d.hunks == 0 { return "" }
+    "+${d.additions} −${d.removals}"
+}
+
+pub fn Delta.description(d: Delta) -> str {
+    let parts: Vec<str> = []
+    if d.replacements != 0 { parts.push(counted(d.replacements, "replacement")) }
+    if d.insertions != 0 { parts.push(counted(d.insertions, "insertion")) }
+    if d.deletions != 0 { parts.push(counted(d.deletions, "deletion")) }
+    if parts.is_empty() { "changes" } else { std.text.join(parts, ", ") }
+}
+
+priv fn shows(shown: Set<str>, text: str) -> bool {
+    if text.is_empty() { return shown.contains("") }
+    let rows = text.split("\n")
+    let count = rows.len() - if text.ends_with("\n") { 1 } else { 0 }
+    for i in 0..count { if !shown.contains(rows[i]) { return false } }
+    true
+}
+
+/// A diff can elide the request only when it actually shows every
+/// requested line on the correct side. In particular a sparse overwrite
+/// must still offer the complete contents in the expanded view.
+pub fn covered(e: Entry, diff: str) -> bool {
+    let write = e.renderer == .Write
+    let content = pi.wire.text(e.args, "content")
+    if write && lines_of(content) > 80 { return false }
+    let old: Set<str> = Set.new()
+    let next: Set<str> = Set.new()
+    for row in diff.split("\n") {
+        let line = Line.parse(row)
+        if line.prefix.len() < 3 { continue }
+        if !write && line.sign != "+" { old.insert(line.text.clone()) }
+        if line.sign != "-" { next.insert(move line.text) }
+    }
+    if write { return shows(next, content) }
+    let input = pi.tools.Edit.prepare(e.args) ?? return false
+    input.edits.all { edit => shows(old, edit.old_text) && shows(next, edit.new_text) }
+}
+
+pub fn confirmation(text: str, write: bool) -> bool {
+    if write { matches(r#"^Successfully wrote (?:\d+ bytes )?to [^\n]+$"#, text) }
+    else { matches(r#"^Successfully replaced (?:\d+ block\(s\)|text) in [^\n]+\.$"#, text) }
+}
+
+test "line projection retains newline changes, blank lines and discontinuities" {
+    assert difference("x\n", "x") == "@@ 1 @@\n-1 x␊\n+1 x"
+    assert difference("x\r\n", "x\n") == "@@ 1 @@\n-1 x␍␊\n+1 x␊"
+    assert difference("a\n\nb\n", "") == "@@ 1 @@\n-1 a\n-2 \n-3 b"
+    assert difference("", "a\n") == "@@ 1 @@\n+1 a"
+    let gap = std.text.repeat("keep\n", 10)
+    let patch = difference("AA\n${gap}end", "bb\ncc\n${gap}last")
+    assert patch.contains("\n...\n") && patch.ends_with("\n-12 end\n+13 last")
+    let summary = Delta.read(patch)
+    assert summary.label() == "+3 −2" && summary.description() == "2 replacements, 1 insertion"
+}

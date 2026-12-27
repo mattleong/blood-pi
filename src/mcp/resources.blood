@@ -1,0 +1,130 @@
+namespace pi.mcp
+
+priv fn eligible(s: Server) -> bool { s.state == .Connected && s.resources && s.config.exposure != .Hidden }
+
+priv fn source(pool: Pool, name: str) -> u64 fails { pi.Problem } {
+    let names: Vec<str> = []
+    for i in 0..pool.servers.len() {
+        let s = pool.servers[i]
+        if !eligible(s) { continue }
+        if s.name == name { return i }
+        names.push(s.name.clone())
+    }
+    let message = "MCP server \"$name\" has no resources"
+    if !names.is_empty() { message.push(". Servers with resources: ${std.text.join(names, ", ")}") }
+    fail pi.problem(message)
+}
+
+priv fn read_contents(mut s: Server, uri: str, temp: str, mut output: pi.tools.Output) -> std.json.Value
+    needs { IO } fails { pi.Problem } {
+    if uri.is_empty() { fail pi.problem("uri must be provided") }
+    if uri.starts_with("ui://") { fail pi.problem("Invalid MCP resource URI.") }
+    let reply = s.request("resources/read", pi.wire.object([("uri", pi.wire.string(uri))]))?
+    let parts = pi.wire.items(pi.wire.field(reply, "contents"))
+    let many = parts.len() > 1
+    let contents: Vec<std.json.Value> = []
+    for item in move parts {
+        if many { output.content.push(pi.ai.Block.text("${pi.wire.text(item, "uri")}:")) }
+        output.content.push(resource_block(item, temp)?)
+        contents.push(pi.wire.without(item, "_meta"))
+    }
+    if contents.is_empty() { output.content.push(pi.ai.Block.text("Resource $uri is empty.")) }
+    pi.wire.object([("server", pi.wire.string(s.name)), ("uri", pi.wire.string(uri)), ("contents", pi.wire.array(move contents))])
+}
+
+priv struct ResourcePage {
+    items: Vec<std.json.Value> = [],
+    cursor: Option<str> = .None,
+}
+
+/// A named request returns one page. Unscoped discovery drains each
+/// server independently and exposes only complete per-server results.
+priv fn page(mut s: Server, field: str, cursor: str, all: bool) -> ResourcePage needs { IO } fails { pi.Problem } {
+    let templates = field == "resourceTemplates"
+    let method = if templates { "resources/templates/list" } else { "resources/list" }
+    let next = cursor.clone()
+    let seen: Set<str> = Set.new()
+    let result = ResourcePage {}
+    loop {
+        if pi.Progress.cancelled() { fail pi.problem("Operation aborted") }
+        let params = if next.is_empty() { std.json.Value.Null } else { pi.wire.object([("cursor", pi.wire.string(next))]) }
+        let reply = s.request(method, params)?
+        let .Some(.List { items }) = reply.get_view(field) else { fail pi.problem("Invalid MCP $field listing.") }
+        for i in 0..items.len() {
+            let item = items[i]
+            let uri = pi.wire.text(item, if templates { "uriTemplate" } else { "uri" })
+            if uri.starts_with("ui://") || pi.wire.text(item, "mimeType").starts_with("text/html;profile=mcp-app") { continue }
+            let fields = pi.wire.without(pi.wire.without(item, "icons"), "_meta")
+            let entry = pi.wire.overlay(fields, pi.wire.object([("server", pi.wire.string(s.name))]))
+            result.items.push(move entry)
+        }
+        let .Some(.Str(c)) = reply.get_view("nextCursor") else { break }
+        if !all { result.cursor = .Some(c.clone()); break }
+        if c.is_empty() { break }
+        next = c.clone()
+        if !seen.insert(next.clone()) || seen.len() > 1024 { fail pi.problem("Invalid MCP resource cursor.") }
+    }
+    result
+}
+
+priv fn across_servers(mut pool: Pool, field: str) -> std.json.Value needs { IO, std.tasks.Tasks } fails { pi.Problem } {
+    let indices = [i for i in 0..pool.servers.len() if eligible(pool.servers[i])]
+    indices.sort_by { a, b =>
+        if a == b { .Equal }
+        else if pool.servers[a].name < pool.servers[b].name { .Less }
+        else { .Greater }
+    }
+    let results = std.tasks.par_map(indices.view_of()) { index =>
+        let server = pool.servers[index].clone()
+        let response = try page(mut server, field, "", true)
+        (index, server, response)
+    }
+    let items: Vec<std.json.Value> = []
+    let errors: Vec<std.json.Value> = []
+    for (index, server, response) in move results {
+        // Retain session renewal, request sequence and peer state even
+        // if a later page failed. A later request must see the new state.
+        pool.servers[index] = move server
+        match move response {
+            .Ok(list) => items.append_move(move list.items),
+            .Err(reason) => errors.push(pi.wire.object([
+                ("server", pi.wire.string(pool.servers[index].name)), ("error", .Str(move reason.message)),
+            ])),
+        }
+    }
+    if pi.Progress.cancelled() { fail pi.problem("Operation aborted") }
+    let doc = std.json.object()
+    doc.push(field, pi.wire.array(move items))
+    if !errors.is_empty() { doc.push("errors", pi.wire.array(move errors)) }
+    doc.finish()
+}
+
+priv fn resource_call(mut pool: Pool, name: str, args: std.json.Value, temp: str) -> pi.tools.Outcome
+    needs { IO, std.tasks.Tasks } fails { pi.Problem } {
+    let server = pi.wire.text(args, "server").trim()
+    let cursor = pi.wire.text(args, "cursor").trim()
+    let field = if name == "list_mcp_resource_templates" { "resourceTemplates" } else { "resources" }
+    let details = pi.wire.object([("server", pi.wire.string(server)), ("tool", pi.wire.string(name))])
+    let output = pi.tools.Output { content: [], details: .Some(details) }
+    let read = name == "read_mcp_resource"
+    let payload = if read {
+        if server.is_empty() { fail pi.problem("server must be provided") }
+        let i = source(pool, server)?
+        read_contents(mut pool.servers[i], pi.wire.text(args, "uri").trim(), temp, mut output)?
+    } else if server.is_empty() {
+        if !cursor.is_empty() { fail pi.problem("cursor can only be used when a server is specified") }
+        across_servers(mut pool, field)?
+    } else {
+        let i = source(pool, server)?
+        let list = page(mut pool.servers[i], field, cursor, false)?
+        let data = std.json.object()
+        data.push("server", pi.wire.string(server))
+        data.push(field, pi.wire.array(move list.items))
+        if move list.cursor is .Some(next) { data.push("nextCursor", .Str(next)) }
+        data.finish()
+    }
+    if !read { output.content.push(pi.ai.Block.text(payload.encode())) }
+    output.structured_content = .Some(move payload)
+    limit(mut output, temp)
+    pi.tools.Outcome { output }
+}

@@ -1,0 +1,98 @@
+namespace pi.tui
+
+/// Index siblings by their parent node and name. Directories keep their
+/// first-seen position, even for non-contiguous paths in find output.
+priv struct PathNode {
+    name: str,
+    depth: u64 = 0,
+    entries: u64 = 0,
+    children: Vec<u64> = [],
+}
+
+priv fn relative_tree(lines: Vec<str>) -> Option<Vec<PathNode>> {
+    let branch = false
+    for line in lines {
+        if line.starts_with("/") { return .None }
+        if line.contains("/") { branch = true }
+    }
+    if !branch || lines.len() > 32_768 { return .None }
+    let folders: Map<str, u64> = Map.new()
+    let nodes: Vec<PathNode> = [PathNode { name: "" }]
+    let extras: Vec<str> = []
+    for line in lines {
+        if line.is_empty() || line.starts_with("[") && line.ends_with("]") { extras.push(line.clone()); continue }
+        let path = if line.starts_with("./") { line[2..].clone() } else { line.clone() }
+        let parts = [word.clone() for word in path.split("/") if !word.is_empty()]
+        if parts.is_empty() || parts.len() > 128 || nodes.len() + parts.len() > 65_536 { return .None }
+        let parent: u64 = 0
+        for i in 0..parts.len() {
+            let branch = i + 1 < parts.len() || line.ends_with("/")
+            let key = "$parent/${parts[i]}"
+            if branch && folders.get_view(key) is .Some(existing) {
+                parent = existing.to_owned()
+                continue
+            }
+            let pos = nodes.len()
+            let name = if branch { "${parts[i]}/" } else { parts[i].clone() }
+            if branch { folders.insert(move key, pos) }
+            nodes[parent].children.push(pos)
+            nodes.push(PathNode { name, depth: i })
+            parent = pos
+        }
+        nodes[parent].entries += 1
+    }
+    for extra in move extras {
+        let i = nodes.len()
+        nodes[0].children.push(i)
+        nodes.push(PathNode { name: extra, entries: 1 })
+    }
+    .Some(move nodes)
+}
+
+priv fn path_entry(path: str, depth: u64, icons: str, cells: u64, theme: Theme, mut rows: Vec<str>) {
+    let row = Rich {}
+    let indent = if cells > 4 { std.num.min(depth * 2, cells - 4) } else { 0 }
+    if indent > 0 { row.add(std.text.repeat(" ", indent), "dim") }
+    if !path.is_empty() && !path.starts_with("[") { row.add(file_icon(path, icons), "dim") }
+    row.add(path, if path.ends_with("/") { "accent" } else { "toolOutput" })
+    rows.append_move(row.rows(theme, cells))
+}
+
+priv fn path_list(text: str, settings: pi.previews.Settings, cells: u64, theme: Theme, expanded: bool) -> Vec<str> {
+    let rows: Vec<str> = []
+    let lines = text.trim_end().lines()
+    let w = window(lines.len(), if expanded { 0 } else { settings.path_list_collapsed_lines })
+    path_group([lines[i].clone() for i in 0..w.head], settings, cells, theme, mut rows)
+    if w.hidden != 0 { rows.push(hidden_row(w.hidden, "path", cells, theme)) }
+    if w.tail > 0 { path_group([lines[i].clone() for i in w.head + w.hidden..lines.len()], settings, cells, theme, mut rows) }
+    rows
+}
+
+priv fn path_group(lines: Vec<str>, settings: pi.previews.Settings, cells: u64, theme: Theme, mut rows: Vec<str>) {
+    let n = lines.len()
+    if relative_tree(lines) is .Some(tree) {
+        let stack: Vec<u64> = [0]
+        let count: u64 = 0
+        while count < n {
+            let at = stack.pop() ?? break
+            let node = tree[at]
+            if at != 0 {
+                path_entry(node.name, node.depth, settings.path_icons, cells, theme, mut rows)
+                count += node.entries
+            }
+            let child = node.children.len()
+            while child > 0 { child -= 1; stack.push(node.children[child]) }
+        }
+    } else {
+        for i in 0..n { path_entry(lines[i], 0, settings.path_icons, cells, theme, mut rows) }
+    }
+}
+
+test "preview listings group noncontiguous siblings without merging roots" {
+    let theme = Theme.load("dark", .None, false)?
+    let settings = pi.previews.Settings { path_icons: "off" }
+    let path = "src/a.ts\ntests/b.ts\nsrc/c.ts\nsrc/lib/d.ts\ntests/e.ts"
+    let lines = path_list(path, settings, 100, theme, false)
+    assert lines == ["src/", "  a.ts", "  c.ts", "  lib/", "    d.ts", "tests/", "  b.ts", "  e.ts"]
+    assert path_list("/\n/etc/hosts\netc/passwd", settings, 100, theme, false) == ["/", "/etc/hosts", "etc/passwd"]
+}

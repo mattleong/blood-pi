@@ -1,0 +1,113 @@
+namespace pi
+
+/// The diagnostics log is independent of chat history. Decode only known
+/// fields, sanitizing old entries as well as newly recorded ones.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ChildWarning {
+    at: str,
+    @std.Json(omit_empty) session: str = "",
+    run_id: str,
+    @std.Json(omit_empty) profile: str = "",
+    @std.Json(omit_empty) agent: str = "",
+    model: str,
+    effort: str,
+    @std.Json(omit_empty) route_source: str = "",
+    @std.Json(omit_empty) candidate_index: Option<u64> = .None,
+    write_intent: agents.Access,
+    @std.Json(omit_empty) writer_workspace_mode: str = "",
+    depth: u64,
+    cwd: str,
+    warning: str,
+}
+
+priv fn warning_field(text: str, chars: u64 = 128) -> str {
+    kernel.clipped(tui.line(plugins.redact(text)).trim(), chars)
+}
+
+priv fn ChildWarning.clean(mut entry: ChildWarning) {
+    entry.at = warning_field(entry.at, 64)
+    entry.session = warning_field(entry.session)
+    entry.run_id = warning_field(entry.run_id)
+    entry.profile = warning_field(entry.profile)
+    entry.agent = warning_field(entry.agent)
+    entry.model = warning_field(entry.model, 256)
+    entry.effort = warning_field(entry.effort)
+    entry.route_source = warning_field(entry.route_source)
+    entry.writer_workspace_mode = warning_field(entry.writer_workspace_mode)
+    entry.cwd = warning_field(entry.cwd, 1024)
+    entry.warning = warning_field(entry.warning, 2000)
+}
+
+priv fn ChildWarning.from_run(c: agents.Card, text: str) -> ChildWarning needs { std.sys.Clock } {
+    let mode = if c.who.access == .Writer { wire.value(c.choice.isolation).as_str() ?? "" } else { "" }
+    let entry = ChildWarning {
+        at: iso_now(), session: c.who.root.clone(), run_id: c.who.id.clone(), profile: c.profile.name(), agent: c.role.clone(),
+        model: c.choice.model.clone(), effort: c.choice.effort.name(), route_source: c.choice.source.clone(),
+        candidate_index: .Some(c.choice.candidate), write_intent: c.who.access, writer_workspace_mode: mode,
+        depth: c.who.depth, cwd: c.cwd.clone(), warning: text.clone(),
+    }
+    entry.clean()
+    entry
+}
+
+priv fn warning_entries(path: str) -> Vec<ChildWarning> needs { std.sys.Fs } fails { Problem } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        e => fail io_problem(e),
+    }
+    if st.kind != .File || st.nlink > 1 || st.len > 4194304 { fail problem("Expected a regular child warning record.") }
+    let document = std.json.Value.parse(read_text(path)?) ?? fail problem("Malformed child warning record.")
+    if !document.is_object() { fail problem("Expected a child warning record.") }
+    let rows: Vec<ChildWarning> = []
+    if document.get_view("warnings") is .Some(.List { items }) {
+        let i = items.len()
+        while i > 0 && rows.len() < 200 {
+            i -= 1
+            let entry = std.json.decode<ChildWarning>(items[i].encode()) ?? continue
+            entry.clean()
+            rows.push(move entry)
+        }
+    }
+    rows.reverse()
+    rows
+}
+
+/// The supervisor has already delivered the warning. Hold only the
+/// document lock while updating this bounded, best-effort record.
+priv fn record_child_warning(a: Agent, text: str) needs { Runtime } fails { Problem } {
+    let caller = a.native.caller
+    let receipt = agents.Supervisor.read(caller.root, caller.id) ?? return
+    let entry = ChildWarning.from_run(receipt.card, text)
+    let root = evidence_root(a.config.paths)?
+    let path = "$root/child-warnings.json"
+    if (std.sys.Fs.resolve(path) ?? "") != path { fail problem("Unexpected child warning record location.") }
+    let guard = provide { Progress.Quiet } { wait_for_store(path, 500)? }
+    defer unlock_store(move guard)
+    let rows = warning_entries(path)?
+    if rows.len() >= 200 { let _ = rows.remove(0) ?? return }
+    rows.push(move entry)
+    let value = wire.object([("warnings", wire.value(rows))])
+    private_atomic(path, "${value.encode()}\n") catch { e => fail io_problem(e) }
+}
+
+priv fn recent_warnings(paths: Paths) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let file = paths.global("subagents/child-warnings.json")
+    let issue = "Subagent warnings · can't read $file. New warnings cannot be saved."
+    let dir = std.sys.Fs.lstat(paths.global("subagents")) ?? return "Subagent warnings · none recorded"
+    if dir.kind != .Dir { return issue }
+    let rows = warning_entries(file) ?? return issue
+    if rows.is_empty() { return "Subagent warnings · none recorded" }
+    let now = milliseconds()
+    let count: u64 = 0
+    let latest = ""
+    for row in rows {
+        let time = session_ms(row.at)
+        if now > time && now - time > 604800000 { continue }
+        let name = if !row.agent.is_empty() { row.agent } else { row.profile }
+        latest = "${row.at} · $name on ${row.model} · ${kernel.clipped(row.warning, 160)}"
+        count += 1
+    }
+    if count == 0 { return "Subagent warnings · none in the last 7 days · ${rows.len()} older in $file" }
+    "Subagent warnings · $count in the last 7 days · latest $latest\nAll warnings in $file"
+}

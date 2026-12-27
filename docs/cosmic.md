@@ -1,0 +1,112 @@
+# Native Cosmic features
+
+Run `bpi` for the Cosmic preset. `bpi --preset classic` keeps the simpler Pi interface, MCP, CodeMode and the llama.cpp router integration. Add individual plugins to either preset with `--plugin`. For example, `bpi --preset classic --plugin subagents,ask-user` keeps the classic footer while adding delegation and questionnaires. The `/subagents` and `/tasks` commands open their views on demand even with a classic footer. The persistent activity row and the general `/activity` command come from `cosmic-ui`.
+
+Use `/help` for the current session and `bpi --list-plugins` for the configured selection. The [configuration guide](configuration.md) explains how to persist a preset. Plugin files under `extensions/` are data files shared with Cosmic Pi. bpi never loads user code from those files.
+
+## See what is running
+
+`/activity` groups subagents, background tasks and questionnaires in one view. Open `/subagents`, `/tasks` or `/ask-user` to focus on one kind of work. The list shows live status while work continues. Narrow terminals show one pane at a time.
+
+| Key | Action |
+|---|---|
+| ↑ ↓ or j k | Move through rows or scroll details |
+| ← → or h l | Fold, expand or inspect |
+| Enter | Open an item or toggle a section |
+| / | Filter by name, model or state |
+| w | Jump to the next item awaiting input |
+| f | Follow the newest output |
+| z, t, r | Zoom, toggle technical details, refresh |
+| ?, Esc, q | Show available actions, go back, close |
+
+A row's available actions depend on its state. Read the confirmation before stopping a process, cancelling a question or closing a subagent family.
+
+The working row summarizes ongoing activity. The footer adjusts to the available columns. `/cosmic-ui settings` opens the footer editor. Try `/cosmic-ui settings density compact` or `/cosmic-ui settings branch off`. Choose `auto` for responsive density. The settings file is `extensions/pi-cosmic-ui.json`. Disabling the custom footer leaves the other features available.
+
+## Answer a question
+
+Ask the agent to check with you before making a decision. `ask_user` pauses for one questionnaire. A question may accept a single choice, several choices or text. Use the arrows and Enter, or number keys for choices. Space toggles selections on a multiple-choice question. Press `n` to add a note. Move between tabs with Tab and Shift+Tab. Review all answers before confirming a multi-question form.
+
+During text entry use Shift+Enter for a newline and Ctrl+G for an external editor. Esc backs out of text entry. Outside text entry, `b` hides the form and retains the draft in the session. Reopen it through `/ask-user`. Esc or `q` cancels the form. Keep credentials out of answers. The agent receives them and the conversation can be saved.
+
+In the terminal, `ask_user_async` lets the agent work independently until it needs an answer. `ask_user_async_control` checks, awaits or cancels the request. A child can raise a question through its supervisor. Use `m` on that child to reply. The parent can also identify the child with `askedBy` when presenting a form. RPC supports blocking questions through the [UI protocol](sdk.md). Print mode has no questionnaire tools.
+
+When a question names a subagent in `askedBy`, bpi uses that agent’s visible Rex pane if one is attached. The answer goes to the session that asked. The parent can then pass the decision to the child. To move a draft back to the main terminal, use `/ask-user` or **Answer here** in Activity. If the pane closes, the latest draft reopens in the parent. Ctrl+G transfers the draft to the parent for editing.
+
+## Delegate work
+
+Try `/parallel-review src/agent` for a targeted review, `/gather-context <task>` for investigation or `/review-loop <task>` for a bounded implement-and-review workflow. These are prompt templates. The active model decides when to launch children. Each child can make billable model calls.
+
+`agent_start` accepts a batch. Each entry supplies a task and profile. The five profiles are `explorer`, `planner`, `reviewer`, `oracle` and `worker`. A worker can write. Give a reader a focused task using fresh context, or choose `fork` to carry over the current branch. `auto` lets the profile policy decide. A start receipt acknowledges admission. Use `agent_await` with run IDs for completion and `agent_read` with agent IDs for inspection. `agent_send` sends a message. `agent_lifecycle` interrupts a run or stops a family.
+
+A read-only role cannot use the `edit` and `write` tools. A launch note lists any withheld tools and explains when the role already shares the checkout. A request for a private worktree needs a writer. Read-only agents can still run commands if allowed. To limit an agent to inspection, restrict its role’s `tools.allow` list and review any MCP tools you include.
+
+Subagents run as Blood tasks within the session. The child’s usage card includes a turn after its tools finish. The session records charges when the provider responds. An empty answer, an output limit, or a provider error leaves the assignment failed. `agent_read` can show partial output. Check existing changes before explicitly asking the agent to continue, since it may already have written files. There’s no automatic retry on the next profile candidate after a task was issued.
+
+Live launch and wait rows show progress without consuming a report. Reopening a transcript shows elapsed time at the recorded receipt. Time away from the terminal never counts as additional work. The answer marker for a child's question stays on the branch where the reply was sent.
+
+Reloading or leaving a session saves completed reports and lists the unfinished workers that stopped. Neither operation starts a new model turn. Moving to a different branch stops workers from the branch you left. Review partial changes in the checkout before asking another agent to continue.
+
+A finished child can remain available for another message. Its saved status can omit the transient subprocess cleanup notice you see in Cosmic Pi. Stopping an agent also stops its descendants, including any commands still running for them.
+
+In Activity use `o` to open a conversation, `m` to send a message, `e` to rename, `i` to interrupt a run, `u` to resume it or `x` to stop the agent and its descendants. Interrupting one agent leaves its children running. A saved transcript can preserve results, while live workers belong to the running parent.
+
+- `/subagents profiles` opens the five routes. Edit the primary candidate, reorder fallbacks or disable a profile. A star marks a session override that changes a route. Clearing it restores the selected set.
+- **Save as a set** takes a snapshot of all five routes. **Saved profiles** lets you preview, use, edit, copy, rename or remove a saved set. Editing a saved route updates its file. You can undo changes to that route while the editor is open. Selecting **Use in this session** pins a snapshot to the current branch. Returning to configured defaults drops both the snapshot and your session route edits.
+- `/subagents doctor` checks the current configuration. If another process edits the file while a form is open, reopen it to review the new values.
+- `/subagents settings session delegation encouraged` adjusts the current branch. Choose `normal`, `encouraged` or `orchestration`.
+- `/subagents settings global maxDirectChildren 8` updates the limit for later sessions. `maxDepth` and `maxActiveRuns` bound nesting and total concurrency. Use `/reload` after global or project changes. Configuration lives in `pi-subagents.json`.
+- `/subagents settings global sessionHost rex` allows `p` on a child to open a Rex pane. Choose `headless` for the built-in viewer. Host and writer preferences apply to subsequent launches. By default they’re saved to the trusted project or, outside a trusted project, globally. Choose `global` or `project` to target a file explicitly. Project preferences take precedence.
+
+A draft stays tied to the question or assignment on screen when you began typing. If the target changes, review the draft before sending it again. A long-running tool (five minutes), three failed tools in a row, or two minutes of inactivity can show a stall indicator. These indicators never stop an agent.
+
+`agent_read` inspects a result without consuming it. An ended wait leaves undelivered reports for the next wait or notification. The parent receives the report path and, when space permits, the complete text. The retained copy holds up to 16,384 UTF-16 code units. Private files under `subagents/reports` in the agent directory hold up to 1,048,576 units plus a truncation marker. Cleanup runs on archive activity and removes old private reports after seven days or to bring their combined size back under 64 MiB. Keep a separate copy of anything you need long term.
+
+`/subagents doctor` also summarizes recent child warnings. The private `subagents/child-warnings.json` record keeps the last 200 valid entries with bounded text and common credential patterns redacted. Avoid putting secrets in warnings.
+
+### Review a writer's worktree
+
+Choose `/subagents settings global writerWorkspace worktree` for isolated Git workspaces or `shared-checkout` for direct edits. An individual worker launch can request `isolation: "worktree"`. A worktree isolates checked-out files. Shell commands still have your user permissions.
+
+Ask the parent to review and test changes before applying them. `agent_worktree` lets it list workspaces and review the worker diff. Use the review's `revisionId` to prepare a test checkout, run checks in `preparedCwd` and apply the reviewed revision. Preparation alone runs no tests. If the parent or worker changes, inspect the new state. A revision can be sent back for further work, including conflict resolution. Recheck the diff after a revision. Applying transfers changes to the parent working tree and releases the associated checkouts.
+
+Review pages use UTF-16 offsets. Pass the returned `nextOffset` unchanged to fetch the next page. The summary identifies binary changes, file modes, additions, deletions and credential files left out of the patch. A regular `.worktreeinclude` file at the checkout root can copy up to 256 local files totaling 64 MiB into the worker and test checkouts. Included files stay outside the proposal even if the worker stages them. Choose patterns carefully because the worker and setup hooks can read the copies.
+
+Applying preserves the parent index. A changed HEAD, changed staging area, modified proposal file or replaced checkout blocks publication. Unrelated edits made after testing stay in the parent and generate a warning to rerun tests. Cancelling setup or a removal hook stops its process group. Once publication starts, it runs to completion. If an interruption left the record in `integrating`, discard can roll back files that still match either reviewed version. It refuses to overwrite a newer edit.
+
+After a session ends, `agent_worktree list` identifies adoptable proposals. Review one to take ownership. A live session or writer blocks takeover. At session startup, a background check can retire proposals in the current checkout that have been inactive for at least 30 days. It keeps the patch under `subagent-worktrees/<workspaceId>/revision.diff` in the agent directory. Unreadable records, missing identities and worker-created credential files need manual attention.
+
+## Manage a long-running command
+
+Ask the agent to start a local build with `background_task` and report failures. `start` accepts a command, working directory, display name, timeout and notification policy (`exit` or `failure`). Use `list`, `status` or `logs` for inspection. A cursor supports incremental reads. `wait` can await exit or matching output. Interrupting the wait leaves the underlying command running.
+
+Use `/tasks` to inspect output. `x` stops a running process group and `c` clears finished entries and their logs. The model can use `stop`, `stop_all` and `clear`. Switching or closing the owning session cleans up live jobs. Save important output to a file before leaving.
+
+`/tasks settings` controls concurrency, retained entries, timeouts and log budgets in `extensions/pi-background-task.json`. Defaults allow eight concurrent tasks with 256 KiB per log and 2 MiB of combined log retention. Older output can be discarded.
+
+## Use OpenAI features
+
+`/openai settings` edits `extensions/pi-better-openai.json`. Check account eligibility and cost before using priority tiers or image generation.
+
+- `--fast` and `/openai fast` select priority service for supported OpenAI models. `--ultrafast` and `/openai ultrafast` target `openai-codex/gpt-6.2-sol` in this version. An incompatible selection pauses the tier. `/openai settings fast.enabled off` disables it.
+- `/openai usage` requests subscription usage and reset information when supported. The footer shows subscription windows alongside session costs. Hiding the usage segment stops automatic refresh. A transient error can leave an older reading marked stale. Switching accounts clears it. Open **Diagnostics** in the settings menu to inspect eligibility, request status, or a redacted configuration.
+- `/openai settings compaction.enabled on` opts in to native compaction on compatible models. The session stores an encrypted prefix and retains the original dialogue for tree navigation. A model change or an edit to a covered turn restores the dialogue. If the provider rejects compaction, the ordinary summarizer uses the restored history and keeps a safe tail after the checkpoint.
+- `/openai image <prompt>` requests an image. `openai_image` supports generation and edits with input images, PNG, JPEG or WebP output and explicit save options. The default project location is `.blood-pi/generated-images/`. Global saves go to `generated-images/` under the agent directory. Use `none` to skip the file save, or `custom` with `saveDir` or `PI_IMAGE_SAVE_DIR`. Inputs must stay in the workspace, with up to five different files, 20 MiB each and 50 MiB total. The tool validates returned pixels before publishing the file. Press Esc to interrupt an interactive request. A cancelled request clears its progress row.
+
+## Inspect tool results
+
+`/code-previews settings` adjusts code colors, collapsed line counts, word emphasis, diff intensity and rendering per tool. Use `/code-previews health` for diagnostics. Settings live in `code-previews.json`. For example, `/code-previews settings editCollapsedLines all` keeps the whole diff visible. Select `inherit` to drop an override.
+
+Read the status and warnings alongside each preview. Expand results for more context. Calls inside [CodeMode](codemode.md) and [MCP](mcp.md) can appear nested under their parent. Reopening a conversation uses the saved messages and nested records. A replay does not run the original tool again.
+
+In compact mode, a `•` marks a returned result, `≈` marks an unconfirmed result and `⚠` flags an issue such as a partial resource listing. MCP previews check the stored server and tool against the recorded alias. Ctrl+O expands the call, including arguments, failed servers, pagination and the path to any saved output. Long or ambiguous JSON stays in its original form. Preview redaction is a display aid. Treat session files and saved output as sensitive.
+
+## Contact another session
+
+Open two interactive or RPC sessions under the same agent directory. Give each a distinct `/name`. `/intercom list` discovers live sessions for the current local user. Ask the agent to use `session_list`, `session_read` for the latest response or `session_send` with the recipient's ID. A busy recipient can queue a message. A delivery receipt confirms arrival only. A missing receipt can mean a lost acknowledgement, so check before resending.
+
+Use `/intercom receive off` for the current session to decline incoming messages. This leaves discovery and latest-reply access available. Disable `intercom` entirely to stay outside the registry. Peer requests carry no extra user authority. Verify the recipient before sending sensitive content.
+
+## Remember a directory's model
+
+Enable `directory-models` explicitly. The plugin stores choices in `pi-directory-models/` under the agent directory. A new session can restore a saved model and thinking level for its directory. Explicit model or thinking flags and resumed sessions take precedence. Compare the current selection with `/directory-models status`. Use `/directory-models forget` to remove the saved choice.

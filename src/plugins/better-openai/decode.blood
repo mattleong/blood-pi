@@ -1,0 +1,62 @@
+namespace pi.openai
+
+/// Decoding a 32 MP input can transiently require a full RGBA frame.
+/// Share the memory budget across image requests from every active agent.
+pub shareable service Decoders {
+    fn request() -> pi.kernel.Reservation
+    fn release(move slot: pi.kernel.Reservation)
+}
+
+pub layer Decoders.Local: Decoders {
+    let gate: std.sync.Mutex<pi.kernel.Slots> = pi.kernel.slots()
+    defer pi.kernel.close_slots(move gate)
+
+    fn request() -> pi.kernel.Reservation { pi.kernel.reserve(gate, 1) }
+    fn release(move slot: pi.kernel.Reservation) { pi.kernel.release(gate, move slot) }
+}
+
+@derive(Copy)
+pub struct Deadline {
+    started: u64,
+    ms: u64,
+}
+
+pub fn Deadline.start(ms: u64) -> Deadline needs { std.sys.Clock } {
+    Deadline { started: std.sys.Clock.now(), ms }
+}
+
+pub fn Deadline.expired(d: Deadline) -> pi.Problem {
+    generation_failed("OpenAI didn't finish within ${pi.plugins.display_duration(d.ms)}.")
+}
+
+pub fn Deadline.remaining(d: Deadline) -> u64 needs { pi.Progress, std.sys.Clock } fails { pi.Problem } {
+    if pi.Progress.cancelled() { fail pi.problem("Image request was aborted.") }
+    let elapsed = (std.sys.Clock.now() - d.started) / 1_000_000
+    if elapsed >= d.ms { fail d.expired() }
+    d.ms - elapsed
+}
+
+priv fn validate_image(bytes: [u8], generated: bool, deadline: Deadline) -> str
+    needs { Decoders, std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    let slot = Decoders.request()
+    defer Decoders.release(move slot)
+    while !slot.ready(5_000_000) { let _ = deadline.remaining()? }
+    let _ = deadline.remaining()?
+    let kind = format(bytes, generated)?
+    let _ = deadline.remaining()?
+    kind
+}
+
+test "an expired image request cannot retain a decoder reservation" {
+    provide { std.sys.Host, pi.Progress.Quiet, Decoders.Local } {
+        let active = Decoders.request()
+        assert active.ready(0)
+        let attempt = try validate_image([], true, Deadline.start(0))
+        Decoders.release(move active)
+        let .Err(err) = attempt else { fail pi.problem("Expired request was accepted.") }
+        assert err.message.contains("didn't finish")
+        let next = Decoders.request()
+        assert next.ready(0)
+        Decoders.release(move next)
+    }
+}

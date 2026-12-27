@@ -1,0 +1,69 @@
+namespace pi.ai
+
+priv fn codex_can_retry(response: pi.http.Reply) -> bool {
+    let message = std.text.lower(response.body)
+    let status = response.head.status
+    if status == 429 && hard_limit(message) { return false }
+    if status is 429 | 500 | 502 | 503 | 504 { return true }
+    let normalized = message.replace(" ", "").replace("_", "").replace("-", "")
+    for word in ["ratelimit", "overloaded", "serviceunavailable", "upstreamconnect", "connectionrefused"] {
+        if normalized.contains(word) { return true }
+    }
+    false
+}
+
+priv fn rounded_seconds(ms: u64) -> u64 { ms / 1000 + if ms % 1000 > 0 { 1 } else { 0 } }
+
+priv fn retry_after(model: Model, reply: pi.http.Reply, attempt: u64, maximum: u64) -> u64
+    needs { std.sys.Clock, std.sys.Random } fails { pi.Problem } {
+    let delay = reply.head.retry_delay(pi.milliseconds()) ?? return pi.http.retry_delay(attempt)
+    if maximum != 0 && delay > maximum {
+        let message = "Server requested ${rounded_seconds(delay)}s retry delay (max: ${rounded_seconds(maximum)}s)."
+        fail pi.problem("$message ${response_error(model, reply, pi.milliseconds())}")
+    }
+    delay
+}
+
+priv fn retryable_transport(error: pi.Problem) -> bool {
+    let detail = error.message
+    if detail is "Request timed out." | "Connection failed." | "No HTTP response." { return true }
+    for code in [5u64, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92] {
+        if detail.contains("curl: ($code)") { return true }
+    }
+    false
+}
+
+/// Do not share partial parser state across attempts. Once a successful
+/// response has begun (even just headers), only the outer loop can retry.
+priv fn provider_stream(model: Model, req: pi.http.Request, observe: Observe, piece: str,
+                        consume: |pi.http.Head, [u8]| -> Result<bool, pi.Problem>)
+    needs { pi.ws.IO } fails { pi.Problem } {
+    let policy = req.retry
+    let attempt: u64 = 0
+    loop {
+        let opened = false
+        let outcome = try pi.http.provider(req, piece) { head, bytes =>
+            if !opened {
+                opened = true
+                if observe.billing { pi.Progress.send(.Billing(pi.Billing.read(model, head))) }
+                if observe.headers { response_event(head) }
+            }
+            consume(head, bytes)?
+        }
+        let delay = match move outcome {
+            .Ok(reply) => {
+                if reply.head.success() { return }
+                if observe.headers { response_event(reply.head) }
+                let eligible = if model.api == "openai-codex-responses" { codex_can_retry(reply) } else { reply.head.retryable() }
+                if attempt >= policy.max_retries || !eligible { fail pi.problem(response_error(model, reply, pi.milliseconds())) }
+                retry_after(model, reply, attempt, policy.max_retry_delay_ms)?
+            },
+            .Err(error) => {
+                if opened || attempt >= policy.max_retries || !retryable_transport(error) { fail error }
+                pi.http.retry_delay(attempt)
+            },
+        }
+        pi.http.wait_retry(delay)?
+        attempt += 1
+    }
+}

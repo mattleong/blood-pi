@@ -1,0 +1,102 @@
+namespace pi
+
+priv fn dequeue_input(mut a: Agent) needs { Display } fails { Problem } {
+    let count = a.steering.len() + a.follow_up.len()
+    if count == 0 { notice("No queued messages to restore")?; return }
+    restore_queue(mut a)?
+    let word = if count == 1 { "message" } else { "messages" }
+    notice("Restored $count queued $word to editor")?
+}
+
+/// Compaction and a foreground shell can finish without an agent turn to
+/// drain the queue. Start from the first input's lane and keep normal queue
+/// ordering for all messages that arrived later.
+priv fn resume_input(mut a: Agent, steering: bool) needs { App } fails { Problem } {
+    let prompt = if (steering && !a.steering.is_empty()) || a.follow_up.is_empty() {
+        a.steering.remove(0) ?? return
+    } else { a.follow_up.remove(0) ?? return }
+    a.publish(a.queue_event())?
+    let leaf = a.session.leaf.clone()
+    let _ = a.submit(prompt.clone()) catch {
+        e => {
+            if leaf == a.session.leaf {
+                let batch: Vec<Prompt> = [move prompt]
+                batch.append_move(std.mem.take(mut a.steering))
+                a.steering = move batch
+                restore_queue(mut a)?
+            }
+            fail e
+        },
+    }
+}
+
+priv fn shared_command(mut a: Agent, name: str, args: str) -> bool needs { Display, Runtime } fails { Problem } {
+    match name {
+        "tree" => tree_menu(a, args)?,
+        "session" => notice(session_info(a), if a.phase == .Idle { "markdown" } else { "session" })?,
+        "tools" => notice(std.text.join(a.active.names(), ", "))?,
+        "help" | "" => notice(show_help(a), "markdown")?,
+        "hotkeys" => notice(Display.key_help(), "markdown")?,
+        "copy" => {
+            let text = a.last_text() ?? fail problem("No assistant message to copy.")
+            copy_to_clipboard(text)?
+            notice("Copied last assistant message to clipboard.")?
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn active_input(mut a: Agent, move input: Prompt, follow: bool) needs { Display, Runtime } fails { Problem } {
+    if input.text.starts_with("/") {
+        let end = input.text.find(" ") ?? input.text.len()
+        let name = input.text[1..end].clone()
+        let args = input.text[end..].trim()
+        if name is "quit" | "exit" { a.shutting_down = true; a.aborted = true; return }
+        if name == "compact" {
+            if a.phase == .Compacting { notice("Compaction already in progress.", "error")?; return }
+            if a.phase != .Shell {
+                restore_queue(mut a)?
+                a.aborted = true
+            }
+            Display.later(.Submit { prompt: input, follow })
+            return
+        }
+        if shared_command(mut a, name, args)? { return }
+        if command_named(a, name) is .Some(command) {
+            if plugin_view(mut a, command, args)? { return }
+            if plugin_during_turn(command, args) {
+                a.native.command = .Some(move input)
+            } else { Display.later(.Submit { prompt: input, follow }) }
+            return
+        }
+        if name is "debug" | "save-thinking" |
+            "cycle-model" | "previous-model" | "cycle-thinking" | "toggle-thinking" ||
+            (builtin_commands().find_index { cmd => cmd.key == name }).is_some() {
+            Display.later(.Submit { prompt: input, follow })
+            return
+        }
+    }
+    if input.text.starts_with("!") {
+        if a.phase == .Shell || !a.shells.is_empty() {
+            let key = Display.binding("app.interrupt")
+            let hint = if key.is_empty() || a.phase != .Shell { "" } else { " Press $key to cancel it first." }
+            notice("A bash command is already running.$hint", "warning")?
+            Display.present(.SetEditorText(input.text.clone()))?
+        } else {
+            let exclude = input.text.starts_with("!!")
+            let command = input.text[if exclude { 2 } else { 1 }..].trim()
+            if !command.is_empty() {
+                let _ = start_shell(mut a, command, exclude)
+                Display.start_side(command, exclude)
+            }
+        }
+        return
+    }
+    queue_input(mut a, move input, !follow)?
+    Display.event(a.queue_event())?
+    if a.phase is .Compacting | .Shell {
+        Display.resume_input(!follow)
+        if a.phase == .Compacting { notice("Queued message for after compaction")? }
+    }
+}

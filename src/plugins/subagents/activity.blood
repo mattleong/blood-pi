@@ -1,0 +1,145 @@
+namespace pi.agents
+
+pub fn State.display(state: State) -> pi.activity.State {
+    match state {
+        .Starting => .Pending, .Running => .Running, .WaitingForParent => .Parent, .Paused => .Paused,
+        .Pausing | .Stopping => .Stopping, .Stopped => .Cancelled, .Completed => .Done, .Failed => .Failed,
+    }
+}
+
+pub fn Card.resumable(c: Card) -> bool {
+    if !c.state.finished() && c.state != .Paused { return false }
+    if c.workspace is .Some(w) { return w.run_id == c.who.id && !w.status.done() && w.status != .Integrating }
+    true
+}
+
+priv fn Card.actions(c: Card) -> Vec<pi.activity.Action> {
+    let items: Vec<pi.activity.Action> = [.{ key: "o", label: "Open" }]
+    if c.pane.state is .Available | .Visible | .Hidden {
+        let label = if c.pane.state != .Visible { "Open pane" }
+            else if c.who.access == .Writer { "Close pane" } else { "Hide pane" }
+        items.push(.{ key: "p", label })
+    }
+    if c.state.receives() {
+        items.push(.{ key: "m", label: if c.question.is_empty() { "Message" } else { "Reply" } })
+        items.push(.{ key: "i", label: "Interrupt", confirm: "Interrupt ${c.name}? Its subagents keep running." })
+    }
+    if c.resumable() { items.push(.{ key: "u", label: "Resume" }) }
+    if !c.state.finished() && c.state != .Stopping {
+        items.push(.{ key: "x", label: "Stop", confirm: "Stop ${c.name} and its subagents?" })
+    }
+    items.push(.{ key: "e", label: "Rename" })
+    items
+}
+
+pub fn Run.item(run: Run, brief: bool, now: u64 = 0) -> pi.activity.Item {
+    let c = run.card
+    let summary = if !c.pane.error.is_empty() { c.pane.error }
+        else if c.pane.state == .Opening { "Opening Rex pane…" }
+        else if !c.question.is_empty() { c.question }
+        else if !c.user_error.is_empty() { c.user_error }
+        else if !c.error.is_empty() { c.error }
+        else if !c.activity.is_empty() { c.activity } else { c.task }
+    if c.stall(now) is .Some(reason) { summary = "${reason.label()} · $summary" }
+    let profile = if c.role.is_empty() { c.profile.name() } else { c.role.clone() }
+    let extra = c.choice.effort.name()
+    let mark = c.choice.speed.mark()
+    if !mark.is_empty() { extra.push(" $mark") }
+    if !c.choice.skipped.is_empty() { extra.push(" (fallback)") }
+    pi.activity.Item {
+        profile: profile.clone(), model: c.choice.model.clone(), extra,
+        kind: .Agent, owner: c.who.root.clone(), id: c.who.id.clone(), title: c.name.clone(),
+        state: c.state.display(), revision: c.revision, assignment: c.who.epoch, route: "$profile → ${c.choice.label()}",
+        parent: if c.who.parent == "main" { "" } else { c.who.parent.clone() },
+        summary: pi.tui.line(pi.background.limit(summary, 512)), started: c.started, ended: c.ended,
+        awaited: run.claimant.is_some(), actions: if brief { [] } else { c.actions() },
+    }
+}
+
+/// One read under the supervisor lock binds the notes to the assignment
+/// whose result is on display. Formatting stays outside that lock.
+pub struct Preview {
+    pub receipt: Receipt,
+    pub notes: Vec<str>,
+}
+
+pub fn Run.preview(run: Run) -> Preview {
+    let start = run.notes.len() - std.num.min(12, run.notes.len())
+    let notes = run.notes.slice(start, run.notes.len())
+    if !run.stream.is_empty() { notes.push(run.stream.clone()) }
+    Preview { receipt: run.readout(), notes }
+}
+
+pub fn Preview.detail(p: Preview) -> pi.activity.Detail {
+    let r = p.receipt
+    let c = r.card
+    let d = pi.activity.Detail.new()
+    d.section("Question for parent", c.question, 1000)
+    let error = c.diagnostic()
+    if !error.is_empty() { d.section("Error", error.split("\n")[0], 1000) }
+    let warnings = c.warnings.visible()
+    if !c.pane.error.is_empty() { warnings.push(c.pane.error.clone()) }
+    d.section(if warnings.len() > 1 { "Warnings" } else { "Warning" }, std.text.join(warnings, "\n"), 1000)
+    if c.workspace is .Some(w) { d.section("Workspace", w.status_line(), 512, .Facts) }
+    let result = r.source == "report"
+    if result { d.section("Result", r.report.text, 6000, .Markdown) }
+    d.section("Task", c.task, 2000)
+    let short: Vec<str> = []
+    let more: Vec<str> = []
+    for note in p.notes {
+        if note == "Question: ${c.question}" || result && note == r.report.text || note == error { continue }
+        let line = pi.tui.line(note)
+        if line.is_empty() || !short.is_empty() && short[short.len() - 1] == line { continue }
+        short.push(pi.kernel.clipped(line, 180))
+        more.push(pi.kernel.clipped(note, 1536))
+    }
+    d.section("Recent activity", std.text.join(short, "\n"), 3000, .Plain, std.text.join(more, "\n\n"))
+    if c.usage.total_tokens != 0 {
+        let amount = "${pi.plugins.display_tokens(c.usage.total_tokens)} tokens"
+        if c.usage.cost > 0.0 { amount.push(" · ${pi.plugins.display_cost(c.usage.cost)}") }
+        d.section("", amount, 512, .Facts)
+    }
+    d.field("Parent", c.who.parent)
+    d.field("Depth", "${c.who.depth}")
+    d.field("Assignment", "${c.who.epoch}")
+    d.field("Model", "${c.choice.label()} (${c.choice.source})")
+    d.field("Context", c.choice.mode.name())
+    d.field("Directory", c.cwd)
+    d.field("Writes", c.who.access.name())
+    d.field("Session file", c.session)
+    d.field("Report", r.report.path)
+    for skip in c.choice.skipped { d.field("Skipped", skip.line()) }
+    if !c.error.is_empty() && c.error != error || c.error.contains("\n") { d.field("Error detail", c.error) }
+    d
+}
+
+pub fn detail(root: str, id: str) -> pi.activity.Detail needs { Supervisor } {
+    let view = Supervisor.preview(root, id) ?? return pi.activity.Detail.note("The run has expired.")
+    view.detail()
+}
+
+pub struct Activities {
+    pub items: Vec<pi.activity.Item> = [],
+    pub sessions: Vec<(str, str)> = [],
+}
+
+/// The compact panel usually displays only workers. Reuse these rows
+/// while their identity, revision and externally controlled state match.
+/// Failed workers need a fresh pass through the failure expiry rules.
+pub fn Table.matches_panel(t: Table, root: str, visible: Vec<pi.activity.Item>) -> bool {
+    let index: u64 = 0
+    for run in t.runs {
+        let card = run.card
+        if card.who.root != root { continue }
+        if card.state is .Completed | .Stopped && run.claimant.is_none() {
+            if index >= visible.len() || visible[index].id != card.who.id { continue }
+        }
+        if card.state == .Failed || index >= visible.len() { return false }
+        let row = visible[index]
+        if row.kind != .Agent || row.owner != root || row.id != card.who.id ||
+            row.revision != card.revision || row.state != card.state.display() ||
+            row.awaited != run.claimant.is_some() { return false }
+        index += 1
+    }
+    index == visible.len()
+}

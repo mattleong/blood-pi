@@ -1,0 +1,271 @@
+namespace pi.ai
+
+priv fn anthropic_id(value: str) -> str {
+    let result = ""
+    for c in value.chars() {
+        if result.len() >= 64 { break }
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c is '-' | '_' {
+            std.text.push_char(mut result, std.text.Char(c))
+        } else { result.push("_") }
+    }
+    result
+}
+
+priv fn anthropic_image(data: str, mime: str) -> std.json.Value {
+    let source = pi.wire.object([("type", .Str("base64")), ("media_type", pi.wire.string(mime)), ("data", pi.wire.string(data))])
+    pi.wire.object([("type", .Str("image")), ("source", source)])
+}
+
+priv fn anthropic_content(blocks: Vec<Block>, allow_images: bool, same: bool) -> Vec<std.json.Value> {
+    let parts: Vec<std.json.Value> = []
+    for block in blocks {
+        match block {
+            .Text { text, .. } if !text.trim().is_empty() => parts.push(prompt_text(text)),
+            .Image { data, mime_type } if allow_images => parts.push(anthropic_image(data, mime_type)),
+            .Thinking { thinking, thinking_signature, redacted } if same && !thinking_signature.is_empty() => {
+                if redacted ?? false {
+                    parts.push(pi.wire.object([("type", .Str("redacted_thinking")), ("data", pi.wire.string(thinking_signature))]))
+                } else {
+                    parts.push(pi.wire.object([
+                        ("type", .Str("thinking")), ("thinking", pi.wire.string(thinking)),
+                        ("signature", pi.wire.string(thinking_signature)),
+                    ]))
+                }
+            },
+            .ToolCall { id, name, arguments, .. } => parts.push(pi.wire.object([
+                ("type", .Str("tool_use")), ("id", .Str(anthropic_id(id))), ("name", pi.wire.string(name)),
+                ("input", arguments.clone()),
+            ])),
+            _ => {},
+        }
+    }
+    parts
+}
+
+priv fn anthropic_result(tool: ToolResult, images: bool) -> std.json.Value {
+    let rich = images && (tool.content.find_index { b => b is .Image { .. } }).is_some()
+    let content: std.json.Value = if rich { pi.wire.array(anthropic_content(tool.content, true, false)) }
+        else { .Str(text_content(tool.content)) }
+    pi.wire.object([
+        ("type", .Str("tool_result")), ("tool_use_id", .Str(anthropic_id(tool.tool_call_id))),
+        ("content", content), ("is_error", .Bool(tool.is_error)),
+    ])
+}
+
+priv fn cache_last(mut items: Vec<std.json.Value>, cache: std.json.Value) {
+    if items.is_empty() || cache == .Null { return }
+    let i = items.len() - 1
+    items[i] = pi.wire.overlay(items[i], pi.wire.object([("cache_control", cache.clone())]))
+}
+
+priv fn anthropic_update(m: Model, change: System) -> Vec<std.json.Value> {
+    let blocks: Vec<std.json.Value> = []
+    let text = change.render_update()
+    if !text.is_empty() { blocks.push(prompt_text(text)) }
+    for name in change.removals() {
+        let reference = pi.wire.object([("type", .Str("tool_reference")), ("name", pi.wire.string(name))])
+        blocks.push(pi.wire.object([("type", .Str("tool_removal")), ("tool", reference)]))
+    }
+    for definition in move anthropic_definitions(m, change.tools_added, .Null) {
+        let item = pi.wire.object([("type", .Str("tool_definition")), ("definition", definition)])
+        blocks.push(pi.wire.object([("type", .Str("tool_addition")), ("tool", item)]))
+    }
+    blocks
+}
+
+priv fn effort_message(level: str) -> std.json.Value {
+    pi.wire.object([
+        ("role", .Str("system")), ("content", pi.wire.array([])),
+        ("output_config", pi.wire.object([("effort", pi.wire.string(level))])),
+    ])
+}
+
+priv struct ClaudeMessage {
+    priv role: str,
+    priv blocks: Vec<std.json.Value>,
+    priv effort: str = "",
+}
+
+priv fn anthropic_history(m: Model, t: Transcript, cache: std.json.Value) -> Vec<std.json.Value> {
+    let managed = managed_effort(m, t.level)
+    let rows: Vec<ClaudeMessage> = []
+    let pending: Vec<ClaudeMessage> = []
+    let i: u64 = 0
+    while i < t.messages.len() {
+        let message = t.messages[i]
+        i += 1
+        match message {
+            .User { content, .. } => {
+                let blocks = anthropic_content(content, m.images(), false)
+                if !blocks.is_empty() { rows.push(ClaudeMessage { role: "user", blocks }) }
+            },
+            .System(s) => {
+                let blocks = anthropic_update(m, s)
+                if !blocks.is_empty() { pending.push(ClaudeMessage { role: "system", blocks }) }
+            },
+            .Assistant(a) => {
+                let blocks = anthropic_content(a.content, m.images(), same_model(m, a))
+                if blocks.is_empty() { continue }
+                // System changes belong after the prompt they accompany, directly
+                // before the next assistant reply and its managed effort marker.
+                rows.append_move(std.mem.take(mut pending))
+                let effort = if managed && m.api == a.api && m.provider == a.provider &&
+                    (a.provider_thinking_level is "low" | "medium" | "high" | "xhigh" | "max") {
+                    a.provider_thinking_level.clone()
+                } else { "" }
+                rows.push(ClaudeMessage { role: "assistant", blocks, effort })
+            },
+            .ToolResult(first) => {
+                let blocks: Vec<std.json.Value> = [anthropic_result(first, m.images())]
+                while i < t.messages.len() && t.messages[i] is .ToolResult(tool) {
+                    blocks.push(anthropic_result(tool, m.images()))
+                    i += 1
+                }
+                rows.push(ClaudeMessage { role: "user", blocks })
+            },
+            _ => {},
+        }
+    }
+    rows.append_move(move pending)
+    let count = rows.len()
+    if count > 0 && rows[count - 1].role != "assistant" { cache_last(mut rows[count - 1].blocks, cache) }
+    let messages: Vec<std.json.Value> = []
+    for row in move rows {
+        if !row.effort.is_empty() { messages.push(effort_message(row.effort)) }
+        messages.push(role_content(row.role, pi.wire.array(move row.blocks)))
+    }
+    if managed { messages.push(effort_message(claude_effort(m, t.level))) }
+    messages
+}
+
+priv fn deferred_placeholder() -> std.json.Value {
+    let schema = pi.wire.object([("type", .Str("object")), ("properties", pi.wire.object([])), ("required", pi.wire.array([]))])
+    pi.wire.object([
+        ("name", .Str("__pi_deferred_placeholder__")),
+        ("description", .Str("Reserved placeholder. Never available. Never call this.")),
+        ("input_schema", schema), ("defer_loading", .Bool(true)),
+    ])
+}
+
+priv fn anthropic_cache(m: Model, t: Transcript) -> std.json.Value {
+    if t.cache_retention == .None || !m.compatible("supportsCacheControl", true) { return .Null }
+    let fields: Vec<(str, std.json.Value)> = [("type", .Str("ephemeral"))]
+    if t.cache_retention == .Long && m.compatible("supportsLongCacheRetention", true) { fields.push(("ttl", .Str("1h"))) }
+    pi.wire.object(move fields)
+}
+
+/// Anthropic accepts unions below properties, but not at the root. Preserve
+/// schema dialect, shared definitions and the extra-property policy.
+priv fn anthropic_schema(tool: Tool) -> std.json.Value {
+    let schema = std.json.object()
+    schema.push("type", .Str("object"))
+    schema.push("properties", tool.parameters.get("properties") ?? pi.wire.object([]))
+    schema.push("required", tool.parameters.get("required") ?? pi.wire.array([]))
+    for name in ["additionalProperties", "$$schema", "$$defs", "definitions"] {
+        if tool.parameters.get_view(name) is .Some(value) { schema.push(name, value) }
+    }
+    let projected = schema.finish()
+    if tool.strict() { pi.wire.overlay(tool.parameters, projected) } else { projected }
+}
+
+priv fn anthropic_definitions(m: Model, tools: Vec<Tool>, cache: std.json.Value) -> Vec<std.json.Value> {
+    let declarations: Vec<std.json.Value> = []
+    for tool in tools {
+        let fields: Vec<(str, std.json.Value)> = [
+            ("name", pi.wire.string(tool.name)), ("description", pi.wire.string(tool.description)),
+            ("input_schema", anthropic_schema(tool)),
+        ]
+        if m.compatible("supportsEagerToolInputStreaming", true) { fields.push(("eager_input_streaming", .Bool(true))) }
+        if m.compatible("supportsStrictTools") && tool.strict() {
+            fields.push(("strict", .Bool(true)))
+        }
+        declarations.push(pi.wire.object(move fields))
+    }
+    if m.compatible("supportsCacheControlOnTools", true) { cache_last(mut declarations, cache) }
+    declarations
+}
+
+priv fn anthropic_thinking(m: Model, t: Transcript, ceiling: u64, mut params: Vec<(str, std.json.Value)>) {
+    if managed_effort(m, t.level) {
+        let binding = pi.wire.object([("prefix_mismatch_behavior", .Str("drop_block"))])
+        params.push(("thinking", pi.wire.object([
+            ("type", .Str("adaptive")), ("display", .Str("summarized")), ("block_binding", binding),
+        ])))
+        params.push(("output_config", pi.wire.object([("effort", .Str("low"))])))
+        return
+    }
+    if t.level == .Off || !m.reasoning {
+        if m.reasoning && m.supports(.Off) { params.push(("thinking", pi.wire.object([("type", .Str("disabled"))]))) }
+        if !m.compatible("supportsMidConvoEffort") && m.compatible("supportsTemperature", true) &&
+            t.temperature is .Some(value) { params.push(("temperature", std.json.Value.from_f64(value))) }
+        return
+    }
+    if m.compatible("forceAdaptiveThinking") {
+        params.push(("thinking", pi.wire.object([("type", .Str("adaptive")), ("display", .Str("summarized"))])))
+        let effort = claude_effort(m, t.level)
+        params.push(("output_config", pi.wire.object([("effort", .Str(effort))])))
+    } else {
+        let requested = std.num.min(t.thinking_budget(), subtract(ceiling, 1024))
+        let budget = if requested == 0 { 1024 } else { requested }
+        params.push(("thinking", pi.wire.object([
+            ("type", .Str("enabled")), ("budget_tokens", pi.wire.number(budget)), ("display", .Str("summarized")),
+        ])))
+    }
+}
+
+pub fn anthropic_request(m: Model, t: Transcript, key: pi.Credential) -> pi.http.Request {
+    let cache = anthropic_cache(m, t)
+    let max = t.token_limit(m)
+    let params: Vec<(str, std.json.Value)> = [
+        ("model", pi.wire.string(m.id)), ("messages", pi.wire.array(anthropic_history(m, t, cache))),
+        ("max_tokens", pi.wire.number(max)), ("stream", .Bool(true)),
+    ]
+    if !t.system.is_empty() {
+        let system: Vec<std.json.Value> = [prompt_text(t.system)]
+        cache_last(mut system, cache)
+        params.push(("system", pi.wire.array(move system)))
+    }
+    let inline = m.compatible("supportsMidConvoSystemMessages") && m.compatible("supportsMidConvoToolChanges") && !t.tools.is_empty()
+    if !t.tools.is_empty() {
+        let definitions = anthropic_definitions(m, t.tools, cache)
+        if inline { definitions.push(deferred_placeholder()) }
+        params.push(("tools", pi.wire.array(move definitions)))
+    }
+    anthropic_thinking(m, t, max, mut params)
+    let flags: Vec<str> = []
+    if m.reasoning && t.level != .Off && !m.compatible("forceAdaptiveThinking") {
+        flags.push("interleaved-thinking-2025-05-14")
+    }
+    if !t.tools.is_empty() && !m.compatible("supportsEagerToolInputStreaming", true) {
+        flags.push("fine-grained-tool-streaming-2025-05-14")
+    }
+    if m.compat is .Some(compat) && compat.get_view("allowedFallbackModels").is_some() {
+        let allowed = pi.wire.items(pi.wire.field(compat, "allowedFallbackModels"))
+        let models = [pi.wire.object([("model", pi.wire.field(item, "model"))]) for item in allowed]
+        if !models.is_empty() {
+            params.push(("fallbacks", pi.wire.array(move models)))
+            flags.push("server-side-fallback-2026-07-01")
+        }
+    }
+    if m.compatible("supportsMidConvoEffort") {
+        flags.push("mid-conversation-output-config-2026-07-01")
+        flags.push("thinking-binding-controls-2026-08-01")
+    }
+    if inline { flags.push("inline-tools-2026-09-15") }
+    let url = m.endpoint("/v1/messages")
+    url.push("?beta=true")
+    let req = m.request(url, pi.wire.object(move params), key, t)
+    req.header("anthropic-version", "2023-06-01")
+    if !flags.is_empty() { req.header("anthropic-beta", std.text.join(flags, ",")) }
+    let copilot = m.provider == "github-copilot"
+    let router = m.provider == "openrouter" || m.base_url.contains("openrouter.ai")
+    if !copilot && !t.session_id.is_empty() && m.compatible("sendSessionAffinityHeaders", router) {
+        let format = m.setting("sessionAffinityFormat", if router { "openrouter" } else { "" })
+        req.header(if format == "openrouter" { "x-session-id" } else { "x-session-affinity" }, t.session_id)
+    }
+    if !copilot && !key.bearer && !key.secret.starts_with("sk-ant-oat") {
+        let _ = req.headers.remove("authorization")
+        if !key.secret.is_empty() { req.header("x-api-key", key.secret) }
+    }
+    req
+}

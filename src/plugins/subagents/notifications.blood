@@ -1,0 +1,69 @@
+namespace pi
+
+priv fn completed_notice(receipts: Vec<agents.Receipt>, child: bool) -> Prompt needs { std.sys.Clock } {
+    let now = milliseconds()
+    let text = if receipts.len() == 1 { "Background subagent completed." } else { "Background subagents completed." }
+    for r in receipts {
+        text.push("\n\n${r.block(now, .Deliver)}")
+    }
+    let budget: u64 = if child { 65536 } else { 32768 }
+    agents.append_reports(mut text, receipts, budget)
+    let details = agents.completion_details(receipts, now)
+    notification("pi-subagents-completed", kernel.clipped(text, budget), .Some(move details))
+}
+
+priv fn agent_notices(mut a: Agent, mut prompts: Vec<Prompt>) needs { Runtime } fails { Problem } {
+    let child = a.native.caller.child()
+    let batch = agents.Supervisor.drain(a.native.caller, false)
+    a.native.agents.watching = child || batch.live
+    for entry in move batch.ledger { let _ = a.session.append(move entry)? }
+    for msg in move batch.messages { prompts.push(msg.prompt()) }
+    for c in move batch.questions {
+        let text = "Question from ${c.title()}:\n  ${c.question.replace("\n", "\n  ")}\n\nReply with agent_send to ${c.who.id}."
+        prompts.push(notification("pi-subagents-question", move text, .Some(c.question_notice())))
+    }
+    if !batch.reports.is_empty() { prompts.push(completed_notice(batch.reports, child)) }
+}
+
+/// A print session has no idle event loop. Keep its owner alive until
+/// every active assignment has handed off its outcome or needs input.
+priv fn drain_children(mut a: Agent, mut last: Option<ai.Assistant>) needs { Runtime, Interaction } fails { Problem } {
+    while a.native.agents.watching && !a.aborted && !a.shutting_down {
+        a.poll()?
+        let prompts = collect_notices(mut a)?
+        if !prompts.is_empty() { last = .Some(submit_batch(mut a, move prompts)?); continue }
+        if !a.native.agents.watching { break }
+        for card in agents.Supervisor.cards(a.native.caller.root) {
+            if card.state == .WaitingForParent && card.who.parent == "main" { return }
+        }
+        agents.Supervisor.wait(10000000)
+    }
+}
+
+/// A runtime replacement must not start another turn. Commit eligible
+/// results directly to the departing branch, then the bounded stop receipt.
+/// Tree navigation carries neither onto the branch the user selected.
+priv fn save_final_notices(mut a: Agent, summary: agents.Retirement, cause: agents.Replacement)
+    needs { Runtime } fails { Problem } {
+    let publish = cause != .Branch && (cause == .Reload || a.session.file.is_some())
+    loop {
+        let batch = agents.Supervisor.drain(a.native.caller, !publish)
+        for entry in move batch.ledger { let _ = a.session.append(move entry)? }
+        if !publish { return }
+        let more = batch.reports.len() == 12
+        batch.reports.retain { receipt => receipt.card.state != .Stopped }
+        if !batch.reports.is_empty() {
+            save_notice(mut a.session, completed_notice(batch.reports, false))?
+        }
+        if !more { break }
+    }
+    if summary.total != 0 { save_notice(mut a.session, summary.notification(cause))? }
+}
+
+priv fn save_notice(mut session: Session, move prompt: Prompt)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let notice = prompt.notice ?? return
+    let _ = session.append(.CustomMessage {
+        custom_type: notice.kind, content: .Str(prompt.text), display: notice.display, details: notice.details,
+    })?
+}

@@ -1,0 +1,279 @@
+namespace pi
+
+/// A line-delimited peer owns all its pipes and its process group. The layer
+/// owns these linear resources for exactly one client session.
+priv struct Peer {
+    priv child: std.sys.IoChild,
+    priv lines: kernel.Lines = kernel.Lines.new(),
+    priv inbox: Map<u64, std.VecDeque<std.json.Value>> = Map.new(),
+}
+
+priv fn Peer.read(mut p: Peer, timeout_ms: u64) -> Option<str>
+    needs { std.sys.Clock } fails { Problem } {
+    let start = std.sys.Clock.now()
+    let budget = std.num.min(timeout_ms, 86_400_000) * 1_000_000
+    loop {
+        if p.lines.take("Process message")? is .Some(line) { return .Some(move line) }
+        if p.lines.eof { fail problem("Process closed its output stream.") }
+        let elapsed = std.sys.Clock.now() - start
+        if budget != 0 && elapsed >= budget { return .None }
+        let remaining = if budget == 0 { 0 } else { budget - elapsed }
+        let n = p.child.read_stdout_within(mut p.lines.pending, remaining) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None,
+            e => fail io_problem(e),
+        }
+        p.lines.eof = n == 0
+    }
+}
+
+priv fn Peer.close(move p: Peer) needs { std.sys.Process } {
+    p.child.close_stdin()
+    if (p.child.wait_within(50_000_000) ?? .None).is_some() {
+        let _ = p.child.close_exit() ?? return
+    } else { p.child.abort() }
+}
+
+/// Each peer has its own lock. A slow read must leave other MCP connections
+/// and the CodeMode worker free to make progress. In-flight operations retain
+/// their handle until the last reference closes the pipes.
+/// Transfer the linear child in FIFO order. A reader waiting for a reply
+/// must let concurrent callers write requests before it reads again.
+priv struct PipeQueue {
+    priv ready: Option<Peer>,
+    priv waiting: Vec<std.sync.Sink<Peer>> = [],
+}
+
+priv enum Turn { Now(Peer), Later(std.sync.Channel<Peer>) }
+
+priv fn PipeQueue.acquire(mut q: PipeQueue) -> Turn {
+    if move std.mem.take(mut q.ready) is .Some(p) { return .Now(move p) }
+    let receiver = std.sync.Channel.new<Peer>(1)
+    q.waiting.push(receiver.sink())
+    .Later(move receiver)
+}
+
+priv fn PipeQueue.resume(mut q: PipeQueue, move p: Peer) needs { std.sys.Process } {
+    if q.waiting.is_empty() {
+        let previous = std.mem.replace(mut q.ready, .Some(move p))
+        if move previous is .Some(old) { old.close() }
+        return
+    }
+    let sender = q.waiting.remove(0) ?? { p.close(); return }
+    defer sender.release()
+    match move sender.send(move p) {
+        .Ok(_) => {},
+        .Err(.Closed { item }) => item.close(),
+        .Err(.Full { item }) => item.close(),
+    }
+}
+
+priv fn PipeQueue.close(move q: PipeQueue) needs { std.sys.Process } {
+    if move q.ready is .Some(p) { p.close() }
+    q.waiting.drain_with { move sender => sender.release() }
+}
+
+priv fn Handle.acquire(h: Handle) -> Peer needs { std.sys.Process } fails { Problem } {
+    let turn = h.peer.with_mutex { mut queue => queue.acquire() }
+    match move turn {
+        .Now(p) => move p,
+        .Later(receiver) => {
+            defer receiver.close_drain { move peer => peer.close() }
+            receiver.recv() ?? fail problem("Process is no longer running.")
+        },
+    }
+}
+
+priv fn Handle.resume(h: Handle, move p: Peer) needs { std.sys.Process } {
+    h.peer.with_mutex { mut queue => queue.resume(move p) }
+}
+
+priv struct Handle {
+    priv pid: u32,
+    priv peer: std.sync.Shared<std.sync.Mutex<PipeQueue>>,
+}
+
+priv fn Handle.release(move h: Handle) needs { std.sys.Process } {
+    h.peer.release_mutex_with { move peer => peer.close() }
+}
+
+priv fn release_peers(move peers: std.sync.Mutex<Vec<Handle>>) needs { std.sys.Process } {
+    let all = std.sync.Mutex.into_inner(move peers)
+    all.drain_with { move h => h.release() }
+}
+
+priv fn lookup_peer(peers: std.sync.Mutex<Vec<Handle>>, pid: u32) -> Handle fails { Problem } {
+    peers.with { mut all =>
+        for h in all {
+            if h.pid == pid { return Handle { pid, peer: h.peer.share() } }
+        }
+        fail problem("Process is no longer running.")
+    }
+}
+
+/// A server can answer shared JSON-RPC requests in any order. Queue only
+/// packets for registered calls on this connection. Late replies to aborted
+/// calls are discarded. Server requests are handled by the current reader.
+priv fn Peer.reply(mut p: Peer, id: u64, timeout_ms: u64) -> Option<std.json.Value>
+    needs { std.sys.Clock } fails { Problem } {
+    if id != 0 {
+        let queue = p.inbox.remove(id) ?? fail problem("Unknown RPC request.")
+        let pending = queue.pop_front()
+        p.inbox.insert(id, move queue)
+        if pending.is_some() { return pending }
+    }
+    let wait = if p.inbox.len() > 1 { std.num.min(timeout_ms, 4) } else { timeout_ms }
+    let line = p.read(wait)? ?? return .None
+    let packet = std.json.Value.parse(line) ?? fail problem("Invalid JSON from MCP server.")
+    let target = match wire.text(packet, "method") {
+        "" => wire.count(packet, "id"),
+        "notifications/progress" => wire.count(wire.field(packet, "params"), "progressToken"),
+        "notifications/subscriptions/acknowledged" => {
+            let meta = wire.field(wire.field(packet, "params"), "_meta")
+            wire.count(meta, "io.modelcontextprotocol/subscriptionId")
+        },
+        "notifications/cancelled" => wire.count(wire.field(packet, "params"), "requestId"),
+        _ => return .Some(move packet),
+    }
+    if target == id { return .Some(move packet) }
+    if p.inbox.remove(target) is .Some(other) {
+        other.push_back(move packet)
+        p.inbox.insert(target, move other)
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum PeerKind { Worker, Mcp }
+
+pub shareable service Peers {
+    fn start(command: std.sys.Command, kind: PeerKind) -> u32 fails { Problem }
+    fn listen(ticket: u64)
+    fn diagnostics(pid: u32) -> str
+    fn shutdown()
+    fn send(pid: u32, line: str) fails { Problem }
+    fn receive(pid: u32, timeout_ms: u64) -> Option<str> fails { Problem }
+    fn stop(pid: u32)
+    fn alive(pid: u32) -> bool
+    fn next_id() -> u64
+    fn request(pid: u32, id: u64, line: str) fails { Problem }
+    fn reply(pid: u32, id: u64, timeout_ms: u64) -> Option<std.json.Value> fails { Problem }
+    fn forget(pid: u32, id: u64)
+}
+
+pub layer Peers.Local: Peers needs { std.sys.Process, std.sys.ProcSys, std.os.Libc, std.sys.Clock, std.sys.Poll, kernel.Dispatcher } {
+    let logs: std.sync.Mutex<Journals> = std.sync.Mutex.new<Journals>(Journals {})
+    defer close_journals(move logs)
+    let peers: std.sync.Mutex<Vec<Handle>> = std.sync.Mutex.new<Vec<Handle>>([])
+    let serial: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    defer release_peers(move peers)
+
+    fn start(command: std.sys.Command, kind: PeerKind) -> u32 fails { Problem } {
+        let options = std.sys.SpawnOptions.piped()
+        options.own_group = true
+        // Workers send structured errors as protocol frames. MCP also
+        // supplies a diagnostic stream, separate from the host terminal.
+        options.stderr = .Null
+        let child = if kind == .Mcp {
+            let pipe = kernel.capture() catch { e => fail io_problem(e) }
+            errdefer pipe.drop()
+            options.stderr = pipe.stream()
+            let child = std.sys.spawn_io(command, options) catch { e => fail io_problem(e) }
+            let ticket = serial.fetch_add(1, .Relaxed)
+            let log = Journal { ticket, pid: child.pid(), stream: std.sync.Shared.new_mutex(ErrorStream { fd: pipe.reader() }) }
+            logs.with { mut book => book.items.push(move log) }
+            kernel.Dispatcher.schedule(.PeerErrors(ticket))
+            move child
+        } else { std.sys.spawn_io(command, options) catch { e => fail io_problem(e) } }
+        let pid = child.pid()
+        let peer = std.sync.Shared.new_mutex(PipeQueue { ready: .Some(Peer { child }) })
+        peers.with { mut all => all.push(Handle { pid, peer }) }
+        pid
+    }
+
+    fn listen(ticket: u64) {
+        let log = logs.with { mut book => journal_for(book, ticket) } ?? return
+        defer release_journal(move log)
+        listen_journal(log) ?? ()
+    }
+
+    fn diagnostics(pid: u32) -> str {
+        logs.with { mut book =>
+            for log in book.items {
+                if log.pid == pid { return journal_tail(log) }
+            }
+            ""
+        }
+    }
+
+    fn shutdown() {
+        logs.with { mut book =>
+            book.closed = true
+            for log in book.items { stop_journal(log) }
+        }
+    }
+
+    fn send(pid: u32, line: str) fails { Problem } {
+        let h = lookup_peer(peers, pid)?
+        defer h.release()
+        let p = h.acquire()?
+        defer h.resume(move p)
+        p.child.write_all("$line\n") catch { e => fail io_problem(e) }
+    }
+
+    fn receive(pid: u32, timeout_ms: u64) -> Option<str> fails { Problem } {
+        let h = lookup_peer(peers, pid)?
+        defer h.release()
+        let p = h.acquire()?
+        defer h.resume(move p)
+        p.read(timeout_ms)?
+    }
+
+    fn alive(pid: u32) -> bool {
+        let h = lookup_peer(peers, pid) ?? return false
+        defer h.release()
+        let p = h.acquire() ?? return false
+        defer h.resume(move p)
+        !p.lines.eof && (p.child.try_wait() ?? .None).is_none()
+    }
+
+    fn stop(pid: u32) {
+        if move (logs.with { mut book => take_journal(mut book, pid) }) is .Some(log) {
+            stop_journal(log)
+            release_journal(move log)
+        }
+        let found: Option<Handle> = peers.with { mut all =>
+            for i in 0..all.len() {
+                if all[i].pid == pid { return .Some(all.remove(i) ?? return .None) }
+            }
+            .None
+        }
+        if move found is .Some(h) { h.release() }
+    }
+
+    fn next_id() -> u64 { serial.fetch_add(1, .Relaxed) }
+
+    fn request(pid: u32, id: u64, line: str) fails { Problem } {
+        let h = lookup_peer(peers, pid)?
+        defer h.release()
+        let p = h.acquire()?
+        defer h.resume(move p)
+        p.child.write_all("$line\n") catch { e => fail io_problem(e) }
+        p.inbox.insert(id, std.VecDeque.new<std.json.Value>())
+    }
+
+    fn reply(pid: u32, id: u64, timeout_ms: u64) -> Option<std.json.Value> fails { Problem } {
+        let h = lookup_peer(peers, pid)?
+        defer h.release()
+        let p = h.acquire()?
+        defer h.resume(move p)
+        p.reply(id, timeout_ms)?
+    }
+
+    fn forget(pid: u32, id: u64) {
+        let h = lookup_peer(peers, pid) ?? return
+        defer h.release()
+        let p = h.acquire() ?? return
+        defer h.resume(move p)
+        let _ = p.inbox.remove(id)
+    }
+}

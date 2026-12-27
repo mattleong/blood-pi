@@ -1,0 +1,208 @@
+namespace pi.mermaid
+
+/// Joining orthogonal segments is independent of the order in which edges,
+/// lifelines and boxes are drawn. Each bit represents one incident segment.
+@derive(Copy, Eq)
+pub enum Ink { Empty, Fill, Outline, Label, Edge, Note, Title }
+
+@derive(Copy, Eq)
+pub enum Shape { Square, Round, Double, Cylinder, Stadium }
+
+pub struct Paint {
+    pub frame: str = "",
+    pub label: str = "",
+    pub href: str = "",
+}
+
+priv struct Cell {
+    priv glyph: str = "",
+    priv ink: Ink = .Empty,
+    priv owner: u64 = 0,
+    priv mask: u8 = 0,
+    priv shape: Shape = .Square,
+    priv dashed: bool = false,
+    priv heavy: bool = false,
+}
+
+pub struct Art {
+    pub rows: Vec<str> = [],
+    pub width: u64 = 0,
+    pub warnings: Vec<str> = [],
+}
+
+pub struct Canvas {
+    pub w: u64,
+    pub h: u64,
+    priv grid: Vec<Cell> = [],
+    pub heavy: bool = false,
+    pub colors: Vec<Paint> = [Paint {}],
+}
+
+pub fn Canvas.new(w: u64, h: u64, available: u64) -> Canvas {
+    let drawing = Canvas { w, h }
+    if w > 0 && w <= available && h <= 196608 / w {
+        drawing.grid = [Cell {} for _ in 0..w * h]
+    }
+    drawing
+}
+
+pub fn Canvas.visible(c: Canvas) -> bool { !c.grid.is_empty() }
+
+pub fn Canvas.put(mut c: Canvas, x: u64, y: u64, text: str, ink: Ink = .Label, owner: u64 = 0) {
+    if y >= c.h || c.grid.is_empty() { return }
+    let cursor = x
+    let i: u64 = 0
+    while cursor < c.w && i < text.len() {
+        let end = std.text.next_grapheme(text, i)
+        let span = std.text.str_width_range(text, i, end)
+        if span == 0 { i = end; continue }
+        if cursor + span > c.w { break }
+        let pos = y * c.w + cursor
+        c.grid[pos] = Cell { glyph: text[i..end].clone(), ink, owner }
+        for j in 1..span { c.grid[pos + j] = Cell { ink, owner } }
+        cursor += span
+        i = end
+    }
+}
+
+priv fn connect(mut c: Canvas, x: u64, y: u64, mask: u8, ink: Ink, shape: Shape, owner: u64, dashed: bool) {
+    if x >= c.w || y >= c.h || c.grid.is_empty() { return }
+    let pos = y * c.w + x
+    let prior = c.grid[pos].ink
+    if prior is .Label | .Note | .Title { return }
+    c.grid[pos].mask |= mask
+    if prior == .Outline && ink != .Outline { return }
+    c.grid[pos].ink = ink
+    c.grid[pos].owner = owner
+    c.grid[pos].shape = shape
+    c.grid[pos].dashed = dashed
+    c.grid[pos].heavy = c.heavy
+}
+
+pub fn Canvas.across(mut c: Canvas, a: u64, b: u64, y: u64, ink: Ink = .Edge, dashed: bool = false, shape: Shape = .Square, owner: u64 = 0) {
+    let left = std.num.min(a, b)
+    let right = std.num.max(a, b)
+    if left == right || c.grid.is_empty() { return }
+    for i in left..std.num.min(c.w, right + 1) {
+        let mask: u8 = if i == left { 2 } else if i == right { 8 } else { 10 }
+        connect(mut c, i, y, mask, ink, shape, owner, dashed)
+    }
+}
+
+pub fn Canvas.down(mut c: Canvas, x: u64, a: u64, b: u64, ink: Ink = .Edge, dashed: bool = false, shape: Shape = .Square, owner: u64 = 0) {
+    let top = std.num.min(a, b)
+    let bottom = std.num.max(a, b)
+    if top == bottom || c.grid.is_empty() { return }
+    for i in top..std.num.min(c.h, bottom + 1) {
+        let mask: u8 = if i == top { 4 } else if i == bottom { 1 } else { 5 }
+        connect(mut c, x, i, mask, ink, shape, owner, dashed)
+    }
+}
+
+@derive(Copy)
+pub struct Box {
+    pub x: u64 = 0,
+    pub y: u64 = 0,
+    pub w: u64 = 5,
+    pub h: u64 = 3,
+}
+
+pub fn Box.cx(b: Box) -> u64 { b.x + b.w / 2 }
+pub fn Box.cy(b: Box) -> u64 { b.y + b.h / 2 }
+pub fn Box.right(b: Box) -> u64 { b.x + b.w - 1 }
+pub fn Box.bottom(b: Box) -> u64 { b.y + b.h - 1 }
+
+pub fn Canvas.frame(mut c: Canvas, b: Box, shape: Shape = .Square, owner: u64 = 0) {
+    c.across(b.x, b.right(), b.y, .Outline, false, shape, owner)
+    c.across(b.x, b.right(), b.bottom(), .Outline, false, shape, owner)
+    c.down(b.x, b.y, b.bottom(), .Outline, false, shape, owner)
+    c.down(b.right(), b.y, b.bottom(), .Outline, false, shape, owner)
+    if owner > 0 {
+        for y in b.y + 1..b.bottom() {
+            c.put(b.x + 1, y, spaces(b.w - 2), .Fill, owner)
+        }
+    }
+}
+
+priv fn symbol(cell: Cell) -> str {
+    if cell.mask == 0 {
+        if cell.ink == .Empty { return " " }
+        return cell.glyph.clone()
+    }
+    if cell.heavy {
+        if cell.mask is 2 | 8 | 10 { return "━" }
+        if cell.mask is 1 | 4 | 5 { return "┃" }
+    }
+    if cell.dashed {
+        if cell.mask is 2 | 8 | 10 { return "╌" }
+        if cell.mask is 1 | 4 | 5 { return "╎" }
+    }
+    if cell.shape is .Round | .Stadium | .Cylinder {
+        match cell.mask { 6 => return "╭", 12 => return "╮", 3 => return "╰", 9 => return "╯", _ => {} }
+    }
+    if cell.shape == .Double {
+        return match cell.mask {
+            6 => "╔", 12 => "╗", 3 => "╚", 9 => "╝",
+            7 => "╟", 13 => "╢", 11 => "╧", 14 => "╤", 15 => "╬",
+            2 | 8 | 10 => "═", _ => "║",
+        }
+    }
+    match cell.mask {
+        6 => "┌", 12 => "┐", 3 => "└", 9 => "┘",
+        7 => "├", 13 => "┤", 11 => "┴", 14 => "┬", 15 => "┼",
+        2 | 8 | 10 => "─", _ => "│",
+    }
+}
+
+priv fn decorate(move text: str, theme: pi.tui.Theme, ink: Ink, paint: Paint) -> str {
+    let custom = if ink == .Outline { paint.frame.clone() } else { paint.label.clone() }
+    let role = match ink {
+        .Outline => "borderMuted", .Edge | .Title => "accent", .Label | .Note | .Fill => "text", .Empty => return text,
+    }
+    let result = if !custom.is_empty() { "$custom$text${pi.tui.RESET}" } else { theme.paint(role, text) }
+    if ink == .Title { return "${pi.tui.BOLD}$result${pi.tui.RESET}" }
+    if ink == .Label && !paint.href.is_empty() {
+        return "\x1b]8;;${paint.href}\x1b\\$result\x1b]8;;\x1b\\"
+    }
+    result
+}
+
+pub fn Canvas.finish(c: Canvas, theme: pi.tui.Theme) -> Art {
+    let art = Art { width: c.w }
+    if c.grid.is_empty() { return art }
+    for y in 0..c.h {
+        let start = y * c.w
+        let end = start + c.w
+        while end > start && c.grid[end - 1].ink == .Empty { end -= 1 }
+        let row = ""
+        let i = start
+        while i < end {
+            let owner = c.grid[i].owner
+            let ink = c.grid[i].ink
+            let part = ""
+            while i < end && owner == c.grid[i].owner && ink == c.grid[i].ink {
+                part.push(symbol(c.grid[i]))
+                i += 1
+            }
+            row.push(decorate(move part, theme, ink, c.colors[owner]))
+        }
+        art.rows.push(move row)
+    }
+    art
+}
+
+priv fn spaces(n: u64) -> str { std.text.repeat(" ", n) }
+priv fn width(text: str) -> u64 { std.text.str_width(text) }
+priv fn centered(at: u64, text: str) -> u64 { std.num.max(at, width(text) / 2) - width(text) / 2 }
+
+test "box junctions combine incident edges, wide labels and explicit arrowheads" {
+    let c = Canvas.new(14, 3, 21)
+    c.frame(.{})
+    c.frame(.{ x: 9 }, .Round)
+    c.put(2, 1, "A")
+    c.put(10, 1, "猫")
+    c.across(4, 8, 1)
+    c.put(8, 1, "▶", .Edge)
+    let art = c.finish(pi.tui.Theme.load("dark", .None, false)?)
+    assert art.rows[1] == "│ A ├───▶│猫 │"
+}

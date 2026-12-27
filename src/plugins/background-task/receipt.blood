@@ -1,0 +1,233 @@
+namespace pi.background
+
+pub fn Snapshot.title(task: Snapshot) -> str {
+    if task.name.is_empty() { task.id.clone() } else { "${task.id} ${task.name}" }
+}
+
+priv fn Snapshot.status(task: Snapshot) -> str {
+    let text = task.state.name()
+    if task.exit_code is .Some(code) { text.push(" code=$code") }
+    else if task.state.finished() && task.pid.is_some() { text.push(" code=null") }
+    if !task.signal.is_empty() { text.push(" signal=${task.signal}") }
+    text
+}
+
+priv fn Snapshot.timing(task: Snapshot, now: u64) -> str {
+    let end = task.ended_at ?? now
+    let elapsed = std.num.max(end, task.started_at) - task.started_at
+    if task.state.finished() { return " · ran ${pi.plugins.display_duration(elapsed)}" }
+    let text = if elapsed < 1000 { "" } else { " · ${pi.plugins.display_elapsed(elapsed / 1000)} elapsed" }
+    if task.timeout_seconds is .Some(limit) && task.state != .Stopping {
+        let left = limit - elapsed.to_f64() / 1000.0
+        let seconds: u64 = if left <= 0.0 { 0 } else if left > 1e16 { 10000000000000000 } else { std.f64.ceil(left).to_u64() }
+        text.push(" · times out in ${pi.plugins.display_elapsed(seconds)}")
+    }
+    text
+}
+
+priv fn Snapshot.cause(task: Snapshot) -> str {
+    if task.failure_cause.is_empty() { "" } else { "\n  cause: ${task.failure_cause}" }
+}
+
+pub fn Snapshot.line(task: Snapshot, now: u64) -> str {
+    let line = "${task.title()} ${task.status()}${task.timing(now)} — ${task.command}"
+    let text = pi.kernel.clipped(display_line(pi.tui.line(line)), 8192)
+    if !task.error.is_empty() { text.push("\n  error: ${pi.kernel.clipped(pi.tui.line(task.error), 8192)}") }
+    text
+}
+
+/// With no PID there may never have been an exit. A child that was
+/// signalled did exit, and its numeric code is explicitly null.
+pub fn Snapshot.details(task: Snapshot) -> std.json.Value {
+    let data = pi.wire.value(task)
+    if task.state.finished() && task.pid.is_some() && task.exit_code.is_none() {
+        return pi.wire.overlay(data, pi.wire.object([("exitCode", .Null)]))
+    }
+    data
+}
+
+priv fn Snapshot.structured(task: Snapshot) -> std.json.Value {
+    let data = std.json.object()
+    data.push("id", pi.wire.string(task.id))
+    if !task.name.is_empty() { data.push("name", pi.wire.string(task.name)) }
+    data.push("state", .Str(task.state.name()))
+    data.push("finished", .Bool(task.state.finished()))
+    data.push("startedAt", pi.wire.number(task.started_at))
+    if task.ended_at is .Some(end) { data.push("endedAt", pi.wire.number(end)) }
+    if task.timeout_seconds is .Some(timeout) { data.push("timeoutSeconds", std.json.Value.from_f64(timeout)) }
+    if task.state.finished() && task.pid.is_some() { data.push("exitCode", pi.wire.value(task.exit_code)) }
+    if !task.signal.is_empty() { data.push("signal", pi.wire.string(task.signal)) }
+    if !task.error.is_empty() { data.push("error", pi.wire.string(task.error)) }
+    if !task.failure_cause.is_empty() { data.push("cause", pi.wire.string(task.failure_cause)) }
+    data.push("logCursor", pi.wire.number(task.log_cursor))
+    data.push("droppedLogBytes", pi.wire.number(task.dropped_log_bytes))
+    data.finish()
+}
+
+priv fn success(action: Action, move text: str, move details: std.json.Value, move result: std.json.Value) -> pi.tools.Outcome {
+    let label = pi.wire.value(action)
+    let head = pi.wire.object([("action", label.clone())])
+    let contract = pi.wire.object([
+        ("contract", .Str("pi-background-task/task")), ("version", pi.wire.number(1)),
+        ("tool", .Str("background_task")), ("action", move label),
+    ])
+    let output = pi.tools.Output.text(move text)
+    output.details = .Some(pi.wire.overlay_owned(head, move details))
+    output.structured_content = .Some(pi.wire.overlay_owned(contract, move result))
+    pi.tools.Outcome { output }
+}
+
+pub fn cleared(n: u64) -> pi.tools.Outcome {
+    let noun = if n == 1 { "task" } else { "tasks" }
+    let result = pi.wire.object([("removed", pi.wire.number(n))])
+    success(.Clear, "Cleared $n completed background $noun.", result.clone(), move result)
+}
+
+priv fn count_label(n: u64) -> str {
+    if n == 1 { "1 background task" } else { "$n background tasks" }
+}
+
+priv fn list_text(tasks: Vec<Snapshot>, filter: str, now: u64) -> str {
+    if tasks.is_empty() {
+        return match filter {
+            "active" => "No active background tasks.",
+            "completed" => "No completed background tasks.",
+            _ => "No background tasks.",
+        }
+    }
+    // Keep complete records and reserve room for a count of hidden rows.
+    let body = ""
+    for i in 0..tasks.len() {
+        let row = "${tasks[i].line(now)}${tasks[i].cause()}"
+        let left = tasks.len() - i - 1
+        let reserve = if left == 0 { 0 } else { "\n[${count_label(left)} omitted]".len() }
+        if i > 0 { body.push("\n") }
+        if body.len() + row.len() + reserve > 51200 {
+            body.push("[${count_label(left + 1)} omitted]")
+            break
+        }
+        body.push(row)
+    }
+    body
+}
+
+pub fn listed(action: Action, snapshots: Vec<Snapshot>, now: u64, filter: str = "all") -> pi.tools.Outcome {
+    let text = if action == .StopAll { "Stopped ${count_label(snapshots.len())}." } else { list_text(snapshots, filter, now) }
+    let details = pi.wire.object([("tasks", pi.wire.array([task.details() for task in snapshots]))])
+    let result = pi.wire.object([("tasks", pi.wire.array([task.structured() for task in snapshots]))])
+    success(action, move text, move details, move result)
+}
+
+pub fn single(action: Action, task: Snapshot, now: u64, done: bool = false, notify: Option<Notify> = .None) -> pi.tools.Outcome {
+    let fields = std.json.object()
+    let data = std.json.object()
+    data.push("task", task.structured())
+    fields.push("snapshot", task.details())
+    let text = task.line(now)
+    if action == .Start {
+        text = "Started $text"
+        match notify {
+            .Some(.Exit) => text.push("\nA message will tell you when it finishes; you don't need to poll."),
+            .Some(.Failure) => text.push("\nA message will tell you if it fails or times out; you don't need to poll for that."),
+            .None => {},
+        }
+    }
+    if action == .Stop {
+        fields.push("alreadyFinished", .Bool(done))
+        data.push("alreadyFinished", .Bool(done))
+        text = if done { "Already finished; nothing to stop: $text" } else { "Stopped $text" }
+    }
+    text.push(task.cause())
+    success(action, move text, fields.finish(), data.finish())
+}
+
+priv fn metadata(task: Snapshot, pos: Position, include_state: bool = true) -> std.json.Value {
+    let data = std.json.object()
+    data.push("id", pi.wire.string(task.id))
+    if include_state { data.push("state", .Str(task.state.name())) }
+    data.push("nextCursor", pi.wire.number(pos.next_cursor))
+    data.push("earliestAvailableCursor", pi.wire.number(pos.earliest_available_cursor))
+    data.push("droppedBytes", pi.wire.number(pos.dropped_bytes))
+    if pos.skipped_bytes > 0 {
+        let skipped = pi.wire.object([("bytes", pi.wire.number(pos.skipped_bytes)), ("atLeast", .Bool(pos.skipped_bytes_is_lower_bound))])
+        data.push("skipped", skipped)
+    }
+    data.finish()
+}
+
+pub fn logs(read: Reading) -> pi.tools.Outcome fails { Failure } {
+    let page = read.page ?? fail failure(.Internal, "Missing log page.")
+    let printed = read.text_page ?? page
+    let t = read.snapshot
+    let p = printed.position
+    let text = printed.message(t)
+    let task = std.json.object()
+    task.push("command", pi.wire.string(t.command))
+    if !t.name.is_empty() { task.push("name", pi.wire.string(t.name)) }
+    let b = std.json.object()
+    b.push("logs", metadata(t, p))
+    b.push("task", task.finish())
+    if printed.truncated { b.push("truncation", printed.omission()) }
+    let details = b.finish()
+    let data = pi.wire.overlay_owned(pi.wire.value(page.position), pi.wire.object([
+        ("id", pi.wire.string(t.id)), ("state", .Str(t.state.name())), ("finished", .Bool(t.state.finished())),
+        ("output", pi.wire.string(page.output)), ("truncated", .Bool(page.truncated)),
+    ]))
+    success(.Logs, move text, move details, move data)
+}
+
+priv fn decimal(value: f64) -> str {
+    let label = "$value"
+    if label.ends_with(".0") { label[..label.len() - 2].clone() } else { label }
+}
+
+priv fn wait_text(read: Reading, request: Request, seconds: f64, now: u64, outcome: str, page: Page) -> str {
+    let task = read.snapshot
+    let pos = page.position
+    let cursor = if read.hit is .Some(hit) { hit.cursor } else { pos.next_cursor }
+    let text = "${task.id} $outcome state=${task.status()} cursor=$cursor limit=${decimal(seconds)}s"
+    if request.wait_seconds is .Some(requested) && requested > seconds {
+        text.push(" (capped from ${decimal(requested)}s by maxWaitSeconds)")
+    }
+    text.push(task.timing(now))
+    text.push(task.cause())
+    if read.hit is .Some(hit) {
+        text.push("\nFound ${std.json.encode(hit.text)}")
+        if !hit.line.is_empty() { text.push(" in: ${hit.line}") }
+    } else if request.until == .Some(.Output) && task.state.finished() {
+        text.push("\nThe task finished without printing the awaited text.")
+    }
+    if pos.skipped_bytes > 0 {
+        let qualifier = if pos.skipped_bytes_is_lower_bound { "At least " } else { "" }
+        let after = if request.after_cursor is .Some(offset) { " after cursor $offset" } else { "" }
+        text.push("\n[$qualifier${pi.plugins.display_bytes(pos.skipped_bytes)} of output$after was discarded before this wait could scan it; it cannot be recovered.]")
+    }
+    if !page.output.is_empty() { text.push("\nRecent output:\n${std.text.trim_end(page.output)}") }
+    else { text.push(if task.state.finished() { "\nNo output." } else { "\nNo output yet." }) }
+    text
+}
+
+pub fn waited(read: Reading, request: Request, seconds: f64, now: u64) -> pi.tools.Outcome fails { Failure } {
+    let page = read.page ?? fail failure(.Internal, "Missing wait result.")
+    let task = read.snapshot
+    let p = page.position
+    let outcome = if read.hit.is_some() { "matched" } else if task.state.finished() { "completed" } else { "timeout" }
+    let text = wait_text(read, request, seconds, now, outcome, page)
+    let extra = std.json.object()
+    extra.push("outcome", pi.wire.string(outcome))
+    if read.hit is .Some(hit) {
+        extra.push("matchedText", pi.wire.string(hit.text))
+        extra.push("matchedLine", pi.wire.string(hit.line))
+        extra.push("matchCursor", pi.wire.number(hit.cursor))
+    }
+    let fields = extra.finish()
+    let data = pi.wire.overlay_owned(pi.wire.value(p), pi.wire.overlay_owned(fields, pi.wire.object([
+        ("task", task.structured()), ("appliedWaitSeconds", std.json.Value.from_f64(seconds)), ("tail", pi.wire.string(page.output)),
+    ])))
+    let shown = std.json.object()
+    shown.push("snapshot", task.details())
+    if !page.output.is_empty() { shown.push("tail", pi.wire.string(page.output)) }
+    let info = pi.wire.overlay_owned(metadata(task, p, false), pi.wire.overlay_owned(fields, shown.finish()))
+    let details = pi.wire.object([("wait", info), ("appliedWaitSeconds", std.json.Value.from_f64(seconds))])
+    success(.Wait, move text, move details, move data)
+}

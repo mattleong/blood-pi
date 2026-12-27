@@ -1,0 +1,148 @@
+namespace pi.tui
+
+pub struct Viewport {
+    pub height: u64 = 0,
+    pub top: u64 = 0,
+    priv total: u64 = 0,
+    priv columns: u64 = 0,
+    priv header: Vec<str> = [],
+    priv search: Option<Search> = .None,
+    pub follow: bool = true,
+    priv selection: Selection = Selection {},
+    priv bar: Scrollbar = Scrollbar {},
+    priv wheel: Wheel = Wheel {},
+    priv jump: Option<Span> = .None,
+}
+
+pub fn Viewport.new(accelerated: bool = false) -> Viewport { Viewport { wheel: .{ accelerated } } }
+
+pub fn Viewport.limit(v: Viewport) -> u64 {
+    std.num.max(v.total, v.height) - v.height
+}
+
+pub fn Viewport.scroll(mut v: Viewport, up: bool, rows: u64) {
+    v.top = if up { std.num.max(v.top, rows) - rows } else { std.num.min(v.limit(), v.top + rows) }
+    v.follow = v.top == v.limit()
+}
+
+pub fn Viewport.bottom(mut v: Viewport) {
+    v.top = v.limit()
+    v.follow = true
+}
+
+pub fn Viewport.move_prompt(mut v: Viewport, chat: Chat, up: bool) {
+    let target = if up { 0 } else { v.limit() }
+    for i in 0..chat.offsets.len() {
+        if chat.items[i].kind != .User { continue }
+        let row = v.header.len() + chat.offsets[i]
+        if up && row < v.top { target = row }
+        if !up && row > v.top { target = std.num.min(v.limit(), row); break }
+    }
+    v.top = target
+    v.follow = target == v.limit()
+}
+
+pub fn Viewport.start_search(mut v: Viewport) {
+    v.search = .Some(Search.open(v.top))
+}
+
+pub fn Viewport.handle(mut v: Viewport, input: Input, keys: Bindings) -> bool needs { pi.tui.Dictionary } {
+    let search = std.mem.take(mut v.search) ?? return false
+    let name = input.name()
+    if keys.matches("tui.altScreen.searchClose", name) || keys.matches("app.clear", name) { return true }
+    search.handle(input, keys)
+    v.search = .Some(move search)
+    true
+}
+
+priv fn search_box(search: Search, theme: Theme, columns: u64, mut frame: Frame) {
+    if columns < 6 || frame.rows.is_empty() { return }
+    let box_width = std.num.min(32, columns - 1)
+    let x = columns - box_width - 1
+    let y = std.num.min(2, frame.rows.len() - 1)
+    let label = clip(search.label(), box_width - 5)
+    let room = box_width - width(label) - 4
+    let query = search.editor.render(room, 1, .{ hardware: true })
+    let content = if search.editor.text.is_empty() { theme.paint("dim", clip("Find in transcript", room)) }
+        else { query.rows[0].clone() }
+    let space = std.text.repeat(" ", room - std.num.min(room, width(plain(content))))
+    let bar = theme.paint("accent", "│")
+    let count = theme.paint("muted", label)
+    let center = "$bar $content$space$count $bar"
+    stamp(mut frame.rows[y], columns, x, center)
+    if y > 0 {
+        let rule = std.text.repeat("─", box_width - 2)
+        stamp(mut frame.rows[y - 1], columns, x, theme.paint("accent", "┌$rule┐"))
+        if y + 1 < frame.rows.len() {
+            let help = if box_width == 32 { "──── ↑ Shift+Enter · ↓ Enter ─" } else { rule.clone() }
+            stamp(mut frame.rows[y + 1], columns, x, theme.paint("accent", "└$help┘"))
+        }
+    }
+    frame.cursor = Cursor { x: x + 2 + query.cursor.x, y, hardware: true }
+}
+
+pub fn Viewport.overlay(v: Viewport, theme: Theme, mut frame: Frame) {
+    if v.search is .Some(s) { search_box(s, theme, v.columns, mut frame) }
+}
+
+priv fn Viewport.reveal(mut v: Viewport, chat: Chat) {
+    let s = std.mem.take(mut v.search) ?? return
+    if s.update(v.header, chat) is .Some(hit) {
+        if hit.start.row < v.top || hit.end.row >= v.top + v.height {
+            let margin = v.height / 3
+            v.top = std.num.min(v.limit(), std.num.max(hit.start.row, margin) - margin)
+        }
+        v.follow = false
+    }
+    v.search = .Some(move s)
+}
+
+priv fn Viewport.mark(v: Viewport, mut rows: Vec<str>) {
+    if v.search is .Some(s) {
+        let first: u64 = 0
+        let last = s.matches.len()
+        while first < last {
+            let mid = first + (last - first) / 2
+            if s.matches[mid].end.row < v.top { first = mid + 1 } else { last = mid }
+        }
+        for i in first..s.matches.len() {
+            let hit = s.matches[i]
+            if hit.start.row >= v.top + v.height { break }
+            let effect = if i == s.index { REVERSE } else { "\x1b[4m" }
+            let start = std.num.max(hit.start.row, v.top)
+            let end = std.num.min(hit.end.row + 1, v.top + v.height)
+            for r in start..end { mark_range(mut rows[r - v.top], r, hit, v.columns, effect) }
+        }
+    }
+}
+
+pub fn Viewport.row(v: Viewport, chat: Chat, index: u64) -> str from {} {
+    if index < v.header.len() { return v.header[index].clone() }
+    let offset = index - v.header.len()
+    if offset >= chat.rows.len() { return "" }
+    chat.rows[offset].clone()
+}
+
+pub fn Viewport.render(mut v: Viewport, mut chat: Chat, move header: Vec<str>, theme: Theme, size: Size, mode: str) -> Vec<str> {
+    v.header = move header
+    v.total = v.header.len() + chat.rows.len() + 1
+    v.columns = size.columns
+    v.height = size.rows
+    v.top = if v.follow { v.limit() } else { std.num.min(v.top, v.limit()) }
+    v.reveal(chat)
+    let rows: Vec<str> = []
+    for i in 0..size.rows { rows.push(v.row(chat, v.top + i)) }
+    v.mark(mut rows)
+    if v.selection.selected is .Some(area) {
+        for i in 0..v.height { mark_range(mut rows[i], v.top + i, area, v.columns, REVERSE) }
+    }
+    draw_bar(v, mode, theme, mut rows)
+    v.jump = .None
+    if !v.follow && size.rows >= 2 {
+        let label = clip(" ↓ Jump to latest message · Ctrl+End ", size.columns)
+        let center = (size.columns - width(label)) / 2
+        stamp(mut rows[size.rows - 2], size.columns, center, theme.paint("accent", label))
+        v.jump = .Some(Span { start: center, end: center + width(label) })
+    }
+    rows
+}

@@ -1,0 +1,103 @@
+namespace pi.tui
+
+@derive(Copy, Eq)
+pub enum Graphics { None, Kitty, Iterm }
+
+@derive(Copy, Eq)
+pub struct Capabilities {
+    pub images: Graphics = .None,
+    pub true_color: bool = false,
+    pub links: bool = false,
+}
+
+priv fn detected(name: str) -> bool needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name).is_some()
+}
+
+priv fn automatic_capabilities(tmux_links: bool) -> Capabilities needs { std.sys.Env } {
+    let program = std.text.lower(std.sys.Env.var("TERM_PROGRAM") ?? "")
+    let term = std.text.lower(std.sys.Env.var("TERM") ?? "")
+    let color = std.text.lower(std.sys.Env.var("COLORTERM") ?? "")
+    let hint = color is "truecolor" | "24bit" || term.ends_with("-direct")
+    if detected("TMUX") || term.starts_with("tmux") { return Capabilities { true_color: hint, links: tmux_links } }
+    if term.starts_with("screen") { return Capabilities { true_color: term.ends_with("-direct") } }
+    if program == "herdr" { return Capabilities { images: .Kitty, true_color: hint, links: true } }
+    if program is "rex" | "kitty" | "ghostty" | "wezterm" | "warpterminal" || term.contains("ghostty") ||
+        program == "orca" && std.sys.Env.var("ORCA_IMAGE_PROTOCOL") == .Some("kitty") ||
+        detected("KITTY_WINDOW_ID") || detected("GHOSTTY_RESOURCES_DIR") || detected("WEZTERM_PANE") ||
+        detected("WARP_SESSION_ID") || detected("WARP_TERMINAL_SESSION_UUID") {
+        return Capabilities { images: .Kitty, true_color: true, links: true }
+    }
+    if program == "iterm.app" || detected("ITERM_SESSION_ID") {
+        return Capabilities { images: .Iterm, true_color: true, links: true }
+    }
+    if program is "alacritty" | "vscode" | "zed" || term.starts_with("alacritty") ||
+        detected("ALACRITTY_WINDOW_ID") || detected("WT_SESSION") {
+        return Capabilities { true_color: true, links: true }
+    }
+    let emulator = std.text.lower(std.sys.Env.var("TERMINAL_EMULATOR") ?? "")
+    Capabilities { true_color: hint || emulator == "jetbrains-jediterm" }
+}
+
+priv fn override(name: str) -> Option<bool> needs { std.sys.Env } {
+    match std.sys.Env.var(name) { .Some("1") => .Some(true), .Some("0") => .Some(false), _ => .None }
+}
+
+pub fn needs_tmux_probe() -> bool needs { std.sys.Env } {
+    override("PI_HYPERLINKS").is_none() &&
+        (detected("TMUX") || std.text.lower(std.sys.Env.var("TERM") ?? "").starts_with("tmux"))
+}
+
+pub fn Capabilities.detect(tmux_links: bool = false) -> Capabilities needs { std.sys.Env } {
+    let caps = automatic_capabilities(tmux_links)
+    caps.links = override("PI_HYPERLINKS") ?? caps.links
+    caps.true_color = override("PI_TRUE_COLOR") ?? caps.true_color
+    caps.images = match std.text.lower(std.sys.Env.var("PI_IMAGE_PROTOCOL") ?? "") {
+        "kitty" => .Kitty,
+        "iterm2" => .Iterm,
+        "none" | "0" => .None,
+        _ => caps.images,
+    }
+    caps
+}
+
+/// Legacy Alt produces ESC followed by another key. SSH may deliver
+/// these in separate reads, even when typed as a single chord.
+pub fn escape_timeout_ns() -> u64 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("PI_TUI_ESC_TIMEOUT") ?? ""
+    if (try std.num.parse_f64(raw.trim())) is .Ok(ms) && ms.is_finite() && ms > 0.0 {
+        if ms > 86400000.0 { return 86400000000000 }
+        return std.num.max(1, (ms * 1000000.0).to_u64())
+    }
+    if detected("SSH_CONNECTION") || detected("SSH_TTY") { 100000000 } else { 10000000 }
+}
+
+pub fn Capabilities.configured(config: pi.TerminalSettings, tmux_links: bool = false) -> Capabilities needs { std.sys.Env } {
+    let caps = Capabilities.detect(tmux_links)
+    caps.links = config.hyperlinks ?? caps.links
+    caps.true_color = config.true_color ?? caps.true_color
+    caps.images = match config.images {
+        .Str("kitty") => .Kitty,
+        .Str("iterm2") => .Iterm,
+        .Bool(false) => .None,
+        _ => caps.images,
+    }
+    caps
+}
+
+@derive(Copy, Eq)
+pub struct CellSize {
+    width: u64 = 9,
+    height: u64 = 18,
+}
+
+/// Read both grid and pixel dimensions in one snapshot. A resize between
+/// separate queries can otherwise place inline pictures on the wrong row.
+pub fn Terminal.geometry(t: Terminal) -> (Size, CellSize) needs { std.sys.Tty } {
+    let fallback = (Size { columns: 80, rows: 24 }, CellSize {})
+    let win = std.sys.Tty.winsize(t.fd) ?? return fallback
+    if win.cols == 0 || win.rows == 0 { return fallback }
+    let size = Size { columns: win.cols.to_u64(), rows: win.rows.to_u64() }
+    if win.x_pixels < win.cols || win.y_pixels < win.rows { return (size, CellSize {}) }
+    (size, CellSize { width: (win.x_pixels / win.cols).to_u64(), height: (win.y_pixels / win.rows).to_u64() })
+}

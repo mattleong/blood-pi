@@ -1,0 +1,175 @@
+namespace pi.tui
+
+/// Budget the glyph, action, whole counters and disclosure mark before
+/// giving a varying amount of room to the path, command or message.
+priv fn subject_fit(subject: str, narrow: str, cells: u64) -> str {
+    if width(subject) <= cells { return subject.clone() }
+    if !narrow.is_empty() {
+        if width(narrow) <= cells { return narrow.clone() }
+        if cells > 6 && narrow != subject { return clip(narrow, cells) }
+    }
+    if cells <= 2 { return clip(subject, cells) }
+    let end = fit(subject, cells - 1)
+    if end < subject.len() && subject.byte(end) != ' ' && (try subject[..end].rfind(" ")) is .Ok(stop) && stop > 0 {
+        return "${subject[..stop].trim_end()}…"
+    }
+    clip(subject, cells)
+}
+
+priv fn measure(row: Rich) -> u64 { width(row.text) }
+
+priv fn heading(s: pi.previews.Summary, theme: Theme, cells: u64, compact: bool, more: bool, time: str) -> str {
+    let mark = more && cells >= 8
+    let room = if mark { cells - 3 } else { cells }
+    let row = Rich {}
+    if compact {
+        row.add(s.glyph(), s.state.tone(), BOLD)
+        if room >= 3 { row.add(" ") }
+    }
+    let available = room - std.num.min(room, measure(row))
+    row.add(clip(s.action, available), "toolTitle", BOLD)
+    let rest = available - std.num.min(available, width(s.action))
+    let metadata: Vec<str> = []
+    let target = if s.narrow.is_empty() { width(s.subject) } else { std.num.min(width(s.narrow), width(s.subject)) }
+    let minimum = if s.subject.is_empty() { 0 } else { std.num.min(rest, std.num.min(12, target + 1)) }
+    let spare = rest - std.num.min(rest, minimum)
+    let timed = compact && !time.is_empty() && width(time) + 3 <= spare
+    if timed { spare -= width(time) + 3 }
+    for fact in s.facts {
+        let n = width(fact) + 3
+        if n <= spare { metadata.push(fact.clone()); spare -= n }
+    }
+    if timed { metadata.push(time.clone()) }
+    if !s.subject.is_empty() && spare + minimum >= 2 {
+        row.add(" ")
+        row.add(subject_fit(s.subject, s.narrow, spare + minimum - 1), "accent")
+    }
+    for fact in metadata { row.add(" · ", "dim"); row.add(fact, "muted") }
+    let used = measure(row)
+    if mark && used + 2 < cells {
+        row.add(std.text.repeat(" ", cells - used - 1))
+        row.add("▸", "dim")
+    }
+    let lines = row.rows(theme, cells)
+    lines.get(0) ?? ""
+}
+
+priv fn indent(mut rows: Vec<str>, move content: Vec<str>, n: u64 = 2) {
+    let gap = std.text.repeat(" ", n)
+    for row in move content { rows.push("$gap$row") }
+}
+
+priv fn section(mut rows: Vec<str>, label: str, theme: Theme, cells: u64, move content: Vec<str>) {
+    if content.is_empty() { return }
+    if label.is_empty() { rows.append_move(move content); return }
+    rows.push(theme.paint("accent", clip(line(label), cells)))
+    indent(mut rows, move content, inset(cells))
+}
+
+priv fn inset(cells: u64) -> u64 { if cells > 5 { 2 } else { 0 } }
+priv fn inner_width(cells: u64) -> u64 { cells - inset(cells) }
+
+priv fn issue_rows(s: pi.previews.Summary, theme: Theme, cells: u64, expanded: bool, mut rows: Vec<str>) {
+    for issue in s.issues {
+        if !expanded && issue.state == .Info { continue }
+        let left = inset(cells)
+        let prefix = if left == 0 { "" } else if issue.state == .Info { "ℹ " } else { "${issue.state.glyph()} " }
+        let first = true
+        let tone = issue.state.tone()
+        let text = issue.message
+        for range in wrap_ranges(text, cells - left) {
+            let part = clip(text[range.start..range.end].trim_end(), cells - left)
+            let gutter = if first { prefix } else { std.text.repeat(" ", left) }
+            rows.push(theme.paint(tone, "$gutter$part"))
+            first = false
+        }
+        if expanded && !issue.detail.is_empty() {
+            let body = Rich {}
+            body.add(issue.detail, "muted")
+            indent(mut rows, body.rows(theme, cells - left), left)
+        }
+    }
+}
+
+priv fn preview_fields(s: pi.previews.Summary, theme: Theme, cells: u64, mut rows: Vec<str>) {
+    let size: u64 = 0
+    for (label, _) in s.fields { size = std.num.max(size, width(line(label))) }
+    let aligned = size + 18 <= cells
+    let left = if aligned { size + 2 } else { inset(cells) }
+    for (label, value) in s.fields {
+        let key = theme.paint("accent", if aligned { pad(line(label), size) } else { clip(line(label), cells) })
+        if !aligned { rows.push(key.clone()) }
+        let first = true
+        for range in wrap_ranges(value, cells - left) {
+            let part = clip(value[range.start..range.end].trim_end(), cells - left)
+            let gap = if aligned && first { "$key  " } else { std.text.repeat(" ", left) }
+            rows.push("$gap${theme.paint("toolOutput", part)}")
+            first = false
+        }
+    }
+}
+
+priv fn technical_rows(s: pi.previews.Summary, theme: Theme, cells: u64, mut rows: Vec<str>) {
+    if !s.records.is_empty() || s.question.is_some() && !s.technical.is_empty() {
+        let body: Vec<str> = []
+        let records = if s.records.is_empty() { s.technical } else { s.records }
+        for entry in records {
+            if s.question.is_some() || s.agent.is_some() {
+                for row in wrap_facts(entry, inner_width(cells)) { body.push(theme.paint("muted", row)) }
+            } else {
+                let row = Rich {}
+                row.add(line(entry), "muted")
+                body.append_move(row.rows(theme, inner_width(cells)))
+            }
+        }
+        section(mut rows, "Details", theme, cells, move body)
+        return
+    }
+    if s.technical.is_empty() { return }
+    let data = Rich {}
+    data.add(std.text.join(s.technical, " · "), "muted")
+    section(mut rows, "Details", theme, cells, data.rows(theme, inner_width(cells)))
+}
+
+priv fn author_rows(s: pi.previews.Summary, theme: Theme, cells: u64, expanded: bool, mut rows: Vec<str>) {
+    let budget: u64 = if expanded { std.u64.MAX } else { 10 }
+    for (label, body) in s.authored {
+        if budget == 0 { break }
+        let text = if !expanded && body.len() > 4096 { body[..std.text.floor_char_boundary(body, 4096)].clone() } else { body.clone() }
+        let content = markdown(text, theme, inner_width(cells))
+        let hidden = content.len() > budget || text.len() < body.len()
+        if hidden { content.truncate(budget - 1); content.push(theme.paint("dim", "…")) }
+        budget -= content.len()
+        section(mut rows, label, theme, cells, move content)
+    }
+}
+
+priv fn frame_rows(move rows: Vec<str>, theme: Theme, cells: u64, state: pi.previews.State, time: str) -> Vec<str> {
+    if cells < 8 { return rows }
+    let role = if state == .Error { "error" } else if state == .Running { "warning" } else { "dim" }
+    let result: Vec<str> = [theme.paint(role, "╭${std.text.repeat("─", cells - 2)}╮")]
+    let bar = theme.paint(role, "│")
+    for row in move rows {
+        let actual = width(plain(row))
+        let padding = std.text.repeat(" ", cells - 3 - std.num.min(actual, cells - 4))
+        if actual <= cells - 4 { result.push("$bar $row$padding$bar") }
+        else { result.push("$bar ${pad(plain(row), cells - 4)} $bar") }
+    }
+    let label = if !time.is_empty() && width(time) + 6 <= cells { " $time ─" } else { "" }
+    let fill = std.text.repeat("─", cells - width(label) - 2)
+    result.push(theme.paint(role, "╰$fill$label╯"))
+    result
+}
+
+test "preview headings retain whole counts, elapsed time and one disclosure mark" {
+    let theme = Theme.load("dark", .None, false)?
+    let s = pi.previews.Summary {
+        state: .Ok, action: "read", subject: "/some/long/host/folder/☀️/note.txt", narrow: "note.txt", facts: ["14 lines"],
+    }
+    for n in 1..150 {
+        let drawn = plain(heading(s, theme, n, true, true, "124ms"))
+        assert width(drawn) <= n
+        if n >= 8 { assert width(drawn) == n && drawn.ends_with("▸") }
+        if n > 36 { assert drawn.contains("14 lines") && drawn.contains("124ms") }
+    }
+}

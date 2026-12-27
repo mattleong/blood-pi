@@ -1,0 +1,164 @@
+namespace pi.llama
+
+/// A preset and its underlying HF cache entries can all appear in one response.
+/// Rank the preset above its raw GGUFs and put draft models last.
+pub enum Source {
+    Preset,
+    Directory,
+    Cache,
+    Repository(str),
+    Draft(str),
+    Unknown,
+}
+
+pub fn Source.rank(source: Source) -> u64 {
+    match source { .Cache => 1, .Repository(_) => 2, .Draft(_) => 3, _ => 0 }
+}
+
+pub fn Source.label(source: Source) -> str {
+    match source {
+        .Preset => "preset",
+        .Directory => "models-dir",
+        .Cache => "hf cache",
+        .Repository(name) => "hf cache · same repo as $name",
+        .Draft(name) => "hf cache · draft for $name",
+        .Unknown => "",
+    }
+}
+
+pub struct Entry {
+    pub info: Info,
+    pub source: Source,
+}
+
+priv fn classify(info: Info, presets: Vec<Info>) -> Source {
+    match info.source {
+        "preset" => .Preset,
+        "models_dir" => .Directory,
+        "cache" => {
+            let lower = std.text.lower(info.id)
+            for flag in ["--hf-repo", "--hf-repo-draft"] {
+                for preset in presets {
+                    let args = preset.status.args
+                    for i in 1..args.len() {
+                        if args[i - 1] != flag { continue }
+                        let repo = std.text.lower(args[i])
+                        if (if repo.contains(":") { lower == repo } else { lower.starts_with("$repo:") }) {
+                            if flag == "--hf-repo" { return .Repository(preset.id.clone()) }
+                            return .Draft(preset.id.clone())
+                        }
+                    }
+                }
+            }
+            .Cache
+        },
+        _ => .Unknown,
+    }
+}
+
+pub fn entries(move catalog: Vec<Info>) -> Vec<Entry> {
+    let presets = [item.clone() for item in catalog if item.source == "preset"]
+    let sorted: Vec<Entry> = []
+    for info in move catalog {
+        let source = classify(info, presets)
+        sorted.push(Entry { info, source })
+    }
+    sorted.sort_by_key { entry => (!entry.info.loaded(), entry.source.rank(), std.text.lower(entry.info.id)) }
+    sorted
+}
+
+priv fn Entry.base(entry: Entry, root: str, window: u64, classifier: bool) -> pi.ai.Model {
+    let info = entry.info
+    let decisions = info.decisions()
+    let image = (!classifier || decisions) && info.architecture.input_modalities.contains("image")
+    let api = if !classifier { "openai-completions" }
+        else if decisions { "typesafe-system-one" } else { "llama-cpp-classify" }
+    pi.ai.Model {
+        id: info.id.clone(), name: info.id.clone(), provider: PROVIDER.clone(), api,
+        kind: if classifier { .Classifier } else { .Chat },
+        base_url: if classifier && !decisions { root.clone() } else { "$root/v1" },
+        input: if image { ["text", "image"] } else { ["text"] },
+        context_window: window, max_tokens: window,
+        label: entry.source.label(), rank: .Some(entry.source.rank()),
+        compat: if image && classifier {
+            .Some(pi.wire.object([("imageInput", .Str("images")), ("sendImageOptInHeader", .Bool(false))]))
+        } else { .None },
+    }
+}
+
+priv fn template_variable(name: str) -> std.json.Value {
+    pi.wire.object([("$$var", .Str("thinking.$name"))])
+}
+
+priv fn configure_thinking(mut model: pi.ai.Model, props: Props) {
+    let levels = props.chat_template_caps.reasoning_effort_levels
+    let effort = (levels.find_index { name =>
+        if pi.ai.Thinking.parse(name) is .Some(level) { level != .Off } else { false }
+    }).is_some()
+    let compat = std.json.object()
+    compat.push("supportsStore", .Bool(false))
+    compat.push("supportsUsageInStreaming", .Bool(true))
+    compat.push("supportsStrictMode", .Bool(false))
+    compat.push("supportsReasoningEffort", .Bool(false))
+    compat.push("maxTokensField", .Str("max_tokens"))
+    if effort {
+        model.reasoning = true
+        if levels.contains("none") { model.thinking_level_map.insert("off", .Some("none")) }
+        for level in pi.ai.Thinking.all() {
+            if level == .Off { continue }
+            let name = level.name()
+            model.thinking_level_map.insert(name.clone(), if levels.contains(name) { .Some(name.clone()) } else { .None })
+        }
+        compat.push("thinkingFormat", .Str("chat-template"))
+        compat.push("chatTemplateKwargs", pi.wire.object([
+            ("enable_thinking", template_variable("enabled")),
+            ("reasoning_effort", template_variable("effort")),
+        ]))
+    } else if props.chat_template.contains("enable_thinking") {
+        model.reasoning = true
+        model.thinking_level_map.insert("off", .Some("off"))
+        model.thinking_level_map.insert("medium", .Some("medium"))
+        for name in ["minimal", "low", "high", "xhigh"] { model.thinking_level_map.insert(name.clone(), .None) }
+        compat.push("thinkingFormat", .Str("qwen-chat-template"))
+    }
+    model.compat = .Some(compat.finish())
+}
+
+pub fn Router.models(router: Router, catalog: Vec<Entry>, cached: Vec<pi.ai.Model>) -> Vec<pi.ai.Model>
+    needs { Network } fails { pi.Problem } {
+    let autoload = if (catalog.find_index { e => e.info.status.value == "unloaded" }).is_some() {
+        (router.props() ?? Props {}).models_autoload
+    } else { false }
+    let windows: Map<str, u64> = Map.new()
+    let chats: Map<str, u64> = Map.new()
+    for i in 0..cached.len() {
+        let m = cached[i]
+        if m.provider != PROVIDER { continue }
+        windows.insert(m.id.clone(), m.context_window)
+        if m.kind == .Chat { chats.insert(m.id.clone(), i) }
+    }
+    let models: Vec<pi.ai.Model> = []
+    let classifiers: Vec<pi.ai.Model> = []
+    for entry in catalog {
+        let info = entry.info
+        if !info.loaded() && (!autoload || info.status.value != "unloaded" || info.status.failed) { continue }
+        let window = info.window(windows.get(info.id) ?? 0)
+        if info.chat() {
+            let model = entry.base(router.url, window, false)
+            if info.loaded() {
+                configure_thinking(mut model, router.props(info.id)?)
+            } else if (try chats.get(info.id)) is .Ok(i) {
+                let previous = cached[i]
+                model.reasoning = previous.reasoning
+                model.compat = previous.compat.clone()
+                model.thinking_level_map = previous.thinking_level_map.clone()
+            } else {
+                configure_thinking(mut model, Props {})
+            }
+            models.push(move model)
+        }
+        classifiers.push(entry.base(router.url, window, true))
+    }
+    models.append_move(move classifiers)
+    models
+}

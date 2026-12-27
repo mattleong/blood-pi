@@ -1,0 +1,111 @@
+namespace pi.plugins
+
+/// Extract a filename from a shell diagnostic without including its
+/// directory, interpreter line number or quotation marks.
+priv fn diagnostic_subject(value: str) -> str from {} {
+    let subject = value.trim()
+    for prefix in ["cannot access ", "cannot open ", "cannot stat ", "cannot remove ", "cannot create directory ", "can't open file "] {
+        if std.text.lower(subject).starts_with(prefix) { subject = subject[prefix.len()..].trim(); break }
+    }
+    for (left, right) in [("'", "'"), ("\"", "\""), ("‘", "’"), ("`", "`"), ("`", "'")] {
+        if subject.len() >= left.len() + right.len() && subject.starts_with(left) && subject.ends_with(right) {
+            subject = subject[left.len()..subject.len() - right.len()].trim()
+            break
+        }
+    }
+    let number = if subject.starts_with("line ") { subject[5..] } else { subject }
+    let reference: Option<u64> = try std.num.parse_u64(number)
+    if reference.is_some() { return "" }
+    std.path.file_name(subject) ?? ""
+}
+
+pub fn shell_diagnostic(text: str) -> str from {} {
+    let line = text.trim()
+    let index: Option<u64> = try line.rfind(": ")
+    let phrase = if index is .Some(i) { line[i + 2..].trim() } else { line.clone() }
+    let prefix = if index is .Some(i) { line[..i].trim() } else { "" }
+    if std.text.lower(prefix) == "command not found" || std.text.lower(prefix).ends_with(": command not found") {
+        return "command ${diagnostic_subject(phrase)} not found"
+    }
+    if phrase.starts_with("[Errno ") && (try phrase.find("]")) is .Ok(end) { phrase = phrase[end + 1..].trim() }
+    let subject = if (try prefix.rfind(": ")) is .Ok(before) { diagnostic_subject(prefix[before + 2..]) } else { "" }
+    let bare = subject.is_empty()
+    match std.text.lower(phrase) {
+        "no such file or directory" => if bare { "file not found" } else { "$subject not found" },
+        "command not found" | "not found" => if bare { "command not found" } else { "command $subject not found" },
+        "permission denied" => if bare { "permission denied" } else { "permission denied for $subject" },
+        "is a directory" => if bare { "the target is a folder" } else { "$subject is a folder" },
+        "not a directory" => if bare { "the target is not a folder" } else { "$subject is not a folder" },
+        "file exists" => if bare { "the file already exists" } else { "$subject already exists" },
+        "directory not empty" => if bare { "the folder is not empty" } else { "$subject is not empty" },
+        "operation not permitted" => if bare { "operation not permitted" } else { "operation not permitted on $subject" },
+        "read-only file system" => "read-only file system",
+        "no space left on device" => "the disk is full",
+        _ => "",
+    }
+}
+
+priv fn compact_diagnostic(line: str) -> str from {} {
+    let location = regex.Matcher.compile(r"^(\S+?)(?:\((\d+),\d+\)|:(\d+)(?::\d+)?):\s+", .{}) ?? return line.clone()
+    let severity = regex.Matcher.compile(r"(?i)^(?:error|fatal)(?:\[[\w-]+\]| TS\d+)?:\s*", .{}) ?? return line.clone()
+    let rest = line.clone()
+    let label = ""
+    if location.captures(line) is .Some(found) && found.group(0) is .Some((_, end)) {
+        let path = found.text(line, 1) ?? ""
+        let number = found.text(line, 2) ?? found.text(line, 3) ?? ""
+        let name = std.path.file_name(path) ?? path
+        label = "$name:$number "
+        rest = line[end..].clone()
+    }
+    if severity.captures(rest) is .Some(found) && found.group(0) is .Some((_, end)) {
+        rest = rest[end..].clone()
+    }
+    "$label$rest"
+}
+
+/// Prefer the first concrete cause in the retained output. Build-system
+/// wrappers, stack frames and "0 errors" summaries obscure that cause.
+pub fn output_failure(text: str) -> str from {} {
+    let wrapper = regex.Matcher.compile(r"^(?:npm (?:ERR!|error)|ELIFECYCLE\b|ERR_PNPM_|error Command failed|make(?:\[\d+\])?: \*\*\*|at |\[Showing )", .{}) ?? return ""
+    let none = regex.Matcher.compile(r"(?i)\b0 (?:errors?|fail(?:ed|ures?)?)\b", .{}) ?? return ""
+    let cause = regex.Matcher.compile(r"(?i:\b(?:errors?|fail|failed|failures?|fatal|panic|panicked)\b)|[a-z](?:Error|Exception)\b", .{}) ?? return ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("[stderr] ") { line = line[9..].trim() }
+        if line.is_empty() || regex.is_match(wrapper, line) || regex.is_match(none, line) { continue }
+        let found = shell_diagnostic(line)
+        if found.is_empty() {
+            if !regex.is_match(cause, line) { continue }
+            found = compact_diagnostic(redact(line))
+        }
+        let short = pi.kernel.prose(first_message(redact(found)), 50)
+        if !short.is_empty() { return short }
+    }
+    ""
+}
+
+test "short command diagnostics discard repeated wrappers, locations and secrets" {
+    assert output_failure("0 errors\n[stderr] ERROR: build failed\nnpm ERR! command failed") == "build failed"
+    assert output_failure("at failure (eval)\nsrc/lib/calculator.ts(42,5): error TS1001: Missing argument.") == "calculator.ts:42 Missing argument"
+    assert output_failure("lib/format.rs:21:7: error[E001]: leading digits") == "format.rs:21 leading digits"
+    assert output_failure("OK: 0 failures\nmake: *** [check] Error 1") == ""
+    assert output_failure("TypeError: Cannot read a field") == "Cannot read a field"
+    assert !output_failure("FATAL: password=do-not-repeat").contains("do-not-repeat")
+}
+
+test "Unix diagnostics use the basename only and understand common shell variants" {
+    assert shell_diagnostic("python3: can't open file '/path/a.py': [Errno 2] No such file or directory") == "a.py not found"
+    assert shell_diagnostic("cat: private/file: Permission denied") == "permission denied for file"
+    assert shell_diagnostic("bash: line 2: foo: command not found") == "command foo not found"
+    assert shell_diagnostic("zsh: command not found: /usr/bin/foo") == "command foo not found"
+    assert shell_diagnostic("rm: Permission denied") == "permission denied"
+    assert shell_diagnostic("No space left on device") == "the disk is full"
+}
+
+pub fn exit_meaning(code: i64) -> str {
+    match code {
+        126 => "not executable", 127 => "command not found", 130 => "interrupted",
+        137 => "killed (possibly out of memory)", 139 => "crashed", 143 => "terminated",
+        _ => "",
+    }
+}

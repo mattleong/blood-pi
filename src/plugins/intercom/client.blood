@@ -1,0 +1,121 @@
+namespace pi.intercom
+
+priv bundle Client = { Unix, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, pi.Progress }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Fault { Unreachable, Unresponsive, Unauthorized, Disconnected, Timeout, Protocol, Cancelled }
+
+pub fn Fault.uncertain(e: Fault) -> bool { e is .Disconnected | .Timeout | .Protocol }
+pub fn Fault.silent(e: Fault) -> bool { e is .Unresponsive | .Timeout }
+
+priv fn check_time(until: u64) -> u64 needs { std.sys.Clock, pi.Progress } fails { Fault } {
+    if pi.Progress.cancelled() { fail Fault.Cancelled }
+    let now = std.sys.Clock.now()
+    if now >= until { fail Fault.Timeout }
+    std.num.min(until - now, 25000000)
+}
+
+priv fn exchange(fd: std.os.Fd, until: u64, id: str, method: str, move payload: std.json.Value)
+    -> std.json.Value needs { Client } fails { Fault } {
+    let frame = pi.wire.object([
+        ("_tag", .Str("Request")), ("id", pi.wire.string(id)), ("tag", pi.wire.string(method)),
+        ("payload", move payload), ("headers", pi.wire.array([])),
+    ])
+    let bytes = encode(frame)
+    if bytes.len() > MAX_FRAME + 1 { fail Fault.Protocol }
+    let offset = 0u64
+    while offset < bytes.len() {
+        let _ = check_time(until)?
+        match try std.sys.Net.send_from(fd, bytes, offset) {
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => std.sys.Clock.sleep(std.time.millis(1)),
+            .Err(_) => fail Fault.Disconnected,
+            .Ok(0) => fail Fault.Disconnected,
+            .Ok(n) => offset += n,
+        }
+    }
+    let poller = std.sys.Poll.open() ?? fail Fault.Disconnected
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), .{ raw: 1 }, std.sys.Interest.of(.Readable)) ?? fail Fault.Disconnected
+    let events: Vec<std.sys.PollEvent> = []
+    let received = std.bytes.Bytes.new()
+    loop {
+        let wait = check_time(until)?
+        if (std.sys.Poll.wait(mut poller, mut events, .Some(wait)) ?? fail Fault.Disconnected) == 0 { continue }
+        let n = std.sys.Net.recv_upto(fd, mut received, 16384) ?? fail Fault.Disconnected
+        if n == 0 { fail Fault.Disconnected }
+        let answer = (decode_line(mut received) ?? fail Fault.Protocol) ?? continue
+        if pi.wire.text(answer, "_tag") != "Exit" || pi.wire.text(answer, "requestId") != id { fail Fault.Protocol }
+        let exit = pi.wire.field(answer, "exit")
+        let kind = pi.wire.text(exit, "_tag")
+        if kind == "Success" { return pi.wire.field(exit, "value") }
+        if kind != "Failure" { fail Fault.Protocol }
+        for reason in pi.wire.items(pi.wire.field(exit, "cause")) {
+            if pi.wire.text(reason, "_tag") != "Fail" { continue }
+            let error = pi.wire.field(reason, "error")
+            match pi.wire.text(error, "_tag") {
+                "IntercomUnauthorized" => fail Fault.Unauthorized,
+                "IntercomRefused" => return error,
+                _ => {},
+            }
+        }
+        fail Fault.Protocol
+    }
+}
+
+priv fn authenticate(fd: std.os.Fd, token: str, until: u64) needs { Client } fails { Fault } {
+    let client = random(32) ?? fail Fault.Unauthorized
+    let hello = exchange(fd, until, "1", "Hello", pi.wire.object([("nonce", pi.wire.string(client))]))?
+    let server = pi.wire.text(hello, "nonce")
+    if !verified(token, .Server, client, server, pi.wire.text(hello, "proof")) { fail Fault.Unauthorized }
+    let proof = prove(token, .Client, client, server)
+    let result = exchange(fd, until, "2", "Authenticate", pi.wire.object([("proof", .Str(move proof))]))?
+    if !(result is .Null) { fail Fault.Unauthorized }
+}
+
+priv fn decode_response(method: str, result: std.json.Value) -> Reply fails { Fault } {
+    if pi.wire.text(result, "_tag") == "IntercomRefused" {
+        return match pi.wire.text(result, "code") {
+            "session_unavailable" => .Refused(.SessionUnavailable),
+            "session_receive_disabled" => .Refused(.SessionReceiveDisabled),
+            _ => fail Fault.Protocol,
+        }
+    }
+    if method == "Deliver" {
+        let disposition = std.json.decode<Disposition>(pi.wire.field(result, "disposition").encode()) ?? fail Fault.Protocol
+        return .Delivered(disposition)
+    }
+    let state = std.json.decode<State>(pi.wire.field(result, "state").encode()) ?? fail Fault.Protocol
+    if !(state is .Idle | .Busy) { fail Fault.Protocol }
+    if method == "Describe" {
+        let sender = std.json.decode<Identity>(result.encode()) ?? fail Fault.Protocol
+        if !sender.valid() { fail Fault.Protocol }
+        return .Description { sender, state }
+    }
+    let message = std.json.decode<Last>(result.encode()) ?? fail Fault.Protocol
+    if pi.wire.field(result, "truncated").as_bool().is_none() || message.text is .Some(text) && text.len() > MAX_READ { fail Fault.Protocol }
+    .Last(move message)
+}
+
+/// Authenticate before sending any identity, message or request. Failures
+/// up to this boundary are safe to retry. A Deliver beyond it may have
+/// reached the recipient even when the caller receives no reply.
+pub fn call(record: Record, uid: u32, request: Request) -> Reply needs { Client } fails { Fault } {
+    let (method, timeout, payload) = match request {
+        .Describe => ("Describe", 1500000000u64, std.json.Value.Null),
+        .ReadLast => ("ReadLast", 2000000000u64, std.json.Value.Null),
+        .Deliver(message) => ("Deliver", 3000000000u64, pi.wire.value(message)),
+    }
+    let until = std.sys.Clock.now() + timeout
+    let fd = connect(record.socket, uid) ?? fail Fault.Unreachable
+    defer std.sys.Net.close_quiet(move fd)
+    authenticate(fd, record.token, until) catch {
+        e => fail match e {
+            .Timeout => Fault.Unresponsive,
+            .Unauthorized | .Cancelled => e,
+            _ => Fault.Unreachable,
+        },
+    }
+    let answer = exchange(fd, until, "3", method, move payload)?
+    decode_response(method, answer)?
+}

@@ -1,0 +1,117 @@
+namespace pi
+
+/// Classify the explicit provider errors separately from context usage. A 429
+/// mentioning a token limit requires backoff, never loss of conversation history.
+pub fn overflow_error(provider: str, message: str) -> bool {
+    let error = std.text.lower(message)
+    if error.starts_with("throttling error:") || error.starts_with("service unavailable:")
+        || error.contains("rate limit") || error.contains("too many requests") { return false }
+    if provider == "cerebras" && error.starts_with("400") && error.contains("(no body)") { return true }
+    if error.starts_with("413 ") || error.starts_with("413:") || error == "413" { return true }
+    for fragment in [
+        "prompt too long", "prompt is too long", "prompt exceeds max length", "input is too long for requested model",
+        "exceeds the context window", "context window exceeded", "reduce the length of the messages",
+        "exceeds the available context size", "greater than the context length", "context window exceeds limit",
+        "exceeded model token limit", "model_context_window_exceeded", "range of input length should be",
+        "context_length_exceeded", "context length exceeded", "context_length exceeded", "context length_exceeded",
+        "too many tokens", "token limit exceeded", "api error (413):", "http 413",
+    ] { if error.contains(fragment) { return true } }
+    let pattern = r#"\brequest_too_large\b|decoded body exceeds \d+ bytes|exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))|input token count.*exceeds the maximum|maximum prompt length is \d+|maximum context length is \d+ tokens|exceeds (?:the )?maximum allowed input length of [\d,]+ tokens?|input \(\d+ tokens\) is longer than the model'?s context length \(\d+ tokens\)|exceeds the limit of \d+|too large for model with \d+ maximum context length|prompt has [\d,]+ tokens?, but the configured context size is [\d,]+ tokens?"#
+    let matcher = regex.Matcher.compile(pattern, .{}) ?? return false
+    regex.is_match(matcher, error)
+}
+
+@derive(Copy, Eq)
+priv enum Recovery { None, Threshold, Overflow, RetryOverflow, RetryLength }
+
+priv fn threshold(settings: Compaction, model: ai.Model, ctx: Context, prefix: Estimate) -> bool {
+    if !settings.enabled || model.context_window == 0 { return false }
+    let (reserve, _) = settings.limits(model)
+    let estimate = estimate_after(ctx, prefix)
+    if estimate.unknown { return false }
+    estimate.tokens > model.context_window - std.num.min(reserve, model.context_window)
+}
+
+priv fn recent_assistant(ctx: Context) -> Option<u64> {
+    let i = ctx.messages.len()
+    while i > ctx.usage_floor {
+        i -= 1
+        if ctx.messages[i] is .Assistant(_) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn recovery(settings: Compaction, model: ai.Model, ctx: Context, prefix: Estimate, answer: ai.Assistant, before: bool) -> Recovery {
+    if !settings.enabled || !before && answer.stop_reason == .Aborted { return .None }
+    if answer.provider == model.provider && answer.model == model.id {
+        let window = model.context_window
+        let input = answer.usage.input + answer.usage.cache_read
+        let near_limit = input.to_f64() >= window.to_f64() * 0.99
+        match answer.stop_reason {
+            .Error if overflow_error(answer.provider, answer.error_message) => return .RetryOverflow,
+            .Stop if window > 0 && input > window => return .Overflow,
+            .Length if window > 0 && answer.usage.output == 0 && near_limit => return .RetryOverflow,
+            .Length if answer.usage.output < model.max_tokens => return .RetryLength,
+            _ => {},
+        }
+    }
+    if threshold(settings, model, ctx, prefix) { .Threshold } else { .None }
+}
+
+priv fn omit_attempt(mut session: Session, ctx: Context, index: u64)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let .Assistant(answer) = ctx.messages[index] else { return }
+    let calls: Set<str> = Set.new()
+    for block in answer.content {
+        if block is .ToolCall { id, .. } { let _ = calls.insert(id.clone()) }
+    }
+    let _ = session.append(.ContextEdit { target_id: ctx.origins[index].clone(), replacement: .None })?
+    for j in index + 1..ctx.messages.len() {
+        if ctx.messages[j] is .Assistant(_) { break }
+        if ctx.messages[j] is .ToolResult(t) && calls.contains(t.tool_call_id) {
+            let _ = session.append(.ContextEdit { target_id: ctx.origins[j].clone(), replacement: .None })?
+        }
+    }
+}
+
+priv fn check_compaction(mut agent: Agent, model: ai.Model, retried: bool, before: bool = false) -> bool
+    needs { Runtime, Interaction } fails { Problem } {
+    if !agent.config.effective.compaction.enabled || agent.aborted || agent.shutting_down { return false }
+    let ctx = agent.session.model_context()
+    let prior = prior_history(agent)?
+    let settings = agent.config.effective.compaction
+    let action = if recent_assistant(ctx) is .Some(index) && ctx.messages[index] is .Assistant(answer) {
+        recovery(settings, model, ctx, prior.usage, answer, before)
+    } else if ctx.usage_floor == 0 && prior.last is .Some(answer) {
+        recovery(settings, model, ctx, prior.usage, answer, before)
+    } else { Recovery.None }
+    if action == .None { return false }
+    let retry = action is .RetryOverflow | .RetryLength
+    if retry && retried {
+        let error = if action == .RetryOverflow {
+            "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model."
+        } else { "Truncated response recovery failed after one compact-and-retry attempt." }
+        agent.publish(.CompactionEnd { reason: "overflow", aborted: false, will_retry: false, error_message: error })?
+        return false
+    }
+    own_branch(mut agent)?
+    if retry {
+        let branch = agent.session.model_context()
+        let i = recent_assistant(branch) ?? fail problem("Missing provider response during compaction.")
+        omit_attempt(mut agent.session, branch, i)?
+    }
+    let reason = if action == .Threshold { "threshold" } else { "overflow" }
+    let _ = perform_compaction(mut agent, "", reason, retry) ?? return false
+    retry && !agent.shutting_down && !agent.aborted
+}
+
+test "recognized overflow conditions do not include rate limits or larger identifiers" {
+    for text in ["prompt is too long", "exceeds the model's maximum context length (8192)",
+                 "decoded body exceeds 1234 bytes", "Request_too_large", "Input token count 123 exceeds the maximum"] {
+        assert overflow_error("test", text)
+    }
+    assert !overflow_error("test", "rate limit: too many tokens")
+    assert !overflow_error("test", "other_request_too_large_problem")
+    assert !overflow_error("test", "400 (no body)")
+    assert overflow_error("cerebras", "400 (no body)")
+}

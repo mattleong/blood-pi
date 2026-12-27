@@ -1,0 +1,150 @@
+namespace pi.tools
+
+@derive(std.Json)
+pub struct Read {
+    pub path: str,
+    pub offset: Option<f64> = .None,
+    pub limit: Option<f64> = .None,
+}
+
+/// Retain a bounded prefix of the requested range, counting the rest for
+/// continuation notices. Chunks may split UTF-8 scalars or CRLF line endings.
+priv struct Range {
+    priv start: u64,
+    priv first: f64,
+    priv until: Option<f64> = .None,
+    priv limit: u64,
+    priv line: u64 = 0,
+    priv selected: u64 = 0,
+    priv line_size: u64 = 0,
+    priv first_bytes: u64 = 0,
+    priv total_bytes: u64 = 0,
+    priv prefix: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv kept: u64 = 0,
+    priv complete_bytes: u64 = 0,
+    priv last_empty: bool = false,
+    priv by: Option<str> = .None,
+}
+
+priv fn Range.consume(mut r: Range, chunk: [u8]) {
+    let i: u64 = 0
+    while i < chunk.len() {
+        let end = std.bytes.find_byte(chunk, i, chunk.len(), '\n')
+        if r.line >= r.start && r.selected < r.limit {
+            let length = end - i
+            if r.by.is_none() && r.line_size == 0 && r.selected > 0 && r.prefix.len() == r.complete_bytes {
+                r.prefix.push_byte('\n')
+            }
+            if r.by.is_none() && r.prefix.len() <= MAX_BYTES {
+                let size = std.num.min(length, MAX_BYTES + 1 - r.prefix.len())
+                r.prefix.push_bytes(chunk[i..i + size])
+            }
+            r.line_size += length
+        }
+        if end == chunk.len() { break }
+        r.finish_line()
+        i = end + 1
+    }
+}
+
+priv fn Range.finish_line(mut r: Range) {
+    if r.line >= r.start && r.selected < r.limit {
+        if r.selected == 0 { r.first_bytes = r.line_size }
+        else { r.total_bytes += 1 }
+        r.total_bytes += r.line_size
+        r.selected += 1
+        r.last_empty = r.line_size == 0
+        if r.by.is_none() {
+            if r.selected > MAX_LINES { r.by = .Some("lines") }
+            else if r.total_bytes > MAX_BYTES { r.by = .Some("bytes") }
+            else {
+                r.kept = r.selected
+                r.complete_bytes = r.total_bytes
+            }
+        }
+    }
+    r.line += 1
+    r.line_size = 0
+}
+
+priv fn Range.result(mut r: Range, path: str) -> Output fails { pi.Problem } {
+    r.finish_line()
+    let start = offset_text(r.first + 1.0)
+    if r.start >= r.line { fail pi.problem("Offset $start is beyond end of file (${r.line} lines total)") }
+    let total = if r.last_empty && r.selected > 0 { r.selected - 1 } else { r.selected }
+    if r.last_empty && r.by.is_none() && r.selected > 1 && r.prefix.len() < r.total_bytes { r.prefix.push_byte('\n') }
+    if total <= MAX_LINES && r.total_bytes <= MAX_BYTES {
+        r.by = .None
+        r.kept = total
+        r.complete_bytes = r.total_bytes
+        if r.prefix.len() < r.total_bytes { r.prefix.push_byte('\n') }
+    }
+    let shown = std.num.min(r.complete_bytes, r.prefix.len())
+    let text = std.text.from_utf8_lossy(r.prefix.view_of()[..shown])
+    let details: Option<std.json.Value> = .None
+    if r.by is .Some(limit) {
+        let truncation = Truncation {
+            content: text.clone(), truncated: true, truncated_by: .Some(limit.clone()),
+            total_lines: total, total_bytes: r.total_bytes, output_lines: r.kept, output_bytes: shown,
+            first_line_exceeds_limit: r.first_bytes > MAX_BYTES,
+        }
+        details = .Some(truncation.details())
+        if truncation.first_line_exceeds_limit {
+            text = "[Line $start is ${size_text(r.first_bytes)}, exceeds 50.0KB limit. Use bash: sed -n '${start}p' $path | head -c $MAX_BYTES]"
+        } else {
+            let end = offset_text(r.first + r.kept.to_f64())
+            let next = offset_text(r.first + r.kept.to_f64() + 1.0)
+            let note = if limit == "bytes" { " (50.0KB limit)" } else { "" }
+            text.push("\n\n[Showing lines $start-$end of ${r.line}$note. Use offset=$next to continue.]")
+        }
+    } else if r.until is .Some(end) && end < r.line.to_f64() {
+        let next = offset_text(end + 1.0)
+        let left = offset_text(r.line.to_f64() - end)
+        text.push("\n\n[$left more lines in file. Use offset=$next to continue.]")
+    }
+    Output { details, ..Output.structured(move text) }
+}
+
+pub fn read(paths: pi.Paths, args: Read, images: pi.ImageSettings = pi.ImageSettings {}, limits: image.Limits = default_image_limits()) -> Output needs { std.sys.Fs, pi.Progress } fails { pi.Problem } {
+    if pi.Progress.cancelled() { fail pi.problem("Operation aborted") }
+    let candidate = locate(paths, args.path, .Read)?
+    let path = candidate.path
+    let file = std.sys.Fs.open(path, .Read) catch { e => fail pi.io_problem(e) }
+    defer std.sys.Fs.close_quiet(move file)
+    let stat = std.sys.Fs.stat_fd(file) catch { e => fail pi.io_problem(e) }
+    if stat.kind == .Dir { fail pi.problem("EISDIR: illegal operation on a directory, read") }
+    let remaining = if stat.kind == .File && stat.len > 0 { stat.len } else { std.u64.MAX }
+    let range = read_range(args, file, stat.len)?
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let initial = true
+    while remaining > 0 {
+        if pi.Progress.cancelled() { fail pi.problem("Operation aborted") }
+        let count = std.sys.Fs.read_some_max(file, mut buf, std.num.min(remaining, 65536)) catch { e => fail pi.io_problem(e) }
+        if count == 0 { break }
+        if initial {
+            initial = false
+            if image_mime(buf.view_of()) is .Some(mime) {
+                if stat.len > 134217728 { fail pi.problem("Image exceeds 128 MiB input limit.") }
+                let bytes = std.sys.Fs.read_exact_at(file, 0, stat.len) catch { e => fail pi.io_problem(e) }
+                return image_output(bytes, mime, candidate.spelling, images, limits)
+            }
+        }
+        remaining -= count
+        feed_read(mut range, mut buf, remaining == 0)
+    }
+    if !buf.is_empty() { feed_read(mut range, mut buf, true) }
+    range.result(candidate.spelling)?
+}
+
+priv fn feed_read(mut range: Range, mut buf: std.bytes.Bytes, final: bool) {
+    let size = if final { buf.len() } else { pi.kernel.complete_prefix(buf.view_of()) }
+    if std.bytes.is_valid_utf8(buf.view_range(0, size)) {
+        range.consume(buf.view_range(0, size))
+    } else {
+        // Pi counts bytes after decoding UTF-8. Each invalid sequence can
+        // therefore expand into a three-byte replacement character.
+        let normalized = std.bytes.of_str(std.text.from_utf8_lossy(buf.view_range(0, size)))
+        range.consume(normalized.view_of())
+    }
+    buf.consume(size)
+}

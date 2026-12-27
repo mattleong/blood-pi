@@ -1,0 +1,77 @@
+namespace pi
+
+priv enum Charge {
+    Warning(str),
+    Warm { cost: f64, note: str },
+}
+
+priv fn cost_suffix(cost: f64) -> str {
+    if cost < 0.01 { "" } else { " (~$$${std.text.fmt_f64_fixed(cost, 2)})" }
+}
+
+priv fn summary_cost(label: str, usage: ai.Usage) -> str {
+    let count = count_label(usage.prompt_tokens() + usage.output)
+    "$label: $count tokens billed${cost_suffix(usage.cost.total)}"
+}
+
+priv fn charge_label(mut meter: CacheMeter, entry: Entry, a: Agent) -> Option<Charge> {
+    let prefs = a.config.effective.notices
+    if prefs.get("cacheMisses") ?? false {
+        if meter.record(entry, a.registry.models) is .Some(miss) && (miss.tokens >= 20000 || miss.cost >= 0.1) {
+            let label = if miss.switched { "Cache miss after model switch" }
+                else if miss.idle_ms >= 300000 { "Cache miss after ${(miss.idle_ms + 30000) / 60000}m idle" }
+                else { "Cache miss" }
+            let tokens = count_label(miss.tokens)
+            return .Some(.Warning("$label: $tokens tokens re-billed${cost_suffix(miss.cost)}"))
+        }
+    }
+    if (prefs.get("cacheWarming") ?? false) && entry.record is .Usage { kind: "cache_warm", usage, note, .. } {
+        return .Some(.Warm { cost: usage.cost.total, note: note.clone() })
+    }
+    if prefs.get("compactionCosts") ?? false {
+        match entry.record {
+            .Compaction { usage: .Some(u), .. } => return .Some(.Warning(summary_cost("Compaction", u))),
+            .BranchSummary { usage: .Some(u), .. } => return .Some(.Warning(summary_cost("Branch summary", u))),
+            _ => {},
+        }
+    }
+    .None
+}
+
+priv fn add_charge(mut p: Panel, charge: Charge) {
+    match charge {
+        .Warning(text) => p.chat.note(text, "warning"),
+        .Warm { cost, note } => p.chat.warmed(cost, note),
+    }
+    p.dirty = true
+}
+
+priv fn live_charge(mut p: Panel, a: Agent) {
+    let id = a.session.leaf ?? return
+    let index = a.session.index(id) ?? return
+    let entry = a.session.entries[index]
+    if charge_label(mut p.cache_meter, entry, a) is .Some(label) { add_charge(mut p, label) }
+    if p.settings.notices.get("reasoningDrops") ?? false { notify_drops(mut p, a.session, entry) }
+}
+
+/// Map standalone usage entries onto the preceding visible message. The
+/// session's projection intentionally excludes usage from model context.
+priv fn charge_history(mut p: Panel, a: Agent) -> Map<str, Vec<Charge>> {
+    p.cache_meter = CacheMeter {}
+    let rows: Map<str, Vec<Charge>> = Map.new()
+    let prefs = p.settings.notices
+    if !(prefs.get("cacheMisses") ?? false) && !(prefs.get("cacheWarming") ?? false) &&
+        !(prefs.get("compactionCosts") ?? false) { return rows }
+    let anchor = ""
+    for i in a.session.path() {
+        let entry = a.session.entries[i]
+        if entry.record is .Message(_) | .Compaction { .. } | .BranchSummary { .. } | .CustomMessage { .. } {
+            anchor = entry.id.clone()
+        }
+        let label = charge_label(mut p.cache_meter, entry, a) ?? continue
+        let list = rows.remove(anchor) ?? []
+        list.push(move label)
+        rows.insert(anchor.clone(), move list)
+    }
+    rows
+}

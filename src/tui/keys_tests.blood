@@ -1,0 +1,67 @@
+namespace pi.tui
+
+test "split terminal reads preserve multibyte text, cursor keys and one bracketed paste" {
+    let raw = "你a\x1b[A\x1b[200~x\r\ny\r\x1b[D猫\x1b[201~\x1b[13;2u"
+    let bytes = std.bytes.of_str(raw)
+    let data = bytes.view_of()
+    for i in 0..data.len() + 1 {
+        let decoder = Decoder {}
+        let events = decoder.feed(data[..i])
+        events.append_move(decoder.feed(data[i..], true))
+        let expected: Vec<Input> = [.Text("你"), .Text("a"), .Key("up"), .Paste("x\ny\n\x1b[D猫"), .Key("shift+enter")]
+        assert events == expected
+    }
+}
+
+test "keyboard enhancements and mouse events" {
+    let decoder = Decoder {}
+    let keys = decoder.feed("\x1b[Z\x1b[1;5D\x1b[27;3;13~\x1b[99;5:3u\x1b[<64;6;2M\x1b")
+    assert keys.len() == 4
+    assert keys[0].name() == "shift+tab"
+    assert keys[1].name() == "ctrl+left"
+    assert keys[2].name() == "alt+enter"
+    assert keys[3] is .Mouse(Mouse { x: 5, y: 1, button: .Up, .. })
+    assert decoder.pending()
+    assert decoder.feed("", true)[0].name() == "escape"
+}
+
+test "partial UTF-8 outside a prefix is not a pending escape" {
+    let raw = std.bytes.of_str("猫")
+    let decoder = Decoder {}
+    assert decoder.feed(raw.view_of()[..2]).is_empty()
+    assert !decoder.pending()
+    let keys = decoder.feed(raw.view_of()[2..])
+    assert keys.len() == 1 && keys[0] == .Text("猫")
+}
+
+test "terminal overrides and SSH escape delay" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.empty()) } {
+        assert escape_timeout_ns() == 10000000
+    }
+    let ssh = std.sys.EnvMap.from([("SSH_TTY", "tty1"), ("PI_TUI_ESC_TIMEOUT", "invalid")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move ssh) } {
+        assert escape_timeout_ns() == 100000000
+    }
+    let env = std.sys.EnvMap.from([("TERM_PROGRAM", "iTerm.app"), ("PI_TRUE_COLOR", "0"), ("PI_HYPERLINKS", "0"),
+        ("PI_IMAGE_PROTOCOL", "KiTtY"), ("PI_TUI_ESC_TIMEOUT", "51.5")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move env) } {
+        assert escape_timeout_ns() == 51500000
+        let caps = Capabilities.detect()
+        assert !caps.links && !caps.true_color && caps.images == .Kitty
+        let config = pi.TerminalSettings { true_color: .Some(true), hyperlinks: .Some(true), images: .Bool(false) }
+        let explicit = Capabilities.configured(config)
+        assert explicit.links && explicit.true_color && explicit.images == .None
+    }
+}
+
+test "a bracketed paste crossing a confidential input boundary never reaches the next editor" {
+    let bytes = std.bytes.of_str("\x1b[200~secret λ\x1b[201~")
+    let data = bytes.view_of()
+    for split in 1..data.len() + 1 {
+        let d = Decoder.new()
+        let _ = d.feed(data[..split])
+        d.end_private_input()
+        assert d.feed(data[split..]).is_empty()
+        assert d.feed("a\x1b[200~safe\x1b[201~") == [.Text("a"), .Paste("safe")]
+    }
+}

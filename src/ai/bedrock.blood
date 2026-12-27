@@ -1,0 +1,135 @@
+namespace pi.ai
+
+@derive(Copy)
+priv struct BedrockFeatures {
+    claude: bool,
+    adaptive: bool,
+    binding: bool,
+    cache: bool,
+    gpt: bool,
+    oss: bool,
+}
+
+priv fn bedrock_features(m: Model, key: pi.Credential) -> BedrockFeatures {
+    let name = std.text.lower("${m.id} ${m.name}").replace(".", "-").replace(" ", "-")
+    let claude = name.contains("claude")
+    let binding = name.contains("opus-4-7") || name.contains("opus-4-8") || name.contains("opus-5")
+        || name.contains("sonnet-5") || name.contains("haiku-5") || name.contains("fable-5")
+    let adaptive = binding || name.contains("opus-4-6") || name.contains("sonnet-4-6")
+    let cache = claude && (adaptive || name.contains("-4-") || name.contains("3-7-sonnet") || name.contains("3-5-haiku"))
+    BedrockFeatures {
+        claude, adaptive, binding,
+        cache: cache || key.extras.lookup("AWS_BEDROCK_FORCE_CACHE") is .Some("1"),
+        gpt: name.contains("gpt-"), oss: name.contains("gpt-oss"),
+    }
+}
+
+priv fn cache_point(retention: CacheRetention, supported: bool) -> Option<std.json.Value> {
+    if retention == .None || !supported { return .None }
+    let point: Vec<(str, std.json.Value)> = [("type", .Str("default"))]
+    if retention == .Long { point.push(("ttl", .Str("1h"))) }
+    .Some(pi.wire.object([("cachePoint", pi.wire.object(move point))]))
+}
+
+priv fn bedrock_fields(m: Model, t: Transcript, f: BedrockFeatures, gov: bool, ceiling: u64) -> Option<std.json.Value> {
+    if !m.reasoning { return .None }
+    let level = t.level
+    let mapped = m.thinking_level_map.get(level.name()) ?? .None
+    if !f.claude && !f.gpt {
+        if mapped is .Some(value) { return .Some(pi.wire.object([("reasoning_effort", pi.wire.string(value))])) }
+        return .None
+    }
+    if level == .Off { return .None }
+    let effort = if mapped is .Some(value) { value.clone() } else if level == .Minimal { "low" } else { level.name() }
+    if f.oss {
+        let lowered = if level > .High { "high" } else { effort.clone() }
+        return .Some(pi.wire.object([("reasoning_effort", .Str(lowered))]))
+    }
+    if f.gpt { return .Some(pi.wire.object([("reasoning", pi.wire.object([("effort", .Str(effort))]))])) }
+    let fields: Vec<(str, std.json.Value)> = []
+    let thinking: Vec<(str, std.json.Value)> = []
+    if !gov { thinking.push(("display", .Str("summarized"))) }
+    if f.adaptive {
+        thinking.push(("type", .Str("adaptive")))
+        if !gov && f.binding {
+            let policy = pi.wire.object([("prefix_mismatch_behavior", .Str("drop_block"))])
+            thinking.push(("block_binding", policy))
+            fields.push(("anthropic_beta", pi.wire.array([.Str("thinking-binding-controls-2026-08-01")])))
+        }
+        if level == .XHigh && f.binding { effort = "xhigh" }
+        if level > .High && !f.binding && mapped.is_none() { effort = "high" }
+        fields.push(("output_config", pi.wire.object([("effort", .Str(effort))])))
+    } else {
+        thinking.push(("type", .Str("enabled")))
+        let budget = std.num.min(t.thinking_budget(), subtract(ceiling, 1024))
+        thinking.push(("budget_tokens", pi.wire.number(budget)))
+        fields.push(("anthropic_beta", pi.wire.array([.Str("interleaved-thinking-2025-05-14")])))
+    }
+    fields.push(("thinking", pi.wire.object(move thinking)))
+    .Some(pi.wire.object(move fields))
+}
+
+priv fn bedrock_endpoint(m: Model, key: pi.Credential) -> (str, str) fails { pi.Problem } {
+    let endpoint = std.url.parse(m.base_url) ?? fail pi.problem("Invalid Bedrock endpoint.")
+    let parts = std.text.lower(endpoint.host).split(".")
+    let standard = (parts.len() == 4 || parts.len() == 5 && parts[4] == "cn")
+        && parts[0] is "bedrock-runtime" | "bedrock-runtime-fips" && parts[2] == "amazonaws" && parts[3] == "com"
+    let location = key.extras.get("AWS_REGION") ?? key.extras.get("AWS_DEFAULT_REGION") ?? ""
+    let arn = m.id.split(":")
+    if arn.len() > 4 && arn[0] == "arn" && arn[2] == "bedrock" { location = arn[3].clone() }
+    if location.is_empty() { location = if standard { parts[1].clone() } else { "us-east-1" } }
+    for c in location.chars() {
+        if !(c == 45 || c >= 48 && c <= 57 || c >= 97 && c <= 122) { fail pi.problem("Invalid AWS region.") }
+    }
+    let path = "/model/"
+    std.enc.push_percent(mut path, m.id, .Component)
+    path.push("/converse-stream")
+    let url = if standard && location != parts[1] {
+        let suffix = if location.starts_with("cn-") { ".cn" } else { "" }
+        "https://${parts[0]}.$location.amazonaws.com$suffix$path"
+    } else { m.endpoint(path) }
+    (url, location)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BedrockRequest {
+    messages: Vec<BedrockMessage>,
+    @std.Json(omit_empty) system: Vec<std.json.Value>,
+    inference_config: std.json.Value,
+    @std.Json(omit_empty) tool_config: Option<std.json.Value>,
+    @std.Json(omit_empty) additional_model_request_fields: Option<std.json.Value>,
+}
+
+pub fn bedrock_request(m: Model, t: Transcript, key: pi.Credential) -> pi.http.Request fails { pi.Problem } {
+    let (url, location) = bedrock_endpoint(m, key)?
+    let features = bedrock_features(m, key)
+    let cache = cache_point(t.cache_retention, features.cache)
+    let system: Vec<std.json.Value> = []
+    if !t.system.is_empty() {
+        system.push(bedrock_text(t.system))
+        if cache is .Some(point) { system.push(point.clone()) }
+    }
+    let ceiling = t.token_limit(m)
+    let inference: Vec<(str, std.json.Value)> = [("maxTokens", pi.wire.number(ceiling))]
+    if t.temperature is .Some(temp) { inference.push(("temperature", std.json.Value.from_f64(temp))) }
+    let gov = location.starts_with("us-gov-")
+    let body = BedrockRequest {
+        messages: bedrock_messages(m, t, features.claude, cache)?, system,
+        inference_config: pi.wire.object(move inference), tool_config: bedrock_tools(m, t.tools),
+        additional_model_request_fields: bedrock_fields(m, t, features, gov, ceiling),
+    }
+    let req = m.request(url, pi.wire.value(body), key, t)
+    req.header("accept", "application/vnd.amazon.eventstream")
+    req.http1 = key.extras.lookup("AWS_BEDROCK_FORCE_HTTP1") is .Some("1")
+    if key.secret.is_empty() {
+        req.signature = .Some(pi.http.AwsSignature {
+            aws_region: location, service: "bedrock",
+            access: key.extras.get("AWS_ACCESS_KEY_ID") ?? fail pi.problem("Missing AWS access key ID."),
+            secret: key.extras.get("AWS_SECRET_ACCESS_KEY") ?? fail pi.problem("Missing AWS secret key."),
+        })
+        let token = key.extras.get("AWS_SESSION_TOKEN") ?? ""
+        if !token.is_empty() { req.header("x-amz-security-token", token) }
+    }
+    req
+}

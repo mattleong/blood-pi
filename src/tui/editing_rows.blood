@@ -1,0 +1,114 @@
+namespace pi.tui
+
+/// Word breaks in prompts permit transitions between Latin text and East
+/// Asian scripts, with no intervening spaces. Do not split an emoji cluster.
+priv fn east_asian(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x11ff) || (c >= 0x2e80 && c <= 0x31ff) ||
+    (c >= 0x3400 && c <= 0x9fff) || (c >= 0xa960 && c <= 0xa97f) ||
+    (c >= 0xac00 && c <= 0xd7ff) || (c >= 0xf900 && c <= 0xfaff) ||
+    (c >= 0xff61 && c <= 0xffdc) || (c >= 0x1b000 && c <= 0x1b16f) ||
+    (c >= 0x20000 && c <= 0x323af)
+}
+
+priv fn marker_at(e: Editor, start: u64) -> Option<(u64, u64)> {
+    if e.pastes.is_empty() || !e.text[start..].starts_with("[paste #") { return .None }
+    let end = start + 8
+    while end < e.text.len() && end - start < 28 && e.text.byte(end) >= '0' && e.text.byte(end) <= '9' {
+        end += 1
+    }
+    let id = std.num.parse_u64(e.text[start + 8..end]) ?? return .None
+    if id == 0 || id > e.pastes.len() || end == e.text.len() { return .None }
+    if e.text.byte(end) == ']' { return .Some((id - 1, end - start + 1)) }
+    let marker = e.pastes[id - 1].marker
+    if e.text[start..].starts_with(marker) { .Some((id - 1, marker.len())) } else { .None }
+}
+
+priv fn marker_width(e: Editor, start: u64) -> u64 {
+    if start < e.text.len() && e.text.byte(start) == '[' && marker_at(e, start) is .Some((_, size)) { return size }
+    0
+}
+
+priv fn marker_covering(e: Editor, at: u64) -> Option<Span> {
+    if e.pastes.is_empty() { return .None }
+    let start = e.text[..at].rfind("[") ?? return .None
+    let end = start + marker_width(e, start)
+    if end > at { .Some(Span { start, end }) } else { .None }
+}
+
+@derive(Copy)
+priv struct WrapPoint {
+    offset: u64,
+    cells: u64,
+}
+
+/// Unlike formatted prose, editing keeps every byte, including spaces that
+/// fill a line exactly. A paste stays together whenever it fits a whole row.
+priv fn edit_rows(e: Editor, columns: u64) -> Vec<Span> {
+    let cells = std.num.max(1, columns)
+    let rows: Vec<Span> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let used: u64 = 0
+    let wrap: Option<WrapPoint> = .None
+    while at < e.text.len() {
+        if e.text.byte(at) == '\n' {
+            rows.push(Span { start, end: at })
+            at += 1
+            start = at
+            used = 0
+            wrap = .None
+            continue
+        }
+        let marker = marker_width(e, at)
+        let end = if marker > 0 && marker <= cells { at + marker } else { std.text.next_grapheme(e.text, at) }
+        let size = std.text.str_width_range(e.text, at, end)
+        if used + size > cells || marker > cells {
+            let cut = at
+            if wrap is .Some(point) && marker <= cells && used - point.cells + size <= cells {
+                cut = point.offset
+                used -= point.cells
+            } else { used = 0 }
+            if cut > start { rows.push(Span { start, end: cut }) }
+            start = cut
+            wrap = .None
+        }
+        used += size
+        if end < e.text.len() {
+            let c = std.text.scalar_at(e.text, at)
+            let next = std.text.scalar_at(e.text, end)
+            if !std.text.is_whitespace(std.text.Char(next)) &&
+                (std.text.is_whitespace(std.text.Char(c)) || east_asian(c) || east_asian(next)) {
+                wrap = .Some(WrapPoint { offset: end, cells: used })
+            }
+        }
+        at = end
+    }
+    rows.push(Span { start, end: at })
+    rows
+}
+
+/// Pi remembers cursor columns in UTF-16 units within a visual row.
+/// Convert at the boundary and keep byte offsets inside the editor.
+priv fn edit_column(text: str) -> u64 {
+    let units: u64 = 0
+    for c in text.chars() { units += if c > 65535 { 2 } else { 1 } }
+    units
+}
+
+priv fn column_limit(e: Editor, span: Span) -> u64 {
+    let n = edit_column(e.text[span.start..span.end])
+    if n != 0 && span.end != e.text.len() && e.text.byte(span.end) != '\n' { n - 1 } else { n }
+}
+
+priv fn column_offset(e: Editor, span: Span, col: u64) -> u64 {
+    let at = span.start
+    let used: u64 = 0
+    while at < span.end && used < col {
+        let marker = marker_width(e, at)
+        let next = if marker != 0 { at + marker } else { std.text.next_grapheme(e.text, at) }
+        used += edit_column(e.text[at..next])
+        if used > col { break }
+        at = next
+    }
+    at
+}

@@ -1,0 +1,59 @@
+namespace pi.codemode
+
+/// Return types from the pinned Pi 1.12.0 tool contracts.
+priv fn contract(name: str) -> Option<std.json.Value> {
+    let data = match name {
+        "read" => r###"{"anyOf":[{"type":"string"},{"type":"object","required":["type","data","mimeType","note"],"properties":{"type":{"type":"string","const":"image"},"data":{"type":"string"},"mimeType":{"type":"string"},"note":{"type":"string"}}}]}"###,
+        "bash" | "powershell" => r###"{"type":"object","required":["output","truncated","exit_code","wall_time_seconds"],"properties":{"output":{"type":"string","description":"Combined stdout and stderr, possibly truncated"},"truncated":{"type":"boolean"},"full_output_path":{"type":"string","description":"Full output, when truncated"},"full_output_error":{"type":"string","description":"Why the full output could not be saved, when truncated and saving failed"},"exit_code":{"type":"number"},"wall_time_seconds":{"type":"number"}}}"###,
+        "list_mcp_resources" => r###"{"type":"object","properties":{"server":{"type":"string"},"resources":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"mimeType":{"type":"string"},"size":{"type":"number"}},"required":["server","uri","name"]}},"nextCursor":{"type":"string"},"errors":{"type":"array","description":"Servers that could not be listed","items":{"type":"object","properties":{"server":{"type":"string"},"error":{"type":"string"}},"required":["server","error"]}}},"required":["resources"]}"###,
+        "list_mcp_resource_templates" => r###"{"type":"object","properties":{"server":{"type":"string"},"resourceTemplates":{"type":"array","items":{"type":"object","properties":{"server":{"type":"string"},"uriTemplate":{"type":"string","description":"RFC 6570 URI template"},"name":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},"mimeType":{"type":"string"}},"required":["server","uriTemplate","name"]}},"nextCursor":{"type":"string"},"errors":{"type":"array","description":"Servers that could not be listed","items":{"type":"object","properties":{"server":{"type":"string"},"error":{"type":"string"}},"required":["server","error"]}}},"required":["resourceTemplates"]}"###,
+        "read_mcp_resource" => r###"{"type":"object","properties":{"server":{"type":"string"},"uri":{"type":"string"},"contents":{"type":"array","items":{"anyOf":[{"type":"object","properties":{"uri":{"type":"string"},"mimeType":{"type":"string"},"text":{"type":"string"}},"required":["uri","text"]},{"type":"object","properties":{"uri":{"type":"string"},"mimeType":{"type":"string"},"blob":{"type":"string","description":"base64"}},"required":["uri","blob"]}]}}},"required":["server","uri","contents"]}"###,
+        "mcp" => r###"{"type":"object","properties":{"content":{"type":"array","items":{"title":"McpContent","type":"object","properties":{"type":{"enum":["text","image","audio","resource_link","resource"]},"text":{"type":"string"},"data":{"type":"string"},"mimeType":{"type":"string"}},"required":["type"],"additionalProperties":true}},"structuredContent":{},"isError":{"type":"boolean"}},"required":["content"],"additionalProperties":true}"###,
+        _ => return .None,
+    }
+    .Some(std.json.Value.parse(data) ?? return .None)
+}
+
+/// A server's output schema describes structuredContent alone. Local JSON
+/// pointers in it move with that schema, except in literal example values.
+priv fn relocated(value: std.json.Value, fields: bool = false) -> std.json.Value {
+    if value.is_array() { return pi.wire.array([relocated(v) for v in pi.wire.items(value.clone())]) }
+    if !value.is_object() { return value.clone() }
+    let doc = std.json.object()
+    for key in pi.wire.keys(value) {
+        let field = pi.wire.field(value, key)
+        if fields { doc.push(key, relocated(field)); continue }
+        if key == "$$ref" && field is .Str(path) && (path == "#" || path.starts_with("#/")) {
+            doc.push(key, .Str("#/properties/structuredContent${path[1..]}"))
+        } else if key is "const" | "enum" | "default" | "examples" { doc.push(key, field) }
+        else {
+            let map = key is "properties" | "patternProperties" | "dependentSchemas" | "dependencies" | "$$defs" | "definitions"
+            doc.push(key, relocated(field, map))
+        }
+    }
+    doc.finish()
+}
+
+pub fn server_output(structured: std.json.Value) -> std.json.Value {
+    let shape = contract("mcp") ?? return .Null
+    if !structured.is_object() { return shape }
+    let fields = pi.wire.overlay(pi.wire.field(shape, "properties"),
+        pi.wire.object([("structuredContent", relocated(structured))]))
+    pi.wire.overlay(shape, pi.wire.object([("properties", fields)]))
+}
+
+priv fn returns(tool: pi.ai.Tool) -> std.json.Value {
+    if tool.output_schema is .Some(schema) { return schema.clone() }
+    if pi.plugins.result_schema(tool.name) is .Some(schema) { return schema.clone() }
+    if tool.name.starts_with("mcp__") { return server_output(.Null) }
+    contract(tool.name) ?? pi.wire.object([("type", .Str("string"))])
+}
+
+test "MCP schema pointers move with structured content but literal data stays intact" {
+    let input = std.json.Value.parse(r##"{"properties":{"$ref":{"$ref":"#/$defs/value"}},"const":{"$ref":"#"},"$defs":{"value":{"type":"integer"}}}"##)?
+    let schema = server_output(input)
+    let inner = pi.wire.field(pi.wire.field(schema, "properties"), "structuredContent")
+    let prop = pi.wire.field(pi.wire.field(inner, "properties"), "$$ref")
+    assert pi.wire.text(prop, "$$ref") == "#/properties/structuredContent/$$defs/value"
+    assert pi.wire.text(pi.wire.field(inner, "const"), "$$ref") == "#"
+}

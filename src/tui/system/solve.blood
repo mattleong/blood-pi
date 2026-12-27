@@ -1,0 +1,108 @@
+namespace pi.tui
+
+priv fn slot_for(s: Surface) -> u64 {
+    match s {
+        .Base => 0, .User => 1, .Custom => 2, .Selected => 3, .Search => 4,
+        .Pending => 5, .Success => 6, .Error => 7, .Track => 8,
+    }
+}
+
+priv struct SurfaceColors {
+    rgb: Vec<Rgb>,
+    levels: Vec<f64>,
+}
+
+priv struct Solution {
+    surfaces: SurfaceColors,
+    colors: Vec<Color>,
+}
+
+priv struct Scheme {
+    light: bool,
+    bg: Rgb,
+    palette: Vec<Swatch>,
+    rules: Vec<Role>,
+}
+
+/// Relax the strongest contrast levels toward the readable level first.
+/// Only then, if needed, pull all levels toward the surface itself.
+priv fn target(tone: Tone, light: bool, surface: f64, relax: f64) -> Option<f64> {
+    let reached = fitted(tone, light, surface)
+    if reached.is_none() && relax == 0.0 { return .None }
+    let extreme = if light { 0.0 } else { 1.0 }
+    let distance = (reached ?? extreme) - surface
+    let minimum = if light { Tone.Subtle } else { Tone.Readable }
+    let floor = (fitted(minimum, light, surface) ?? extreme) - surface
+    if distance.abs() > floor.abs() { distance -= (distance - floor) * relax.min(1.0) }
+    let value = surface + distance * (1.0 - (relax - 1.0).max(0.0))
+    if value < 0.0 || value > 1.0 { return .None }
+    .Some(value)
+}
+
+priv fn required_level(role: Role, light: bool, surfaces: SurfaceColors, relax: f64, emphasis: bool = false) -> Option<f64> {
+    let level: f64 = if light { 1.0 } else { 0.0 }
+    for surface in role.on {
+        let tone = if emphasis { Tone.Emphasis }
+            else if role.tone == .Text && surface != .Base { Tone.TextOnPanel }
+            else { role.tone }
+        let needed = target(tone, light, surfaces.levels[slot_for(surface)], relax)?
+        level = if light { level.min(needed) } else { level.max(needed) }
+    }
+    .Some(level)
+}
+
+priv fn Scheme.at(s: Scheme, relax: f64) -> Option<Solution> {
+    let bg = lab(s.bg).l
+    let surfaces = SurfaceColors { rgb: Vec.filled(9, s.bg), levels: Vec.filled(9, bg) }
+    let colors = Vec.with_capacity<Color>(s.rules.len())
+    for role in s.rules {
+        let l = required_level(role, s.light, surfaces, relax)?
+        let color = if role.tone == .Panel { panel_shade(role.pigment, bg, l, s.light, s.palette) }
+            else { shade(role.pigment, l, s.palette) }
+        if role.defines != .Base {
+            let slot = slot_for(role.defines)
+            surfaces.rgb[slot] = color
+            surfaces.levels[slot] = lab(color).l
+        }
+        colors.push(.True(color))
+    }
+    .Some(Solution { surfaces, colors })
+}
+
+priv fn Scheme.solve(s: Scheme) -> Option<(Solution, f64)> {
+    if s.at(0.0) is .Some(solution) { return .Some((solution, 0.0)) }
+    let low = 0.0
+    let high = 2.0
+    let best = s.at(high)?
+    for _ in 0..20 {
+        let mid = (low + high) / 2.0
+        if s.at(mid) is .Some(result) {
+            best = move result
+            high = mid
+        } else { low = mid }
+    }
+    .Some((best, high))
+}
+
+priv fn body(role: Role) -> bool { role.tone is .Text | .TextOnPanel }
+
+priv fn solve_colors(s: Scheme, foreground: Option<Rgb>) -> Option<Vec<Color>> {
+    let (result, relax) = s.solve()?
+    for i in 0..s.rules.len() {
+        let role = s.rules[i]
+        if !body(role) { continue }
+        let .True(color) = result.colors[i] else { continue }
+        let text = color
+        if foreground is .Some(fg) && required_level(role, s.light, result.surfaces, relax, true) is .Some(needed) {
+            let level = lab(fg).l
+            if (s.light && level <= needed) || (!s.light && level >= needed) {
+                result.colors[i] = .Default
+                continue
+            }
+            text = anchor(swatch(fg), role.pigment, okhsl_lightness(needed))
+        }
+        let backgrounds = [result.surfaces.rgb[slot_for(surface)] for surface in role.on]
+        result.colors[i] = .True(readable_text(text, s.light, backgrounds))
+    }
+    .Some(result.colors)
+}

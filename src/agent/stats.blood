@@ -1,0 +1,236 @@
+namespace pi
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct State {
+    @std.Json(omit_empty) pub model: Option<std.json.Value> = .None,
+    pub thinking_level: ai.Thinking,
+    pub is_streaming: bool,
+    pub is_compacting: bool,
+    pub steering_mode: Delivery,
+    pub follow_up_mode: Delivery,
+    @std.Json(omit_empty) pub session_file: Option<str>,
+    pub session_id: str,
+    @std.Json(omit_empty) pub session_name: str,
+    pub auto_compaction_enabled: bool,
+    pub message_count: u64,
+    pub pending_message_count: u64,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tokens {
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub cache_write: u64 = 0,
+    pub total: u64 = 0,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ContextUsage {
+    pub tokens: Option<u64>,
+    pub context_window: u64,
+    pub percent: Option<f64>,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Stats {
+    @std.Json(omit_empty) pub session_file: Option<str>,
+    pub session_id: str,
+    pub user_messages: u64 = 0,
+    pub assistant_messages: u64 = 0,
+    pub tool_calls: u64 = 0,
+    pub tool_results: u64 = 0,
+    pub total_messages: u64 = 0,
+    pub tokens: Tokens = Tokens {},
+    pub cost: f64 = 0.0,
+    @std.Json(omit_empty) pub context_usage: Option<ContextUsage> = .None,
+}
+
+pub fn Agent.state(agent: Agent) -> State {
+    let selected: Option<std.json.Value> = if agent.selected is .Some(i) { .Some(agent.registry.models[i].describe()) } else {
+        .Some(ai.Model { id: "unknown", name: "unknown", provider: "unknown", api: "unknown", base_url: "",
+            input: [], context_window: 0, max_tokens: 0 }.describe())
+    }
+    State {
+        model: selected, thinking_level: agent.thinking,
+        is_streaming: agent.phase is .Streaming | .Executing, is_compacting: agent.phase == .Compacting,
+        steering_mode: agent.config.effective.steering_mode, follow_up_mode: agent.config.effective.follow_up_mode,
+        session_file: agent.session.file.clone(), session_id: agent.session.header.id.clone(), session_name: agent.session.name(),
+        auto_compaction_enabled: agent.config.effective.compaction.enabled,
+        message_count: agent.session.context().messages.len(),
+        pending_message_count: agent.steering.len() + agent.follow_up.len(),
+    }
+}
+
+@derive(Copy, Eq)
+priv struct Estimate {
+    tokens: u64 = 0,
+    unknown: bool = false,
+    counted: bool = false,
+}
+
+/// An edit invalidates usage captured before it. Without a valid provider
+/// count, estimate the current system state once and each projected message.
+priv fn estimate_context(ctx: Context) -> (u64, bool) {
+    let count = estimate_after(ctx, Estimate {})
+    (count.tokens, count.unknown)
+}
+
+/// The inherited prefix has no system prompt. A valid local usage
+/// supersedes it. Otherwise add just the new rows and system changes.
+priv fn estimate_after(ctx: Context, prefix: Estimate) -> Estimate {
+    let i = ctx.messages.len()
+    let tokens: u64 = 0
+    let revisions: u64 = 0
+    while i > ctx.usage_floor {
+        i -= 1
+        let msg = ctx.messages[i]
+        if reported_context(msg) is .Some(total) {
+            return Estimate { tokens: tokens + revisions + total, counted: true }
+        }
+        if msg is .System(s) { revisions += s.estimated_tokens() } else { tokens += msg.estimated_tokens() }
+    }
+    if prefix.counted { return Estimate { tokens: prefix.tokens + tokens + revisions, counted: true } }
+    let unknown = prefix.unknown
+    let current = ai.System { timestamp: 0 }
+    for j in 0..ctx.messages.len() {
+        let msg = ctx.messages[j]
+        if msg is .System(s) { current.patch(s); continue }
+        if msg is .CompactionSummary { .. } { unknown = true }
+        if j < ctx.usage_floor { tokens += msg.estimated_tokens() }
+    }
+    Estimate { tokens: prefix.tokens + tokens + current.estimated_tokens(), unknown }
+}
+
+priv fn reported_context(message: ai.Message) -> Option<u64> {
+    if message is .Assistant(a) && !(a.stop_reason is .Aborted | .Error) {
+        let total = a.usage.context_size()
+        if total > 0 { return .Some(total) }
+    }
+    .None
+}
+
+priv fn context_usage(count: Estimate, window: u64) -> ContextUsage {
+    if count.unknown { return ContextUsage { tokens: .None, context_window: window, percent: .None } }
+    let percent = if window == 0 { 0.0 } else { count.tokens.to_f64() * 100.0 / window.to_f64() }
+    ContextUsage { tokens: .Some(count.tokens), context_window: window, percent: .Some(percent) }
+}
+
+pub fn Context.usage(ctx: Context, window: u64) -> ContextUsage {
+    context_usage(estimate_after(ctx, Estimate {}), window)
+}
+
+/// Fork eligibility needs a token count, not an owned copy of the log.
+/// Walk ordinary rows in place. Delegate edits, summary projection, system
+/// revisions and provenance-sensitive entries to the full context reader.
+priv fn direct_usage(s: Session, window: u64) -> Option<ContextUsage> {
+    let path = s.path()
+    // Imported logs may edit a message whose row appears later.
+    if path.any({ index => s.entries[index].record is .ContextEdit { .. } }) { return .None }
+    let tokens: u64 = 0
+    let i = path.len()
+    while i != 0 {
+        i -= 1
+        match s.entries[path[i]].record {
+            .Message(m) => {
+                if m is .System(_) | .CompactionSummary { .. } { return .None }
+                if reported_context(m) is .Some(total) {
+                    return .Some(context_usage(Estimate { tokens: total + tokens, counted: true }, window))
+                }
+                tokens += m.estimated_tokens()
+            },
+            .CustomMessage { .. } | .BranchSummary { .. } | .ContextEdit { .. } | .Compaction { .. } => return .None,
+            _ => {},
+        }
+    }
+    .Some(context_usage(Estimate { tokens }, window))
+}
+
+pub fn Agent.fork_usage(a: Agent, window: u64) -> ContextUsage needs { agents.Supervisor } fails { Problem } {
+    if !a.session.inherited && direct_usage(a.session, window) is .Some(usage) { return usage }
+    a.history(false)?.usage(window)
+}
+
+priv fn Stats.add_usage(mut stats: Stats, usage: ai.Usage) {
+    stats.tokens.input += usage.input
+    stats.tokens.output += usage.output
+    stats.tokens.cache_read += usage.cache_read
+    stats.tokens.cache_write += usage.cache_write
+    stats.tokens.total += usage.input + usage.output + usage.cache_read + usage.cache_write
+    stats.cost += usage.cost.total
+}
+
+pub fn Agent.stats(agent: Agent) -> Stats {
+    let ctx = agent.session.context()
+    let stats = Stats {
+        session_file: agent.session.file.clone(), session_id: agent.session.header.id.clone(),
+        total_messages: ctx.messages.len(),
+    }
+    if agent.selected is .Some(index) {
+        stats.context_usage = .Some(ctx.usage(agent.registry.models[index].context_window))
+    }
+    for i in agent.session.path() {
+        match agent.session.entries[i].record {
+            .Message(.User { .. }) => stats.user_messages += 1,
+            .Message(.Assistant(a)) => {
+                stats.assistant_messages += 1
+                for block in a.content { if block is .ToolCall { .. } { stats.tool_calls += 1 } }
+                stats.add_usage(a.usage)
+            },
+            .Message(.ToolResult(t)) => {
+                stats.tool_results += 1
+                if t.usage is .Some(usage) { stats.add_usage(usage) }
+            },
+            .Usage { usage, .. } => stats.add_usage(usage),
+            .Compaction { usage, .. } | .BranchSummary { usage, .. } => {
+                if usage is .Some(value) { stats.add_usage(value) }
+            },
+            _ => {},
+        }
+    }
+    stats
+}
+
+pub fn Agent.last_text(agent: Agent) -> Option<str> {
+    let ctx = agent.session.context()
+    let n = ctx.messages.len()
+    while n > 0 {
+        n -= 1
+        if ctx.messages[n] is .Assistant(a) {
+            let text = ai.text_content(a.content, "").trim()
+            if !text.is_empty() { return .Some(text) }
+            if a.stop_reason == .Stop { return .None }
+        }
+    }
+    .None
+}
+
+pub fn Agent.fork_messages(agent: Agent) -> std.json.Value {
+    let list: Vec<std.json.Value> = []
+    for index in agent.session.path() {
+        let entry = agent.session.entries[index]
+        if entry.record is .Message(.User { content, .. }) {
+            list.push(wire.object([("entryId", wire.string(entry.id)), ("text", .Str(ai.text_content(content)))]))
+        }
+    }
+    wire.object([("messages", wire.array(move list))])
+}
+
+pub fn Agent.levels(agent: Agent) -> Vec<ai.Thinking> {
+    if agent.selected is .Some(index) { return agent.registry.models[index].levels() }
+    [.Off]
+}
+
+pub fn Agent.cycle_thinking(mut agent: Agent) -> Option<ai.Thinking>
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let levels = agent.levels()
+    if levels.len() < 2 { return .None }
+    let current = levels.find_index { level => level == agent.thinking }
+    let next = if current is .Some(i) { (i + 1) % levels.len() } else { 0 }
+    agent.set_thinking(levels[next])?
+    .Some(levels[next])
+}

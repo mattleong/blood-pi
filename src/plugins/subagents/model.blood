@@ -1,0 +1,315 @@
+namespace pi.agents
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum State { Starting, Running, WaitingForParent, Pausing, Paused, Stopping, Stopped, Completed, Failed }
+
+/// An interrupt is pending until the worker acknowledges it. Keep this
+/// internal transition out of the public state vocabulary.
+pub fn State.public_state(s: State) -> State { if s == .Pausing { .Running } else { s } }
+
+pub fn State.finished(s: State) -> bool { s is .Stopped | .Completed | .Failed }
+pub fn State.active(s: State) -> bool { !s.finished() && s != .Paused }
+pub fn State.receives(s: State) -> bool { s is .Running | .WaitingForParent }
+
+pub fn State.name(s: State) -> str {
+    match s {
+        .Starting => "starting", .Running => "running", .WaitingForParent => "waiting_for_parent",
+        .Pausing => "pausing", .Paused => "paused", .Stopping => "stopping", .Stopped => "stopped",
+        .Completed => "completed", .Failed => "failed",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Signal { Continue, Interrupt, Stop }
+
+pub struct Card {
+    pub who: Caller,
+    pub name: str,
+    pub profile: Profile,
+    pub role: str = "",
+    pub choice: RouteChoice,
+    pub task: str,
+    pub session: str = "",
+    pub workspace: Option<pi.workspace.Binding> = .None,
+    pub pane: pi.rex.Block = pi.rex.Block {},
+    pub cwd: str = "",
+    pub conflicts: u64 = 0,
+    pub state: State = .Starting,
+    pub stopping_family: bool = false,
+    pub revision: u64 = 1,
+    pub started: u64,
+    pub ended: u64 = 0,
+    pub activity: str = "",
+    pub question: str = "",
+    pub question_number: u64 = 0,
+    pub warnings: Warnings = Warnings {},
+    pub error: str = "",
+    pub user_error: str = "",
+    pub error_file: Option<Report> = .None,
+    pub messages: u64 = 0,
+    pub accepted_ns: u64 = 0,
+    pub cancel_ns: u64 = 0,
+    pub usage: Totals = Totals {},
+    pub generation: u64 = 0,
+    pub progress: Activity = Activity {},
+    pub direct_children: u64 = 0,
+    pub descendants: u64 = 0,
+}
+
+pub fn Card.title(c: Card) -> str { "${c.who.id} ${c.name}" }
+
+pub struct Report {
+    pub text: str = "",
+    pub path: str = "",
+    pub chars: u64 = 0,
+    pub lines: u64 = 0,
+    pub complete: bool = false,
+    pub original: u64 = 0,
+    pub original_lines: u64 = 0,
+}
+
+pub struct Receipt {
+    pub card: Card,
+    pub report: Report,
+    pub delivered: bool = false,
+    pub source: str = "",
+}
+
+pub struct Letter {
+    pub serial: u64 = 0,
+    pub label: str = "",
+    pub display: str = "",
+    pub from: str = "",
+    pub to: str,
+    pub root: str = "",
+    pub text: str,
+    pub user: bool = false,
+    pub expected: Option<Address> = .None,
+    pub starting: bool = false,
+}
+
+pub struct Delivery {
+    pub live: bool = false,
+    pub questions: Vec<Card> = [],
+    pub reports: Vec<Receipt> = [],
+    pub messages: Vec<Letter> = [],
+    pub ledger: Vec<pi.Record> = [],
+    pub turn_usage: Option<Totals> = .None,
+}
+
+pub struct Incoming {
+    pub agent: pi.Agent,
+    pub prompt: pi.Prompt,
+    pub env: std.sys.EnvMap,
+}
+
+pub fn Incoming.release(move job: Incoming) {
+    let Incoming { agent, .. } = move job
+    agent.release_tools()
+}
+
+/// The scheduled and retained states are mutually exclusive. Keep the
+/// large, linearly owned worker out of the contiguous run table.
+pub enum Worker {
+    Scheduled { job: Incoming },
+    Retained { agent: pi.Agent },
+}
+
+pub struct Run {
+    pub card: Card,
+    pub sealed: bool = false,
+    pub signal: Signal = .Continue,
+    pub answer: Option<str> = .None,
+    pub waiter: Option<std.sync.Sink<Wake>> = .None,
+    pub asked: str = "",
+    pub last_answer: str = "",
+    pub peer_notice: str = "",
+    pub stream: str = "",
+    pub assistant: Report = Report {},
+    pub trace: Trace = Trace {},
+    pub screen: Option<std.sys.Waker> = .None,
+    pub dialog: Option<pi.ask.Offer> = .None,
+    pub launch_pane: Option<std.Box<pi.rex.Plan>> = .None,
+    pub notes: Vec<str> = [],
+    pub claimant: Option<Claim> = .None,
+    pub results: Vec<Receipt> = [],
+    pub ledger: Vec<pi.Record> = [],
+    pub turn_usage: Option<Totals> = .None,
+    priv worker: Vec<Worker> = Vec.with_capacity<Worker>(1),
+    pub inherited: Option<std.sync.Shared<pi.Inherited>> = .None,
+}
+
+@derive(Copy)
+pub struct Occupancy { pub direct: u64 = 0, pub tree: u64 = 0 }
+
+pub struct Table {
+    pub last: u64 = 0,
+    pub runs: Vec<Run> = [],
+    pub letters: Vec<Letter> = [],
+    pub sequence: u64 = 0,
+    pub archive_until_prune: u64 = 0,
+    pub environments: Map<str, std.sys.EnvMap> = Map.new(),
+    pub parents: Map<str, Parent> = Map.new(),
+    pub ordinals: Map<str, u64> = Map.new(),
+}
+
+pub fn Table.by_ticket(t: Table, ticket: u64) -> Option<u64> {
+    // Reservation appends in ticket order. Retiring older runs preserves
+    // that order. Most live workers still occupy a consecutive range.
+    if t.runs.is_empty() || ticket > t.last { return .None }
+    let first = t.runs[0].card.who.ticket
+    if ticket < first { return .None }
+    let index = ticket - first
+    if index < t.runs.len() && t.runs[index].card.who.ticket == ticket { return .Some(index) }
+    let i = std.slice.partition_point(t.runs.view_of()) { run => run.card.who.ticket < ticket }
+    if i < t.runs.len() && t.runs[i].card.who.ticket == ticket { .Some(i) } else { .None }
+}
+
+pub fn Table.by_id(t: Table, root: str, id: str) -> Option<u64> {
+    t.runs.find_index { run => run.card.who.id == id && run.card.who.root == root }
+}
+
+pub fn Table.slots(t: Table, caller: Caller) -> Occupancy {
+    let counts = Occupancy {}
+    for run in t.runs {
+        if run.card.who.root != caller.root || run.card.state.finished() { continue }
+        counts.tree += 1
+        if run.card.who.parent == caller.id { counts.direct += 1 }
+    }
+    counts
+}
+
+/// A terminal ancestor can still own a stop of live descendants.
+pub fn Table.stopping(t: Table, target: Caller) -> bool {
+    if target.depth == 1 {
+        let i = t.by_ticket(target.ticket) ?? return false
+        return t.runs[i].card.stopping_family
+    }
+    for r in t.runs {
+        if r.card.stopping_family && (r.card.who.ticket == target.ticket || t.ancestor(r.card.who, target)) { return true }
+    }
+    false
+}
+
+pub fn Table.check(t: Table, caller: Caller, limits: Limits) fails { Failure } {
+    if caller.depth >= limits.max_depth { fail failure("nesting_depth_limit", "The subagent nesting limit was reached.") }
+    if caller.child() {
+        let i = t.by_ticket(caller.ticket) ?? fail failure("caller_unavailable", "The parent is no longer available.")
+        let parent = t.runs[i].card
+        if !parent.state.receives() || parent.who.epoch != caller.epoch || t.stopping(caller) || t.runs[i].sealed {
+            fail failure("caller_inactive", "The parent assignment is ending.")
+        }
+    }
+    let n = t.slots(caller)
+    if n.direct >= limits.max_direct_children {
+        let parent = if caller.child() { caller.id.clone() } else { "root" }
+        let text = "Direct-child capacity reached for $parent (${limits.max_direct_children})."
+        fail guided("direct_child_capacity", text, "$text Stop an active run among this parent's direct children first.")
+    }
+    if n.tree >= limits.max_active_runs {
+        let text = "Active subagent limit reached (${limits.max_active_runs})."
+        fail guided("tree_capacity", text, "$text Wait for a run to finish or stop one first. nesting.maxActiveRuns sets the limit.")
+    }
+}
+
+pub fn Table.reserve(mut t: Table, parent: Caller, limits: Limits, move card: Card) -> Caller fails { Failure } {
+    t.check(parent, limits)?
+    if t.by_id(parent.root, card.who.id).is_some() { fail failure("id_conflict", "The run ID is already in use.") }
+    let ordinal = (t.ordinals.get(parent.root) ?? 0) + 1
+    t.ordinals.insert(parent.root.clone(), ordinal)
+    if card.name.is_empty() { card.name = "subagent-$ordinal" }
+    t.last += 1
+    card.who.ticket = t.last
+    let who = card.who.clone()
+    t.runs.push(Run { card })
+    who
+}
+
+pub fn Table.ancestor(t: Table, caller: Caller, target: Caller) -> bool {
+    if caller.root != target.root || caller.depth >= target.depth { return false }
+    if !caller.child() { return true }
+    let id = target.parent.clone()
+    for _ in 0..target.depth {
+        if id == caller.id { return true }
+        let row = t.by_id(target.root, id) ?? return false
+        id = t.runs[row].card.who.parent.clone()
+    }
+    false
+}
+
+/// Reevaluate at delivery. An agent which just finished cannot take
+/// responsibility for its children's questions or reports.
+pub fn Table.recipient(t: Table, target: Caller) -> str {
+    if target.depth == 1 { return "main" }
+    let id = target.parent.clone()
+    for _ in 0..target.depth {
+        let row = t.by_id(target.root, id) ?? break
+        if !t.runs[row].sealed && t.runs[row].card.state.receives() { return id }
+        id = t.runs[row].card.who.parent.clone()
+    }
+    "main"
+}
+
+/// Wake only the viewer subscribed to this run. Repeated writes coalesce
+/// while the terminal draws the preceding frame.
+pub fn Run.changed(mut run: Run) {
+    run.card.revision += 1
+    if run.screen is .Some(screen) { screen.wake() }
+}
+
+pub fn Run.queue(mut run: Run, move job: Incoming) {
+    run.worker.push_linear(.Scheduled(move job))
+}
+
+pub fn Run.take(mut run: Run) -> Option<Incoming> {
+    let worker = run.worker.pop_linear() ?? return .None
+    match move worker {
+        .Scheduled(job) => .Some(move job),
+        other => { run.worker.push_linear(move other); .None },
+    }
+}
+
+pub fn Run.park(mut run: Run, move agent: pi.Agent) {
+    run.worker.push_linear(.Retained(move agent))
+}
+
+pub fn Run.resumable(run: Run) -> bool { run.worker.len() == 1 && run.worker[0] is .Retained(_) }
+
+pub fn Run.restore(mut run: Run) -> Option<pi.Agent> {
+    let worker = run.worker.pop_linear() ?? return .None
+    match move worker {
+        .Retained(agent) => .Some(move agent),
+        other => { run.worker.push_linear(move other); .None },
+    }
+}
+
+pub fn Run.release(move run: Run) {
+    let Run { screen, inherited, waiter, worker, .. } = move run
+    worker.drain_with { move item =>
+        match move item {
+            .Scheduled(job) => job.release(),
+            .Retained(agent) => agent.release_tools(),
+        }
+    }
+    cancel_waiter(move waiter)
+    if move inherited is .Some(snapshot) { pi.release_history(move snapshot) }
+    if move screen is .Some(wake) { wake.wake(); wake.release() }
+}
+
+pub fn Table.dispose(move t: Table) {
+    let Table { runs, .. } = move t
+    for run in move runs { run.release() }
+}
+
+pub fn Run.attach(mut run: Run, move next: Option<std.sys.Waker>) {
+    let last = std.mem.replace(mut run.screen, move next)
+    if move last is .Some(screen) { screen.wake(); screen.release() }
+}
+
+pub fn Run.note(mut run: Run, text: str) {
+    if run.notes.len() >= 64 { let _ = run.notes.remove(0) ?? "" }
+    run.notes.push(pi.background.limit(text, 2048))
+    run.changed()
+}
+

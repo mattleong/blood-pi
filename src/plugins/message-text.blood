@@ -1,0 +1,157 @@
+namespace pi.plugins
+
+/// A compact issue can stand alone when the quote restates its evidence.
+/// If it omits some of the message, the full text remains expandable.
+pub struct Quote { pub line: str, pub detail: str = "" }
+
+priv fn advice(line: str) -> bool {
+    let i: u64 = 0
+    while i < line.len() && (std.text.is_ascii_alnum(line.byte(i)) || line.byte(i) == '_') { i += 1 }
+    if line.starts_with("Don't ") { return true }
+    match line[..i] {
+        "Do" | "Please" | "Inspect" | "Use" | "Retry" | "Try" | "Call" | "Run" | "Check" |
+        "Await" | "Reply" | "Wait" | "Consider" | "See" | "Read" | "Review" | "Confirm" | "Continue" |
+        "Resume" | "Stop" | "Provide" | "Make" | "Ensure" | "Omit" | "Merge" | "Add" | "Match" | "Launch" |
+        "Grant" | "Pass" | "Set" | "Serialize" | "Convert" | "Encode" | "Return" | "Avoid" | "Split" |
+        "Remove" | "Replace" | "Start" | "Restart" | "Reload" | "Open" | "Switch" => true,
+        _ => false,
+    }
+}
+
+priv fn sentence(text: str) -> str from {} {
+    if text.ends_with(".") && !text.ends_with("..") { text[..text.len() - 1].clone() } else { text.clone() }
+}
+
+priv fn strip_exception(line: str) -> str from {} {
+    for prefix in ["Uncaught exception: ", "Uncaught exception ", "Uncaught: ", "Uncaught "] {
+        if line.starts_with(prefix) { return line[prefix.len()..].clone() }
+    }
+    if line.is_empty() || !std.text.is_ascii_upper(line.byte(0)) { return line.clone() }
+    let i: u64 = 0
+    while i < line.len() && std.text.is_ascii_alpha(line.byte(i)) { i += 1 }
+    if !line[..i].ends_with("Error") { return line.clone() }
+    if line[i..].starts_with(" [") {
+        let j = line.find("]") ?? return line.clone()
+        i = j + 1
+    }
+    if line[i..].starts_with(": ") { return line[i + 2..].clone() }
+    if line[i..] == ":" { return "" }
+    if line[i..].starts_with("(") && line.ends_with(")") { return line[i + 1..line.len() - 1].clone() }
+    line.clone()
+}
+
+priv fn single_line(text: str) -> str from {} { std.text.join(std.text.split_whitespace(text), " ") }
+
+priv fn first_message(text: str) -> str from {} {
+    let first = text.trim()
+    let end = first.find("\n") ?? first.len()
+    let line = single_line(first[..end])
+    if line.starts_with("{") || line.starts_with("[") {
+        let rest = std.text.trim_start(line[1..])
+        if rest.is_empty() || rest.starts_with("\"") || rest.starts_with("[") || rest.starts_with("{") { return "" }
+    }
+    for _ in 0..3 {
+        let next = strip_exception(line)
+        if next == line { break }
+        line = move next
+    }
+    for i in 1..line.len() {
+        if line.byte(i) != ' ' || !(line.byte(i - 1) is '.' | '!' | '?') { continue }
+        if advice(line[i + 1..]) { return sentence(line[..i].clone()) }
+    }
+    sentence(line)
+}
+
+pub fn restates(text: str, message: str) -> bool {
+    !message.is_empty() && sentence(single_line(redact(text))) == message
+}
+
+pub fn quote(text: str, limit: u64 = 120, failure: bool = false) -> Quote from {} {
+    let safe = redact(text).trim()
+    let first = first_message(safe)
+    let line = if advice(first) { "" } else if failure { human_failure(first, limit) } else { pi.kernel.prose(first, limit) }
+    if !line.is_empty() {
+        if sentence(single_line(safe)) == line { return Quote { line } }
+        if failure && (try safe.find("\n")) is .Ok(end) && sentence(single_line(safe[..end])) == line {
+            return Quote { line, detail: safe[end + 1..].trim() }
+        }
+    }
+    Quote { line, detail: safe }
+}
+
+pub fn question_excerpt(text: str) -> str from {} {
+    let q = quote(text)
+    let line = if q.line.is_empty() { pi.kernel.prose(first_message(redact(text)), 120) } else { q.line.clone() }
+    if line.is_empty() { return "a question…" }
+    if !q.detail.is_empty() && !line.ends_with("…") && sentence(single_line(q.detail)) != line { line.push("…") }
+    line
+}
+
+/// Recognize status codes only in a status position. File names, line
+/// numbers and token counts can all contain the same digits.
+priv fn failure_status(text: str) -> u64 {
+    let previous = ""
+    for word in std.text.split_whitespace(text) {
+        if word.len() >= 3 && (word.byte(0) is '4' | '5') &&
+            (word.len() == 3 || !std.text.is_ascii_alnum(word.byte(3))) &&
+            (previous.is_empty() || previous is "code" | "status" | "status_code" | "http" || previous.starts_with("http/")) {
+            return std.text.parse_u64(word[..3]) ?? 0
+        }
+        previous = if word.ends_with(":") { word[..word.len() - 1].clone() } else { word.clone() }
+    }
+    0
+}
+
+priv fn failure_phrase(line: str, code: u64) -> str from {} {
+    let s = line.replace("_", " ").replace("-", " ")
+    if s.contains("context length exceeded") || s.contains("maximum context length") || s.contains("prompt is too long") ||
+        s.contains("exceed") && (s.contains("context window") || s.contains("context length") || s.contains("context limit")) {
+        return "Too long for the model's context"
+    }
+    if s.contains("too many requests") || s.contains("rate limit") || s.contains("ratelimit") { return "Rate limited" }
+    if s.contains("content is empty") || s.contains("content must not be empty") || s.contains("empty prompt") || s.contains("empty message") {
+        return "Prompt was empty"
+    }
+    if line.contains("invalid_request_error") { return "Request rejected by the provider" }
+    if s.contains("overloaded") { return "Service overloaded" }
+    if s.contains("unauthorized") || s.contains("unauthorised") || s.contains("invalid api key") || s.contains("incorrect api key") ||
+        s.contains("invalid token") || s.contains("authentication failed") || s.contains("authentication error") { return "Authentication failed" }
+    if s.contains("forbidden") { return "Access denied" }
+    if s.contains("internal server error") || s.contains("bad gateway") || s.contains("service unavailable") || s.contains("gateway timeout") {
+        return "Server error"
+    }
+    if s.contains("etimedout") || s.contains("esockettimedout") { return "Connection timed out" }
+    if s.contains("econnreset") || s.contains("epipe") || s.contains("socket hang up") { return "Connection lost" }
+    if s.contains("econnrefused") { return "Connection refused" }
+    if s.contains("enotfound") || s.contains("eai again") { return "Host not found" }
+    if s.contains("fetch failed") || s.contains("network error") { return "Network request failed" }
+    match code {
+        429 => "Rate limited", 529 => "Service overloaded", 401 => "Authentication failed", 403 => "Access denied",
+        _ => if code >= 500 { "Server error" } else { "" },
+    }
+}
+
+priv fn human_failure(text: str, limit: u64) -> str from {} {
+    let line = std.text.lower(pi.kernel.prose(text, 240))
+    let code = failure_status(line)
+    let phrase = failure_phrase(line, code)
+    if phrase.is_empty() { return pi.kernel.prose(text, limit) }
+    if code != 0 && phrase != "Too long for the model's context" { phrase.push(" ($code)") }
+    pi.kernel.prose(phrase, limit)
+}
+
+test "short quotes keep useful evidence without echoing control sequences, advice or secrets" {
+    assert quote("Error: 429 Too Many Requests: rate limit\n    at Client.send", 120, true).line == "Rate limited (429)"
+    assert quote("Prompt rejected: 400 invalid_request_error: messages.0.content is empty", 120, true).line == "Prompt was empty"
+    assert quote("Prompt rejected: 400 invalid_request_error: max_tokens too large", 120, true).line == "Request rejected by the provider"
+    assert quote("Access to line 501", 120, true).line == "Access to line 501"
+    assert quote("  \n  Hello\tworld. ").detail.is_empty()
+    assert quote("Unstaged changes. Check the files.").line == "Unstaged changes"
+    assert quote("Error: Uncaught TypeError: Example.\nRetry next.").line == "Example"
+    assert quote("Done.\nOnly part.", 120, true).detail == "Only part."
+    assert quote("Use the file named /tmp/a").line.is_empty()
+    assert quote("ok\nAuthorization: Bearer abc").detail == "ok\n[REDACTED]"
+    assert quote("{\"message\":\"opaque\"}").line.is_empty()
+    assert question_excerpt("Use port 9000?") == "Use port 9000?"
+    assert question_excerpt("Continue?\nChoice pending.") == "Continue?…"
+}

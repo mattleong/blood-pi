@@ -1,0 +1,114 @@
+namespace pi.previews
+
+priv fn intercom_action(e: Entry, expanded_fallback: bool = false) -> str {
+    if e.notice { return "session message" }
+    if expanded_fallback {
+        return match e.name { "session_send" => "message →", "session_read" => "reply ←", _ => "sessions" }
+    }
+    match e.name { "session_send" => "message session", "session_read" => "read session", _ => "list sessions" }
+}
+
+priv fn listing_facts(mut s: Summary, page: pi.intercom.Directory, names: Vec<str>) {
+    let total = page.sessions.len() + page.omitted
+    s.state = .Info
+    s.has_body = !page.sessions.is_empty()
+    if total == 0 { s.fact("no other live sessions"); return }
+    let order: Vec<pi.intercom.State> = [.Idle, .Busy, .Unavailable, .Unresponsive, .Unreachable]
+    let problem = false
+    for state in order {
+        let n: u64 = 0
+        for item in page.sessions { if item.state == state { n += 1 } }
+        if n == 0 { continue }
+        if !(state is .Idle | .Busy) { problem = true }
+        s.fact("$n ${state.label()}")
+    }
+    if s.facts.len() <= 1 && !problem { s.facts = [counted(total, "session")] }
+    else if page.omitted > 0 { s.fact("${page.omitted} more") }
+    for i in 0..page.sessions.len() {
+        s.records.push("${names[i]} · ${pi.tui.line(page.sessions[i].session_id)}")
+    }
+}
+
+priv fn session_identity(mut s: Summary, peer: pi.intercom.Identity, home: str) {
+    s.subject = peer.label()
+    let name = pi.tui.line(peer.name)
+    if !name.is_empty() && name != s.subject { s.field("Name", name) }
+    s.detail("Session ${pi.tui.line(peer.session_id)}")
+    s.detail(pi.tui.display_path(peer.cwd, home))
+}
+
+priv fn refusal(mut s: Summary, code: pi.intercom.Refusal, to: str, sending: bool) {
+    let id = std.json.encode(pi.tui.line(to))
+    let (message, note) = match code {
+        .SessionNotFound => ("No live session has this id", "No other live session has id $id; it may have exited."),
+        .SessionAmbiguous => ("Several live sessions share this id", "More than one live session has id $id, so neither can be addressed until one closes."),
+        .SessionUnreachable => ("The session couldn't be reached", "Nothing answered at its socket; it may have exited."),
+        .SessionUnresponsive => ("The session didn't answer in time", "It may be busy or stuck."),
+        .SessionUnavailable => ("The session is shutting down", "It is shutting down or being replaced."),
+        .SessionReceiveDisabled => ("The session has turned off incoming messages", "Its user turned off messages from other sessions with /intercom receive off."),
+        .SessionMessageTooLong => ("The message is too long", "Messages are limited to 32,768 characters."),
+    }
+    if sending && !(code is .SessionNotFound | .SessionAmbiguous) { note.push(" Nothing was sent.") }
+    s.issue(.Error, message, note)
+}
+
+pub fn delivery_label(how: pi.intercom.Disposition) -> str {
+    match how {
+        .Woken => "",
+        .Queued => "Queued until its current turn ends",
+        .Held => "Held until the dialog closes or the next user prompt",
+    }
+}
+
+priv fn session_summary(mut s: Summary, e: Entry, home: str) {
+    s.action = intercom_action(e)
+    let target = pi.wire.text(e.args, "to")
+    let sending = e.name == "session_send"
+    s.subject = pi.intercom.addressee(target)
+    s.conversation = e.name != "session_list"
+    if sending { s.authored_text("Message", pi.wire.text(e.args, "message")) }
+    let .Some(boxed) = e.session else {
+        if s.state == .Ok { s.state = .Unconfirmed }
+        return
+    }
+    s.has_body = true
+    match boxed.view() {
+        .Pending(name) => s.subject = name.clone(),
+        .Directory { page, names } => listing_facts(mut s, page, names),
+        .Message(note) => {
+            s.direction = .Incoming
+            session_identity(mut s, note.from, home)
+            s.authored_text("", note.text)
+        },
+        .Result(.Refused(code, recipient)) => {
+            if recipient is .Some(peer) { session_identity(mut s, peer, home) }
+            else { s.detail("Session ${pi.tui.line(target)}") }
+            refusal(mut s, code, target, sending)
+        },
+        .Result(.Read(peer, last)) => {
+            session_identity(mut s, peer, home)
+            s.state = .Info
+            s.fact(last.state.label())
+            if last.text is .Some(text) { s.authored_text("Reply", text) }
+            if last.truncated { s.field("Length", "Cut to the first ${pi.plugins.display_bytes(pi.intercom.MAX_READ)}") }
+        },
+        .Result(.Delivered(peer, how)) => {
+            session_identity(mut s, peer, home)
+            s.direction = .Outgoing
+            if how == .Queued { s.fact("queued") }
+            else if how == .Held { s.fact("held") }
+            s.field("Delivery", delivery_label(how))
+        },
+        .Result(.Uncertain(peer, cause)) => {
+            session_identity(mut s, peer, home)
+            s.state = .Unconfirmed
+            let reason = match cause {
+                .Timeout => "The session didn't answer in time",
+                .Disconnected => "The connection ended before the session answered",
+                _ => "The session's answer couldn't be read",
+            }
+            s.issue(.Warning, "The message may not have arrived",
+                "$reason, so it may or may not have received the message. Look for it in that session before sending it again.")
+        },
+    }
+}

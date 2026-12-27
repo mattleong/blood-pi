@@ -1,0 +1,85 @@
+namespace pi.tui
+
+priv fn block_comment(close: str, open: str = "") -> CodeRegion {
+    CodeRegion { end: close.clone(), role: "syntaxComment", nest: open.clone() }
+}
+
+priv fn open_block(h: Highlighter, rest: str, mut pos: u64) -> Option<CodeRegion> {
+    let lang = h.lang
+    if slash_comments(lang) && rest.starts_with("/*") {
+        pos += 2
+        let nest = if lang is .Rust | .Swift | .Java { "/*" } else { "" }
+        return .Some(block_comment("*/", nest))
+    }
+    if lang == .Sql && rest.starts_with("/*") { pos += 2; return .Some(block_comment("*/", "/*")) }
+    if lang == .Markup && rest.starts_with("<!--") { pos += 4; return .Some(block_comment("-->")) }
+    if lang == .Markup && rest.starts_with("<![CDATA[") { pos += 9; return .Some(CodeRegion { end: "]]>" }) }
+    if lang == .Powershell && rest.starts_with("<#") { pos += 2; return .Some(block_comment("#>")) }
+    if lang is .Pascal | .Ocaml && rest.starts_with("(*") { pos += 2; return .Some(block_comment("*)", "(*")) }
+    if lang == .Haskell && rest.starts_with("{-") { pos += 2; return .Some(block_comment("-}", "{-")) }
+    if lang == .Lua && rest.starts_with("--[[") { pos += 4; return .Some(block_comment("]]")) }
+    if lang == .Lua && rest.starts_with("[[") { pos += 2; return .Some(CodeRegion { end: "]]" }) }
+    .None
+}
+
+priv fn line_comment(lang: CodeLanguage, code: str, at: u64) -> bool {
+    let c = code.byte(at)
+    if c == '#' && hash_comments(lang) {
+        if lang is .Shell | .Yaml | .Docker && at > 0 && !std.text.is_ascii_space(code.byte(at - 1)) { return false }
+        return true
+    }
+    if c == '/' && slash_comments(lang) && code[at..].starts_with("//") { return true }
+    if c == '-' && lang is .Sql | .Haskell | .Lua && code[at..].starts_with("--") { return true }
+    c == ';' && lang is .Ini | .Lisp || c == '%' && lang == .Percent || c == '\'' && lang == .Basic
+}
+
+priv fn quote_start(lang: CodeLanguage, code: str, at: u64) -> Option<u64> {
+    if lang == .Markup { return .None }
+    let pos = at
+    let first = code.byte(at)
+    if lang == .Python && std.text.is_ascii_alpha(first) {
+        let end = name_end(code, pos)
+        if end - pos > 2 || end == code.len() ||
+            !(std.text.lower(code[pos..end]) is "f" | "b" | "u" | "r" | "fr" | "rf" | "br" | "rb") { return .None }
+        pos = end
+    }
+    let c = code.byte(pos)
+    if c == '\'' && lang == .Rust && pos + 1 < code.len() && std.text.is_ascii_alpha(code.byte(pos + 1)) &&
+        (pos + 2 == code.len() || code.byte(pos + 2) != '\'') { return .None }
+    if c == '\'' || c == '"' || c == '`' && lang is .Script | .Go | .Shell | .Sql | .Ruby | .Blood | .Php { return .Some(pos) }
+    .None
+}
+
+priv fn paint_quoted(mut h: Highlighter, code: str, mut pos: u64) -> str {
+    let lang = h.lang
+    let c = code.byte(pos)
+    let delimiter = code[pos..pos + 1].clone()
+    pos += 1
+    let triple = triple_quotes(lang) && pos + 1 < code.len() && code.byte(pos) == c && code.byte(pos + 1) == c
+    if triple { pos += 2; delimiter = std.text.repeat(delimiter, 3) }
+    let doubled = lang is .Sql | .Basic | .Pascal | .Yaml
+    let escape = !(lang == .Go && c == '`' || lang == .Shell && c == '\'' || lang == .Ini && c == '\'')
+    let multiline = triple || c == '`' || lang is .Shell | .Ruby | .Sql | .Markup | .Php | .Powershell | .Rust
+    h.regex = false
+    consume_span(mut h, code, mut pos, CodeRegion { end: delimiter, escape, doubled, multiline })
+}
+
+priv fn paint_markup(mut h: Highlighter, code: str, mut pos: u64) -> str {
+    let c = code.byte(pos)
+    if c == '<' { h.tag = .Name; pos += 1; return "syntaxPunctuation" }
+    if h.tag == .Text {
+        while pos < code.len() && code.byte(pos) != '<' { pos += 1 }
+        return "text"
+    }
+    if c == '>' { h.tag = .Text; pos += 1; return "syntaxPunctuation" }
+    if c == '"' || c == '\'' { return paint_quoted(mut h, code, mut pos) }
+    if std.text.is_ascii_alpha(c) || c == '_' || c >= 128 {
+        pos = name_end(code, pos, true)
+        while pos < code.len() && code.byte(pos) == ':' { pos = name_end(code, pos + 1, true) }
+        let element = h.tag == .Name
+        h.tag = .Attributes
+        return if element { "syntaxKeyword" } else { "syntaxVariable" }
+    }
+    pos += 1
+    "syntaxPunctuation"
+}

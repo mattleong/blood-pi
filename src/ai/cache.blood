@@ -1,0 +1,86 @@
+namespace pi.ai
+
+/// A cache read, the replacement write and the one-token probe can have
+/// different rates. Price all three through the same tier selection as a turn.
+@derive(Copy)
+pub struct CacheDecision {
+    pub idle: bool,
+    pub warm_cost: f64,
+    pub miss_cost: f64,
+    pub probability: f64,
+    pub savings: f64,
+    pub priced: bool,
+    pub warm: bool,
+}
+
+pub const MINIMUM_CACHE_SAVINGS: f64 = 0.05
+
+pub fn Usage.prompt_tokens(u: Usage) -> u64 { u.input + u.cache_read + u.cache_write }
+
+pub fn Model.cache_decision(model: Model, tokens: u64, idle: bool) -> CacheDecision {
+    let hit = Usage { cache_read: tokens }
+    let warm = Usage { cache_read: tokens, output: 1 }
+    let miss = if model.cost.base.cache_write > 0.0 {
+        Usage { cache_write: tokens }
+    } else { Usage { input: tokens } }
+    hit.price(model.cost)
+    warm.price(model.cost)
+    miss.price(model.cost)
+    let penalty = std.num.max(0.0, miss.cost.total - hit.cost.total)
+    let probability = if idle { 0.15 } else { 1.0 }
+    let savings = probability * penalty - warm.cost.total
+    CacheDecision {
+        idle, warm_cost: warm.cost.total, miss_cost: penalty, probability, savings,
+        priced: tokens > 0 && (hit.cost.total > 0.0 || miss.cost.total > 0.0),
+        warm: savings >= MINIMUM_CACHE_SAVINGS,
+    }
+}
+
+/// With manual Anthropic thinking, the provider raises a small output limit
+/// to fit the reasoning budget. Never issue an uncapped warm request.
+pub fn Model.replayable(model: Model, t: Transcript) -> bool {
+    model.api != "anthropic-messages" || t.level == .Off || model.compatible("forceAdaptiveThinking", false)
+}
+
+pub fn Model.cache_ttl(model: Model, retention: CacheRetention) -> Option<u64> {
+    if retention == .None { return .None }
+    let .Some(config) = model.prompt_cache else { return .None }
+    let key = if retention == .Long { "long" } else { "short" }
+    let seconds = pi.wire.count(config, key)
+    if seconds == 0 { return .None }
+    // No timer can exceed the fixed one-hour horizon. Avoid overflow on
+    // an untrusted model document even when it declares a longer lifetime.
+    .Some(std.num.min(seconds, 86400) * 1000)
+}
+
+pub fn refresh_delay(ttl_ms: u64) -> Option<u64> {
+    if ttl_ms <= 10000 { return .None }
+    .Some(std.num.min(ttl_ms - 10000, ttl_ms / 10 * 9 + ttl_ms % 10 * 9 / 10))
+}
+
+test "cache warming preserves the safety margin and prices the full prompt" {
+    assert refresh_delay(10_000).is_none()
+    assert refresh_delay(10_001) == .Some(1)
+    assert refresh_delay(11_000) == .Some(1000)
+    assert refresh_delay(300_000) == .Some(270_000)
+    assert refresh_delay(3_600_000) == .Some(3_240_000)
+    let m = Model {
+        id: "a", name: "A", provider: "local", api: "anthropic-messages", base_url: "",
+        prompt_cache: .Some(pi.wire.object([("short", pi.wire.number(300))])),
+        cost: Prices {
+            base: Rates { input: 10.0, output: 30.0, cache_read: 1.0, cache_write: 12.5 },
+            tiers: [Tier { input_tokens_above: 100000, rates: Rates { cache_read: 2.0, cache_write: 25.0 } }],
+            image_output: .None,
+        },
+    }
+    assert m.cache_ttl(.None).is_none()
+    assert m.cache_ttl(.Long).is_none()
+    assert m.cache_ttl(.Short) == .Some(300_000)
+    assert !m.replayable(Transcript { level: .High })
+    assert m.replayable(Transcript {})
+    assert !m.cache_decision(0, false).priced
+    assert m.cache_decision(10000, false).warm
+    assert !m.cache_decision(10000, true).warm
+    assert m.cache_decision(100001, true).warm
+    assert m.cache_decision(100001, true).miss_cost > 2.3
+}

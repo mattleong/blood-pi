@@ -1,0 +1,69 @@
+namespace pi
+
+/// A bug report is a handful of text files. Use the standard ZIP "store"
+/// method to avoid spawning a compressor or leaving a raw transcript on disk.
+priv struct ReportFile {
+    name: str,
+    mime: str = "application/json",
+    text: str,
+}
+
+priv fn zip_metadata(mut out: std.bytes.Bytes, item: ReportFile, crc: u32) {
+    out.push_u16_le(20) // version needed
+    out.push_u16_le(2048) // UTF-8
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(33) // 1980-01-01, deterministic archive metadata
+    out.push_u32_le(crc)
+    out.push_u32_le(item.text.len().to_u32())
+    out.push_u32_le(item.text.len().to_u32())
+    out.push_u16_le(item.name.len().to_u16())
+    out.push_u16_le(0)
+}
+
+priv fn report_archive(items: Vec<ReportFile>) -> std.bytes.Bytes fails { Problem } {
+    let data = std.bytes.Bytes.new()
+    let directory = std.bytes.Bytes.new()
+    if items.len() > 65535 { fail problem("Too many report files.") }
+    for item in items {
+        if item.name.is_empty() || item.name.len() > 65535 || item.name.contains("/") || item.name.contains("\\") {
+            fail problem("Invalid report filename.")
+        }
+        if data.len() + item.text.len() + directory.len() + item.name.len() * 2 + 128 >= 4294967295 {
+            fail problem("Report exceeds ZIP32 size limit.")
+        }
+        let crc = std.hash.crc32(item.text)
+        let start = data.len()
+        data.push_u32_le(0x04034b50)
+        zip_metadata(mut data, item, crc)
+        data.push_str(item.name)
+        data.push_str(item.text)
+        directory.push_u32_le(0x02014b50)
+        directory.push_u16_le(0x0314)
+        zip_metadata(mut directory, item, crc)
+        directory.push_u16_le(0)
+        directory.push_u16_le(0)
+        directory.push_u16_le(0)
+        directory.push_u32_le(0x81800000)
+        directory.push_u32_le(start.to_u32())
+        directory.push_str(item.name)
+    }
+    let offset = data.len()
+    data.push_bytes(directory.view_of())
+    data.push_u32_le(0x06054b50)
+    data.push_u32_le(0)
+    data.push_u16_le(items.len().to_u16())
+    data.push_u16_le(items.len().to_u16())
+    data.push_u32_le(directory.len().to_u32())
+    data.push_u32_le(offset.to_u32())
+    data.push_u16_le(0)
+    data
+}
+
+priv fn write_archive(path: str, files: Vec<ReportFile>) needs { std.sys.Fs } fails { Problem } {
+    let data = report_archive(files)?
+    let fd = private_file(path) catch { e => fail io_problem(e) }
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, data.view_of()) catch { e => fail io_problem(e) }
+}

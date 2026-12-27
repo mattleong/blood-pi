@@ -1,0 +1,105 @@
+namespace pi.codemode
+
+priv fn resolved(schema: std.json.Value, root: std.json.Value) -> std.json.Value {
+    let shape = schema.clone()
+    for _ in 0..32 {
+        if shape.get_view("$$ref") is .Some(.Str(path)) { shape = reference(root, path) ?? return .Null }
+        else { return shape }
+    }
+    .Null
+}
+
+/// A compact description of a script result belongs beside the direct
+/// tool's description. Large types are available on demand through api().
+priv fn result_fields(schema: std.json.Value, root: std.json.Value, nested: bool) -> Option<str> {
+    let shape = resolved(schema, root)
+    let properties = pi.wire.field(shape, "properties")
+    if pi.wire.text(shape, "type") != "object" || !properties.is_object() { return .None }
+    let required = pi.wire.items(pi.wire.field(shape, "required"))
+    let fields: Vec<str> = []
+    for name in pi.wire.keys(properties) {
+        let child = resolved(pi.wire.field(properties, name), root)
+        let key = "$name${optional(name, required)}"
+        if child.get_view("const") is .Some(value) { key.push(": ${value.encode()}") }
+        else if nested && result_fields(child, root, false) is .Some(info) { key.push(": $info") }
+        fields.push(move key)
+    }
+    .Some("{ ${std.text.join(fields, ", ")} }")
+}
+
+priv fn output_fields(schema: std.json.Value) -> Option<str> {
+    if result_fields(schema, schema, true) is .Some(all) { return .Some(move all) }
+    let shape = resolved(schema, schema)
+    let variants = shape.get("anyOf") ?? pi.wire.field(shape, "oneOf")
+    let parts: Vec<str> = []
+    for variant in pi.wire.items(move variants) {
+        parts.push(result_fields(variant, schema, false) ?? return .None)
+    }
+    if parts.is_empty() { .None } else { .Some(std.text.join(parts, " | ")) }
+}
+
+pub fn annotation(tool: pi.ai.Tool) -> str {
+    let shape = returns(tool)
+    let types = Types {}
+    let ty = output_fields(shape) ?? types.render(shape, .Declaration)
+    if ty == "string" { return "" }
+    let result = if ty.contains("\n") { "a value; `await api(${std.json.encode(tool.name)})` shows its type" }
+        else { "`$ty`" }
+    "\n\nCodemode: `tools.${identifier(tool.name)}(args)` resolves to $result."
+}
+
+pub fn description(tool: pi.ai.Tool) -> str {
+    let types = Types {}
+    let params = types.render(tool.parameters, .Declaration)
+    if pi.kernel.units(params) > 16_000 {
+        params = types.render(tool.parameters, .Declaration, false)
+        if pi.kernel.units(params) > 16_000 { params = "unknown" }
+    }
+    let output = types.render(returns(tool), .Declaration)
+    let declaration = "${identifier(tool.name)}(args: $params): Promise<$output>;"
+    "${tool.description.trim()}\n\ncodemode tool declaration:\n```ts\ndeclare const tools: { $declaration };\n```"
+}
+
+priv fn first_sentence(text: str) -> str {
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == '\n' { return text[..i].trim() }
+        if byte == '.' && (i + 1 == text.len() || text.byte(i+1) <= 32) { return text[..i+1].trim() }
+    }
+    text.trim()
+}
+
+priv fn short_call(tool: pi.ai.Tool) -> str {
+    let required = pi.wire.items(pi.wire.field(tool.parameters, "required"))
+    let keys = pi.wire.keys(pi.wire.field(tool.parameters, "properties"))
+    let args = ["$name${optional(name, required)}" for name in keys]
+    "${identifier(tool.name)}(${std.text.join(args, ", ")}) — ${first_sentence(tool.description.trim())}"
+}
+
+@derive(Copy, Eq)
+pub enum Coverage { Full, Hit, Summary }
+
+pub fn Types.signature(mut types: Types, tool: pi.ai.Tool, mode: Coverage) -> str {
+    let text = tool.description.trim()
+    let whole = mode == .Full || mode == .Hit && pi.kernel.units(text) <= 600
+    let rows: Vec<str> = []
+    if whole {
+        for line in text.lines() {
+            if !line.trim().is_empty() { rows.push("// ${escaped(line)}") }
+        }
+    } else {
+        let first = first_sentence(text)
+        if first.len() < text.len() { first.push(" …") }
+        if !first.is_empty() { rows.push("// ${escaped(first)}") }
+    }
+    let args = types.render(tool.parameters, if mode == .Full { .Full } else { .Short })
+    let output = types.render(returns(tool), if mode == .Full { .Full } else { .Outline })
+    rows.push("tools.${identifier(tool.name)}(args: $args): Promise<$output>;")
+    std.text.join(rows, "\n")
+}
+
+test "code mode resolves referenced definitions and quotes property names" {
+    let schema = std.json.Value.parse(r###"{"type":"object","properties":{"x-y":{"$ref":"#/$defs/n"}},"$defs":{"n":{"type":"integer"}}}"###)?
+    let types = Types {}
+    assert types.render(schema, .Full) == "{ \"x-y\"?: number }"
+}

@@ -1,0 +1,151 @@
+namespace pi
+
+/// Modify the nearest configured document. Hold the same lock as the
+/// other editors from the read of inherited visibility through commit.
+priv fn save_style(cfg: Config, key: str, value: str) -> cosmic.Settings needs { std.sys.Fs } fails { Problem } {
+    let project = cfg.paths.project(cosmic.FILE)
+    let global = cfg.paths.global(cosmic.FILE)
+    let local = cfg.trusted && (std.sys.Fs.exists(project) catch { e => fail io_problem(e) })
+    let path = if local { project.clone() } else { global.clone() }
+    let settings = cosmic.Settings {}
+    try {
+        ensure_parent(path)?
+        std.sys.Fs.with_lock("$path.blood-lock", .Exclusive) {
+            let raw = read_object(path)?
+            let defaults = if local { cosmic.Settings {}.apply(read_object(global)?) } else { cosmic.Settings {} }
+            settings = defaults.apply(raw)
+            settings.set(key, value)?
+            let foot = wire.field(raw, "footer")
+            if !(foot is .Null) && !foot.is_object() { fail problem("Expected an object under footer in $path") }
+            if key == "enabled" { foot = wire.overlay(foot, wire.object([(key.clone(), .Bool(settings.enabled))])) }
+            else if key == "density" { foot = wire.overlay(foot, wire.object([(key.clone(), wire.string(settings.density))])) }
+            else if settings.hidden.is_empty() && defaults.hidden.is_empty() { foot = wire.without(foot, "hidden") }
+            else { foot = wire.overlay(foot, wire.object([("hidden", wire.value(settings.hidden))])) }
+            let next = if foot.len() == 0 { wire.without(raw, "footer") } else { wire.overlay(raw, wire.object([("footer", foot)])) }
+            let text = std.json.format_pretty(next.encode()) ?? fail problem("Unable to encode $path")
+            std.sys.Fs.write_atomic(path, "$text\n")?
+        }?
+    } catch {
+        std.sys.IoError { kind, path: file } => fail problem("$file: ${kind.message()}"),
+        _ => ?,
+    }
+    settings
+}
+
+priv fn style_command(cfg: Config, args: str) -> bool needs { std.sys.Stdio, std.sys.Fs, Interaction } fails { Problem } {
+    let (action, text) = split_word(args)
+    if action != "settings" || text.is_empty() || text is "status" | "help" {
+        let message = cosmic.Settings.load(cfg).describe(text != "status")
+        Interaction.present(.Notify { message })?
+        return false
+    }
+    let (id, value) = split_word(text)
+    let key = if id.starts_with("visible:") { id[8..].clone() } else { id.clone() }
+    let _ = save_style(cfg, key, value) catch {
+        e => { Interaction.present(.Notify { message: e.message.clone(), level: "warning" })?; return false },
+    }
+    Interaction.present(.Notify { message: "Saved ${cosmic.label(key)} · $value" })?
+    true
+}
+
+priv fn Panel.style_block(mut p: Panel, picker: cosmic.Picker, menu: tui.Menu, settings: cosmic.Settings, help: bool)
+    needs { tui.Console } fails { Problem } {
+    let size = p.tty.size()
+    let width = size.columns
+    let current = menu.current() ?? tui.Choice.item("", "No results")
+    p.style = settings.clone()
+    if !picker.options.is_empty() { let _ = p.style.set(picker.options, current.key) ?? () }
+    p.footer_width = 0
+    let _ = bottom_rows(mut p, width)
+    let rows: Vec<str> = [p.theme.paint("accent", tui.clip(" Cosmic UI settings", width)), ""]
+    let filtering = picker.search || menu.search_active
+    let heading = if filtering { "Filter  /${tui.line(menu.query.text)}▏" }
+        else if !picker.options.is_empty() { cosmic.label(picker.options) } else { picker.group.clone() }
+    if !heading.is_empty() { rows.push(p.theme.paint("muted", tui.clip(" $heading", width))); rows.push("") }
+    let visible = std.num.max(1, std.num.max(size.rows, 14) - 14)
+    if menu.visible.is_empty() { rows.push(p.theme.paint("dim", " No matches")) }
+    else { rows.append_move(menu.items(p.theme, width, std.num.min(menu.max_rows, visible))) }
+    let summary = if help { "j/k Move · Enter Change · / Search all groups · Esc Back · q Close · ? Help" } else { current.help.clone() }
+    rows.push("")
+    for span in tui.wrap_ranges(summary, std.num.max(width, 3) - 2) {
+        rows.push(p.theme.paint("muted", " ${summary[span.start..span.end]}"))
+    }
+    rows.push("")
+    let density = if p.style.compact(width) { "compact" } else { "comfortable" }
+    let candidate = p.style != settings
+    let status = if !p.style.enabled { "Classic footer" } else if candidate { "Footer preview" } else { "Live footer below" }
+    rows.push(p.theme.paint("dim", tui.clip("$status · $density · $width columns", width)))
+    if p.style.enabled && size.rows >= 22 {
+        let missing: Vec<str> = []
+        let hidden: Vec<str> = []
+        for key in cosmic.ids() {
+            if !p.style.visible(key) { hidden.push(cosmic.label(key)) }
+            else if p.rendered.omitted.contains(key) { missing.push(cosmic.label(key)) }
+        }
+        if p.rendered.omitted.contains("git.lines") && !p.rendered.omitted.contains("git") { missing.push("Git line counts") }
+        for (name, entries) in [("Hidden for space", missing), ("Off", hidden)] {
+            if entries.is_empty() { continue }
+            for part in move tui.wrap_facts("$name: ${std.text.join(entries, " · ")}", width) { rows.push(p.theme.paint("dim", part)) }
+        }
+    }
+    if !picker.warning.is_empty() { rows.push(p.theme.paint("error", tui.clip(tui.line(picker.warning), width))) }
+    rows.push("")
+    let button = if picker.search { "Reveal" } else if !picker.options.is_empty() { "Select" } else { "Change" }
+    let leave = if !heading.is_empty() { "Back" } else { "Close" }
+    rows.push(p.theme.paint("muted", tui.clip(" ↑↓ Move · Enter $button · / Filter · Esc $leave · ? More", width)))
+    rows.push("")
+    let y = rows.len() - 1
+    p.modal(.{ rows, cursor: .{ y } })?
+}
+
+pub fn Panel.pick_style(mut p: Panel, cfg: Config) needs { tui.Console, Runtime } fails { Problem } {
+    let picker = cosmic.Picker.new()
+    let settings = p.style.clone()
+    let menu = picker.menu(settings)
+    let help = false
+    let redraw = true
+    defer { p.style = settings.clone(); p.footer_width = 0; p.dirty = true }
+    while !p.exiting {
+        if redraw || p.tty.size() != p.size { p.style_block(picker, menu, settings, help)?; redraw = false }
+        let input = p.read(100)? ?? continue
+        redraw = true
+        let key = input.name()
+        let filtering = picker.search || menu.search_active
+        picker.warning = ""
+        if key is "ctrl+c" | "eof" || key == "q" && !filtering { return }
+        if help { help = false; continue }
+        if key == "?" && !filtering { help = true; continue }
+        if key == "/" && picker.options.is_empty() && !picker.search {
+            picker.filter(if menu.current() is .Some(selected) { selected.key.clone() } else { "" })
+            menu = picker.menu(settings)
+            continue
+        }
+        let decision = if key == "space" && !filtering {
+            tui.Decision.Accept { key: (menu.current() ?? continue).key }
+        } else { menu.handle(input, p.keys, p.size.columns) }
+        match move decision {
+            .Cancel => { if !picker.back() { return } },
+            .Accept { key: id, query, .. } => {
+                if picker.accept(settings, id, query) is .Some(pair) {
+                    settings = save_style(cfg, pair.0, pair.1) catch {
+                        e => { picker.warning = "Could not save ${cosmic.label(pair.0)}: ${e.message}"; settings.clone() },
+                    }
+                    if p.repo.active() { cosmic.Probes.cancel() }
+                    p.repo = cosmic.Checkout.open(cfg, settings, p.offline)
+                }
+            },
+            _ => continue,
+        }
+        menu = picker.menu(settings)
+    }
+}
+
+/// A footer-only change must keep scrollback, local notices, drafts and
+/// the individual tool disclosure choices of the current conversation.
+pub fn Panel.reload_style(mut p: Panel, cfg: Config) needs { Runtime } {
+    if p.repo.active() { cosmic.Probes.cancel() }
+    p.style = cosmic.Settings.load(cfg)
+    p.repo = cosmic.Checkout.open(cfg, p.style, p.offline)
+    p.footer_width = 0
+    p.dirty = true
+}

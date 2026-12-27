@@ -1,0 +1,65 @@
+namespace pi.ai
+
+priv fn step_start(mut s: Stream, key: str, step: std.json.Value) needs { pi.Progress } {
+    match pi.wire.text(step, "type") {
+        "thought" => {
+            s.thinking(key, "", true)
+            s.signature(key, pi.wire.text(step, "signature"))
+        },
+        "model_output" => s.text(key, "", true),
+        "function_call" => s.call(key, .{ id: pi.wire.text(step, "id"), name: pi.wire.text(step, "name") }),
+        _ => {},
+    }
+}
+
+priv fn step_delta(mut s: Stream, key: str, part: std.json.Value) needs { pi.Progress } {
+    let i = s.index(key) ?? return
+    match pi.wire.text(part, "type") {
+        "text" if s.message.content[i] is .Text { .. } => s.text(key, pi.wire.text(part, "text")),
+        "thought_summary" if s.message.content[i] is .Thinking { .. } => {
+            let item = pi.wire.field(part, "content")
+            if pi.wire.text(item, "type") == "text" { s.thinking(key, pi.wire.text(item, "text")) }
+        },
+        "thought_signature" if s.message.content[i] is .Thinking { .. } => s.signature(key, pi.wire.text(part, "signature")),
+        "arguments_delta" if s.message.content[i] is .ToolCall { .. } => s.call(key, .{ chunk: pi.wire.text(part, "arguments") }),
+        _ => {},
+    }
+}
+
+priv fn interaction_usage(m: Model, raw: std.json.Value) -> Usage {
+    let read = pi.wire.count(raw, "total_cached_tokens")
+    let thinking = pi.wire.count(raw, "total_thought_tokens")
+    let usage = Usage {
+        input: subtract(pi.wire.count(raw, "total_input_tokens"), read),
+        output: pi.wire.count(raw, "total_output_tokens") + thinking,
+        cache_read: read, reasoning: .Some(thinking),
+    }
+    usage.price(m.cost)
+    usage.total_tokens = pi.wire.count(raw, "total_tokens")
+    usage
+}
+
+pub fn interactions_event(mut s: Stream, m: Model, data: std.json.Value) -> bool needs { pi.Progress } fails { pi.Problem } {
+    let key = "step.${pi.wire.count(data, "index")}"
+    match pi.wire.text(data, "event_type") {
+        "step.start" => step_start(mut s, key, pi.wire.field(data, "step")),
+        "step.delta" => step_delta(mut s, key, pi.wire.field(data, "delta")),
+        "step.stop" => s.close(key),
+        "interaction.completed" => {
+            let interaction = pi.wire.field(data, "interaction")
+            s.response(m, pi.wire.text(interaction, "id"), "")
+            if interaction.get_view("usage") is .Some(raw) { s.message.usage = interaction_usage(m, raw) }
+            let status = pi.wire.text(interaction, "status")
+            match status {
+                "completed" => s.stop(.Stop, status),
+                "requires_action" => s.stop(.ToolUse, status),
+                "incomplete" => s.stop(.Length, status),
+                _ => { s.stop(.Error, status); s.message.error_message = "Interaction ended with status $status" },
+            }
+            return false
+        },
+        "error" => fail provider_error(data),
+        _ => {},
+    }
+    true
+}

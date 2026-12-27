@@ -1,0 +1,118 @@
+namespace pi.workspace
+
+pub struct Capture {
+    pub tree: str,
+    pub dropped: Vec<str>,
+    pub index_tree: str,
+}
+
+pub fn safe(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\0") { return false }
+    for component in path.split("/") {
+        if component is "" | "." | ".." || std.text.lower(component) == ".git" { return false }
+    }
+    true
+}
+
+priv fn source_code(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() < 2 { return false }
+    parts[parts.len() - 1] is "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" | "py" | "rs" | "go" |
+        "c" | "h" | "cc" | "cpp" | "hpp" | "cs" | "java" | "kt" | "kts" | "scala" | "swift" | "rb" | "php" |
+        "ex" | "exs" | "lua" | "dart" | "sh" | "bash" | "zsh" | "vue" | "svelte" | "blood"
+}
+
+priv fn credential(path: str, worker: bool) -> bool {
+    let name = std.text.lower(path)
+    if worker && source_code(name) { return false }
+    for part in name.split("/") {
+        if part is ".npmrc" | ".pypirc" | ".netrc" | ".git-credentials" | ".ssh" | ".aws" | ".azure" | ".gnupg" | ".kube" { return true }
+        for prefix in [".env", "credentials", "credential", "secrets", "secret", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"] {
+            if part == prefix || part.starts_with("$prefix.") { return true }
+        }
+        for suffix in [".pem", ".key", ".p12", ".pfx", ".jks", ".keystore"] { if part.ends_with(suffix) { return true } }
+    }
+    false
+}
+
+priv fn index_path(g: Git) -> str needs { std.sys.Process } fails { pi.agents.Failure } {
+    let name = g.run(["rev-parse", "--path-format=absolute", "--git-path", "index"])?
+    if !name.ends_with("\n") { fail error("workspace_index", "Invalid repository index path.") }
+    name[..name.len() - 1].clone()
+}
+
+priv fn copy_index(g: Git, scratch: str) needs { IO } fails { pi.agents.Failure } {
+    let real = index_path(g)?
+    let meta = std.sys.Fs.lstat(real) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        e => fail io(e),
+    }
+    if meta.kind != .File { fail error("workspace_index", "Expected a regular index.") }
+    let _ = std.sys.Fs.copy_file(real, scratch) catch { e => fail io(e) }
+    // Force Git to recheck same-size edits within the index timestamp.
+    let modified = std.time.Timestamp { ns: meta.modified.ns - 1000000000 }
+    std.sys.Fs.set_times(scratch, .Omit, .At(modified)) catch { e => fail io(e) }
+}
+
+pub fn cleanup_index(scratch: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(scratch) ?? ()
+    std.sys.Fs.remove("$scratch.lock") ?? ()
+}
+
+/// Use a private index throughout. An included local file can never be
+/// hashed into a revision, even if the writer stages its private copy.
+pub fn capture(root: str, store: str, worker: bool, included: Vec<str>) -> Capture
+    needs { IO } fails { pi.agents.Failure } {
+    let g = Git.at(root)?
+    let index = "$store/index-${uuid()?}"
+    defer cleanup_index(index)
+    copy_index(g, index)?
+    g.scratch = index.clone()
+    let unmerged = g.fields(["ls-files", "--unmerged", "-z"])?
+    if !unmerged.is_empty() { fail error("workspace_unmerged", "Resolve unmerged entries first. ${pi.tui.line(unmerged[0])}") }
+    g.update(included, ["update-index", "--force-remove"])?
+    let index_tree = g.oid(["write-tree"])?
+    let _ = g.run(["add", "--update"])?
+    let dropped: Vec<str> = []
+    let added: Vec<str> = []
+    for path in move g.fields(["ls-files", "--others", "--exclude-standard", "-z"])? {
+        if path.ends_with("/") || included.contains(path) { continue }
+        if !safe(path) { fail error("workspace_path", "Unsafe path in untracked files.") }
+        if credential(path, worker) { dropped.push(move path) } else { added.push(move path) }
+    }
+    g.update(added, ["update-index", "--add"])?
+    let tree = g.oid(["write-tree"])?
+    dropped.sort()
+    Capture { tree, dropped, index_tree }
+}
+
+pub fn difference(g: Git, from: str, to: str) -> Vec<str> needs { std.sys.Process } fails { pi.agents.Failure } {
+    let paths = g.fields(["diff-tree", "--no-commit-id", "--no-renames", "--name-only", "-r", "-z", from.clone(), to.clone(), "--"])?
+    for path in paths { if !safe(path) { fail error("workspace_path", "Unsafe path in proposed revision.") } }
+    paths
+}
+
+pub fn real_parents(root: str, path: str) needs { std.sys.Fs } fails { pi.agents.Failure } {
+    if !safe(path) { fail error("workspace_path", "Invalid workspace path.") }
+    let parts = path.split("/")
+    let base = root.clone()
+    for i in 0..parts.len() - 1 {
+        base = std.path.join(base, parts[i])
+        let info = std.sys.Fs.lstat(base) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return,
+            e => fail io(e),
+        }
+        if info.kind != .Dir { fail error("workspace_parent_changed", "Expected a real directory at $base.") }
+    }
+}
+
+test "a private source file can have a credential-like name while local data stays outside Git" {
+    assert credential("src/auth/credentials.ts", false)
+    assert !credential("src/auth/credentials.ts", true)
+    assert !credential("secret.blood", true)
+    for p in [".env", "a/.env.local", "src/Credentials.json", "id_ed25519", "server.pem", ".kube/config"] {
+        assert credential(p, false) && credential(p, true)
+    }
+    assert !safe("../outside") && !safe("foo/.GiT/config") && !safe("/tmp/file")
+    assert safe("-dash/patch\nfile")
+}

@@ -1,0 +1,84 @@
+namespace pi.tools
+
+priv fn validate_grep_glob(value: str) fails { pi.Problem } {
+    let escaped = false
+    let bracket = false
+    let groups: u64 = 0
+    for c in value.chars() {
+        if escaped { escaped = false; continue }
+        if c == '\\' { escaped = true; continue }
+        if bracket {
+            if c == ']' { bracket = false }
+            continue
+        }
+        if c == '[' { bracket = true }
+        if c == '{' { groups += 1 }
+        if c == '}' {
+            if groups == 0 { fail pi.problem("rg: error parsing glob '$value': unopened alternate group; missing '{'") }
+            groups -= 1
+        }
+    }
+    let reason = if bracket { "unclosed character class; missing ']'" }
+        else if groups != 0 { "unclosed alternate group; missing '}'" }
+        else if escaped { "dangling '\\'" }
+        else { return }
+    fail pi.problem("rg: error parsing glob '$value': $reason")
+}
+
+priv fn regex_error(pattern: str, err: regex.Refused, prefix: u64) -> pi.Problem {
+    let column = std.num.max(prefix, err.from) - prefix + 3
+    let width = std.num.max(err.to, err.from + 1) - err.from
+    let reason = err.why.clone()
+    let hint = for syntax in ["(?<=", "(?<!", "(?=", "(?!"] {
+        if (try pattern.find(syntax)) is .Ok(index) {
+            column = index + 3
+            width = syntax.len()
+            reason = "look-around, including look-ahead and look-behind, is not supported"
+            break true
+        }
+    } else { false }
+    if !hint {
+        if (try pattern.rfind("[")) is .Ok(at) && !pattern[at..].contains("]") {
+            column = at + 3
+            width = 1
+            reason = "unclosed character class"
+        } else if pattern.starts_with("*") || pattern.starts_with("+") || pattern.starts_with("?") {
+            column = 3
+            width = 1
+            reason = "repetition operator missing expression"
+        } else if pattern.contains("(") && !pattern.contains(")") {
+            column = 0
+            width = 1
+            reason = "unclosed group"
+        } else if pattern.contains(")") && !pattern.contains("(") {
+            column = pattern.len() + 3
+            width = 1
+            reason = "unopened group"
+        } else {
+            for i in 1..pattern.len() {
+                if pattern.byte(i - 1) == '\\' && pattern.byte(i) >= '1' && pattern.byte(i) <= '9' {
+                    column = i + 2
+                    width = 2
+                    reason = "backreferences are not supported"
+                    hint = true
+                    break
+                }
+            }
+        }
+    }
+    let marker = std.text.repeat(" ", column + 4)
+    marker.push(std.text.repeat("^", width))
+    let result = "rg: regex parse error:\n    (?:$pattern)\n$marker\nerror: $reason"
+    if hint { result.push("\n\nConsider enabling PCRE2 with the --pcre2 flag, which can handle backreferences\nand look-around.") }
+    pi.problem(result)
+}
+
+priv fn search_pattern(args: Grep) -> regex.Matcher fails { pi.Problem } {
+    if args.pattern.contains("\n") || (!args.literal && args.pattern.contains("\\n") && !args.pattern.contains("\\\\n")) {
+        fail pi.problem("rg: the literal \"\\n\" is not allowed in a regex\n\nConsider enabling multiline mode with the --multiline flag (or -U for short).\nWhen multiline mode is enabled, new line characters can be matched.")
+    }
+    let expression = if args.ignore_case { "(?i)" } else { "" }
+    let prefix = expression.len()
+    if args.literal { expression.push(literal_pattern(args.pattern)) } else { expression.push(args.pattern) }
+    regex.Matcher.compile(expression, .{}) catch { err => fail regex_error(args.pattern, err, prefix) }
+}

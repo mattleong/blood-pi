@@ -1,0 +1,285 @@
+namespace pi.activity
+
+@derive(Eq)
+priv struct Member { index: u64, trail: Vec<bool> }
+
+@derive(Eq)
+priv struct Group { members: Vec<Member> = [], counts: Counts }
+
+@derive(Eq)
+priv struct Recent { title: str, expires: u64 }
+
+@derive(Eq)
+pub struct Widget {
+    pub live: Vec<Item> = [],
+    pub failures: Vec<Recent> = [],
+    pub counts: Counts = Counts {},
+    pub next_update: u64 = std.u64.MAX,
+    pub task_count: u64 = 0,
+    pub groups: Vec<Group> = [],
+}
+
+pub fn Widget.expire(mut w: Widget, now: u64) -> bool {
+    if w.failures.is_empty() || now < w.next_update { return false }
+    w.failures.retain { row => row.expires > now }
+    w.next_update = std.u64.MAX
+    for row in w.failures { w.next_update = std.num.min(row.expires, w.next_update) }
+    true
+}
+
+priv fn docked_question(item: Item) -> bool {
+    item.kind == .Question && item.state == .User && !item.actions.any({ action => action.key == "u" })
+}
+
+/// Keep stable publication order for the supervisor's revision check.
+/// Each section carries indices in tree order, so clipping any section
+/// leaves the full chain of owners above every visible child.
+pub fn Widget.collect(move items: Vec<Item>, seen: Set<str>, now: u64, dock: bool = false) -> Widget {
+    let result = Widget {}
+    if dock { items.retain { item => !docked_question(item) } }
+    if items.is_empty() { return result }
+    let tree = Tree.build(move items, "")
+    tree.checklist()
+    let positions: Vec<u64> = []
+    let index: u64 = 0
+    let published = std.mem.take(mut tree.items)
+    for item in move published {
+        positions.push(result.live.len())
+        let active = tree.retained(index)
+        index += 1
+        if active {
+            if item.kind == .Task { result.task_count += 1 }
+            result.counts.observe(item)
+            result.live.push(move item)
+        } else if item.state == .Failed && !seen.contains(item.inspection()) {
+            let expires = if item.ended > 0 { std.num.min(item.ended, std.u64.MAX - 600000) + 600000 } else { std.u64.MAX }
+            if expires <= now { continue }
+            result.failures.push(Recent { title: pi.tui.line(item.title), expires })
+            result.next_update = std.num.min(expires, result.next_update)
+        }
+    }
+    for row in move tree.rows {
+        if row.source is .Some(i) {
+            result.groups[result.groups.len() - 1].members.push(Member { index: positions[i], trail: row.trail })
+        } else { result.groups.push(Group { counts: row.counts }) }
+    }
+    result
+}
+
+priv struct Allocation {
+    slots: Vec<u64> = [],
+    waiting: u64 = 0,
+    first: Option<u64> = .None,
+    overflow: bool = false,
+    heading: bool = false,
+    fold_failures: bool = false,
+}
+
+/// Start with a summary per section and give each section one row at a
+/// time. The final item replaces its summary without costing another row.
+priv fn allocate(groups: Vec<Group>, height: u64, reserved: u64) -> Vec<u64> {
+    let slots = [0u64 for _ in groups]
+    let used = groups.len() + reserved
+    if used > height { return slots }
+    loop {
+        let changed = false
+        for i in 0..groups.len() {
+            let count = groups[i].members.len()
+            if slots[i] >= count { continue }
+            if slots[i] + 1 != count {
+                if used >= height { continue }
+                used += 1
+            }
+            slots[i] += 1
+            changed = true
+        }
+        if !changed { break }
+    }
+    slots
+}
+
+priv fn Allocation.unseen(mut plan: Allocation, w: Widget) {
+    plan.waiting = 0
+    plan.first = .None
+    for g in 0..w.groups.len() {
+        let entries = w.groups[g].members
+        for j in plan.slots[g]..entries.len() {
+            let index = entries[j].index
+            if w.live[index].state != .User { continue }
+            if plan.first.is_none() { plan.first = .Some(index) }
+            plan.waiting += 1
+        }
+    }
+}
+
+priv fn Widget.plan(w: Widget, size: pi.tui.Size) -> Allocation {
+    let rows = std.num.max(1, std.num.min(size.rows / 2, std.num.max(8, w.counts.failed + 4)))
+    let reserved: u64 = if w.failures.is_empty() { 0 } else { 1 }
+    let plan = Allocation { slots: allocate(w.groups, rows, reserved) }
+    if w.counts.input > 0 {
+        plan.unseen(w)
+        if plan.waiting > 0 {
+            plan.slots = allocate(w.groups, rows, reserved + 1)
+            plan.unseen(w)
+        }
+    }
+    plan.heading = plan.waiting > 0 && rows > reserved + 1
+    plan.overflow = w.groups.len() + reserved + (if plan.waiting > 0 { 1 } else { 0 }) > rows
+    plan.fold_failures = plan.overflow && rows == 1
+    plan
+}
+
+/// Schedule only visible activity. A fixed answer or an untimed
+/// questionnaire does not need a clock while the user is thinking.
+pub fn Widget.redraw_at(w: Widget, size: pi.tui.Size, now: u64) -> u64 {
+    let plan = w.plan(size)
+    if plan.overflow { return std.u64.MAX }
+    let next = std.u64.MAX
+    for g in 0..w.groups.len() {
+        for i in 0..plan.slots[g] {
+            let row = w.live[w.groups[g].members[i].index]
+            if row.state == .Running || row.state == .Pending && row.started > 0 && row.kind != .Question {
+                next = std.num.min(next, now + 160 - now % 160)
+            }
+            if row.started == 0 || row.ended > 0 || row.started > now || size.columns < 32 { continue }
+            let elapsed = now - row.started
+            if elapsed > 604800000 { continue }
+            let unit: u64 = if elapsed < 60000 { 1000 } else if elapsed < 3600000 {
+                if size.columns < 60 { 60000 } else { 1000 }
+            } else if elapsed < 86400000 {
+                if size.columns < 60 { 3600000 } else { 60000 }
+            } else { if size.columns < 60 { 86400000 } else { 3600000 } }
+            next = std.num.min(next, now + unit - elapsed % unit)
+        }
+    }
+    next
+}
+
+priv fn Widget.needs_input(w: Widget, plan: Allocation, width: u64) -> str {
+    let first = plan.first ?? return ""
+    let heading = if plan.waiting == 1 { "? Needs your input: " } else { "? Needs your input (${plan.waiting}): " }
+    let available = remaining(width, pi.tui.width(heading))
+    let path = pi.tui.line(w.live[first].title)
+    let short = pi.tui.clip(path, available)
+    let parent = w.live[first].parent.clone()
+    while !parent.is_empty() {
+        let i = w.live.find_index { row => row.id == parent } ?? break
+        let suffix = "… › $path"
+        if pi.tui.width(suffix) <= available { short = suffix.clone() }
+        path = "${pi.tui.line(w.live[i].title)} › $path"
+        if pi.tui.width(path) > available { return pi.tui.clip("$heading$short", width, "") }
+        parent = w.live[i].parent.clone()
+    }
+    pi.tui.clip("$heading${pi.tui.clip(path, available)}", width, "")
+}
+
+priv fn Allocation.summary(plan: Allocation, w: Widget) -> Counts {
+    let all = w.counts.clone()
+    if plan.heading {
+        all.total -= all.input
+        all.input = 0
+    }
+    if plan.fold_failures {
+        all.total += w.failures.len()
+        all.failed += w.failures.len()
+    }
+    all
+}
+
+pub fn Widget.rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let width = size.columns
+    if width == 0 || size.rows == 0 { return rows }
+    let plan = w.plan(size)
+    if plan.heading { rows.push(theme.paint("warning", w.needs_input(plan, width))) }
+    if plan.overflow {
+        let summary = plan.summary(w)
+        if summary.total != 0 { rows.push(theme.paint("muted", summary.overflow(summary.total, width))) }
+    } else {
+        for g in 0..w.groups.len() {
+            let group = w.groups[g]
+            let shown = plan.slots[g]
+            for i in 0..shown {
+                let member = group.members[i]
+                rows.push(w.live[member.index].widget_line(theme, member.trail, width, now))
+            }
+            if shown < group.members.len() {
+                rows.push(theme.paint("muted", group.counts.overflow(group.members.len() - shown, width)))
+            }
+        }
+    }
+    if !w.failures.is_empty() && !plan.fold_failures {
+        let suffix = " · /activity"
+        let label = if w.failures.len() == 1 { pi.tui.clip(w.failures[0].title, std.num.max(4, remaining(width, 16))) }
+            else { "${w.failures.len()} failed" }
+        rows.push(theme.paint("error", pi.tui.clip("✗ $label$suffix", width, "")))
+    }
+    rows
+}
+
+test "an unseen failure expires at its deadline and a new failure of the same worker is distinct" {
+    let item = Item { kind: .Agent, owner: "root", id: "worker", title: "Audit", state: .Failed, revision: 1, ended: 5000 }
+    let seen: Set<str> = Set.new()
+    let widget = Widget.collect([item.clone()], seen, 600000)
+    assert !widget.expire(604999) && widget.failures.len() == 1
+    assert widget.expire(605000) && widget.failures.is_empty()
+    let _ = seen.insert(item.inspection())
+    assert Widget.collect([item.clone()], seen, 7000).failures.is_empty()
+    item.revision += 1
+    assert Widget.collect([item], seen, 7000).failures.len() == 1
+}
+
+test "redraw depends only on visible progress and the clock resolution the user sees" {
+    let size = pi.tui.Size { columns: 80, rows: 6 }
+    let work = Item { kind: .Agent, owner: "root", id: "child", title: "", state: .Parent, revision: 1, started: 300 }
+    let rows: Vec<Item> = []
+    for i in 0..4 { rows.push(Item { id: "child-$i", ..work.clone() }) }
+    rows[2].started = 3100
+    rows[3].state = .Running
+    let widget = Widget.collect(move rows, Set.new(), 4000)
+    assert widget.redraw_at(size, 3333) == 4300
+    assert widget.redraw_at(size, 3600432) == 3660300
+    assert widget.redraw_at(.{ columns: 57, rows: 6 }, 3600432) == 7200300
+    assert widget.redraw_at(.{ columns: 57, rows: 22 }, 1650) == 1760
+    assert work.elapsed(105) == "" && work.elapsed(604800400) == ""
+}
+
+/// The panel owns one rendering for the current snapshot and theme.
+/// Changes to the activity list or palette replace this value. Typing
+/// alone does not advance a spinner or change an elapsed-time label.
+pub struct WidgetRows {
+    priv size: Option<pi.tui.Size> = .None,
+    priv at: u64 = 0,
+    priv lines: Vec<str> = [],
+    pub due: u64 = std.u64.MAX,
+}
+
+pub fn WidgetRows.new() -> WidgetRows { WidgetRows {} }
+
+pub fn WidgetRows.render(mut painted: WidgetRows, widget: Widget, theme: pi.tui.Theme,
+                         size: pi.tui.Size, now: u64) -> Vec<str> {
+    if painted.size != .Some(size) || now < painted.at || now >= painted.due {
+        painted.size = .Some(size)
+        painted.at = now
+        painted.due = widget.redraw_at(size, now)
+        painted.lines = widget.rows(theme, size, now)
+    }
+    painted.lines.clone()
+}
+
+test "redraw at the first changing tick, on resize and after clock adjustment" {
+    let item = Item { kind: .Agent, owner: "root", id: "worker", title: "Build", state: .Running, started: 200, revision: 1 }
+    let widget = Widget.collect([item], Set.new(), 900)
+    let rendered = WidgetRows {}
+    let colors = pi.tui.Theme.load("dark", .TrueColor, false)?
+    let wide = pi.tui.Size { columns: 86, rows: 22 }
+    let narrow = pi.tui.Size { columns: 19, rows: 9 }
+    let initial = rendered.render(widget, colors, wide, 900)
+    assert initial == widget.rows(colors, wide, 900)
+    assert rendered.due == 960
+    assert initial == rendered.render(widget, colors, wide, 959) && rendered.at == 900
+    assert initial != rendered.render(widget, colors, wide, 960) && rendered.at == 960
+    assert rendered.render(widget, colors, narrow, 970) == widget.rows(colors, narrow, 970)
+    assert rendered.render(widget, colors, narrow, 650) == widget.rows(colors, narrow, 650)
+    assert rendered.render(widget, colors, wide, 900) == initial
+}

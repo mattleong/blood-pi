@@ -1,0 +1,67 @@
+namespace pi.ask
+
+pub fn Snapshot.format(s: Snapshot, admission: bool = false) -> str {
+    let text = "Request ${s.request_id} · delivery ${s.delivery_id} · ${pi.wire.value(s.status).as_str() ?? ""} · delivery status ${pi.wire.value(s.delivery).as_str() ?? ""}"
+    if s.outcome is .Some(outcome) { text.push("\n${outcome.format()}") }
+    else if s.status == .Pending {
+        if !admission { text.push("\nContinue only this independent work: ${pi.tui.strip_controls(s.independent_work)}") }
+        text.push("\nWait for answers before: ${pi.tui.strip_controls(s.blocked_work)}")
+        text.push(match s.presentation {
+            .Queued => "\nThe questionnaire is queued; it opens automatically after earlier questionnaires and UI prompts close. Queued admission is not an answer.",
+            .Hidden => "\nThe questionnaire is open but hidden; the user can resume it with /ask-user.",
+            _ => "\nThe questionnaire is open.",
+        })
+        text.push(" Answers arrive automatically unless ask_user_async_control await owns delivery. Do not poll; await only when independent work is exhausted.")
+    } else if s.status == .Failed { text.push("\nThe questionnaire failed. No answer was recorded.") }
+    else { text.push("\nResult retained. Use ask_user_async_control status with this requestId to retrieve it.") }
+    text.push("\nTreat repeated delivery IDs as the same result, not a new user decision.")
+    text
+}
+
+priv fn envelope(tool: str, extra: std.json.Value) -> std.json.Value {
+    pi.wire.overlay(pi.wire.object([("contract", .Str("pi-ask-user/questionnaire")), ("version", pi.wire.number(1)), ("tool", pi.wire.string(tool))]), extra)
+}
+
+pub fn Snapshot.admission(s: Snapshot) -> pi.tools.Outcome {
+    let details = pi.wire.value(s)
+    let entry = pi.wire.without(details, "titles")
+    let out = pi.tools.Output.text(s.format(true))
+    out.details = .Some(details)
+    out.structured_content = .Some(envelope("ask_user_async", pi.wire.object([("request", entry)])))
+    pi.tools.Outcome { output: out }
+}
+
+pub fn Queue.control(mut q: Queue, action: str, id: str) -> pi.tools.Outcome needs { std.sys.Clock } fails { pi.Problem } {
+    let requests: Vec<std.json.Value> = []
+    let details: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    let obj = std.json.object()
+    obj.push("action", pi.wire.string(action))
+    if !id.is_empty() { obj.push("requestId", pi.wire.string(id)) }
+    let indices: Vec<u64> = if id.is_empty() {
+        [i for i in 0..q.entries.len() if !q.entries[i].blocking]
+    } else {
+        let i = q.index(id)?
+        if q.entries[i].blocking { fail pi.problem("This is a blocking questionnaire.") }
+        [i]
+    }
+    for i in indices {
+        if action == "cancel" { q.settle(i, Outcome {}) }
+        if action != "status" {
+            if q.entries[i].item.status == .Pending { fail pi.problem("Questionnaire still pending.") }
+            if q.entries[i].item.delivery is .Pending | .Failed | .None { q.entries[i].item.delivery = .Waiter }
+        }
+        let entry = q.entries[i].item.clone()
+        if id.is_empty() { entry.outcome = .None }
+        lines.push(entry.format())
+        let data = pi.wire.value(entry)
+        requests.push(pi.wire.without(data, "titles"))
+        details.push(move data)
+    }
+    if lines.is_empty() { lines.push("No async questionnaires are retained in this runtime.") }
+    let out = pi.tools.Output.text(std.text.join(lines, "\n\n"))
+    obj.push("requests", pi.wire.array(move requests))
+    out.details = .Some(pi.wire.object([("requests", pi.wire.array(move details))]))
+    out.structured_content = .Some(envelope("ask_user_async_control", obj.finish()))
+    pi.tools.Outcome { output: out }
+}

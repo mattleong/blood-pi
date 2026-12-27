@@ -1,0 +1,86 @@
+namespace pi.kernel
+
+/// FIFO admission shared by callers of one service. Each independent
+/// resource owns its gate. A linear reservation must be returned whether
+/// it was granted, cancelled while pending or interrupted during use.
+pub linear struct Reservation {
+    priv ticket: u64,
+    priv signal: Option<std.sync.Channel<bool>> = .None,
+}
+
+pub struct Slots {
+    limit: u64 = 2,
+    active: u64 = 0,
+    last: u64 = 0,
+    waiting: Vec<(u64, std.sync.Sink<bool>)> = [],
+    ready: Vec<(u64, std.sync.Sink<bool>)> = [],
+}
+
+priv fn Slots.admit(mut state: Slots) {
+    // Two stacks keep each FIFO handoff amortized constant time. Sinks are
+    // linear, so a cancelled waiter must also release its half of the channel.
+    while state.active < state.limit {
+        if state.ready.is_empty() {
+            if state.waiting.is_empty() { return }
+            std.mem.swap(mut state.waiting, mut state.ready)
+            state.ready.reverse()
+        }
+        let (_, signal) = state.ready.pop() ?? return
+        defer signal.release()
+        if signal.try_send(true).is_ok() { state.active += 1 }
+    }
+}
+
+priv fn withdraw(mut queue: Vec<(u64, std.sync.Sink<bool>)>, ticket: u64) -> bool {
+    for i in 0..queue.len() {
+        if queue[i].0 != ticket { continue }
+        let (_, signal) = queue.remove(i) ?? return false
+        signal.release()
+        return true
+    }
+    false
+}
+
+priv fn Slots.leave(mut state: Slots, ticket: u64) {
+    // Cancellation can race with notification. If the ticket has already
+    // left the queue, this reservation owns a slot even before its next poll.
+    if ticket > 0 && (withdraw(mut state.waiting, ticket) || withdraw(mut state.ready, ticket)) { return }
+    state.active -= 1
+    state.admit()
+}
+
+pub fn close_slots(move slots: std.sync.Mutex<Slots>) {
+    let state = std.sync.Mutex.into_inner(move slots)
+    for (_, signal) in move state.waiting { signal.release() }
+    for (_, signal) in move state.ready { signal.release() }
+}
+
+pub fn slots() -> std.sync.Mutex<Slots> { std.sync.Mutex.new<Slots>(Slots {}) }
+
+pub fn reserve(gate: std.sync.Mutex<Slots>, limit: u64) -> Reservation {
+    gate.with { mut state =>
+        state.limit = limit
+        state.admit()
+        if state.active < state.limit {
+            state.active += 1
+            return Reservation { ticket: 0 }
+        }
+        state.last += 1
+        let receiver = std.sync.Channel.new<bool>(1)
+        state.waiting.push((state.last, receiver.sink()))
+        Reservation { ticket: state.last, signal: .Some(move receiver) }
+    }
+}
+
+pub fn release(gate: std.sync.Mutex<Slots>, move slot: Reservation) {
+    let Reservation { ticket, signal } = move slot
+    gate.with { mut state => state.leave(ticket) }
+    if move signal is .Some(receiver) { receiver.release() }
+}
+
+pub fn Reservation.ready(slot: Reservation, timeout_ns: u64) -> bool {
+    if slot.signal is .Some(receiver) {
+        return if timeout_ns == 0 { receiver.try_recv().is_ok() } else { receiver.recv_timeout(timeout_ns).is_ok() }
+    }
+    true
+}

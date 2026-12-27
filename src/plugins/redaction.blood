@@ -1,0 +1,87 @@
+namespace pi.plugins
+
+/// The same letters occur within /ask-user and task-<id>. Only a token
+/// boundary starts a key, even when an earlier match is part of a word.
+priv fn has_key(line: str) -> bool {
+    if !line.contains("sk-") { return false }
+    let i: u64 = 0
+    while i + 2 < line.len() {
+        if line.byte(i) == 's' && line.byte(i + 1) == 'k' && line.byte(i + 2) == '-' &&
+            (i == 0 || !std.text.is_ascii_alnum(line.byte(i - 1))) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Display and exit notifications have a stronger privacy boundary than
+/// explicit log reads. Drop a whole sensitive line, including its suffix.
+pub fn redact(text: str) -> str {
+    let plain = pi.tui.plain(text)
+    let safe: Vec<str> = []
+    for line in plain.split("\n") {
+        let lower = std.text.lower(line)
+        let secret = for key in ["bearer ", "api_key", "api-key", "apikey", "access_token", "token=", "token:", "secret=", "password=", "authorization:", "ghp_", "github_pat_", "private key", "cookie:"] {
+            if lower.contains(key) { break true }
+        } else { false }
+        safe.push(if secret || has_key(lower) { "[REDACTED]" } else { line.clone() })
+    }
+    std.text.join(safe, "\n")
+}
+
+test "redaction distinguishes commands and task ids from a key in the same line" {
+    let text = "Resume using /ask-user\ntask-386d9d\npi-ask-user-async-answer"
+    assert redact(text) == text
+    for example in ["sk-example", "task-123 sk-secret", "SK-Proj-a", "task-123='sk-secret'", "🔐sk-secret"] {
+        assert redact("$text\n$example") == "$text\n[REDACTED]"
+    }
+}
+
+/// Sanitize keys before matching so a terminal escape cannot split the
+/// name of a secret. Redact the entire value, even when it is an object.
+priv fn sensitive_key(name: str) -> bool {
+    let key = std.text.lower(name).replace("_", "").replace("-", "").replace(" ", "")
+    for word in ["token", "secret", "password", "apikey", "passphrase", "credential", "authorization",
+                 "privatekey", "signingkey", "passwd", "accesskey", "cookie", "bearer", "accesstoken", "headers"] {
+        if key.contains(word) { return true }
+    }
+    key is "access" | "refresh" | "auth" | "key" | "accountid" | "sessionid"
+}
+
+priv fn safe_config(value: std.json.Value, depth: u64, mut remaining: u64) -> std.json.Value {
+    if depth > 20 || remaining == 0 { return .Str("…") }
+    remaining -= 1
+    if value is .Str(text) { return .Str(pi.kernel.clipped(redact(text), 2000)) }
+    if value is .List { items } {
+        let children: Vec<std.json.Value> = []
+        for i in 0..items.len() {
+            if remaining == 0 { children.push(.Str("…")); break }
+            children.push(safe_config(items[i], depth + 1, mut remaining))
+        }
+        return pi.wire.array(move children)
+    }
+    if !value.is_object() { return value.clone() }
+    let obj = std.json.object()
+    for key in pi.wire.keys(value) {
+        if remaining == 0 { obj.push("…", .Null); break }
+        let .Some(child) = value.get_view(key) else { continue }
+        let plain = pi.tui.line(key)
+        let name = redact(plain)
+        if sensitive_key(plain) || name != plain { remaining -= 1; obj.push(name, .Str("[REDACTED]")) }
+        else { obj.push(name, safe_config(child, depth + 1, mut remaining)) }
+    }
+    obj.finish()
+}
+
+pub fn config_preview(value: std.json.Value) -> str {
+    let budget: u64 = 500
+    let text = safe_config(value, 0, mut budget).encode()
+    std.json.format_pretty(text) ?? text
+}
+
+test "configuration diagnostics redact nested credential shapes and terminal controls" {
+    let raw = std.json.Value.parse(r#"{"access":"private","enabled":true,"options":[{"api_key":{"raw":"hidden"}}],"note":"a\u001b]0;title\u0007b"}"#)?
+    let text = config_preview(raw)
+    assert !text.contains("private") && !text.contains("hidden") && !text.contains("title")
+    assert text.contains("[REDACTED]") && text.contains("enabled") && text.contains("ab")
+    assert (try std.json.Value.parse(text)).is_ok()
+}

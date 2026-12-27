@@ -1,0 +1,107 @@
+namespace pi.openai
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ImageDetails {
+    pub id: str,
+    pub status: str = "completed",
+    pub prompt: str,
+    pub model: str,
+    pub image_model: str = "",
+    pub action: str,
+    pub output_format: str,
+    pub mime_type: str,
+    @std.Json(omit_empty) pub revised_prompt: str = "",
+    @std.Json(omit_empty) pub saved_path: str = "",
+    @std.Json(omit_empty) pub note: str = "",
+}
+
+/// Accept legacy records without an explicit image model. A missing
+/// status is ambiguous even though locally generated results default to
+/// completed.
+pub fn ImageDetails.restore(value: std.json.Value) -> Option<ImageDetails> {
+    if value.get_view("status").is_none() { return .None }
+    let info = std.json.decode<ImageDetails>(value.encode()) ?? return .None
+    if info.id.is_empty() || info.id.len() > 256 || !(info.action is "auto" | "generate" | "edit") ||
+        !(info.output_format is "png" | "jpeg" | "webp") { return .None }
+    .Some(move info)
+}
+
+pub fn ImageDetails.summary(d: ImageDetails) -> str {
+    let text = "Generated image using OpenAI image_generation tool via openai-codex/${d.model}."
+    text.push("\nAction: ${d.action}.\nPrompt: ${d.prompt}")
+    if !d.image_model.is_empty() { text.push("\nImage model: ${d.image_model}.") }
+    if !d.revised_prompt.is_empty() { text.push("\nRevised prompt: ${d.revised_prompt}") }
+    if !d.saved_path.is_empty() { text.push("\nSaved: ${d.saved_path}") }
+    if !d.note.is_empty() { text.push("\nNote: ${d.note}.") }
+    text
+}
+
+pub const IMAGE_WIDGET: str = "better-openai.image"
+pub enum ImageTarget { Tool(str), Command(u64) }
+
+priv fn progress(target: ImageTarget, stage: str) needs { pi.Progress } fails { pi.Problem } {
+    if pi.Progress.cancelled() { fail pi.problem("Image request was aborted.") }
+    let text = match stage { "generating" => "Generating image…", "validating" => "Validating image…", _ => "Saving image…" }
+    match target {
+        .Command(ticket) => pi.Progress.send(.Widget { key: IMAGE_WIDGET, ticket, text }),
+        .Tool(id) => {
+            let partial = pi.tools.Output.text(move text)
+            partial.details = .Some(pi.wire.string(stage))
+            pi.Progress.send(.Tool { id: id.clone(), name: "openai_image", partial })
+        },
+    }
+}
+
+priv fn decode(data: str) -> Vec<u8> fails { pi.Problem } {
+    let invalid = "OpenAI returned unreadable image data."
+    if data.is_empty() || data.len() > 80 * 1024 * 1024 || data.len() % 4 != 0 { fail pi.problem(invalid) }
+    let bytes = std.enc.base64_decode_vec(data, .Standard) ?? fail pi.problem(invalid)
+    if bytes.is_empty() || bytes.len() > 60 * 1024 * 1024 { fail pi.problem(invalid) }
+    bytes
+}
+
+pub fn create(target: ImageTarget, p: ImageParams, account: Account, paths: pi.Paths, deadline: Deadline) -> pi.tools.Outcome
+    needs { Decoders, pi.http.Routing, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, pi.Progress } fails { pi.Problem } {
+    let _ = deadline.remaining()?
+    let directory = p.destination(paths)?
+    let content = p.inputs(paths, deadline)?
+    progress(target, "generating")?
+    let req = p.request(account, move content, deadline.remaining()?)?
+    let response = generate_image(req, account) catch {
+        e => {
+            if e.message == "Request timed out." { fail deadline.expired() }
+            fail e
+        },
+    }
+    progress(target, "validating")?
+    let bytes = decode(response.data)?
+    let kind = validate_image(bytes, true, deadline)?
+    let mime = "image/$kind"
+    let saved = if directory.is_empty() { "" } else {
+        progress(target, "saving")?
+        persist(directory, response.id, kind, bytes, deadline)?
+    }
+    let info = ImageDetails {
+        id: response.id, model: p.model.clone(), image_model: p.image_model.clone(), prompt: p.prompt.clone(),
+        action: p.action.clone(), output_format: kind.clone(), mime_type: mime.clone(),
+        revised_prompt: response.revised, saved_path: saved,
+        note: if kind == p.output_format { "" } else { "Codex returned $kind instead of the requested ${p.output_format}" },
+    }
+    let img = pi.ai.Block.Image { mime_type: mime, data: response.data }
+    let details = pi.wire.value(info)
+    let structured: Option<std.json.Value> = if target is .Command(_) { .None } else {
+        let base = pi.wire.without(details, "mimeType")
+        .Some(pi.wire.overlay(base, pi.wire.object([
+            ("contract", .Str("pi-better-openai/image")), ("version", pi.wire.number(1)),
+            ("tool", .Str("openai_image")), ("image", pi.wire.value(img)),
+        ])))
+    }
+    pi.tools.Outcome { output: pi.tools.Output {
+        content: [pi.ai.Block.text(info.summary()), img], details: .Some(details), structured_content: structured,
+    } }
+}
+
+test "image data rejects malformed and unpadded base64" {
+    for raw in ["", "A===", "ab", "ab\nc", "==xx", "Y Q==", "AAA\n", "AAA\r", "AA\r\n", "AA=A", "====", "AB=="] { assert (try decode(raw)).is_err() }
+}

@@ -1,0 +1,82 @@
+namespace pi
+
+priv fn resource_overrides(mut lib: Library, entries: Vec<str>, auto: bool) -> Filters {
+    let patterns: Vec<str> = []
+    for entry in entries {
+        if entry.starts_with("-") || entry.starts_with("+") || entry.starts_with("!") ||
+            !auto && (entry.contains("*") || entry.contains("?")) {
+            patterns.push(entry.clone())
+        }
+    }
+    if patterns.is_empty() { return Filters {} }
+    Filters.compile(.Some(move patterns)) catch {
+        e => { lib.warnings.push(e.message); Filters { disabled: true } },
+    }
+}
+
+priv fn configured(mut lib: Library, kind: ResourceKind, scope: Source, base: str, home: str, entries: Vec<str>)
+    needs { std.sys.Fs } {
+    let filter = resource_overrides(mut lib, entries, false)
+    for item in entries {
+        if item.starts_with("-") || item.starts_with("+") || item.starts_with("!") || item.contains("*") || item.contains("?") { continue }
+        let path = absolute(base, home, item)
+        scan_root(mut lib, Scan { root: path, base: base.clone(), kind, scope, mode: .Configured }, filter)
+    }
+}
+
+priv fn automatic(mut lib: Library, config: Config, kind: ResourceKind, scope: Source, name: str, entries: Vec<str>)
+    needs { std.sys.Fs } {
+    let paths = config.paths
+    let base = if scope == .Project { paths.project("") } else { paths.agent.clone() }
+    let filter = resource_overrides(mut lib, entries, true)
+    let root = resource_root(base, kind, name)
+    scan_root(mut lib, Scan { root, base, kind, scope, mode: .Automatic }, filter)
+    if kind != .Skill { return }
+    if scope == .User {
+        let dir = paths.resolve("~/.agents")
+        scan_root(mut lib, Scan { root: std.path.join(dir, "skills"), base: dir, kind, scope, mode: .Agents }, filter)
+        return
+    }
+    for dir in ancestors(paths.cwd) {
+        if dir != paths.home {
+            let folder = std.path.join(dir, ".agents")
+            let nested = std.path.join(folder, "skills")
+            scan_root(mut lib, Scan { root: nested, base: folder, kind, scope, mode: .Agents }, filter)
+        }
+        if std.sys.Fs.exists(std.path.join(dir, ".git")) ?? false { break }
+    }
+}
+
+priv fn direct(mut lib: Library, paths: Paths, kind: ResourceKind, name: str, spelling: str) needs { std.sys.Fs } {
+    let path = paths.resolve(spelling)
+    let entry = resource_type(path) ?? {
+        let label = match kind { .Prompt => "Prompt template", .Theme => "Theme", .Skill => "Skill" }
+        lib.warnings.push("$label path does not exist: $path")
+        return
+    }
+    let scope = Source.Temporary
+    let base = if entry == .Dir { path.clone() } else { std.path.parent(path) ?? paths.cwd.clone() }
+    let mode = Discovery.Direct
+    if path.starts_with("${paths.global(name)}/") {
+        base = paths.agent.clone()
+        scope = .User
+        mode = .Automatic
+    } else if path.starts_with("${paths.project(name)}/") {
+        base = paths.project("")
+        scope = .Project
+        mode = .Automatic
+    }
+    scan_root(mut lib, Scan { root: path, base, kind, scope, mode }, Filters {})
+}
+
+priv fn load_roots(mut lib: Library, config: Config, kind: ResourceKind, name: str,
+                   disabled: bool, global: Vec<str>, project: Vec<str>) needs { std.sys.Fs } {
+    if disabled { return }
+    let paths = config.paths
+    if config.trusted {
+        configured(mut lib, kind, .Project, paths.project(""), paths.home, project)
+        automatic(mut lib, config, kind, .Project, name, project)
+    }
+    configured(mut lib, kind, .User, paths.agent, paths.home, global)
+    automatic(mut lib, config, kind, .User, name, global)
+}

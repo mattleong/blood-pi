@@ -1,0 +1,408 @@
+namespace pi.http
+
+pub const DEFAULT_IDLE_MS: u64 = 300_000
+
+/// Delegate HTTPS, trust stores, proxy negotiation and decompression to the
+/// platform curl. Feed configuration over a pipe, including all credentials.
+pub struct AwsSignature {
+    pub aws_region: str,
+    pub service: str,
+    pub access: str,
+    pub secret: str,
+}
+
+/// Some services can fail before finishing the body. Keep the HTTP
+/// status usable even when the connection stalls or the reply is huge.
+@derive(Copy)
+pub struct ErrorBudget {
+    pub bytes: u64,
+    pub timeout_ms: u64,
+}
+
+pub struct Request {
+    pub error_budget: Option<ErrorBudget> = .None,
+    pub signature: Option<AwsSignature> = .None,
+    pub http1: bool = false,
+    pub method: str = "GET",
+    pub url: str,
+    pub headers: Map<str, str> = Map.new(),
+    pub body: str = "",
+    pub insertion: Option<Insertion> = .None,
+    pub timeout_ms: u64 = 0,
+    pub retry: RetryPolicy = RetryPolicy {},
+    pub idle_ms: u64 = DEFAULT_IDLE_MS,
+}
+
+/// A split JSON body borrows a complete, already encoded sequence of
+/// array items only while uploading it. The short local body owns the
+/// insertion point and any comma needed at an array boundary.
+@derive(Copy)
+pub struct Insertion {
+    pub at: u64,
+    pub length: u64,
+    pub leading: bool,
+    pub trailing: bool,
+}
+
+pub fn Request.check_piece(req: Request, piece: str) fails { pi.Problem } {
+    let .Some(slot) = req.insertion else { return }
+    if slot.at == 0 || slot.at >= req.body.len() || !req.body.is_char_boundary(slot.at) ||
+       piece.len() != slot.length || piece.is_empty() || piece.contains("\0") {
+        fail pi.problem("Missing or invalid shared request data.")
+    }
+}
+
+/// A WebSocket continuation needs to inspect the complete JSON object.
+pub fn Request.materialize(mut req: Request, piece: str) fails { pi.Problem } {
+    let .Some(slot) = req.insertion else { return }
+    req.check_piece(piece)?
+    let out = std.text.Builder.with_capacity(req.body.len() + piece.len() + 1)
+    out.push_str_range(req.body, 0, slot.at)
+    if slot.leading { out.push_byte(44) }
+    out.push_str(piece)
+    if slot.trailing { out.push_byte(44) }
+    out.push_str_range(req.body, slot.at, req.body.len() - slot.at)
+    req.body = out.finish()
+    req.insertion = .None
+}
+
+pub fn Request.json(url: str, move value: std.json.Value) -> Request {
+    Request.json_body(url, value.encode())
+}
+
+pub fn Request.json_body(url: str, move body: str) -> Request {
+    let request = Request { method: "POST", url: url.clone(), body }
+    request.header("Content-Type", "application/json")
+    request
+}
+
+pub fn Request.header(mut request: Request, name: str, value: str) {
+    request.headers.insert(std.text.lower(name), value.clone())
+}
+
+pub struct Head {
+    pub status: u64 = 0,
+    pub reason: str = "",
+    pub headers: Map<str, str> = Map.new(),
+}
+
+pub fn Head.success(h: Head) -> bool { h.status >= 200 && h.status < 300 }
+
+pub fn Head.header(h: Head, name: str) -> str { h.headers.get(std.text.lower(name)) ?? "" }
+
+pub struct Reply {
+    pub head: Head,
+    pub body: str = "",
+    pub insertion: Option<Insertion> = .None,
+}
+
+pub fn Reply.error_message(r: Reply) -> str {
+    let status = r.head.status
+    let detail = r.body.trim()
+    if (try std.json.Value.parse(detail)) is .Ok(json) {
+        let error = pi.wire.field(json, "error")
+        detail = pi.wire.text(error, "message", pi.wire.text(json, "message", error.as_str() ?? detail.clone()))
+    }
+    if detail.is_empty() { return "HTTP $status" }
+    if detail.len() > 4096 {
+        let n: u64 = 4096
+        while !detail.is_char_boundary(n) { n -= 1 }
+        detail = "${detail[..n]}…"
+    }
+    "HTTP $status: $detail"
+}
+
+pub fn Reply.json(r: Reply) -> std.json.Value fails { pi.Problem } {
+    if !r.head.success() { fail pi.problem(r.error_message()) }
+    std.json.Value.parse(r.body) catch { e => fail pi.problem("Invalid JSON response: ${e.format()}") }
+}
+
+/// curl reads a quoted configuration line from stdin. A byte span
+/// between escapes needs no decoding, even when UTF-8 straddles writes.
+priv fn quote_bytes(mut out: std.bytes.Bytes, input: [u8]) {
+    let start: u64 = 0
+    for i in 0..input.len {
+        let next: u8 = match input[i] {
+            34 | 92 => input[i],
+            9 => 116,
+            10 => 110,
+            13 => 114,
+            _ => continue,
+        }
+        if start != i { out.push_bytes(input[start..i]) }
+        out.push_byte(92)
+        out.push_byte(next)
+        start = i + 1
+    }
+    if start < input.len { out.push_bytes(input[start..]) }
+}
+
+priv fn option(mut config: std.bytes.Bytes, key: str, value: str) fails { pi.Problem } {
+    if value.contains("\0") { fail pi.problem("NUL byte in HTTP request.") }
+    config.push_str("$key = \"")
+    quote_bytes(mut config, value)
+    config.push_str("\"\n")
+}
+
+/// Validate before spawning, and reuse a bounded scratch buffer for
+/// large bodies. Headers and credentials never enter the argument list.
+priv fn write_part(mut config: std.bytes.Bytes, data: [u8], emit: |[u8]| -> () fails E) fails E {
+    let start: u64 = 0
+    while start < data.len {
+        let end = std.num.min(start + 16384, data.len)
+        quote_bytes(mut config, data[start..end])
+        if end < data.len || config.len() >= 16384 {
+            emit(config.view_of())?
+            config.clear()
+        }
+        start = end
+    }
+}
+
+priv fn write_config(move config: std.bytes.Bytes, body: [u8], slot: Option<Insertion>,
+                     piece: [u8], emit: |[u8]| -> () fails E) fails E {
+    if body.len != 0 {
+        config.push_str("data-binary = \"")
+        if slot is .Some(cut) {
+            write_part(mut config, body[..cut.at], emit)?
+            if cut.leading { config.push_byte(44) }
+            write_part(mut config, piece, emit)?
+            if cut.trailing { config.push_byte(44) }
+            write_part(mut config, body[cut.at..], emit)?
+        } else { write_part(mut config, body, emit)? }
+        config.push_str("\"\n")
+    }
+    emit(config.view_of())?
+}
+
+priv fn Request.configuration(request: Request) -> std.bytes.Bytes fails { pi.Problem } {
+    if !(request.url.starts_with("https://") || request.url.starts_with("http://")) {
+        fail pi.problem("Expected a URL with an http or https scheme.")
+    }
+    if request.method != "GET" && request.method != "POST" && request.method != "PUT"
+        && request.method != "DELETE" && request.method != "PATCH" && request.method != "HEAD" {
+        fail pi.problem("Invalid HTTP method.")
+    }
+    let cfg = std.bytes.Bytes.new()
+    option(mut cfg, "request", request.method)?
+    option(mut cfg, "url", request.url)?
+    if request.http1 { cfg.push_str("http1.1\n") }
+    if request.signature is .Some(sig) {
+        option(mut cfg, "aws-sigv4", "aws:amz:${sig.aws_region}:${sig.service}")?
+        option(mut cfg, "user", "${sig.access}:${sig.secret}")?
+    }
+    for name in request.headers.keys_view() {
+        let value = request.headers.get(name) ?? continue
+        if name.is_empty() || name.contains(":") || name.contains("\n") || name.contains("\r") || value.contains("\r") || value.contains("\n") {
+            fail pi.problem("Invalid HTTP header.")
+        }
+        option(mut cfg, "header", "$name: $value")?
+    }
+    if !request.body.is_empty() {
+        if request.body.starts_with("@") { fail pi.problem("Expected an inline HTTP request body.") }
+        if request.body.contains("\0") { fail pi.problem("NUL byte in HTTP request.") }
+    }
+    cfg
+}
+
+priv struct Transfer {
+    priv head: Head = Head {},
+    priv received: bool = false,
+    priv header: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv error: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// Parse complete lines independently of socket and TLS record boundaries.
+priv fn Transfer.headers(mut t: Transfer, bytes: [u8]) -> u64 fails { pi.Problem } {
+    let at: u64 = 0
+    while at < bytes.len() && !t.received {
+        let end = std.bytes.find_byte(bytes, at, bytes.len(), '\n')
+        t.header.push_bytes(bytes[at..end])
+        if t.header.len() > 131072 { fail pi.problem("HTTP header exceeded 128 KiB.") }
+        if end == bytes.len() { return end }
+        at = end + 1
+        let line = std.text.from_utf8_lossy(t.header.view_of()).trim()
+        t.header.clear()
+        if line.starts_with("HTTP/") {
+            let status = std.text.split_whitespace(line).get(1) ?? ""
+            let code = std.num.parse_u64(status) ?? fail pi.problem("Invalid HTTP status.")
+            let reason = if (try std.text.split_once(line, " $status ")) is .Ok(pair) {
+                pair.after.trim()
+            } else { "" }
+            t.head = Head { status: code, reason }
+        } else if line.is_empty() {
+            if t.head.status == 0 { fail pi.problem("Missing HTTP status.") }
+            t.received = t.head.status >= 200
+        } else if (try std.text.split_once(line, ":")) is .Ok(pair) {
+            t.head.headers.insert(std.text.lower(pair.before), pair.after.trim())
+        }
+    }
+    at
+}
+
+priv fn received_head(bytes: [u8]) -> Head fails { pi.Problem } {
+    let transfer = Transfer {}
+    let _ = transfer.headers(bytes)?
+    if !transfer.received { fail pi.problem("Missing final HTTP status.") }
+    move transfer.head
+}
+
+priv fn Transfer.read(mut t: Transfer, mut child: std.sys.IoChild, mut reader: pi.Reader,
+                      after_headers: u64, budget: Option<ErrorBudget>, consume: |Head, [u8]| -> bool fails E)
+    -> bool needs { std.sys.Clock, pi.Progress } fails { pi.Problem, E } {
+    loop {
+        match reader.next(mut child)? {
+            .Running => {},
+            .Aborted => fail pi.problem("Request was aborted."),
+            .TimedOut if t.received && !t.head.success() && budget.is_some() => return false,
+            .TimedOut => fail pi.problem("Request timed out."),
+            .Ended(_) => return true,
+        }
+        let bytes = reader.bytes.view_of()
+        let first = !t.received
+        let offset = t.headers(bytes)?
+        // The final status line and headers can arrive well before the
+        // first event. Let consumers observe them with an empty body slice.
+        if !t.received { continue }
+        // Only the initial response is subject to the provider SDK timeout.
+        // A long stream with continuous progress remains valid.
+        if first {
+            reader.timeout_ns = after_headers
+            if !t.head.success() && budget is .Some(limit) {
+                let elapsed = std.sys.Clock.now() - reader.started
+                let deadline = elapsed + std.num.min(limit.timeout_ms, (std.u64.MAX - elapsed) / 1_000_000) * 1_000_000
+                if after_headers == 0 || deadline < after_headers { reader.timeout_ns = deadline }
+            }
+        }
+        if t.head.success() {
+            if !consume(t.head, bytes[offset..])? { return false }
+        } else if budget is .Some(limit) {
+            let size = std.num.min(bytes.len() - offset, limit.bytes - t.error.len())
+            t.error.push_bytes(bytes[offset..offset + size])
+            if t.error.len() == limit.bytes { return false }
+        } else if t.error.len() < 1_048_576 { t.error.push_bytes(bytes[offset..]) }
+    }
+}
+
+pub fn stream(req: Request, consume: |Head, [u8]| -> bool fails E)
+    -> Reply needs { std.sys.Process, std.sys.Clock, pi.Progress, Routing } fails { pi.Problem, E } {
+    stream_with_piece(req, "", consume)?
+}
+
+pub fn stream_with_piece(req: Request, piece: str, consume: |Head, [u8]| -> bool fails E)
+    -> Reply needs { std.sys.Process, std.sys.Clock, pi.Progress, Routing } fails { pi.Problem, E } {
+    if pi.Progress.cancelled() { fail pi.problem("Request was aborted.") }
+    req.check_piece(piece)?
+    let config = req.configuration()?
+    let proxy = Routing.proxy(req.url)
+    if !proxy.is_empty() {
+        option(mut config, "proxy", proxy)?
+        if req.url.starts_with("http://") { config.push_str("proxytunnel\n") }
+    }
+    let cmd = std.sys.command("/usr/bin/curl")
+    // curl flushes --dump-header immediately. On Darwin --include buffers
+    // header-only writes until the first body chunk even with --no-buffer.
+    cmd.args = ["-q", "-gsSN", "--proto", "=http,https", "--connect-timeout", "30",
+                "--dump-header", "-", "--suppress-connect-headers", "--compressed", "--config", "-"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail pi.io_problem(e) }
+    let max_ms = std.u64.MAX / 1_000_000
+    let total = std.num.min(max_ms, req.timeout_ms) * 1_000_000
+    let head_ms = req.retry.timeout_ms ?? req.timeout_ms
+    let reader = pi.Reader.start(std.num.min(max_ms, head_ms) * 1_000_000, std.num.min(max_ms, req.idle_ms) * 1_000_000)
+    let transfer = Transfer {}
+    write_config(move config, req.body, req.insertion, piece) { bytes =>
+        if pi.Progress.cancelled() { fail pi.problem("Request was aborted.") }
+        child.write_all(bytes) catch { e => fail pi.io_problem(e) }
+    } catch { e => { child.abort(); fail e } }
+    child.close_stdin()
+    let finished = {
+        errdefer child.abort()
+        transfer.read(mut child, mut reader, total, req.error_budget, consume)?
+    }
+    if finished {
+        let output = child.close() catch { e => fail pi.io_problem(e) }
+        if output.status != .Code(0) && !(transfer.received && !transfer.head.success() && req.error_budget.is_some()) {
+            let detail = output.stderr.trim()
+            fail pi.problem(if detail.is_empty() { "Connection failed." } else { detail })
+        }
+    } else { child.abort() }
+    if !transfer.received { fail pi.problem("No HTTP response.") }
+    Reply { head: transfer.head, body: transfer.error.into_str_lossy() }
+}
+
+pub fn fetch(req: Request, limit: u64 = 67_108_864) -> Reply
+    needs { std.sys.Process, std.sys.Clock, pi.Progress, Routing } fails { pi.Problem } {
+    let bytes = std.bytes.Bytes.new()
+    let reply = stream(req) { _head, chunk =>
+        if bytes.len() + chunk.len() > limit { fail pi.problem("Response exceeds $limit bytes.") }
+        bytes.push_bytes(chunk)
+        true
+    }?
+    if reply.head.success() { reply.body = bytes.into_str_lossy() }
+    reply
+}
+
+test "a header cannot inject a second header or a curl configuration directive" {
+    let request = Request { url: "http://localhost" }
+    request.header("Bad", "a\r\nAuthorization: y")
+    assert (try request.configuration()).is_err()
+    let json = Request.json("https://example.invalid", .Str("\"\noutput = \"file"))
+    let bytes = std.bytes.Bytes.new()
+    write_config(json.configuration()?, json.body, .None, "") { chunk => bytes.push_bytes(chunk) }
+    assert bytes.into_str()?.split("\n").len() == 5
+}
+
+test "an interim response does not consume the final status" {
+    let t = Transfer {}
+    let source = "HTTP/1.1 100 Continue\r\n\r\nHTTP/2 401\r\nX-Request-ID: test\r\n\r\nbody"
+    let offset = t.headers(source)?
+    assert t.head.status == 401 && t.head.header("x-request-id") == "test"
+    assert source[offset..] == "body"
+}
+
+test "HTTP upload escaping is byte exact across a quoted field, a newline and a split scalar" {
+    let stub = Request { url: "https://example.invalid", method: "POST" }
+    let expected = std.bytes.Bytes.new()
+    write_config(stub.configuration()?, "", .None, "") { chunk => expected.push_bytes(chunk) }
+    let headers = expected.into_str()?
+    for edge in ["\t", "\r\n", "\n", "\\", "\"", "🫀", "\x1b", "ó", "猫"] {
+        let body = "a".repeat(16383)
+        body.push(edge)
+        body.push(" end\"\r\noutput = \"elsewhere\\\"")
+        body.push(edge.repeat(35000))
+        let escaped = body.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+        let got = std.bytes.Bytes.new()
+        let chunks: u64 = 0
+        write_config(stub.configuration()?, body, .None, "") { chunk =>
+            assert chunk.len <= 32768 + headers.len() + 18
+            chunks += 1
+            got.push_bytes(chunk)
+        }
+        assert chunks > 2
+        assert got.into_str()? == "${headers}data-binary = \"$escaped\"\n"
+    }
+    for bad in ["@path", "x\0y"] {
+        let req = Request { body: bad.clone(), ..stub.clone() }
+        assert (try req.configuration()).is_err()
+    }
+}
+
+test "streaming a borrowed JSON segment matches a complete body at each array boundary" {
+    let piece = std.json.encode("猫\"\n\\".repeat(5500))
+    for (left, right, leading, trailing) in [("[", "]", false, false), ("[", "3]", false, true),
+            ("[1", "]", true, false), ("[1", ",3]", true, false)] {
+        let slot = Insertion { at: left.len(), length: piece.len(), leading, trailing }
+        let request = Request { method: "POST", url: "https://example.invalid", body: "$left$right", insertion: .Some(slot) }
+        assert (try request.check_piece("")).is_err()
+        assert (try request.check_piece("bad")).is_err()
+        let wire = std.bytes.Bytes.new()
+        write_config(request.configuration()?, request.body, .Some(slot), piece) { part => wire.push_bytes(part) }
+        request.materialize(piece)?
+        assert request.insertion.is_none()
+        let data = std.json.Value.parse(request.body)?
+        assert data.at(if leading { 1 } else { 0 })?.encode() == piece
+        let whole = std.bytes.Bytes.new()
+        write_config(request.configuration()?, request.body, .None, "") { part => whole.push_bytes(part) }
+        assert wire.into_str()? == whole.into_str()?
+    }
+}

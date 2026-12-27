@@ -1,0 +1,108 @@
+namespace pi.tui
+
+priv fn mathematical(text: str) -> bool {
+    let backslash = false
+    for c in text.chars() {
+        if backslash && c < 128 && std.text.is_ascii_alpha(c.to_u8()) { return true }
+        if c is '_' | '^' | '=' | '+' | '*' | '/' | '<' | '>' | '(' | ')' | '[' | ']' | '|' | '-' |
+            0xb1 | 0x2264 | 0x2265 | 0x2260 | 0x2248 | 0x2208 | 0x2192 | 0x21d2 | 0x221e | 0x222b | 0x2211 | 0x221a {
+            return true
+        }
+        backslash = c == '\\'
+    }
+    false
+}
+
+priv fn shell_reference(body: str, next: u8) -> bool {
+    if !std.text.is_ascii_alpha(next) && next != '_' { return false }
+    if body.is_empty() || !(std.text.is_ascii_upper(body.byte(0)) || body.byte(0) == '_') { return false }
+    for (i, c) in body.char_indices() {
+        if c == '_' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' { continue }
+        return i + std.text.scalar_len(body.byte(i)) == body.len() && !std.text.is_whitespace(c) &&
+            !(c < 128 && std.text.is_ascii_alnum(c.to_u8()))
+    }
+    true
+}
+
+priv fn math_close(source: str, closing: str, pos: u64) -> Option<u64> {
+    let start = pos
+    loop {
+        let index = std.text.find_from(source, closing, start) ?? return .None
+        let slash = index
+        while slash > pos && source.byte(slash - 1) == '\\' { slash -= 1 }
+        if (index - slash) % 2 == 0 { return .Some(index) }
+        start = index + closing.len()
+    }
+}
+
+priv fn inline_math(source: str, at: u64) -> Option<(u64, str)> {
+    if at + 1 >= source.len() { return .None }
+    let close = if source[at..].starts_with("$$$$") { "$$$$" }
+        else if source[at..].starts_with("\\(") { "\\)" }
+        else if source[at..].starts_with("\\[") { "\\]" }
+        else if source.byte(at) == '$' && !std.text.is_whitespace(std.text.decode_char(source, at + 1).c) { "$$" }
+        else { return .None }
+    let start = at + close.len()
+    let .Some(end) = math_close(source, close, start) else {
+        if close.starts_with("\\") || start < source.len() && !std.text.is_ascii_digit(source.byte(start)) &&
+            !source[start..].contains("\n") && mathematical(source[start..]) {
+            return .Some((source.len(), source[at..].clone()))
+        }
+        return .None
+    }
+    let body = source[start..end]
+    if body.is_empty() || body.contains("\n") { return .None }
+    let next = end + close.len()
+    if close == "$$" {
+        let after: u8 = if next < source.len() { source.byte(next) } else { 0 }
+        let last = std.text.char_start_before(body, body.len())
+        if std.text.is_whitespace(std.text.decode_char(body, last).c) || std.text.is_ascii_digit(after) ||
+            shell_reference(body, after) || body.contains("`") { return .None }
+    }
+    .Some((next, latex.render(body) ?? source[at..next].clone()))
+}
+
+/// Two-dimensional output only works when it fits intact. If the model is
+/// still writing or the screen is too narrow, preserve the original formula.
+priv fn display_math(rows: Vec<str>, from: u64, theme: Theme, cells: u64, mut out: Vec<str>) -> Option<u64> {
+    let opening = rows[from].trim_start_view()
+    if rows[from].len() - opening.len() > 3 { return .None }
+    let close = if opening.starts_with("$$$$") { "$$$$" }
+        else if opening.starts_with("\\[") { "\\]" }
+        else { return .None }
+    let index = from
+    let source = ""
+    let complete = false
+    while index < rows.len() {
+        let line = rows[index].trim_end_view()
+        if index > from {
+            // A later display or a table must never disappear into an orphaned opener.
+            if table_rule(line) || rows[index - 1].contains("|") && plain_table_rule(line) { return .None }
+            if line.trim_start_view().starts_with("```") || line.trim_start_view().starts_with("~~~") { return .None }
+            source.push("\n")
+        }
+        let start = if index == from { rows[from].len() - opening.len() + 2 } else { 0u64 }
+        if index - from > 512 || source.len() + line.len() > 16384 { return .None }
+        index += 1
+        if line.len() >= start + close.len() && line.ends_with(close) {
+            source.push(line[start..line.len() - close.len()])
+            complete = true
+            break
+        }
+        if line.len() > start { source.push(line[start..]) }
+    }
+    if source.is_empty() || !complete && close == "$$$$" && !mathematical(source) { return .None }
+    if complete && latex.render(source.trim(), true) is .Some(result) {
+        let lines = result.split("\n")
+        if !(lines.any { line => width(line) > cells }) {
+            for line in lines { out.push(theme.paint("text", line)) }
+            if index < rows.len() && !rows[index].is_empty() { out.push("") }
+            return .Some(index)
+        }
+    }
+    for pos in from..index {
+        let row = rows[pos]
+        for span in wrap_ranges(row, cells) { out.push(theme.paint("text", row[span.start..span.end].clone())) }
+    }
+    .Some(index)
+}

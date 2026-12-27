@@ -1,0 +1,83 @@
+namespace pi
+
+/// The age cut and size cap apply only to private report files owned by
+/// the archive writer. User notes and symlinks in this tree are untouched.
+priv struct SavedFile {
+    path: str,
+    parent: std.sys.Stat,
+    file: std.sys.Stat,
+}
+
+priv fn archive_name(name: str) -> bool {
+    if !name.starts_with("agent-") || !name.ends_with(".md") || name.len() < 58 { return false }
+    if !name.is_char_boundary(16) || name.byte(16) != '-' { return false }
+    if (try std.enc.hex_decode_vec(name[6..16])) is .Err(_) { return false }
+    let end = name.len() - 39
+    if name.byte(end - 1) != '-' { return false }
+    let suffix = std.Uuid.parse(name[end..name.len() - 3]) ?? return false
+    if suffix.version() != 4 { return false }
+    let ordinal = name[17..end - 1]
+    let value = if ordinal.starts_with("failure-") { ordinal[8..].clone() } else { ordinal.clone() }
+    let generation = std.num.parse_u64(value) ?? return false
+    generation > 0 && "$generation" == value
+}
+
+priv fn SavedFile.discard(record: SavedFile) needs { std.sys.Fs } {
+    let dir = std.path.parent(record.path) ?? return
+    let directory = std.sys.Fs.lstat(dir) ?? return
+    if directory.kind != .Dir || directory.file_id() != record.parent.file_id() { return }
+    let current = std.sys.Fs.lstat(record.path) ?? return
+    if current.kind == .File && current.nlink == 1 && current.file_id() == record.file.file_id() &&
+        current.modified.ns == record.file.modified.ns && current.len == record.file.len {
+        std.sys.Fs.remove(record.path) ?? ()
+    }
+}
+
+priv fn prune_reports(root: str, keep: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let files: Vec<SavedFile> = []
+    let archive_dirs: Set<str> = Set.new()
+    let directories = std.sys.Fs.list(root) ?? return
+    for item in directories {
+        if item.kind != .Dir || !valid_id(item.name) { continue }
+        let dir = "$root/${item.name}"
+        let parent = std.sys.Fs.lstat(dir) ?? continue
+        if parent.kind != .Dir || parent.file_id().is_none() || parent.mode & 0o022 != 0 { continue }
+        let entries = std.sys.Fs.list(dir) ?? continue
+        for entry in entries {
+            if entry.kind != .File || !archive_name(entry.name) { continue }
+            let path = "$dir/${entry.name}"
+            let file = std.sys.Fs.lstat(path) ?? continue
+            if file.kind != .File || file.nlink != 1 || file.file_id().is_none() || file.mode & 0o077 != 0 { continue }
+            archive_dirs.insert(item.name.clone())
+            let record = SavedFile { path, parent, file }
+            if now > file.modified.ns && now - file.modified.ns > 604800000000000 { record.discard() }
+            else { files.push(move record) }
+        }
+    }
+    files.sort_by { a, b =>
+        if a.file.modified.ns > b.file.modified.ns { .Less }
+        else if a.file.modified.ns < b.file.modified.ns { .Greater }
+        else { .Equal }
+    }
+    let left: u64 = 64 * 1024 * 1024
+    for record in files {
+        if record.file.len > left { left = 0; record.discard() }
+        else { left -= record.file.len }
+    }
+    for item in directories {
+        if item.kind != .Dir || !archive_dirs.contains(item.name) || item.name == keep { continue }
+        let dir = "$root/${item.name}"
+        let st = std.sys.Fs.lstat(dir) ?? continue
+        if st.kind != .Dir || st.mode & 0o077 != 0 { continue }
+        let items = std.sys.Fs.list(dir) ?? continue
+        if items.is_empty() { std.sys.Fs.remove_os(std.path.OsPath.from_str(dir)) ?? () }
+    }
+}
+
+test "report retention identifies private archive names" {
+    assert archive_name("agent-0123456789-1-6fd43ae6-af06-476b-8b37-75eceaf51b08.md")
+    assert archive_name("agent-0123456789-failure-2-6fd43ae6-af06-476b-8b37-75eceaf51b08.md")
+    assert !archive_name("personal.md") && !archive_name("agent-0123456789-1-not-a-uuid.md")
+    assert !archive_name("agent-0123456789-note-6fd43ae6-af06-476b-8b37-75eceaf51b08.md")
+}

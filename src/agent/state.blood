@@ -1,0 +1,244 @@
+namespace pi
+
+/// Jobs receive an explicit environment snapshot from their owner. The
+/// interactive agent adds its own environment to the same native services.
+pub bundle Runtime = { std.sys.Env, kernel.Services }
+
+@derive(Copy, Eq)
+pub enum Phase { Idle, Streaming, Executing, Compacting, Retrying, Shell }
+
+pub struct Prompt {
+    pub text: str,
+    pub images: Vec<ai.Block> = [],
+    pub notice: Option<Notice> = .None,
+}
+
+pub fn Prompt.message(move prompt: Prompt, timestamp: u64) -> ai.Message {
+    let has_text = !prompt.text.is_empty() || !prompt.images.is_empty()
+    let content = Vec.with_capacity<ai.Block>(if has_text { prompt.images.len() + 1 } else { 0 })
+    if has_text { content.push(ai.Block.text(move prompt.text)) }
+    content.append_move(move prompt.images)
+    if prompt.notice is .Some(n) {
+        return .Custom { content, timestamp, display: n.display, custom_type: n.kind.clone(), details: n.details.clone() }
+    }
+    .User { content, timestamp }
+}
+
+pub struct Agent {
+    pub options: Options,
+    warmer: Warmer = Warmer {},
+    reported: Set<str> = Set.new(),
+    notices: Vec<str> = [],
+    catalog_ticket: u64 = 0,
+    login_provider: str = "",
+    pub launch_dir: str,
+    pub billing: Option<Billing> = .None,
+    pub config: Config,
+    pub registry: Registry,
+    pub library: Library,
+    pub session: Session,
+    pub native: NativeState = NativeState {},
+    pub mcp: mcp.Pool = mcp.Pool {},
+    pub selected: Option<u64>,
+    pub scope: Vec<Selection>,
+    /// An interactive override survives catalog refreshes and reloads, including
+    /// an explicit return to all models when --models supplied an initial list.
+    priv live_scope: Option<Vec<str>> = .None,
+    pub thinking: ai.Thinking,
+    pub active: Toolset,
+    loadout: Option<Loadout> = .None,
+    shells: Vec<UserShell> = [],
+    finished_shells: Vec<ai.Shell> = [],
+    pub phase: Phase = .Idle,
+    pub tool_parent: str = "",
+    pub tool_deadline: u64 = 0,
+    pub aborted: bool = false,
+    pub steering: Vec<Prompt> = [],
+    pub follow_up: Vec<Prompt> = [],
+    pub shutting_down: bool = false,
+}
+
+pub fn Agent.open(move config: Config, move options: Options) -> Agent needs { Runtime } fails { Problem } {
+    let session = Session.start(config, options)?
+    open_session(move config, move options, move session)?
+}
+
+/// CLI paths belong to the launch directory. Project instructions and tool
+/// paths belong to the session directory, even when resuming from elsewhere.
+priv fn open_session(move config: Config, move options: Options, move session: Session,
+                     move known: Option<Set<str>> = .None) -> Agent needs { Runtime } fails { Problem } {
+    let launch_dir = config.paths.cwd.clone()
+    let dir = session.header.cwd
+    if changes_directory(session, launch_dir) {
+        if missing_workspace(session, launch_dir) { fail missing_directory(session, launch_dir) }
+        let res = options.resources.clone()
+        options.resources.skills = [config.paths.resolve(s) for s in res.skills]
+        options.resources.themes = [config.paths.resolve(s) for s in res.themes]
+        options.resources.templates = [config.paths.resolve(s) for s in res.templates]
+        options.resources.packages = [if package_url(s) { s.clone() } else { config.paths.resolve(s) } for s in res.packages]
+        if config.custom_sessions { options.session_dir = config.sessions.clone() }
+        let cwd = std.sys.Fs.resolve(dir) catch { e => fail io_problem(e) }
+        let paths = Paths { cwd, ..config.paths.clone() }
+        config = Config.load(move paths, options)
+    }
+    // Naming is a session operation. Persist a rename even if resolving
+    // the requested provider or runtime settings subsequently fails.
+    let label = session_name(options.name)
+    if !label.is_empty() && session.name() != label {
+        let _ = session.append(.SessionInfo(label))?
+    }
+    resolve_consent(mut config, mut options)?
+    config.validate()?
+    let context = session.context()
+    let registry = session_registry(config, options, context)?
+    let discovery = initial_discovery(mut registry, config, options, context)
+    let patterns = if options.scope.is_empty() { config.effective.enabled_models.clone() } else { options.scope.clone() }
+    let warnings: Vec<str> = []
+    let scope = scoped(registry, patterns, mut warnings)?
+    let selected: Option<Selection> = .None
+    if !options.model.is_empty() { selected = .Some(resolve_cli(mut registry, options, mut warnings)?) }
+    if !options.api_key.is_empty() && options.model.is_empty() && (scope.is_empty() || !context.messages.is_empty()) {
+        fail problem("--api-key requires a model to be specified via --model, --provider/--model, or --models")
+    }
+    if options.model.is_empty() && context.model is .Some(last) {
+        let (provider, id) = last
+        selected = exact_chat(registry, provider, id)
+    }
+    if selected.is_none() { selected = registry.initial(options, config.effective, scope)? }
+    if !discovery.is_empty() {
+        let suffix = if selected is .Some(item) { " Using ${registry.models[item.index].key()}" } else { "" }
+        warnings.push("${std.text.join(discovery, " ")}$suffix")
+    }
+    let thinking = options.thinking ?? context.thinking ?? config.effective.default_thinking_level
+    let index: Option<u64> = .None
+    if selected is .Some(selection) {
+        index = .Some(selection.index)
+        let model = registry.models[selection.index]
+        if !options.api_key.is_empty() {
+            registry.auth.override(model.provider, options.api_key)
+            let _ = registry.available.insert(model.provider.clone())
+        }
+        let configured = config.effective.model_thinking_levels.get(model.key()) ?? config.effective.default_thinking_level
+        thinking = model.clamp(options.thinking ?? selection.level ?? context.thinking ?? configured)
+        if context.model != .Some((model.provider.clone(), model.id.clone())) {
+            let _ = session.append(.ModelChange { provider: model.provider.clone(), model_id: model.id.clone() })?
+        }
+    }
+    if index.is_none() { thinking = .Off }
+    if context.thinking != .Some(thinking) { let _ = session.append(.ThinkingLevelChange(thinking))? }
+    let library = Library.load(config, options)
+    if !library.errors.is_empty() { fail problem(std.text.join(library.errors, "\n")) }
+    warnings.append_move(library.warnings.clone())
+    let active = Toolset.new(options.tools.active(config, [])?)
+    let agent = Agent { config, options, launch_dir, registry, session, library, selected: index, scope, thinking, active }
+    let replacing = known.is_some()
+    agent.reported = known ?? Set.new()
+    for warning in agent.config.settings_warnings {
+        if !agent.reported.insert(warning.clone()) || !replacing { continue }
+        if agent.options.mode == .Interactive { agent.notices.push(warning.clone()) }
+        else { std.sys.Stdio.eprintln(warning) }
+    }
+    for warning in warnings {
+        if !agent.reported.insert(warning.clone()) { continue }
+        if replacing && agent.options.mode == .Interactive { agent.notices.push(warning.clone()) }
+        else { std.sys.Stdio.eprintln("Warning: $warning") }
+    }
+    if agent.config.plugins.has(.DirectoryModels) {
+        // An explicit path may point to a session with no conversation on
+        // its active branch. Later switches and forks are never startups.
+        let fresh = if replacing { agent.options.session is .Fresh } else { context.messages.is_empty() }
+        directory_start(mut agent, fresh)
+    }
+    agent
+}
+
+pub fn Agent.model(agent: Agent) -> ai.Model fails { Problem } {
+    let index = agent.selected ?? fail problem("No models available. Use /login to log into a provider via OAuth or API key.")
+    agent.registry.models[index].clone()
+}
+
+pub fn Agent.set_thinking(mut agent: Agent, requested: ai.Thinking) needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let level = if agent.selected is .Some(i) { agent.registry.models[i].clamp(requested) } else { requested }
+    if agent.thinking != level {
+        let _ = agent.session.append(.ThinkingLevelChange(level))?
+        agent.thinking = level
+        if agent.native.directory.is_some() { directory_save(mut agent) }
+    }
+}
+
+pub fn Agent.select(mut agent: Agent, selection: Selection)
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, CacheWork } fails { Problem } {
+    if agent.phase != .Idle { fail problem("Cannot switch models while streaming.") }
+    let model = agent.registry.models.get(selection.index) ?? fail problem("Model not found.")
+    let changed = agent.selected != .Some(selection.index)
+    let old = agent.thinking
+    let _ = agent.session.append(.ModelChange { provider: model.provider.clone(), model_id: model.id.clone() })?
+    if changed {
+        agent.selected = .Some(selection.index)
+        if agent.warmer.active() { agent.warmer.stop("conversation context changed") }
+    }
+    let fallback = if agent.config.explicit_thinking { agent.config.effective.default_thinking_level } else { agent.thinking }
+    let level = agent.config.effective.model_thinking_levels.get(model.key()) ?? fallback
+    agent.set_thinking(selection.level ?? level)?
+    if changed && old == agent.thinking && agent.native.directory.is_some() { directory_save(mut agent) }
+}
+
+pub fn Agent.cycle(mut agent: Agent, backwards: bool = false) -> bool
+    needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, CacheWork } fails { Problem } {
+    let available = agent.scope.clone()
+    if available.is_empty() {
+        for i in 0..agent.registry.models.len() {
+            let m = agent.registry.models[i]
+            if m.kind == .Chat && agent.registry.available.contains(m.provider) {
+                available.push(Selection { index: i })
+            }
+        }
+    }
+    if available.is_empty() { return false }
+    let current = available.find_index { selection => agent.selected == .Some(selection.index) }
+    let next = if current is .Some(i) {
+        if available.len() == 1 { return false }
+        if backwards { (i + available.len() - 1) % available.len() } else { (i + 1) % available.len() }
+    } else if backwards { available.len() - 1 } else { 0 }
+    agent.select(available[next])?
+    true
+}
+
+pub fn Agent.queue_event(agent: Agent) -> Event {
+    .QueueUpdate {
+        steering: [entry.text.clone() for entry in agent.steering],
+        follow_up: [entry.text.clone() for entry in agent.follow_up],
+    }
+}
+
+/// Resolve text when the user queues it. Subsequent reloads or edits to the
+/// template must not change an already accepted message.
+pub fn Agent.enqueue(mut agent: Agent, move prompt: Prompt, steer: bool)
+    needs { std.sys.Fs, Interaction } fails { Problem } {
+    queue_input(mut agent, move prompt, steer)?
+    Interaction.emit(agent.queue_event())?
+}
+
+priv fn queue_input(mut agent: Agent, move prompt: Prompt, steer: bool) needs { std.sys.Fs } fails { Problem } {
+    if prompt.text.starts_with("/") {
+        if bundled_input(agent, prompt.text).is_some() {
+            let name = prompt.text[1..(prompt.text.find(" ") ?? prompt.text.len())]
+            fail problem("Extension command \"/$name\" cannot be queued. Use prompt() or execute the command when not streaming.")
+        }
+        prompt.text = agent.library.expand(prompt.text)?
+    }
+    if steer { agent.steering.push(move prompt) } else { agent.follow_up.push(move prompt) }
+}
+
+priv fn prompt_batch(mut queue: Vec<Prompt>, mode: Delivery) -> Vec<Prompt> {
+    if mode == .All { return std.mem.take(mut queue) }
+    if queue.is_empty() { return [] }
+    [queue.remove(0) ?? return []]
+}
+
+priv fn take_queue(mut agent: Agent, steering: bool) -> Vec<Prompt> needs { Interaction } fails { Problem } {
+    let batch = if steering { prompt_batch(mut agent.steering, agent.config.effective.steering_mode) }
+        else { prompt_batch(mut agent.follow_up, agent.config.effective.follow_up_mode) }
+    if !batch.is_empty() { Interaction.emit(agent.queue_event())? }
+    batch
+}

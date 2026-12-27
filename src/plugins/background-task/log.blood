@@ -1,0 +1,211 @@
+namespace pi.background
+
+priv const OVERHEAD: u64 = 96
+
+pub struct Chunk {
+    pub cursor: u64,
+    pub stderr: bool,
+    pub text: str,
+    pub time: u64,
+    pub starts_line: bool,
+}
+
+pub struct Log {
+    priv chunks: std.VecDeque<Chunk> = std.VecDeque.new(),
+    priv evicted: std.VecDeque<u64> = std.VecDeque.new(),
+    priv next_line: [bool; 2] = [true, true],
+    pub used: u64 = 0,
+    pub cursor: u64 = 0,
+    pub dropped: u64 = 0,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Position {
+    pub next_cursor: u64,
+    pub earliest_available_cursor: u64,
+    pub dropped_bytes: u64,
+    pub skipped_bytes: u64 = 0,
+    pub skipped_bytes_is_lower_bound: bool = false,
+}
+
+pub struct Page {
+    pub position: Position,
+    pub output: str = "",
+    pub truncated: bool = false,
+    pub after: Option<u64> = .None,
+    pub omitted: u64 = 0,
+    pub cut_bytes: u64 = 0,
+    pub cut_cursor: u64 = 0,
+}
+
+pub struct Hit {
+    pub cursor: u64,
+    pub text: str,
+    pub line: str,
+}
+
+pub fn Log.oldest(log: Log) -> u64 {
+    if log.chunks.front() is .Some(chunk) { return chunk.time }
+    std.u64.MAX
+}
+
+pub fn Log.drop_one(mut log: Log) -> u64 {
+    let chunk = log.chunks.pop_front() ?? return 0
+    let size = chunk.text.len()
+    log.dropped += size
+    log.used -= size + OVERHEAD
+    log.evicted.push_back(size)
+    log.trim_evictions(4096)
+    size + OVERHEAD
+}
+
+pub fn Log.trim_evictions(mut log: Log, size: u64) {
+    while log.evicted.len() > size { let _ = log.evicted.pop_front() }
+}
+
+// Most stretches hit the byte limit before the line limit. Count line
+// endings in bulk and only scan for the exact cut in very short lines.
+priv fn chunk_end(text: str, start: u64) -> u64 {
+    let end = std.num.min(start + 4000, text.len())
+    while end < text.len() && (text.byte(end) & 192) == 128 { end -= 1 }
+    let bytes: [u8] = text
+    if end - start < 200 || std.bytes.count_byte(bytes[start..end], 10) < 200 { return end }
+    let lines: u64 = 0
+    for i in start..end {
+        if bytes[i] == 10 {
+            lines += 1
+            if lines == 200 { return i + 1 }
+        }
+    }
+    end
+}
+
+pub fn Log.append(mut log: Log, text: str, stderr: bool, time: u64, budget: u64) {
+    let start: u64 = 0
+    while start < text.len() {
+        let end = chunk_end(text, start)
+        log.cursor += 1
+        let stream = if stderr { 1u64 } else { 0u64 }
+        let piece = Chunk { cursor: log.cursor, stderr, time, text: text[start..end].clone(), starts_line: log.next_line[stream] }
+        log.next_line[stream] = piece.text.ends_with("\n")
+        log.used += piece.text.len() + OVERHEAD
+        log.chunks.push_back(move piece)
+        while log.used > budget { let _ = log.drop_one() }
+        start = end
+    }
+}
+
+pub fn Log.position(log: Log, after: Option<u64>) -> Position {
+    let floor = log.cursor - log.chunks.len()
+    let position = Position { next_cursor: log.cursor, earliest_available_cursor: floor, dropped_bytes: log.dropped }
+    let cursor = after ?? return position
+    if cursor >= floor { return position }
+    if cursor == 0 { position.skipped_bytes = log.dropped; return position }
+    let count = floor - cursor
+    let available = std.num.min(count, std.num.max(1, log.evicted.len()) - 1)
+    position.skipped_bytes_is_lower_bound = count > available && available != 0
+    for i in 0..available {
+        if log.evicted.get(log.evicted.len() - i - 1) is .Some(bytes) { position.skipped_bytes += bytes }
+    }
+    position
+}
+
+pub fn tail(text: str, lines: u64, bytes: u64) -> str from {} {
+    pi.kernel.tail(text, lines, bytes)
+}
+
+test "cursors cover evictions, split phrases, and mixed stderr" {
+    let log = Log {}
+    log.append("before\n", false, 1, 4096)
+    log.append("Re", false, 2, 4096)
+    log.append("err\nnote", true, 3, 4096)
+    log.append("ady ✓\n", false, 4, 4096)
+    let text = log.page(.Some(1)).output
+    assert text == "Re\n[stderr] err\n[stderr] note\nady ✓\n"
+    let scan = Scan {}
+    assert scan.search(log, .Some(1), ["Ready"]) is .Some(hit) && hit.line == "Ready ✓" && hit.cursor == 4
+    let later = Scan {}
+    assert later.search(log, .Some(2), ["Ready"]).is_none()
+    let _ = log.drop_one()
+    let _ = log.drop_one()
+    assert log.position(.Some(1)).skipped_bytes == 2
+    assert log.position(.Some(0)).skipped_bytes == 9
+    assert log.page(.None, 1).output == "[stderr] note\nady ✓\n"
+}
+
+/// Reassemble terminal lines separately for each stream before classifying
+/// sensitive text. Cuts happen after redaction, and a missing prefix is
+/// treated as sensitive, including when a cut passes through stderr.
+pub fn Log.safe_page(log: Log, lines: u64, bytes: u64) -> Page {
+    let start = log.chunks.len()
+    let size: u64 = 0
+    while start > 0 && size < bytes + 8192 {
+        start -= 1
+        if log.chunks.get(start) is .Some(chunk) { size += chunk.text.len() }
+    }
+    let partial = [false, false]
+    let started = [false, false]
+    let buffers: Vec<str> = ["", ""]
+    let text = ""
+    for i in start..log.chunks.len() {
+        let .Some(chunk) = log.chunks.get(i) else { continue }
+        let stream = if chunk.stderr { 1u64 } else { 0u64 }
+        if !started[stream] {
+            started[stream] = true
+            partial[stream] = !chunk.starts_line
+        }
+        let pos: u64 = 0
+        for offset in 0..chunk.text.len() {
+            if chunk.text.byte(offset) != 10 { continue }
+            if chunk.stderr { text.push("[stderr] ") }
+            if partial[stream] { text.push("…"); partial[stream] = false } else {
+                buffers[stream].push(chunk.text[pos..offset])
+                text.push(pi.plugins.redact(buffers[stream]))
+                buffers[stream].clear()
+            }
+            text.push("\n")
+            pos = offset + 1
+        }
+        if !partial[stream] { buffers[stream].push(chunk.text[pos..]) }
+    }
+    for i in 0..2 {
+        if partial[i] || !buffers[i].is_empty() {
+            if i == 1 { text.push("[stderr] ") }
+            text.push(if partial[i] { "…" } else { pi.plugins.redact(buffers[i]) })
+            text.push("\n")
+        }
+    }
+    let output = tail(text, lines, bytes)
+    let truncated = start > 0 || output.len() < text.len()
+    Page { position: log.position(.None), output, truncated }
+}
+
+test "redaction follows each stream through interleaving and hides partial retained secrets" {
+    let log = Log {}
+    log.append("authorization: Bear", false, 1, 4096)
+    log.append("hello\n", true, 2, 4096)
+    log.append("er private-suffix\n", false, 3, 4096)
+    let page = log.safe_page(20, 4096)
+    assert page.output.contains("hello") && !page.output.contains("private")
+    let _ = log.drop_one()
+    assert !log.safe_page(20, 4096).output.contains("private")
+    assert log.page(.None).output.contains("private")
+}
+
+test "chunk boundaries respect the earlier of 200 lines and 4000 UTF-8 bytes" {
+    let many = std.text.repeat("a\n", 199)
+    let edge = std.text.repeat("=", 3999)
+    assert chunk_end(many, 0) == many.len()
+    assert chunk_end("$many\nmore", 0) == many.len() + 1
+    assert chunk_end("$edge💬next", 0) == edge.len()
+    let prefix = "$many\n"
+    let text = "$prefix$edge💬next"
+    assert chunk_end(text, prefix.len()) == prefix.len() + edge.len()
+    let log = Log {}
+    log.append(text, false, 0, 32768)
+    assert log.cursor == 3 && log.chunks.len() == 3
+    assert log.chunks.get(0) is .Some(chunk) && chunk.text == prefix
+    assert log.chunks.get(1) is .Some(chunk) && chunk.text == edge && chunk.starts_line
+    assert log.chunks.get(2) is .Some(chunk) && chunk.text == "💬next" && !chunk.starts_line
+}

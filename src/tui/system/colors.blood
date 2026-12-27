@@ -1,0 +1,98 @@
+namespace pi.tui
+
+priv const WHITE: Rgb = Rgb { r: 255, g: 255, b: 255 }
+priv const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 }
+priv const BODY_CONTRAST: f64 = 4.5
+
+priv fn luminance(c: Rgb) -> f64 {
+    0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
+}
+
+priv fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// Prefer the foreground's polarity when it is distinguishable and the
+/// chosen direction can still meet the minimum contrast for body text.
+priv fn light_background(bg: Rgb, fg: Option<Rgb>) -> bool {
+    let white = contrast(WHITE, bg)
+    let black = contrast(BLACK, bg)
+    if fg is .Some(text) {
+        let difference = lab(text).l - lab(bg).l
+        if difference.abs() > 0.05 {
+            let light = difference < 0.0
+            if (if light { black } else { white }) >= BODY_CONTRAST { return light }
+        }
+    }
+    black > white
+}
+
+priv fn bell(lightness: f64) -> f64 {
+    let dx = lightness - 0.5
+    let floor = 0.1353352832366127
+    ((-8.0 * dx * dx).exp() - floor) / (1.0 - floor)
+}
+
+priv fn chromatic_weight(p: Pigment, lightness: f64) -> f64 {
+    let base = p.low / p.high
+    base + (1.0 - base) * bell(lightness)
+}
+
+/// Keep pastel palettes pastel. OKHSL's gamut changes with lightness, so
+/// limit both saturation and chroma relative to the reported color.
+priv fn anchor(source: Swatch, pigment: Pigment, lightness: f64) -> Rgb {
+    let weight = chromatic_weight(pigment, source.l)
+    let fade = if weight > 0.0 { (chromatic_weight(pigment, lightness) / weight).min(1.0) } else { 1.0 }
+    let color = okhsl(source.h, source.s * fade, lightness)
+    let limit = source.chroma * fade
+    let value = lab(color)
+    if value.a * value.a + value.b * value.b <= limit * limit { return color }
+    let angle = source.h * 3.141592653589793 / 180.0
+    rgb_from_lab(value.l, limit, slopes(angle.cos(), angle.sin()))
+}
+
+priv fn shade(p: Pigment, l: f64, palette: Vec<Swatch>) -> Rgb {
+    let lightness = okhsl_lightness(l)
+    if palette.len() == 16 { return anchor(palette[p.slot], p, lightness) }
+    okhsl(p.hue, p.low + (p.high - p.low) * bell(lightness), lightness)
+}
+
+/// On a midtone terminal, moving panels too far from the background can
+/// leave no readable text color. Stop at the last usable lightness.
+priv fn panel_shade(p: Pigment, bg: f64, l: f64, light: bool, palette: Vec<Swatch>) -> Rgb {
+    let extreme = if light { BLACK } else { WHITE }
+    let color = shade(p, l, palette)
+    if contrast(extreme, color) >= BODY_CONTRAST { return color }
+    let low = bg
+    let high = l
+    for _ in 0..20 {
+        let mid = (low + high) / 2.0
+        if contrast(extreme, shade(p, mid, palette)) >= BODY_CONTRAST { low = mid }
+        else { high = mid }
+    }
+    shade(p, low, palette)
+}
+
+priv fn readable(text: Rgb, backgrounds: Vec<Rgb>) -> bool {
+    for surface in backgrounds {
+        if contrast(text, surface) < BODY_CONTRAST { return false }
+    }
+    true
+}
+
+priv fn readable_text(color: Rgb, light: bool, backgrounds: Vec<Rgb>) -> Rgb {
+    if readable(color, backgrounds) { return color }
+    let s = swatch(color)
+    let low = s.l
+    let high = if light { 0.0 } else { 1.0 }
+    let extreme = okhsl(s.h, s.s, high)
+    if !readable(extreme, backgrounds) { return extreme }
+    for _ in 0..20 {
+        let mid = (low + high) / 2.0
+        if readable(okhsl(s.h, s.s, mid), backgrounds) { high = mid }
+        else { low = mid }
+    }
+    okhsl(s.h, s.s, high)
+}

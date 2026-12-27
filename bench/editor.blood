@@ -1,0 +1,103 @@
+namespace pi.verify
+
+@derive(std.Json)
+priv struct EditorSample {
+    initial: str = "",
+    history: Vec<str> = [],
+    keys: Vec<str>,
+    width: u64 = 79,
+    screen: bool = false,
+    rows: u64 = 32,
+}
+
+@derive(std.Json)
+priv struct InputState {
+    text: str,
+    expanded: str,
+    at: u64,
+    screen: Vec<str>,
+}
+
+priv fn screen_rows(mut editor: pi.tui.Editor, width: u64, rows: u64) -> Vec<str> {
+    let view = editor.prompt(width, rows)
+    let result = [pi.tui.prompt_border(width + 1, view.above, true)]
+    for line in view.frame.rows { result.push(line.trim_end().clone()) }
+    result.push(pi.tui.prompt_border(width + 1, view.below, false))
+    result
+}
+
+/// Replay raw terminal input with the production decoder and keymap.
+priv fn trace_editor(input: std.json.Value) -> u8 needs { std.sys.Stdio, pi.tui.Dictionary } {
+    let keys = pi.tui.Bindings.load()
+    let samples = std.json.decode<Vec<EditorSample>>(input.encode()) ?? return 2
+    for sample in move samples {
+        let editor = pi.tui.Editor.new()
+        editor.set_text(sample.initial)
+        for item in sample.history { editor.remember(item) }
+        let decoder = pi.tui.Decoder.new()
+        let states: Vec<InputState> = []
+        if sample.screen { let _ = screen_rows(mut editor, sample.width, sample.rows) }
+        for raw in sample.keys {
+            for event in move decoder.feed(raw, true) {
+                let _ = editor.handle(event, keys, sample.width, sample.rows)
+            }
+            let screen = if sample.screen { screen_rows(mut editor, sample.width, sample.rows) } else { [] }
+            states.push(InputState { text: editor.text.clone(), expanded: editor.value(), at: editor.at, screen })
+        }
+        std.sys.Stdio.write_out_no_sigpipe("${std.json.encode(states)}\n") ?? return 2
+    }
+    0
+}
+
+@derive(std.Json)
+priv struct Prefix {
+    text: str,
+    tab: bool = false,
+}
+
+@derive(std.Json)
+priv struct Completions {
+    root: str,
+    commands: Vec<str>,
+    prefixes: Vec<Prefix>,
+}
+
+@derive(std.Json)
+priv struct Selection {
+    value: str,
+    title: str,
+    detail: str,
+}
+
+@derive(std.Json)
+priv struct Suggestions {
+    items: Vec<Selection>,
+    text: str,
+    at: u64,
+}
+
+/// Compare the selected paths and their insertion ranges in the same
+/// fixture directory. Use the interactive code's incremental walker.
+priv fn trace_completions(input: std.json.Value) -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let samples = std.json.decode<Completions>(input.encode()) ?? return 2
+    let paths = pi.Paths { cwd: samples.root.clone(), home: samples.root.clone(), agent: samples.root.clone() }
+    let commands = [pi.tui.Choice.item(name, name) for name in samples.commands]
+    let source = pi.tui.Completions { paths, commands }
+    let keys = pi.tui.Bindings.load()
+    for sample in move samples.prefixes {
+        let editor = pi.tui.Editor.new()
+        editor.reset(sample.text)
+        let completion = pi.tui.Completion.new()
+        completion.suggest(editor, source, sample.tab)
+        while completion.pending() { let _ = completion.advance() }
+        let items: Vec<Selection> = []
+        for index in completion.menu.visible {
+            let item = completion.menu.choices[index]
+            items.push(Selection { value: item.key.clone(), title: item.title.clone(), detail: item.detail.clone() })
+        }
+        if !items.is_empty() { let _ = completion.handle(mut editor, "tab", keys, source, 5) }
+        let result = Suggestions { items, text: editor.text, at: editor.at }
+        std.sys.Stdio.write_out_no_sigpipe("${std.json.encode(result)}\n") ?? return 2
+    }
+    0
+}

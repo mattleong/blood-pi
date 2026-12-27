@@ -1,0 +1,280 @@
+namespace pi.http
+
+/// Plain HTTP on loopback is common for local inference. Leave TLS, DNS,
+/// proxy policy, signed requests and explicit transfer options with curl.
+/// Choose exactly once, before a single byte of the request can be sent.
+priv struct LocalPost {
+    address: std.sys.SocketAddr,
+    alternate: Option<std.sys.SocketAddr> = .None,
+    head: str,
+}
+
+priv fn local_address(url: http.Url) -> Option<std.sys.SocketAddr> {
+    let host = url.host
+    if host == "localhost" { return .Some(std.sys.SocketAddr.localhost_v6(url.port)) }
+    if host == "[::1]" || host == "::1" { return .Some(std.sys.SocketAddr.localhost_v6(url.port)) }
+    if !host.starts_with("127.") || host.contains(":") { return .None }
+    let addr = std.sys.SocketAddr.parse_ip(host, url.port) ?? return .None
+    if !addr.is_v4() { return .None }
+    .Some(addr)
+}
+
+priv fn local_post(req: Request) -> Option<LocalPost> fails { pi.Problem } {
+    if !req.url.starts_with("http://") || req.method != "POST" || req.signature.is_some() || req.error_budget.is_some() ||
+       req.url.contains("#") || req.url.contains("/../") || req.url.contains("/./") { return .None }
+    let url = http.parse_url(req.url) ?? return .None
+    let addr = local_address(url) ?? return .None
+    let headers = "Accept-Encoding: identity\r\n"
+    for name in req.headers.keys_view() {
+        if name is "host" | "connection" | "content-length" | "accept-encoding" | "transfer-encoding" | "expect" | "upgrade" {
+            return .None
+        }
+        let value = req.headers.get_view(name) ?? continue
+        if name.is_empty() || name.contains(":") || name.contains("\n") || name.contains("\r") || name.contains("\0") ||
+           value.contains("\r") || value.contains("\n") || value.contains("\0") { fail pi.problem("Invalid HTTP header.") }
+        if value.is_empty() { return .None }
+        headers.push("$name: $value\r\n")
+    }
+    if req.body.starts_with("@") || req.body.contains("\0") { fail pi.problem("Expected an inline HTTP request body.") }
+    let size = req.body.len()
+    if req.insertion is .Some(slot) {
+        size += slot.length
+        if slot.leading { size += 1 }
+        if slot.trailing { size += 1 }
+    }
+    let head = http.format_request_head(.Post, url, "*/*", headers, size, false) ?? return .None
+    let plan = LocalPost { address: addr, head }
+    if url.host == "localhost" { plan.alternate = .Some(std.sys.SocketAddr.localhost(url.port)) }
+    .Some(move plan)
+}
+
+@derive(Copy)
+priv struct Deadlines {
+    started: u64,
+    total: u64,
+    idle: u64,
+    last: u64,
+}
+
+priv fn Deadlines.begin(req: Request) -> Deadlines needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let head = req.retry.timeout_ms ?? req.timeout_ms
+    .{ started: now, last: now, total: if head == 0 { 30000 } else { std.num.min(head, 30000) }, idle: req.idle_ms }
+}
+
+/// Retain a cancellation point even when a peer is silent. After the
+/// final headers, the provider's initial response timer no longer runs.
+priv fn Deadlines.slice(d: Deadlines) -> u64 needs { std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    if pi.Progress.cancelled() { fail pi.problem("Request was aborted.") }
+    let now = std.sys.Clock.now()
+    let ns: u64 = 25000000
+    for (at, limit) in [(d.started, d.total), (d.last, d.idle)] {
+        if limit == 0 { continue }
+        let cap = std.num.min(limit, std.u64.MAX / 1000000) * 1000000
+        let elapsed = now - at
+        if elapsed >= cap { fail pi.problem("Request timed out.") }
+        ns = std.num.min(ns, cap - elapsed)
+    }
+    ns
+}
+
+priv struct LocalSocket {
+    fd: std.os.Fd,
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent> = [],
+    limits: Deadlines,
+}
+
+priv fn LocalSocket.close(move socket: LocalSocket) needs { std.sys.Net, std.sys.Poll } {
+    let LocalSocket { fd, poller, .. } = move socket
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn LocalSocket.ready(mut socket: LocalSocket) needs { std.sys.Poll, std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    loop {
+        let ns = socket.limits.slice()?
+        socket.events.clear()
+        let n = std.sys.Poll.wait(mut socket.poller, mut socket.events, .Some(ns)) catch { e => fail pi.io_problem(e) }
+        if n > 0 { return }
+    }
+}
+
+priv fn dial(addr: std.sys.SocketAddr, limits: Deadlines) -> LocalSocket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    let start = std.sys.Net.connect_start(addr) ?? fail pi.problem("Connection failed.")
+    let (fd, pending) = match move start {
+        .Connected { fd } => (move fd, false),
+        .InProgress { fd } => (move fd, true),
+    }
+    let poller = std.sys.Poll.open() catch {
+        e => { std.sys.Net.close_quiet(move fd); fail pi.io_problem(e) },
+    }
+    let socket = LocalSocket { fd, poller, limits }
+    errdefer socket.close()
+    std.sys.Poll.register(mut socket.poller, socket.fd.borrow().raw_fd(), .{ raw: 1 },
+        std.sys.Interest.of(.Writable)) catch { e => fail pi.io_problem(e) }
+    if pending {
+        socket.ready()?
+        std.sys.Net.connect_finish(socket.fd) ?? fail pi.problem("Connection failed.")
+    }
+    socket
+}
+
+priv fn LocalPost.open(plan: LocalPost, req: Request) -> LocalSocket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    let limits = Deadlines.begin(req)
+    let socket = dial(plan.address, limits) catch {
+        err => {
+            if err.message != "Connection failed." { fail err }
+            let addr = plan.alternate ?? fail err
+            dial(addr, limits)?
+        },
+    }
+    socket.limits.total = req.retry.timeout_ms ?? req.timeout_ms
+    socket
+}
+
+priv fn LocalSocket.write(mut socket: LocalSocket, first: [u8], second: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    let sent: u64 = 0
+    while sent < first.len + second.len {
+        let _ = socket.limits.slice()?
+        let a = std.num.min(sent, first.len)
+        let b = sent - a
+        let n = std.sys.Net.send_vectored2(socket.fd, first[a..], second[b..]) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { socket.ready()?; continue },
+            _ => fail pi.problem("Connection failed."),
+        }
+        if n == 0 { fail pi.problem("Connection failed.") }
+        sent += n
+        socket.limits.last = std.sys.Clock.now()
+    }
+}
+
+priv fn LocalSocket.start(mut socket: LocalSocket, head: str, req: Request, piece: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    if req.insertion is .Some(slot) {
+        socket.write(head, req.body[..slot.at])?
+        socket.write(if slot.leading { "," } else { "" }, piece)?
+        socket.write(if slot.trailing { "," } else { "" }, req.body[slot.at..])?
+    } else { socket.write(head, req.body)? }
+    std.sys.Poll.modify(mut socket.poller, socket.fd.borrow().raw_fd(), .{ raw: 1 },
+        std.sys.Interest.of(.Readable)) catch { e => fail pi.io_problem(e) }
+}
+
+priv fn LocalSocket.receive(mut socket: LocalSocket, mut data: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    loop {
+        let _ = socket.limits.slice()?
+        let n = std.sys.Net.recv_upto(socket.fd, mut data, 16384) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => { socket.ready()?; continue },
+            _ => fail pi.problem("Connection failed."),
+        }
+        if n == 0 { return false }
+        socket.limits.last = std.sys.Clock.now()
+        return true
+    }
+}
+
+priv fn LocalSocket.response(mut socket: LocalSocket, mut data: std.bytes.Bytes)
+    -> (Head, http.BodyFraming) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find(data.view_of(), from, data.len(), "\r\n\r\n")
+        if end > http.MAX_REPLY_HEAD { fail pi.problem("HTTP response headers exceeded 1 MiB.") }
+        if end == data.len() {
+            from = if end < 3 { 0 } else { end - 3 }
+            if !socket.receive(mut data)? { fail pi.problem("No HTTP response.") }
+            continue
+        }
+        let fields = data.view_range(0, end + 4)
+        let parsed = http.parse_reply_head_span(fields, false) ?? fail pi.problem("Invalid HTTP response headers.")
+        if parsed.status == 101 { fail pi.problem("Unexpected HTTP protocol upgrade.") }
+        if parsed.status < 200 {
+            data.consume(parsed.body_start)
+            from = 0
+            continue
+        }
+        let head = received_head(fields)?
+        data.consume(parsed.body_start)
+        let encoding = std.text.lower(head.header("content-encoding"))
+        if !encoding.is_empty() && encoding != "identity" {
+            fail pi.problem("Local provider returned an unsupported content encoding. Set BPI_LOCAL_HTTP=curl to enable compressed responses.")
+        }
+        return (move head, parsed.framing)
+    }
+}
+
+/// Transfer framing is independent of the SSE/JSON event parser. A
+/// provider can keep the socket open after its final framed body byte.
+priv fn LocalSocket.read(mut socket: LocalSocket, req: Request, consume: |Head, [u8]| -> bool fails E)
+    -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, pi.Progress } fails { pi.Problem, E } {
+    let data = std.bytes.Bytes.with_capacity(16384)
+    let (head, framing) = socket.response(mut data)?
+    socket.limits.total = req.timeout_ms
+    let decoder = http.ChunkedDecoder.new()
+    let decoded = std.bytes.Bytes.new()
+    let error = std.bytes.Bytes.new()
+    let remaining = if framing is .Sized(len) { len } else { std.u64.MAX }
+    let initial = true
+    loop {
+        let bytes = match framing {
+            .Empty => data.view_range(0, 0),
+            .Sized(_) => data.view_range(0, std.num.min(data.len(), remaining)),
+            .UntilClose => data.view_of(),
+            .Chunked => {
+                decoded.clear()
+                let _ = decoder.feed(data.view_of(), mut decoded) ?? fail pi.problem("Invalid chunked HTTP response.")
+                decoded.view_of()
+            },
+        }
+        if head.success() {
+            if (initial || bytes.len > 0) && !consume(head, bytes)? { break }
+        } else if error.len() < 1048576 {
+            error.push_bytes(bytes[..std.num.min(bytes.len, 1048576 - error.len())])
+        }
+        initial = false
+        if framing is .Sized(_) { remaining -= bytes.len }
+        if remaining == 0 || framing is .Empty || decoder.is_done() { break }
+        data.clear()
+        if !socket.receive(mut data)? {
+            if !(framing is .UntilClose) { fail pi.problem("Incomplete HTTP response body.") }
+            break
+        }
+    }
+    Reply { head, body: error.into_str_lossy() }
+}
+
+pub fn provider(req: Request, piece: str, consume: |Head, [u8]| -> bool fails E)
+    -> Reply needs { std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, pi.Progress, Routing } fails { pi.Problem, E } {
+    if req.url.starts_with("http://") && Routing.local(req.url) && local_post(req)? is .Some(plan) {
+        if pi.Progress.cancelled() { fail pi.problem("Request was aborted.") }
+        req.check_piece(piece)?
+        let socket = plan.open(req)?
+        defer socket.close()
+        socket.start(plan.head, req, piece)?
+        return socket.read(req, consume)?
+    }
+    stream_with_piece(req, piece, consume)?
+}
+
+test "local model transport restricts endpoints and respects explicit transfer headers" {
+    for host in ["127.0.0.1", "127.0.1.2", "[::1]", "localhost"] {
+        let req = Request.json("http://$host:8080/v1/chat/completions?x=%20", .Str("hello"))
+        req.header("Accept", "text/event-stream")
+        req.header("Authorization", "Bearer fixture")
+        let post = local_post(req)? ?? fail pi.problem("Missing local connection for $host")
+        assert post.address.port() == 8080
+        assert post.head.starts_with("POST /v1/chat/completions?x=%20 HTTP/1.1\r\n")
+        assert post.head.contains("Content-Length: 7\r\n")
+        assert post.head.contains("authorization: Bearer fixture\r\n")
+        assert post.head.contains("accept: text/event-stream\r\n")
+        req.header("Accept-Encoding", "gzip")
+        assert local_post(req)?.is_none()
+    }
+    for endpoint in ["https://127.0.0.1", "http://10.0.0.1", "http://example.invalid", "http://127.0.0.1.example.org",
+                     "http://localhost:8080/a/../b", "http://localhost@127.0.0.1/"] {
+        assert local_post(Request.json(endpoint, .Null))?.is_none()
+    }
+}

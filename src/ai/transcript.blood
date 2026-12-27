@@ -1,0 +1,289 @@
+namespace pi.ai
+
+/// API callers can override one level without replacing the provider's
+/// defaults for the rest. Extra-high and maximum use the high token budget.
+@derive(Copy, std.Json)
+pub struct ThinkingBudgets {
+    @std.Json(omit_empty) pub minimal: Option<u64> = .None,
+    @std.Json(omit_empty) pub low: Option<u64> = .None,
+    @std.Json(omit_empty) pub medium: Option<u64> = .None,
+    @std.Json(omit_empty) pub high: Option<u64> = .None,
+}
+
+pub fn ThinkingBudgets.at(b: ThinkingBudgets, level: Thinking) -> Option<u64> {
+    match level {
+        .Off => .None, .Minimal => b.minimal, .Low => b.low, .Medium => b.medium,
+        .High | .XHigh | .Max => b.high,
+    }
+}
+
+pub struct Transcript {
+    pub identity: ClientIdentity = ClientIdentity {},
+    pub system: str = "",
+    pub messages: Vec<Message> = [],
+    pub updates: Vec<(u64, System)> = [],
+    pub tools: Vec<Tool> = [],
+    pub grammars: Map<str, Grammar> = Map.new(),
+    pub session_id: str = "",
+    pub level: Thinking = .Off,
+    pub thinking_budgets: ThinkingBudgets = ThinkingBudgets {},
+    pub max_tokens: Option<u64> = .None,
+    pub temperature: Option<f64> = .None,
+    pub cache_retention: CacheRetention = .Short,
+    pub sampling: Option<std.json.Value> = .None,
+    pub response_prefix: Option<ResponsePrefix> = .None,
+    pub encoded_history: Option<EncodedHistory> = .None,
+    pub service_tier: str = "",
+    pub idle_ms: u64 = pi.http.DEFAULT_IDLE_MS,
+    pub retry: pi.http.RetryPolicy = pi.http.RetryPolicy {},
+}
+
+pub fn Transcript.thinking_budget(t: Transcript) -> u64 {
+    t.thinking_budgets.at(t.level) ?? t.level.budget()
+}
+
+pub fn Thinking.budget(t: Thinking) -> u64 {
+    match t {
+        .Off => 0, .Minimal => 1024, .Low => 2048, .Medium => 8192,
+        .High | .XHigh | .Max => 16384,
+    }
+}
+
+pub fn System.render(system: System) -> str {
+    let parts: Vec<str> = []
+    if !system.content.is_empty() { parts.push(system.content.clone()) }
+    for key in system.sections.keys_view() {
+        let value = (system.sections.get(key) ?? .None) ?? continue
+        if !value.is_empty() { parts.push(move value) }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+priv fn System.patch_content(mut system: System, update: System) {
+    if !update.content.is_empty() {
+        if !system.content.is_empty() { system.content.push("\n\n") }
+        system.content.push(update.content)
+    }
+    for key in update.sections.keys_view() {
+        if (update.sections.get(key) ?? .None) is .Some(value) {
+            system.sections.insert(key.clone(), .Some(value))
+        } else {
+            // Map.remove swaps the last entry into the hole. Prompt order is observable.
+            let kept: Map<str, Option<str>> = Map.new()
+            for (name, content) in move system.sections.into_entries() {
+                if name != key { kept.insert(move name, move content) }
+            }
+            system.sections = kept
+        }
+    }
+}
+
+/// Pi keys transcript declarations by name. A removal deletes all
+/// occurrences. Replacing an existing declaration keeps its position.
+pub fn tool_positions(tools: Vec<Tool>) -> Map<str, u64> {
+    let positions: Map<str, u64> = Map.with_capacity(tools.len())
+    for i in 0..tools.len() { positions.insert(tools[i].name.clone(), i) }
+    positions
+}
+
+pub fn System.patch(mut system: System, update: System) {
+    system.patch_content(update)
+    if !update.tools_removed.is_empty() {
+        let removed: Set<str> = Set.with_capacity(update.tools_removed.len())
+        for tool in update.tools_removed { let _ = removed.insert(tool.name.clone()) }
+        system.tools_added.retain { t => !removed.contains(t.name) }
+    }
+    if update.tools_added.is_empty() { return }
+    let positions = tool_positions(system.tools_added)
+    for tool in update.tools_added {
+        if positions.get_view(tool.name) is .Some(i) {
+            system.tools_added[i] = tool.clone()
+        } else {
+            positions.insert(tool.name.clone(), system.tools_added.len())
+            system.tools_added.push(tool.clone())
+        }
+    }
+}
+
+/// Collapse the versioned system prompt for APIs that require instructions first.
+/// Keep shell output and summaries in history, excluding failed or private turns.
+pub fn Transcript.resolve(messages: Vec<Message>, tools: Vec<Tool>, session_id: str, level: Thinking) -> Transcript {
+    Transcript.from_history(messages.clone(), tools.clone(), session_id, level)
+}
+
+pub fn Transcript.from_history(move messages: Vec<Message>, move tools: Vec<Tool>, session_id: str, level: Thinking) -> Transcript {
+    let result = Transcript { tools, session_id: session_id.clone(), level, messages: Vec.with_capacity<Message>(messages.len()) }
+    let system = System { timestamp: 0 }
+    let pending: Vec<(str, str)> = []
+    for entry in move messages {
+        let message = match move entry {
+            .System(update) => {
+                // The caller supplies the active tools. Only instructions
+                // need folding here. Keep the complete delta for providers
+                // that honor mid-conversation tool changes.
+                system.patch_content(update)
+                result.updates.push((result.messages.len(), move update))
+                continue
+            },
+            other => other.into_model() ?? continue,
+        }
+        if message is .ToolResult(t) {
+            pending = [item.clone() for item in pending if item.0 != t.tool_call_id]
+        } else if !pending.is_empty() {
+            for (id, name) in pending {
+                result.messages.push(.ToolResult(ToolResult {
+                    tool_call_id: id.clone(), tool_name: name.clone(), content: [Block.text("No result provided")],
+                    timestamp: 0, is_error: true,
+                }))
+            }
+            pending.clear()
+        }
+        if message is .Assistant(a) {
+            for block in a.content {
+                if block is .ToolCall { id, name, .. } { pending.push((id.clone(), name.clone())) }
+            }
+        }
+        result.messages.push(move message)
+    }
+    result.system = system.render()
+    result
+}
+
+/// Pi's character budget is expressed in UTF-16 code units. Keep the fast
+/// path for source code while counting supplementary characters twice.
+pub fn text_units(text: str) -> u64 { pi.kernel.units(text) }
+
+priv fn units(block: Block) -> u64 {
+    match block {
+        .Text { text, .. } => text_units(text),
+        .Image { .. } => 4800,
+        .Thinking { thinking, .. } => text_units(thinking),
+        .ToolCall { name, arguments, .. } => text_units(name) + text_units(arguments.encode()),
+    }
+}
+
+pub fn Block.estimated_tokens(block: Block) -> u64 { (units(block) + 3) / 4 }
+
+pub fn System.estimated_tokens(system: System) -> u64 {
+    let chars = text_units(system.content)
+    for key in system.sections.keys_view() {
+        if system.sections.get_view(key) is .Some(.Some(section)) { chars += text_units(section) }
+    }
+    if !system.tools_added.is_empty() { chars += text_units(std.json.encode(system.tools_added)) }
+    (chars + 3) / 4
+}
+
+pub fn Message.estimated_tokens(message: Message) -> u64 {
+    let chars: u64 = 0
+    match message {
+        .System(s) => return s.estimated_tokens(),
+        .User { content, .. } | .Custom { content, .. } => {
+            for block in content { if block is .Text { .. } | .Image { .. } { chars += units(block) } }
+        },
+        .Assistant(a) => {
+            for block in a.content { if !(block is .Image { .. }) { chars += units(block) } }
+        },
+        .ToolResult(t) => {
+            for block in t.content { if block is .Text { .. } | .Image { .. } { chars += units(block) } }
+        },
+        .BashExecution(b) => {
+            if b.exclude_from_context != .Some(true) { chars = text_units(b.command) + text_units(b.output) }
+        },
+        .BranchSummary { summary, .. } | .CompactionSummary { summary, .. } => chars = text_units(summary),
+    }
+    (chars + 3) / 4
+}
+
+pub fn Usage.context_size(usage: Usage) -> u64 {
+    if usage.total_tokens != 0 { return usage.total_tokens }
+    usage.input + usage.output + usage.cache_read + usage.cache_write
+}
+
+test "Pi estimates one rounded character budget per visible message" {
+    let msg = Message.User { content: [Block.text("😀"), Block.text("á"), Block.text("a")], timestamp: 1 }
+    assert msg.estimated_tokens() == 1
+    let private = Message.BashExecution(Shell { command: "whoami", output: "somebody", timestamp: 1, exclude_from_context: .Some(true) })
+    assert private.estimated_tokens() == 0
+    assert (Usage { input: 7, cache_read: 10, output: 3 }).context_size() == 20
+}
+
+pub fn Transcript.token_limit(context: Transcript, model: Model) -> u64 {
+    let maximum = std.num.max(1, context.max_tokens ?? model.max_tokens)
+    if model.context_window == 0 { return maximum }
+    let base = (context.system.len() + std.json.encode(context.tools).len() + 3) / 4
+    let prior = if context.encoded_history is .Some(prefix) { prefix.start(base) } else { base }
+    let (input, _) = input_usage(context.messages, prior)
+    if input >= model.context_window || model.context_window - input <= 4096 { return 1 }
+    let room = model.context_window - input
+    let ratio = std.num.max(4096, (input * 15 + 99) / 100)
+    let available = if room > ratio && room - ratio >= 32768 { room - ratio }
+        else { std.num.min(32768, room - 4096) }
+    std.num.min(maximum, available)
+}
+
+pub fn Model.images(model: Model) -> bool {
+    for kind in model.input { if kind == "image" { return true } }
+    false
+}
+
+pub fn Model.setting(model: Model, name: str, fallback: str = "") -> str {
+    if model.compat is .Some(options) { return pi.wire.text(options, name, fallback) }
+    fallback.clone()
+}
+
+pub fn Model.sampling(model: Model, level: Thinking) -> std.json.Value {
+    let base = model.sampling_params.clone() ?? pi.wire.object([])
+    if model.sampling_params_by_thinking_level is .Some(by_level) {
+        return pi.wire.overlay(base, pi.wire.field(by_level, level.name()))
+    }
+    base
+}
+
+pub fn Model.endpoint(m: Model, suffix: str) -> str {
+    let end = m.base_url.len()
+    while end > 0 && m.base_url.byte(end - 1) == '/' { end -= 1 }
+    if m.base_url[..end].ends_with(suffix) { return m.base_url[..end].clone() }
+    "${m.base_url[..end]}$suffix"
+}
+
+pub fn Model.request(m: Model, url: str, move body: std.json.Value, credential: pi.Credential, t: Transcript) -> pi.http.Request {
+    let request = if t.encoded_history is .Some(prefix) {
+        let (local, position) = prefix.split(body, !t.system.is_empty())
+        let split = pi.http.Request.json_body(url, move local)
+        split.insertion = .Some(position)
+        split
+    } else { pi.http.Request.json(url, move body) }
+    request.idle_ms = t.idle_ms
+    request.retry = t.retry
+    request.header("Accept", "text/event-stream")
+    t.identity.apply(mut request, m, t.session_id)
+    if !credential.secret.is_empty() { request.header("Authorization", "Bearer ${credential.secret}") }
+    for name in m.headers.keys_view() {
+        let value = m.headers.get(name) ?? continue
+        request.header(name, value)
+    }
+    request
+}
+
+priv fn without_prefix(text: str, prefix: str) -> str {
+    if text.starts_with(prefix) { text[prefix.len()..].clone() } else { text.clone() }
+}
+
+priv fn call_id(id: str) -> str {
+    let end = id.find("|") ?? id.len()
+    id[..end].clone()
+}
+
+priv fn image_url(data: str, mime_type: str) -> str { "data:$mime_type;base64,$data" }
+
+test "system patch leaves unmodified sections in their original order" {
+    let s = System { timestamp: 0 }
+    for name in ["preamble", "tools", "rules", "docs", "skills", "model", "cwd"] {
+        s.sections.insert(name.clone(), .Some(name.clone()))
+    }
+    let diff = System { timestamp: 1 }
+    diff.sections.insert("skills", .None)
+    diff.sections.insert("model", .Some("next"))
+    s.patch(diff)
+    assert s.render() == "preamble\n\ntools\n\nrules\n\ndocs\n\nnext\n\ncwd"
+}

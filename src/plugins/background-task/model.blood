@@ -1,0 +1,244 @@
+namespace pi.background
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum State { Starting, Running, Stopping, Exited, Failed, Stopped, TimedOut }
+
+pub fn State.finished(state: State) -> bool { !(state is .Starting | .Running | .Stopping) }
+
+pub fn State.name(state: State) -> str {
+    match state {
+        .Starting => "starting", .Running => "running", .Stopping => "stopping", .Exited => "exited",
+        .Failed => "failed", .Stopped => "stopped", .TimedOut => "timed_out",
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Snapshot {
+    pub id: str,
+    @std.Json(omit_empty) pub name: str = "",
+    pub command: str,
+    pub cwd: str,
+    pub state: State = .Starting,
+    @std.Json(omit_empty) pub pid: Option<u32> = .None,
+    pub started_at: u64,
+    @std.Json(omit_empty) pub ended_at: Option<u64> = .None,
+    @std.Json(omit_empty) pub timeout_seconds: Option<f64> = .None,
+    @std.Json(omit_empty) pub exit_code: Option<u8> = .None,
+    @std.Json(omit_empty) pub signal: str = "",
+    @std.Json(omit_empty) pub error: str = "",
+    @std.Json(omit_empty) pub failure_cause: str = "",
+    pub log_cursor: u64 = 0,
+    pub dropped_log_bytes: u64 = 0,
+}
+
+pub struct Launch {
+    pub snapshot: Snapshot,
+    pub command: std.sys.Command,
+    pub notify: Option<Notify>,
+    pub rejection: Option<Failure> = .None,
+}
+
+@derive(Copy, Eq)
+pub enum Control { Run, Stop, Force }
+
+@derive(Copy, Eq)
+pub enum StopSource { Agent, User, Shutdown }
+
+pub struct Completion {
+    pub state: State,
+    pub status: std.sys.Exit = .Unknown,
+    pub cause: str = "",
+    pub error: str = "",
+}
+
+pub struct Reading {
+    pub snapshot: Snapshot,
+    pub page: Option<Page> = .None,
+    pub text_page: Option<Page> = .None,
+    pub hit: Option<Hit> = .None,
+    pub retained: bool = true,
+}
+
+pub struct Task {
+    ticket: u64,
+    info: Snapshot,
+    command: Option<std.sys.Command>,
+    notify: Option<Notify>,
+    control: Control = .Run,
+    readers: u64 = 0,
+    retired: bool = false,
+    log: Log = Log {},
+    preview: str = "",
+    preview_cursor: u64 = 0,
+}
+
+pub fn Task.finish(mut task: Task, move result: Completion, now: u64) {
+    task.info.state = result.state
+    task.info.ended_at = .Some(now)
+    task.info.error = result.error
+    match result.status {
+        .Code(code) => task.info.exit_code = .Some(code),
+        .Signal(number) => task.info.signal = match number {
+            1 => "SIGHUP", 2 => "SIGINT", 6 => "SIGABRT", 9 => "SIGKILL", 11 => "SIGSEGV",
+            13 => "SIGPIPE", 15 => "SIGTERM", _ => "SIG$number",
+        },
+        .Unknown => {},
+    }
+    task.log.trim_evictions(256)
+    task.info.failure_cause = result.cause
+    if task.notify == .Some(.Failure) && !(result.state is .Failed | .TimedOut) {
+        task.notify = .None
+    }
+}
+
+pub fn Task.read(mut task: Task, req: Request, timeout: bool, mut scan: Scan) -> Option<Reading> fails { Failure } {
+    let cursor = req.after_cursor ?? 0
+    if cursor > task.log.cursor {
+        fail cursor_ahead(task.info.id, cursor, task.log.cursor)
+    }
+    let finished = task.info.state.finished()
+    let reading = Reading { snapshot: task.info.clone() }
+    match req.action {
+        .Logs => {
+            if !finished && cursor >= task.log.cursor && !timeout { return .None }
+            let (page, text) = task.log.pages(task.info, req.after_cursor, req.tail_lines)
+            reading.text_page = .Some(move text)
+            reading.page = .Some(move page)
+        },
+        .Wait => {
+            if req.until == .Some(.Output) { reading.hit = scan.search(task.log, req.after_cursor, req.contains) }
+            if !finished && reading.hit.is_none() && !timeout { return .None }
+            let page = task.log.recent()
+            page.position = scan.position(task.log)
+            reading.page = .Some(move page)
+        },
+        .Start if task.info.state == .Starting && !timeout => return .None,
+        .Stop if !finished && !timeout => return .None,
+        .Stop if !finished => fail failure(.StopUnconfirmed { task_id: task.info.id.clone() }, "Couldn't confirm that background task ${task.info.id} stopped."),
+        _ => {},
+    }
+    if finished { task.notify = .None }
+    .Some(reading)
+}
+
+pub struct Group {
+    owner: str,
+    settings: Settings,
+    tasks: Vec<Task> = [],
+    used: u64 = 0,
+}
+
+pub fn Group.lookup(group: Group, id: str) -> u64 fails { Failure } {
+    group.tasks.find_index { task => !task.retired && task.info.id == id } ?? fail not_found(id)
+}
+
+pub fn Group.active(group: Group) -> u64 {
+    let count: u64 = 0
+    for task in group.tasks { if !task.info.state.finished() { count += 1 } }
+    count
+}
+
+/// Eviction hides a task immediately. A request admitted before eviction
+/// still owns the terminal result and can suppress a pending notice by
+/// observing it. Retire the data after the last interested party leaves.
+pub fn Group.reap(mut group: Group) {
+    let freed: u64 = 0
+    group.tasks.retain { task =>
+        if !task.retired || task.readers > 0 || task.notify.is_some() { return true }
+        freed += task.log.used
+        false
+    }
+    group.used -= freed
+}
+
+pub fn Group.expire(mut group: Group, keep: u64) -> u64 {
+    let count: u64 = 0
+    for task in group.tasks { if !task.retired && task.info.state.finished() { count += 1 } }
+    if count <= keep { return 0 }
+    let removed = count - keep
+    while count > keep {
+        let oldest = std.u64.MAX
+        let index = group.tasks.len()
+        for i in 0..group.tasks.len() {
+            if group.tasks[i].retired { continue }
+            if group.tasks[i].info.ended_at is .Some(at) && at < oldest { oldest = at; index = i }
+        }
+        if index == group.tasks.len() { break }
+        group.tasks[index].retired = true
+        count -= 1
+    }
+    group.reap()
+    removed
+}
+
+pub fn Group.trim(mut group: Group) {
+    while group.used > group.settings.total_log_buffer_bytes {
+        let oldest = std.u64.MAX
+        let index = group.tasks.len()
+        for i in 0..group.tasks.len() {
+            let time = group.tasks[i].log.oldest()
+            if time < oldest { oldest = time; index = i }
+        }
+        if index == group.tasks.len() { break }
+        group.used -= group.tasks[index].log.drop_one()
+        group.tasks[index].info.dropped_log_bytes = group.tasks[index].log.dropped
+    }
+}
+
+pub fn Group.append(mut group: Group, index: u64, text: str, stderr: bool, time: u64) {
+    group.used -= group.tasks[index].log.used
+    group.tasks[index].log.append(text, stderr, time, group.settings.log_buffer_bytes_per_task)
+    group.used += group.tasks[index].log.used
+    group.tasks[index].info.log_cursor = group.tasks[index].log.cursor
+    group.tasks[index].info.dropped_log_bytes = group.tasks[index].log.dropped
+    group.trim()
+}
+
+pub fn Group.configure(mut group: Group, settings: Settings) {
+    group.settings = settings.clone()
+    for task in mut group.tasks {
+        while task.log.used > settings.log_buffer_bytes_per_task { group.used -= task.log.drop_one() }
+        task.info.dropped_log_bytes = task.log.dropped
+    }
+    group.trim()
+    let _ = group.expire(settings.max_retained)
+}
+
+test "clearing a finished task leaves admitted readers a result and charges its logs once" {
+    let group = Group { owner: "first", settings: Settings {} }
+    let snapshot = Snapshot { id: "short", command: "build", cwd: ".", started_at: 1 }
+    group.tasks.push(Task {
+        ticket: 1, info: snapshot, readers: 1, command: .None, notify: .Some(.Exit),
+    })
+    group.append(0, "complete\n", false, 10)
+    group.tasks[0].finish(Completion { state: .Exited, status: .Code(0) }, 12)
+    assert group.expire(0) == 1 && group.expire(0) == 0
+    assert (try group.lookup("short")) is .Err(_)
+    assert group.tasks.len() == 1 && group.used > 0
+    let scan = Scan {}
+    let receipt = group.tasks[0].read(Request { action: .Wait, until: .Some(.Exit) }, false, mut scan)?
+    assert receipt is .Some(result) && result.page is .Some(page) && page.output == "complete\n"
+    assert group.tasks[0].notify.is_none()
+    group.tasks[0].readers -= 1
+    group.reap()
+    assert group.used == 0 && group.tasks.is_empty()
+}
+
+test "an interrupted reader leaves an unobserved exit available for one deferred notice" {
+    let group = Group { owner: "second", settings: Settings {} }
+    let snapshot = Snapshot { id: "job", command: "watch", cwd: ".", started_at: 10 }
+    group.tasks.push(Task {
+        ticket: 2, info: snapshot, readers: 1, command: .None, notify: .Some(.Failure),
+    })
+    group.append(0, "fatal: missing host", true, 20)
+    group.tasks[0].finish(Completion { state: .Failed, status: .Code(1) }, 25)
+    assert group.expire(0) == 1
+    group.tasks[0].readers -= 1
+    group.reap()
+    assert group.tasks.len() == 1 && group.tasks[0].notify == .Some(.Failure)
+    group.tasks[0].notify = .None
+    group.reap()
+    assert group.tasks.is_empty() && group.used == 0
+}

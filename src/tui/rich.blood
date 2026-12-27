@@ -1,0 +1,141 @@
+namespace pi.tui
+
+priv struct Segment {
+    priv end: u64,
+    priv role: str,
+    priv style: str,
+    priv link: str,
+}
+
+/// Store styles separately from content so ANSI codes never participate in
+/// word wrapping, clipping, searching or the terminal cursor calculation.
+pub struct Rich {
+    pub text: str = "",
+    priv parts: Vec<Segment> = [],
+}
+
+pub fn Rich.add(mut rich: Rich, text: str, role: str = "text", style: str = "", link: Option<str> = .None) {
+    if text.is_empty() { return }
+    let target = link.clone() ?? ""
+    if !target.is_empty() && (!direct_link(target) || target.len() > 8192 || line(target) != target) {
+        target = ""
+    }
+    rich.text.push(text)
+    let n = rich.parts.len()
+    if n > 0 && rich.parts[n - 1].role == role && rich.parts[n - 1].style == style && rich.parts[n - 1].link == target {
+        rich.parts[n - 1].end = rich.text.len()
+    } else {
+        rich.parts.push(Segment { end: rich.text.len(), role: role.clone(), style: style.clone(), link: target })
+    }
+}
+
+pub fn Rich.rows(rich: Rich, theme: Theme, cells: u64, mode: Wrapping = .Words) -> Vec<str> {
+    let lines: Vec<str> = []
+    let part: u64 = 0
+    for range in wrap_ranges(rich.text, cells, false, mode) {
+        let pos = range.start
+        let row = ""
+        while pos < range.end && part < rich.parts.len() {
+            let segment = rich.parts[part]
+            if pos >= segment.end { part += 1; continue }
+            let end = std.num.min(segment.end, range.end)
+            if !segment.link.is_empty() { row.push("\x1b]8;;${segment.link}\x1b\\") }
+            row.push(segment.style)
+            let color = theme.color(segment.role)
+            row.push(color)
+            row.push(rich.text[pos..end])
+            if !color.is_empty() { row.push(END_FG) }
+            if !segment.style.is_empty() { row.push("\x1b[22;23;24;29m") }
+            if !segment.link.is_empty() { row.push("\x1b]8;;\x1b\\") }
+            pos = end
+        }
+        lines.push(move row)
+    }
+    lines
+}
+
+priv fn inline(mut out: Rich, source: str, format: MarkdownStyle, role: str = "text", style: str = "", depth: u64 = 0, link: Option<str> = .None) {
+    if depth >= 6 { out.add(source, role, style, link); return }
+    let next: u64 = 0
+    let i: u64 = 0
+    while i < source.len() {
+        let c = source.byte(i)
+        if (c == '$' || c == '\\') && inline_math(source, i) is .Some(token) {
+            let (end, text) = token
+            out.add(source[next..i], role, style, link)
+            out.add(text, role, style, link)
+            next = end
+            i = end
+            continue
+        }
+        if c == '\\' && i + 1 < source.len() {
+            let end = std.text.next_grapheme(source, i + 1)
+            out.add(source[next..i], role, style, link)
+            out.add(source[i + 1..end], role, style, link)
+            i = end
+            next = i
+            continue
+        }
+        if c == '[' && link.is_none() {
+            let mid = i + 1
+            while mid < source.len() && source.byte(mid) != ']' && source.byte(mid) != '[' { mid += 1 }
+            if mid + 1 < source.len() && source.byte(mid + 1) == '(' &&
+                link_target(source, mid + 2) is .Some(target) {
+                out.add(source[next..i], role, style)
+                add_link(mut out, format, source[i + 1..mid].clone(), target.href, depth, role, style)
+                i = target.after
+                next = i
+                continue
+            }
+        }
+        if c == '<' && link.is_none() {
+            let end = std.text.find_from(source, ">", i + 1) ?? source.len()
+            if end < source.len() && end - i < 8192 {
+                let href = source[i + 1..end].clone()
+                if direct_link(href) && !href.contains(" ") {
+                    out.add(source[next..i], role, style)
+                    add_link(mut out, format, href, href, depth, role, style)
+                    i = end + 1
+                    next = i
+                    continue
+                }
+            }
+        }
+        let marker = match c {
+            '`' => "`",
+            '*' if source[i..].starts_with("**") => "**",
+            '_' if source[i..].starts_with("__") => "__",
+            '~' if source[i..].starts_with("~~") => "~~",
+            '*' => "*",
+            '_' if i == 0 || !std.text.is_ascii_alnum(source.byte(i - 1)) => "_",
+            _ => "",
+        }
+        if !marker.is_empty() {
+            let from = i + marker.len()
+            let end = std.text.find_from(source, marker, from) ?? source.len()
+            if end < source.len() && end > from {
+                out.add(source[next..i], role, style, link)
+                if c == '`' { out.add(source[from..end], "mdCode", style, link) }
+                else {
+                    let added = if c == '~' { "\x1b[9m" } else if marker.len() == 2 { BOLD.clone() } else { ITALIC.clone() }
+                    inline(mut out, source[from..end].clone(), format, role, "$style$added", depth + 1, link)
+                }
+                i = end + marker.len()
+                next = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.add(source[next..], role, style, link)
+}
+
+test "rich segments reject control bytes and unsupported hyperlink targets at the output boundary" {
+    let theme = Theme.load("dark", .TrueColor, false)?
+    for target in ["relative", "javascript:noop", "https://example.org/\x1b]0;oops\x07"] {
+        let rich = Rich {}
+        rich.add("label", "text", "", .Some(target.clone()))
+        let rows = rich.rows(theme, 40)
+        assert plain(rows[0]) == "label" && !rows[0].contains("\x1b]8")
+    }
+}

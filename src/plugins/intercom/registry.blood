@@ -1,0 +1,144 @@
+namespace pi.intercom
+
+pub const MAX_RECORD: u64 = 16384
+pub const MAX_ENTRIES: u64 = 1024
+pub const MAX_SOCKET: u64 = 100
+
+@derive(Eq, std.Json)
+pub struct Owner {
+    pub version: u64,
+    pub instance: str,
+    pub pid: u64,
+    @std.Json(omit_empty) pub started: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Record {
+    pub version: u64,
+    pub instance: str,
+    pub pid: u64,
+    @std.Json(omit_empty) pub started: str = "",
+    pub session_id: str,
+    @std.Json(omit_empty) pub name: str = "",
+    pub cwd: str,
+    pub socket: str,
+    pub token: str,
+}
+
+pub fn Record.owner(r: Record) -> Owner {
+    Owner { version: r.version, instance: r.instance.clone(), pid: r.pid, started: r.started.clone() }
+}
+
+pub fn Record.identity(r: Record) -> Identity {
+    Identity { session_id: r.session_id.clone(), name: r.name.clone(), cwd: r.cwd.clone() }.bounded()
+}
+
+pub fn Record.same(a: Record, b: Record) -> bool {
+    a.owner() == b.owner() && a.socket == b.socket && a.token == b.token
+}
+
+pub struct Registry {
+    pub root: str,
+    pub uid: u32,
+}
+
+pub fn Registry.new(agent: str) -> Registry fails { pi.Problem } {
+    Registry { root: std.path.join(agent, "intercom"), uid: user()? }
+}
+
+pub fn Registry.prepare(reg: Registry) needs { std.sys.Fs, Unix } fails { pi.Problem } {
+    std.sys.Fs.make_dir_all(std.path.parent(reg.root) ?? ".") catch { e => fail pi.io_problem(e) }
+    directory(reg.root, reg.uid)?
+    directory("${reg.root}/sessions", reg.uid)?
+}
+
+pub fn Registry.fallback(reg: Registry) -> str { "/tmp/pi-intercom-${reg.uid}" }
+pub fn Registry.at(reg: Registry, id: str) -> str { "${reg.root}/sessions/$id.json" }
+pub fn Registry.preferred(reg: Registry, id: str) -> str { "${reg.root}/s/$id.sock" }
+pub fn Registry.socket(reg: Registry, id: str) -> str {
+    let path = reg.preferred(id)
+    if path.len() <= MAX_SOCKET { path } else { "${reg.fallback()}/$id/intercom.sock" }
+}
+
+pub fn Registry.reserve(reg: Registry, id: str, me: Identity, secret: str) -> Record needs { std.sys.Fs, Unix } fails { pi.Problem } {
+    if !hex(id, 32) || !hex(secret, 64) || !me.valid() { fail pi.problem("Invalid session identity.") }
+    reg.prepare()?
+    let (pid, started) = Unix.publisher()
+    let record = Record {
+        version: 1, instance: id.clone(), pid, started,
+        session_id: me.session_id.clone(), name: me.name.clone(), cwd: me.cwd.clone(),
+        socket: reg.socket(id), token: secret.clone(),
+    }
+    if record.socket.len() > MAX_SOCKET { fail pi.problem("Intercom socket path too long.") }
+    if record.socket == reg.preferred(id) {
+        directory("${reg.root}/s", reg.uid)?
+    } else {
+        let dir = "${reg.fallback()}/$id"
+        directory(reg.fallback(), reg.uid)?
+        std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail pi.io_problem(e) }
+        pi.private_atomic("$dir/owner.json", std.json.encode(record.owner())) catch {
+            e => {
+                std.sys.Fs.remove(dir) ?? ()
+                fail pi.io_problem(e)
+            },
+        }
+    }
+    record
+}
+
+pub fn Registry.write(reg: Registry, record: Record) needs { std.sys.Fs, Unix } fails { pi.Problem } {
+    let data = std.json.encode(record)
+    if data.len() > MAX_RECORD { fail pi.problem("Intercom record too large.") }
+    reg.prepare()?
+    pi.private_atomic(reg.at(record.instance), data) catch { e => fail pi.io_problem(e) }
+}
+
+pub fn Registry.read(reg: Registry, path: str, max: u64 = MAX_RECORD) -> Option<str> needs { std.sys.Fs, Unix } {
+    if !private_entry(path, .File, reg.uid) { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, max) ?? return .None
+    .Some(data.into_str() ?? return .None)
+}
+
+pub fn Registry.decode(reg: Registry, source: str, id: str) -> Option<Record> {
+    let r = std.json.decode<Record>(source) ?? return .None
+    if r.version != 1 || !hex(id, 32) || id != r.instance || r.pid == 0 || r.pid > 2147483647 ||
+        r.session_id.is_empty() || !hex(r.token, 64) || r.socket != reg.socket(id) { return .None }
+    .Some(move r)
+}
+
+pub struct Listing {
+    pub records: Vec<Record> = [],
+    pub unread: u64 = 0,
+    pub skipped: u64 = 0,
+}
+
+pub fn Registry.list(reg: Registry, exclude: str, session: str = "") -> Listing needs { std.sys.Fs, Unix } fails { pi.Problem } {
+    reg.prepare()?
+    let dir = "${reg.root}/sessions"
+    let entries = std.sys.Fs.list(dir) catch { e => fail pi.io_problem(e) }
+    let listing = Listing {}
+    let count = 0u64
+    for row in entries {
+        let name = row.name
+        if name.len() != 37 || !name.ends_with(".json") || !hex(name[..32], 32) { continue }
+        let id = name[..32]
+        if id == exclude { continue }
+        count += 1
+        if count > MAX_ENTRIES { listing.unread += 1; continue }
+        let source = reg.read("$dir/$name") ?? { listing.skipped += 1; continue }
+        let r = reg.decode(source, id) ?? { listing.skipped += 1; continue }
+        if session.is_empty() || session == r.session_id { listing.records.push(move r) }
+    }
+    listing
+}
+
+test "an instance must match its file and the derived socket path" {
+    let reg = Registry { root: "/agent/intercom", uid: 501 }
+    let id = std.text.repeat("4", 32)
+    let r = Record { version: 1, instance: id.clone(), pid: 22, session_id: "a", cwd: "/project", socket: reg.socket(id), token: std.text.repeat("0", 64) }
+    assert reg.decode(std.json.encode(r), id).is_some()
+    assert reg.decode(std.json.encode(r), std.text.repeat("1", 32)).is_none()
+    r.socket = "/tmp/unrelated.sock"
+    assert reg.decode(std.json.encode(r), id).is_none()
+}

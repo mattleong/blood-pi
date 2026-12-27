@@ -1,0 +1,125 @@
+namespace pi
+
+/// Session-owned services live exactly as long as the agent. The owner
+/// publishes typed events after applying each change.
+pub fn Agent.publish(a: Agent, move event: Event) needs { Interaction } fails { Problem } {
+    Interaction.emit(event)?
+}
+
+/// A model or session change can finish before a display is installed.
+/// Deliver those notices at the first host boundary in the same session.
+priv fn present_feedback(mut a: Agent) needs { Interaction } fails { Problem } {
+    if a.native.feedback.is_empty() { return }
+    for action in move std.mem.take(mut a.native.feedback) { Interaction.present(action)? }
+}
+
+pub fn Agent.start(mut a: Agent, move keep: Option<Loadout> = .None) needs { Runtime } fails { Problem } {
+    activate(mut a)
+    errdefer deactivate(mut a)
+    if keep.is_some() { select_loadout(mut a, move keep)? } else { a.restore_tools()? }
+    schedule_catalogs(mut a)
+}
+
+priv fn retire_services(mut a: Agent, next: Option<plugins.Plan>) needs { Runtime } {
+    for shell in a.shells { ShellJobs.forget(shell.ticket) }
+    a.shells.clear()
+    a.warmer.stop("inactive")
+    cancel_catalogs(mut a)
+    deactivate(mut a, next)
+    ws.Sessions.forget(a.session.header.id)
+}
+
+pub fn Agent.close(move a: Agent) needs { Runtime } {
+    retire_services(mut a, .None)
+    a.release_tools()
+}
+
+pub fn Agent.reload(mut a: Agent) needs { Runtime } fails { Problem } {
+    if a.phase != .Idle { fail problem("Wait for the current turn to finish before reloading.") }
+    let config = a.config.reread(a.options)
+    resolve_consent(mut config, mut a.options)?
+    config.validate()?
+    let lib = Library.load(config, a.options)
+    if !lib.errors.is_empty() { fail problem(std.text.join(lib.errors, "\n")) }
+    let registry = Registry.load(config.paths, config.plugins.has(.Llama))?
+    let selected = a.selected
+    if a.selected is .Some(index) {
+        let current = a.registry.models[index]
+        selected = .Some(registry.select(current.id, current.provider)?.index)
+        if !a.options.api_key.is_empty() {
+            registry.auth.override(current.provider, a.options.api_key)
+            let _ = registry.available.insert(current.provider.clone())
+        }
+    }
+    let scope = registry.scope(scope_patterns(a, config))?
+    let keep = reload_loadout(a, config)
+    retire_services(mut a, .Some(config.plugins))
+    a.config = config
+    http.Routing.configure(http.Routes.read(a.config.global.http_proxy))
+    a.registry = registry
+    a.selected = selected
+    a.library = lib
+    a.scope = scope
+    directory_start(mut a, false)
+    a.start(move keep)?
+}
+
+priv const COMPACT_INPUT_ERROR: str = "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry."
+
+pub fn Agent.prepare(mut a: Agent, move input: Prompt, expand: bool = true) -> Option<Prompt>
+    needs { Runtime, Interaction } fails { Problem } {
+    a.connections()?
+    if expand && input.text.starts_with("/") {
+        let end = input.text.find(" ") ?? input.text.len()
+        if command_named(a, input.text[1..end]) is .Some(command) {
+            invoke_command(mut a, command, input.text[end..].trim())?
+            return .None
+        }
+    }
+    if a.phase == .Compacting { fail problem(COMPACT_INPUT_ERROR) }
+    if expand { input.text = a.library.expand(input.text)? }
+    .Some(input)
+}
+
+priv fn prepare_tool(a: Agent, name: str, args: std.json.Value) -> std.json.Value fails { Problem } {
+    if a.aborted { fail problem("Operation aborted") }
+    if a.tool_parent.is_empty() && (!enabled(a, name) || hidden_in_script_mode(a, name)) {
+        if enabled(a, "codemode") && a.script_catalog().tools.find_index({ t => t.tool.name == name }).is_some() {
+            fail problem("Tool $name is not available as a direct tool call: call it from a codemode script, as `await tools.${codemode.identifier(name)}(args)`")
+        }
+        fail problem("Tool $name not found")
+    }
+    if !args.is_object() { fail problem("Invalid arguments for tool $name. Expected a JSON object.") }
+    if !a.tool_parent.is_empty() && !scriptable(a, name) { fail problem("Tool $name is model-only.") }
+    validated(a, name, args)?
+}
+
+priv fn prepare_request(a: Agent, model: ai.Model, move transcript: ai.Transcript, key: Credential)
+    -> ai.Prepared needs { Runtime } fails { Problem } {
+    let routed = !transcript.service_tier.is_empty()
+    let prepared = if a.native.agents.affinity is .Some(link) { link.prepare(model, move transcript, key)? }
+        else { ai.prepare_owned(model, move transcript, key)? }
+    if model.api == "openai-codex-responses" {
+        if routed { openai.route(mut prepared.request, model, a.native.openai.speed) }
+        prepared.connection.mode = ai.Transport.parse(a.config.effective.transport)
+        prepared.connection.options.connect_ms = a.config.effective.websocket_connect_timeout_ms
+        if prepared.connection.mode != .Sse && prepared.request.url.starts_with("https://") {
+            prepared.connection.options.openssl = ws.openssl()
+        }
+    }
+    prepared
+}
+
+/// Hand control back to the agent before executing a command that can
+/// itself present UI. The active host owns the notification and reply.
+pub fn Agent.poll(mut a: Agent) needs { Runtime, Interaction } fails { Problem } {
+    if !a.shells.is_empty() { poll_shells(mut a)? }
+    Interaction.poll(mut a)?
+    let command = std.mem.take(mut a.native.command) ?? return
+    let error: Option<str> = match try a.prepare(move command) {
+        .Err(err) => .Some(err.message.clone()),
+        .Ok(.Some(_)) => .Some("Command unavailable during the current turn."),
+        .Ok(.None) => .None,
+    }
+    Interaction.command_finished(error)?
+}

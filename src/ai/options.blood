@@ -1,0 +1,124 @@
+namespace pi.ai
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum CacheRetention { None, Short, Long }
+
+/// Cache keys are limited by Unicode code points, not encoded bytes or cells.
+priv fn prompt_key(key: str) -> str {
+    if key.len() <= 64 { return key.clone() }
+    let result = ""
+    let count: u64 = 0
+    for scalar in key.chars() {
+        if count == 64 { break }
+        std.text.push_scalar(mut result, scalar)
+        count += 1
+    }
+    result
+}
+
+priv fn copilot_origin(t: Transcript) -> (bool, bool) {
+    let n = t.messages.len()
+    let initiated = n == 0 || t.messages[n - 1] is .User { .. }
+    for message in t.messages {
+        let visual = match message {
+            .User { content, .. } => (content.find_index { b => b is .Image { .. } }).is_some(),
+            .ToolResult(r) => (r.content.find_index { b => b is .Image { .. } }).is_some(),
+            _ => false,
+        }
+        if visual { return (initiated, true) }
+    }
+    (initiated, false)
+}
+
+priv fn copilot_headers(mut req: pi.http.Request, origin: (bool, bool)) {
+    let (initiated, visual) = origin
+    req.header("X-Initiator", if initiated { "user" } else { "agent" })
+    req.header("Openai-Intent", "conversation-edits")
+    if visual { req.header("Copilot-Vision-Request", "true") }
+}
+
+priv fn consumer_login(m: Model, key: pi.Credential) -> bool {
+    m.provider == "openai" && m.base_url == "https://api.openai.com/v1" && !key.secret.starts_with("sk-")
+}
+
+/// Apply wire-format sampling parameters without changing their spelling.
+/// A per-request value wins over a level-specific default.
+priv fn with_sampling(m: Model, t: Transcript, move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    if t.temperature is .Some(value) { fields.push(("temperature", std.json.Value.from_f64(value))) }
+    let params = pi.wire.object(move fields)
+    if m.sampling_params.is_none() && m.sampling_params_by_thinking_level.is_none() && t.sampling.is_none() { return params }
+    let body = pi.wire.overlay(params, m.sampling(t.level))
+    if t.sampling is .Some(options) { pi.wire.overlay(body, options) } else { body }
+}
+
+priv fn responses_cache(m: Model, t: Transcript, consumer: bool, mut fields: Vec<(str, std.json.Value)>) {
+    let azure = m.api == "azure-openai-responses"
+    let codex = m.api == "openai-codex-responses"
+    if !t.session_id.is_empty() && (azure || t.cache_retention != .None) && (codex || m.setting("promptCacheKeyMode") != "disabled") {
+        fields.push(("prompt_cache_key", .Str(prompt_key(t.session_id))))
+    }
+    if azure || codex || consumer { return }
+    let long = t.cache_retention == .Long && m.compatible("supportsLongCacheRetention", true)
+    if m.compatible("supportsExplicitPromptCacheMode") {
+        if t.cache_retention == .None {
+            fields.push(("prompt_cache_options", pi.wire.object([("mode", .Str("explicit"))])))
+        } else if long {
+            fields.push(("prompt_cache_options", pi.wire.object([("ttl", .Str("30m"))])))
+        }
+    } else if long { fields.push(("prompt_cache_retention", .Str("24h"))) }
+}
+
+priv fn cache_text(mut row: std.json.Value, cache: std.json.Value) -> bool {
+    let content = pi.wire.field(row, "content")
+    let parts = if content is .Str(text) && !text.is_empty() {
+        let blocks: Vec<std.json.Value> = [prompt_text(text)]
+        blocks
+    } else { pi.wire.items(move content) }
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        if pi.wire.text(parts[i], "type") != "text" { continue }
+        parts[i] = pi.wire.overlay(parts[i], pi.wire.object([("cache_control", cache.clone())]))
+        row = pi.wire.overlay(row, pi.wire.object([("content", pi.wire.array(move parts))]))
+        return true
+    }
+    false
+}
+
+priv fn cache_messages(mut messages: Vec<std.json.Value>, cache: std.json.Value) {
+    if cache == .Null { return }
+    for row in mut messages {
+        if pi.wire.text(row, "role") is "system" | "developer" {
+            let _ = cache_text(mut row, cache)
+            break
+        }
+    }
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if (pi.wire.text(messages[i], "role") is "user" | "assistant" | "tool") && cache_text(mut messages[i], cache) {
+            break
+        }
+    }
+}
+
+priv fn service_tier(mut usage: Usage, m: Model, tier: str) {
+    let multiplier = match tier {
+        "flex" => 0.5,
+        "priority" | "fast" => if m.id == "gpt-5.5" { 2.5 } else { 2.0 },
+        _ => return,
+    }
+    usage.cost.amounts.input *= multiplier
+    usage.cost.amounts.output *= multiplier
+    usage.cost.amounts.cache_read *= multiplier
+    usage.cost.amounts.cache_write *= multiplier
+    let cost = usage.cost.amounts
+    usage.cost.total = cost.input + cost.output + cost.cache_read + cost.cache_write
+}
+
+test "long cache keys preserve 64 Unicode scalars" {
+    let prefix = std.text.repeat("🏔", 64)
+    assert prompt_key("${prefix}tail") == prefix
+    assert prompt_key("keep") == "keep"
+}

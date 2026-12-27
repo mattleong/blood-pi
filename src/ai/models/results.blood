@@ -1,0 +1,104 @@
+namespace pi.ai
+
+/// Common accounting for single-response calls. Preserve usage even on
+/// provider refusals and invalid output because the request may be billed.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelResult {
+    pub api: str,
+    pub provider: str,
+    pub model: str,
+    pub stop_reason: Stop = .Stop,
+    pub timestamp: u64,
+    @std.Json(omit_empty) pub response_id: str = "",
+    @std.Json(omit_empty) pub usage: Option<Usage> = .None,
+    @std.Json(omit_empty) pub error_message: str = "",
+}
+
+pub fn ModelResult.start(m: Model) -> ModelResult needs { std.sys.Clock } {
+    ModelResult { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), timestamp: pi.milliseconds() }
+}
+
+pub fn ModelResult.reject(mut result: ModelResult, error: str) needs { pi.Progress } {
+    result.stop_reason = if pi.Progress.cancelled() { .Aborted } else { .Error }
+    result.error_message = error.clone()
+}
+
+pub fn Usage.add(mut total: Usage, incoming: Usage) {
+    total.input += incoming.input
+    total.output += incoming.output
+    total.cache_read += incoming.cache_read
+    total.cache_write += incoming.cache_write
+    total.total_tokens += incoming.total_tokens
+    if incoming.long_writes is .Some(n) { total.long_writes = .Some((total.long_writes ?? 0) + n) }
+    if incoming.reasoning is .Some(n) { total.reasoning = .Some((total.reasoning ?? 0) + n) }
+    if incoming.image_output is .Some(n) { total.image_output = .Some((total.image_output ?? 0) + n) }
+    total.cost.amounts.input += incoming.cost.amounts.input
+    total.cost.amounts.output += incoming.cost.amounts.output
+    total.cost.amounts.cache_read += incoming.cost.amounts.cache_read
+    total.cost.amounts.cache_write += incoming.cost.amounts.cache_write
+    total.cost.total += incoming.cost.total
+    if incoming.cost.total_from_provider is .Some(flag) {
+        total.cost.total_from_provider = .Some((total.cost.total_from_provider ?? false) || flag)
+    }
+}
+
+priv fn positive_cost(raw: std.json.Value, name: str) -> f64 {
+    let cost = pi.wire.field(raw, name).as_f64() ?? 0.0
+    if cost > 0.0 { cost } else { 0.0 }
+}
+
+priv fn pi_usage(m: Model, raw: std.json.Value) -> Option<Usage> {
+    let cost = pi.wire.field(raw, "cost")
+    let total = pi.wire.field(cost, "total").as_f64()
+    if total.is_none() && pi.wire.field(raw, "input").as_u64().is_none() && pi.wire.field(raw, "output").as_u64().is_none() {
+        return .None
+    }
+    let usage = Usage {
+        input: pi.wire.count(raw, "input"), output: pi.wire.count(raw, "output"),
+        cache_read: pi.wire.count(raw, "cacheRead"), cache_write: pi.wire.count(raw, "cacheWrite"),
+        reasoning: pi.wire.field(raw, "reasoning").as_u64(), image_output: pi.wire.field(raw, "imageOutput").as_u64(),
+    }
+    usage.price(m.cost)
+    usage.total_tokens = pi.wire.count(raw, "totalTokens", usage.total_tokens)
+    if total.is_some() {
+        let rates = Rates {
+            input: positive_cost(cost, "input"), output: positive_cost(cost, "output"),
+            cache_read: positive_cost(cost, "cacheRead"), cache_write: positive_cost(cost, "cacheWrite"),
+        }
+        usage.cost = Cost {
+            amounts: rates, total: positive_cost(cost, "total"),
+            total_from_provider: pi.wire.field(cost, "totalFromProvider").as_bool(),
+        }
+    }
+    .Some(move usage)
+}
+
+priv fn json_post(m: Model, url: str, move data: std.json.Value, key: pi.Credential, opt_in: bool = false, session: str = "")
+    -> std.json.Value needs { pi.http.Routing, std.sys.Process, std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    if key.secret.is_empty() && m.api != "llama-cpp-classify" { fail pi.problem("No API key for provider: ${m.provider}") }
+    let req = pi.http.Request.json(url, move data)
+    ClientIdentity {}.apply(mut req, m, session)
+    if !key.secret.is_empty() { req.header("authorization", "Bearer ${key.secret}") }
+    if opt_in { req.header("TypeSafe-Danger-Zone-Images", "true") }
+    for name in m.headers.keys_view() { req.header(name, m.headers.get(name) ?? continue) }
+    for name in key.headers.keys_view() { req.header(name, key.headers.get(name) ?? continue) }
+    let reply = pi.http.fetch(req)?
+    reply.json()?
+}
+
+/// Scripts can return a whole result as text. Keep property order stable so
+/// this rendering, including the API's answers or output, matches Pi.
+pub fn ModelResult.render(result: ModelResult, key: str, move value: std.json.Value) -> str {
+    let body = std.json.object()
+    body.push("api", pi.wire.string(result.api))
+    body.push("provider", pi.wire.string(result.provider))
+    body.push("model", pi.wire.string(result.model))
+    body.push(key, value)
+    body.push("stopReason", pi.wire.value(result.stop_reason))
+    body.push("timestamp", pi.wire.number(result.timestamp))
+    if !result.response_id.is_empty() { body.push("responseId", pi.wire.string(result.response_id)) }
+    if result.usage is .Some(usage) { body.push("usage", pi.wire.value(usage)) }
+    if !result.error_message.is_empty() { body.push("errorMessage", pi.wire.string(result.error_message)) }
+    body.finish().encode()
+}

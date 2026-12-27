@@ -1,0 +1,124 @@
+namespace pi
+
+priv fn variable_end(source: str, start: u64) -> u64 {
+    let end = start
+    while end < source.len() {
+        let c = source.byte(end)
+        if c != '_' && !std.text.is_ascii_alpha(c) && (end == start || !std.text.is_ascii_digit(c)) { break }
+        end += 1
+    }
+    end
+}
+
+/// Only values from explicit configuration are interpreted. Substituted
+/// secrets are appended literally and never interpreted a second time.
+pub fn config_value(source: str, label: str, env: Map<str, str> = Map.new())
+    -> str from {} needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    if source.starts_with("!") {
+        return command_value(source) ?? fail problem("Failed to resolve $label from shell command.")
+    }
+    env_template(source, label, env)?
+}
+
+priv fn env_template(source: str, label: str, env: Map<str, str>) -> str from {} needs { std.sys.Env } fails { Problem } {
+    let output = ""
+    let at: u64 = 0
+    while at < source.len() {
+        let pos = source.find_from("$$", at) ?? break
+        output.push(source[at..pos])
+        at = pos + 1
+        if at == source.len() { output.push("$$"); break }
+        let next = source.byte(at)
+        if next == '$' || next == '!' {
+            std.text.push_byte(mut output, next)
+            at += 1
+            continue
+        }
+        let braces = next == '{'
+        let start = if braces { at + 1 } else { at }
+        let end = variable_end(source, start)
+        if braces {
+            let close = source.find_from("}", start) ?? { output.push("$$"); continue }
+            if close != end || start == end {
+                output.push(source[pos..close + 1])
+                at = close + 1
+                continue
+            }
+        } else if end == start { output.push("$$"); continue }
+        let name = source[start..end].clone()
+        let local = env.get(name) ?? ""
+        let value = if local.is_empty() { std.sys.Env.var(name) ?? "" } else { local }
+        if value.is_empty() { fail problem("Failed to resolve $label from environment variable: $name") }
+        output.push(value)
+        at = if braces { end + 1 } else { end }
+    }
+    output.push(source[at..])
+    output
+}
+
+pub fn config_string(move source: str) -> str from {} needs { std.sys.Process, std.sys.Env } fails { Problem } {
+    config_value(source, "credential")?
+}
+
+priv fn model_header_config(model: ai.Model, spec: ProviderConfig) -> std.json.Value {
+    let patch = match model.kind {
+        .Chat => spec.model_overrides.get(model.id) ?? .Null,
+        .Image => spec.image_model_overrides.get(model.id) ?? .Null,
+        .Classifier => spec.classifier_model_overrides.get(model.id) ?? .Null,
+    }
+    let headers = wire.field(patch, "headers")
+    for definition in spec.models {
+        if wire.text(definition, "id") != model.id { continue }
+        let kind = wire.text(definition, "type", "chat")
+        if wire.value(model.kind) == .Str(kind) && definition.get_view("headers").is_some() {
+            headers = wire.overlay(headers, wire.field(definition, "headers"))
+        }
+    }
+    headers
+}
+
+pub fn Auth.for_model(mut auth: Auth, model: ai.Model) -> Credential
+    needs { KeyCommands, pi.http.Routing, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Problem } {
+    sync_credentials(mut auth)?
+    let key = if model.api == "bedrock-converse-stream" { bedrock_credentials(auth, model.provider)? }
+        else { auth.resolve(model.provider)? }
+    if model.provider == "github-copilot" && key.bearer &&
+        auth.stored.get_view(model.provider) is .Some(.OAuth { enterprise_url, .. }) {
+        key.route = .Copilot(copilot_base(key.secret, enterprise_domain(enterprise_url)?))
+    } else if model.api == "google-vertex" { vertex_credential(mut auth, mut key)? }
+    else if model.api == "azure-openai-responses" || model.provider == "azure" {
+        key.route = azure_route(model, key.extras)?
+    } else if model.provider is "cloudflare-workers-ai" | "cloudflare-ai-gateway" {
+        key.route = cloudflare_route(model.provider, key.extras)?
+    }
+    let spec = auth.providers.get_view(model.provider) ?? return key
+    for name in spec.headers.keys_view() {
+        let label = "provider \"${model.provider}\" header \"$name\""
+        let value = config_value(spec.headers.get(name) ?? "", label, key.extras)?
+        key.headers.insert(std.text.lower(name), move value)
+    }
+    if spec.auth_header {
+        if key.secret.is_empty() { fail problem("authHeader requires a resolved API key") }
+        key.headers.insert("authorization", "Bearer ${key.secret}")
+    }
+    let headers = model_header_config(model, spec)
+    for name in wire.keys(headers) {
+        let label = "model \"${model.key()}\" header \"$name\""
+        let value = config_value(wire.text(headers, name), label, key.extras)?
+        key.headers.insert(std.text.lower(name), move value)
+    }
+    key
+}
+
+test "literal and interpolated config values use single pass expansion" {
+    provide { std.sys.Host } {
+        let env: Map<str, str> = Map.new()
+        env.insert("ID", "π")
+        env.insert("KEY", r#"$ID"#)
+        let value = config_value(r#"Bearer $ID.${KEY}.$$.$!.${a/b}.$7"#, "auth", env)?
+        assert value == r#"Bearer π.$ID.$.!.${a/b}.$7"#
+        assert config_value("ID", "auth", env)? == "ID"
+        assert !(try config_value(r#"$UNDEFINED_BLOOD_PI_TEST"#, "auth")).is_ok()
+        assert !(try config_value("!exit 1", "auth")).is_ok()
+    }
+}

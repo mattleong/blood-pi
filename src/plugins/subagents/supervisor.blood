@@ -1,0 +1,429 @@
+namespace pi.agents
+
+/// The scheduler sees only a ticket. Session state moves once to the
+/// running task and returns here on settlement, ready for a later resume.
+pub shareable service Supervisor {
+    fn reserve(caller: Caller, limits: Limits, move card: Card) -> Caller fails { Failure }
+    fn abandon(ticket: u64)
+    fn reuse(ticket: u64, owner: Caller, source: pi.Session) -> bool
+    fn prefix(owner: Caller, source: pi.Session, path: Vec<u64>) -> Option<std.sync.Shared<pi.Inherited>>
+    fn inherit(ticket: u64, move branch: pi.ForkLog) -> bool
+    fn history(ticket: u64) -> Option<std.sync.Shared<pi.Inherited>>
+    fn detach(ticket: u64) -> Option<std.sync.Shared<pi.Inherited>>
+    fn projection(ticket: u64) -> Option<pi.kernel.Reservation>
+    fn projected(move slot: pi.kernel.Reservation)
+    fn issue(ticket: u64, move job: Incoming, move parent: Option<Parent>) -> Card fails { Failure }
+    fn take(ticket: u64) -> Option<Incoming>
+    fn signal(ticket: u64) -> Signal
+    fn observe(ticket: u64, event: pi.Event)
+    fn prune_due(bytes: u64) -> bool
+    fn update_parent(root: str, move change: Change)
+    fn parent(root: str) -> Parent
+    fn coordination(caller: Caller) -> Option<Coordination>
+    fn reserve_pane(ticket: u64, move plan: pi.rex.Plan) -> bool
+    fn take_pane(ticket: u64) -> Option<pi.rex.Plan>
+    fn watch_pane(ticket: u64, move screen: Option<std.sys.Waker>)
+    fn pane(ticket: u64) -> pi.rex.State
+    fn update_pane(ticket: u64, move block: pi.rex.Block)
+    fn offer(root: str, name: str, move dialog: pi.ask.Offer) -> u64
+    fn surface(ticket: u64, displayed: str) -> pi.ask.Surface
+    fn revise(ticket: u64, move edit: pi.ask.Revision) -> bool
+    fn revision(ticket: u64, id: str, withdraw: bool) -> pi.ask.Change
+    fn seal(ticket: u64) -> bool
+    fn settle(ticket: u64, move agent: pi.Agent, error: Option<AssignmentError>, move report: Report)
+    fn slots(caller: Caller) -> Occupancy
+    fn cards(root: str) -> Vec<Card>
+    fn update_workspace(info: pi.workspace.Binding)
+    fn activities(root: str, brief: bool) -> Activities
+    fn question_status(root: str, id: str, question: str) -> QuestionStatus
+    fn matches_panel(root: str, visible: Vec<pi.activity.Item>) -> bool
+    fn page(root: str, id: str, index: u64, revision: u64) -> Option<Page> fails { Failure }
+    fn rename(root: str, id: str, label: str) fails { Failure }
+    fn read(root: str, id: str) -> Option<Receipt>
+    fn preview(root: str, id: str) -> Option<Preview>
+    fn control(caller: Caller, id: str, action: Signal) -> Card fails { Failure }
+    fn send(caller: Caller, move msg: Letter, limits: Limits, writer_ticket: u64) -> Sent fails { Failure }
+    fn contact(ticket: u64, kind: str, message: str) fails { Failure }
+    fn answer(ticket: u64) -> Option<str>
+    fn drain(caller: Caller, ledger_only: bool) -> Delivery
+    fn claim(caller: Caller, request: Wait) fails { Failure }
+    fn poll(caller: Caller, request: Wait, timeout: bool) -> Option<Observation> fails { Failure }
+    fn snapshot(caller: Caller, ids: Vec<str>, version: Vec<(u64, u64)>) -> Option<WaitView>
+    fn release(caller: Caller, request: Wait)
+    fn wait(ns: u64)
+    fn retire(root: str, capture: bool) -> Retirement
+    fn forget(root: str)
+}
+
+priv fn release_table(move table: std.sync.Mutex<Table>) { std.sync.Mutex.into_inner(move table).dispose() }
+priv fn release_wake(move changed: std.sync.Channel<bool>) { changed.release() }
+
+pub layer Supervisor.Local: Supervisor needs { pi.kernel.Dispatcher, std.sys.Clock } {
+    let table: std.sync.Mutex<Table> = std.sync.Mutex.new<Table>(Table {})
+    let projections: std.sync.Mutex<pi.kernel.Slots> = pi.kernel.slots()
+    defer pi.kernel.close_slots(move projections)
+    let changed: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+    defer release_table(move table)
+    defer release_wake(move changed)
+
+    fn reserve(caller: Caller, limits: Limits, move card: Card) -> Caller fails { Failure } {
+        table.with { mut t => t.reserve(caller, limits, move card)? }
+    }
+    fn reuse(ticket: u64, owner: Caller, source: pi.Session) -> bool {
+        table.with { mut t =>
+            let snapshot = t.reusable(owner, source) ?? return false
+            t.attach(ticket, move snapshot)
+        }
+    }
+
+    fn prefix(owner: Caller, source: pi.Session, path: Vec<u64>) -> Option<std.sync.Shared<pi.Inherited>> {
+        table.with { mut t => t.prefix(owner, source, path) }
+    }
+
+    fn inherit(ticket: u64, move branch: pi.ForkLog) -> bool {
+        let snapshot = pi.Inherited.new(move branch)
+        table.with { mut t => t.attach(ticket, move snapshot) }
+    }
+
+    fn history(ticket: u64) -> Option<std.sync.Shared<pi.Inherited>> {
+        table.with { mut t => t.share(ticket) }
+    }
+
+    fn detach(ticket: u64) -> Option<std.sync.Shared<pi.Inherited>> {
+        table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return .None
+            std.mem.take(mut t.runs[i].inherited)
+        }
+    }
+    // Projections hold several representations of the branch while converting
+    // model history to wire format. Bound this transient work across siblings.
+    // Keep small branches and provider I/O fully concurrent.
+    fn projection(ticket: u64) -> Option<pi.kernel.Reservation> {
+        let large = table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return false
+            if t.runs[i].inherited is .Some(base) {
+                return base.with { source => source.log.count >= 128 }
+            }
+            false
+        }
+        if !large { return .None }
+        .Some(pi.kernel.reserve(projections, 3))
+    }
+    fn projected(move slot: pi.kernel.Reservation) {
+        pi.kernel.release(projections, move slot)
+    }
+    fn abandon(ticket: u64) {
+        table.with { mut t =>
+            if t.by_ticket(ticket) is .Some(i) {
+                let run = t.runs.remove(i) ?? return
+                let root = run.card.who.root
+                if !t.parents.contains(root) && !t.runs.any({ other => other.card.who.root == root }) {
+                    let _ = t.ordinals.remove(root)
+                }
+                run.release()
+                t.finish_stops()
+            }
+        }
+        let _ = changed.try_send(true)
+    }
+    fn issue(ticket: u64, move job: Incoming, move parent: Option<Parent>) -> Card fails { Failure } {
+        let card = table.with { mut t =>
+            errdefer job.release()
+            let i = t.by_ticket(ticket) ?? fail failure("start_cancelled", "The session closed during startup.")
+            if t.runs[i].card.state != .Starting { fail failure("start_cancelled", "Start was cancelled.") }
+            let root = t.runs[i].card.who.root
+            if move parent is .Some(view) { t.parents.insert(root.clone(), move view) }
+            if !t.environments.contains(root) { t.environments.insert(root.clone(), job.env.clone()) }
+            if job.agent.options.name.is_empty() { job.agent.options.name = t.runs[i].card.name.clone() }
+            t.runs[i].trace.enabled = job.agent.options.mode == .Interactive
+            t.runs[i].card.state = .Running
+            t.runs[i].card.cwd = job.agent.config.paths.cwd.clone()
+            t.runs[i].card.workspace = job.agent.native.agents.workspace.clone()
+            t.runs[i].card.session = job.agent.session.header.id.clone()
+            if job.agent.native.agents.workspace is .Some(space) {
+                job.prompt.text.push("\n\nIsolated workspace: ${job.agent.config.paths.cwd} (created from ${space.cwd}).")
+            }
+            if t.coordination(i) is .Some(notice) { job.prompt.text.push("\n\nWorkspace coordination:\n${notice.text}") }
+            t.runs[i].queue(move job)
+            t.runs[i].card.clone()
+        }
+        pi.kernel.Dispatcher.schedule(.Agent(ticket))
+        let _ = changed.try_send(true)
+        card
+    }
+    fn take(ticket: u64) -> Option<Incoming> {
+        table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return .None
+            t.runs[i].take()
+        }
+    }
+    fn signal(ticket: u64) -> Signal {
+        table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return .Stop
+            if t.runs[i].signal != .Continue && t.runs[i].card.cancel_ns == 0 { t.runs[i].card.cancel_ns = std.sys.Clock.now() }
+            t.runs[i].signal
+        }
+    }
+    fn reserve_pane(ticket: u64, move plan: pi.rex.Plan) -> bool {
+        table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return false
+            if t.runs[i].card.pane.state != .Available { return false }
+            t.runs[i].card.pane = pi.rex.Block { state: .Opening }
+            t.runs[i].changed()
+            t.runs[i].launch_pane = .Some(std.Box.new(move plan))
+            true
+        }
+    }
+    fn take_pane(ticket: u64) -> Option<pi.rex.Plan> {
+        table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return .None
+            let request = std.mem.take(mut t.runs[i].launch_pane) ?? return .None
+            .Some(request.take())
+        }
+    }
+    fn watch_pane(ticket: u64, move screen: Option<std.sys.Waker>) {
+        table.with { mut t =>
+            if t.by_ticket(ticket) is .Some(i) {
+                t.runs[i].attach(move screen)
+            } else if move screen is .Some(wake) { wake.release() }
+        }
+    }
+    fn pane(ticket: u64) -> pi.rex.State {
+        table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return .Disabled
+            t.runs[i].card.pane.state
+        }
+    }
+    fn update_pane(ticket: u64, move block: pi.rex.Block) {
+        table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return
+            let state = t.runs[i].card.pane.state
+            if state is .Disabled | .Available || state == .Closing && block.state != .Available { return }
+            if block.state != .Visible && t.runs[i].dialog.is_some() {
+                let dialog = std.mem.take(mut t.runs[i].dialog) ?? return
+                dialog.lost = true
+                t.runs[i].dialog = .Some(move dialog)
+            }
+            t.runs[i].card.pane = move block
+            t.runs[i].changed()
+        }
+        pi.kernel.Dispatcher.notify()
+    }
+    fn offer(root: str, name: str, move dialog: pi.ask.Offer) -> u64 {
+        table.with { mut t =>
+            let i = t.by_id(root, name) ?? return 0
+            if t.runs[i].card.pane.state != .Visible || t.runs[i].screen.is_none() || t.runs[i].dialog.is_some() {
+                return 0
+            }
+            t.runs[i].dialog = .Some(move dialog)
+            t.runs[i].changed()
+            t.runs[i].card.who.ticket
+        }
+    }
+    fn surface(ticket: u64, displayed: str) -> pi.ask.Surface {
+        table.with { mut t =>
+            if t.by_ticket(ticket) is .Some(i) && t.runs[i].dialog is .Some(d) && !d.lost {
+                if displayed == d.id { return pi.ask.Surface.Unchanged }
+                return pi.ask.Surface.Show { id: d.id.clone(), request: d.request.clone() }
+            }
+            if displayed.is_empty() { pi.ask.Surface.Unchanged } else { pi.ask.Surface.Clear }
+        }
+    }
+    fn revise(ticket: u64, move edit: pi.ask.Revision) -> bool {
+        let accepted = table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return false
+            t.runs[i].revise(move edit)
+        }
+        if accepted { pi.kernel.Dispatcher.notify() }
+        accepted
+    }
+    fn revision(ticket: u64, id: str, withdraw: bool) -> pi.ask.Change {
+        table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return pi.ask.Change.Return
+            t.runs[i].revision(id, withdraw)
+        }
+    }
+    fn parent(root: str) -> Parent {
+        table.with { mut t => t.parents.get(root) ?? Parent { available: false } }
+    }
+    fn update_parent(root: str, move change: Change) {
+        table.with { mut t => t.update_parent(root, move change) }
+    }
+    fn coordination(caller: Caller) -> Option<Coordination> {
+        table.with { mut t =>
+            let i = t.by_ticket(caller.ticket) ?? return .None
+            if t.runs[i].card.who.epoch != caller.epoch { return .None }
+            t.coordination(i)
+        }
+    }
+    fn prune_due(bytes: u64) -> bool {
+        table.with { mut t =>
+            if t.archive_until_prune <= bytes {
+                t.archive_until_prune = 8388608
+                return true
+            }
+            t.archive_until_prune -= bytes
+            false
+        }
+    }
+    fn observe(ticket: u64, event: pi.Event) {
+        let now = pi.milliseconds()
+        table.with { mut t =>
+            if t.by_ticket(ticket) is .Some(i) { t.runs[i].observe(event, now) }
+        }
+    }
+    fn seal(ticket: u64) -> bool {
+        table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return true
+            if t.runs[i].signal == .Continue && t.has_mail(t.runs[i].card.who) { return false }
+            t.runs[i].sealed = true
+            true
+        }
+    }
+    fn settle(ticket: u64, move agent: pi.Agent, error: Option<AssignmentError>, move report: Report) {
+        let now = pi.milliseconds()
+        table.with { mut t => t.settle(ticket, move agent, error, move report, now) }
+        pi.kernel.Dispatcher.notify()
+        let _ = changed.try_send(true)
+    }
+    fn slots(caller: Caller) -> Occupancy { table.with { mut t => t.slots(caller) } }
+    fn cards(root: str) -> Vec<Card> {
+        table.with { mut t => [r.card.clone() for r in t.runs if r.card.who.root == root] }
+    }
+    fn page(root: str, id: str, index: u64, revision: u64) -> Option<Page> fails { Failure } {
+        table.with { mut t =>
+            let i = t.by_id(root, id) ?? fail failure("run_not_found", "This run has expired.")
+            if t.runs[i].card.revision == revision { return .None }
+            .Some(t.runs[i].page(index))
+        }
+    }
+    fn question_status(root: str, id: str, question: str) -> QuestionStatus {
+        table.with { mut t =>
+            let i = t.by_id(root, id) ?? return QuestionStatus.Historical
+            let run = t.runs[i]
+            if !question.is_empty() && run.last_answer == question { return QuestionStatus.Answered }
+            if run.card.state == .WaitingForParent && run.card.question_id() == question { return QuestionStatus.Pending }
+            QuestionStatus.Historical
+        }
+    }
+    fn matches_panel(root: str, visible: Vec<pi.activity.Item>) -> bool {
+        table.with { mut t => t.matches_panel(root, visible) }
+    }
+    fn activities(root: str, brief: bool) -> Activities {
+        let now = pi.milliseconds()
+        table.with { mut t =>
+            let result = Activities {}
+            for run in t.runs {
+                let c = run.card
+                if c.who.root != root { continue }
+
+                result.items.push(run.item(brief, now))
+                if !c.session.is_empty() { result.sessions.push((c.session.clone(), c.who.id.clone())) }
+            }
+            result
+        }
+    }
+    fn rename(root: str, id: str, label: str) fails { Failure } {
+        let name = display_name(label)
+        if name.is_empty() { fail failure("invalid_name", "Give this run a name.") }
+        table.with { mut t =>
+            let i = t.by_id(root, id) ?? fail failure("run_not_found", "This run has expired.")
+            t.runs[i].card.name = name.clone()
+            t.runs[i].changed()
+            for result in mut t.runs[i].results { result.card.name = name.clone() }
+        }
+    }
+    fn update_workspace(info: pi.workspace.Binding) {
+        table.with { mut t =>
+            for run in mut t.runs {
+                if run.card.workspace is .Some(current) && current.workspace_id == info.workspace_id {
+                    run.card.workspace = .Some(info.clone())
+                    run.changed()
+                }
+            }
+        }
+    }
+    fn read(root: str, id: str) -> Option<Receipt> {
+        table.with { mut t =>
+            let i = t.by_id(root, id) ?? return .None
+            .Some(t.runs[i].readout())
+        }
+    }
+    fn preview(root: str, id: str) -> Option<Preview> {
+        table.with { mut t =>
+            let i = t.by_id(root, id) ?? return .None
+            .Some(t.runs[i].preview())
+        }
+    }
+    fn control(caller: Caller, id: str, action: Signal) -> Card fails { Failure } {
+        let now = pi.milliseconds()
+        let result = table.with { mut t => t.control(caller, id, action, now)? }
+        let _ = changed.try_send(true)
+        result
+    }
+    fn send(caller: Caller, move msg: Letter, limits: Limits, writer_ticket: u64) -> Sent fails { Failure } {
+        let now = pi.milliseconds()
+        let blocked = msg.to == "main" && pi.kernel.Dispatcher.blocked()
+        let result = table.with { mut t =>
+            t.send(caller, move msg, limits, now, writer_ticket, blocked)?
+        }
+        if result.wake != 0 { pi.kernel.Dispatcher.schedule(.Agent(result.wake)) }
+        if caller.child() { pi.kernel.Dispatcher.notify() }
+        let _ = changed.try_send(true)
+        result
+    }
+    fn contact(ticket: u64, kind: str, message: str) fails { Failure } {
+        let now = pi.milliseconds()
+        table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? fail failure("agent_unavailable", "The caller is no longer running.")
+            t.runs[i].contact(kind, message)?
+            t.runs[i].card.progress.last = now
+        }
+        pi.kernel.Dispatcher.notify()
+        let _ = changed.try_send(true)
+    }
+    fn answer(ticket: u64) -> Option<str> {
+        let wake = std.sync.Channel.new<Wake>(1)
+        defer wake.release()
+        let ready = table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return Option.Some(Wake.Control)
+            t.runs[i].register(wake)
+        }
+        let event = move ready ?? (wake.recv() ?? return .None)
+        // Stamp receipt here, on the worker, before reacquiring the table.
+        let received = std.sys.Clock.now()
+        table.with { mut t =>
+            let i = t.by_ticket(ticket) ?? return
+            if event is .Reply(_) { t.runs[i].card.accepted_ns = received }
+            if t.runs[i].signal != .Continue && t.runs[i].card.cancel_ns == 0 { t.runs[i].card.cancel_ns = received }
+        }
+        match move event { .Reply(text) => .Some(move text), .Control => .None }
+    }
+    fn drain(caller: Caller, ledger_only: bool) -> Delivery {
+        table.with { mut t => t.drain(caller, ledger_only) }
+    }
+    fn claim(caller: Caller, request: Wait) fails { Failure } {
+        table.with { mut t => t.claim(caller, request)? }
+    }
+    fn snapshot(caller: Caller, ids: Vec<str>, version: Vec<(u64, u64)>) -> Option<WaitView> {
+        table.with { mut t => t.snapshot(caller, ids, version) }
+    }
+    fn poll(caller: Caller, request: Wait, timeout: bool) -> Option<Observation> fails { Failure } {
+        table.with { mut t => t.poll(caller, request, timeout)? }
+    }
+    fn release(caller: Caller, request: Wait) {
+        table.with { mut t => t.release(caller, request) }
+        let _ = changed.try_send(true)
+    }
+    fn wait(ns: u64) { let _ = changed.recv_timeout(ns) }
+    fn retire(root: str, capture: bool) -> Retirement {
+        let now = pi.milliseconds()
+        let result = table.with { mut t =>
+            let summary = if capture { t.retirement(root) } else { Retirement {} }
+            summary.done = t.retire(root, now)
+            summary
+        }
+        result
+    }
+    fn forget(root: str) { table.with { mut t => t.closed(root) } }
+}

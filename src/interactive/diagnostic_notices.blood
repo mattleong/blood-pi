@@ -1,0 +1,63 @@
+namespace pi
+
+priv struct DropReport {
+    provider: str,
+    unit: str,
+    count: u64 = 0,
+    reasons: Vec<str> = [],
+}
+
+priv fn dropped_reasoning(message: ai.Assistant) -> Option<DropReport> {
+    for diagnostic in message.diagnostics {
+        let (provider, kind, unit) = match wire.text(diagnostic, "type") {
+            "anthropic_input_transformations" => ("Anthropic", "thinking_dropped", "thinking block"),
+            "openai_input_transformations" => ("OpenAI", "reasoning", "reasoning item"),
+            _ => continue,
+        }
+        let report = DropReport { provider, unit }
+        let details = wire.field(diagnostic, "details")
+        for row in wire.items(wire.field(details, "transformations")) {
+            if wire.text(row, "type") != kind { continue }
+            report.count += 1
+            let reason = wire.text(row, "reason")
+            if !reason.is_empty() && !report.reasons.contains(reason) { report.reasons.push(tui.line(reason)) }
+        }
+        if report.count > 0 { return .Some(report) }
+    }
+    .None
+}
+
+/// A provider may repeat the same cumulative report on every request.
+priv fn notify_drops(mut p: Panel, session: Session, entry: Entry) {
+    let .Message(.Assistant(message)) = entry.record else { return }
+    let report = dropped_reasoning(message) ?? return
+    let parent = entry.parent_id.clone()
+    while parent is .Some(id) {
+        let index = session.index(id) ?? break
+        let previous = session.entries[index]
+        if previous.record is .Message(.Assistant(last)) {
+            if dropped_reasoning(last) is .Some(old) && old.provider == report.provider && old.count >= report.count { return }
+            break
+        }
+        parent = previous.parent_id.clone()
+    }
+    let unit = if report.count == 1 { report.unit.clone() } else { "${report.unit}s" }
+    let reasons = if report.reasons.is_empty() { "" } else { ": ${std.text.join(report.reasons, ", ")}" }
+    p.chat.note("${report.provider} dropped ${report.count} $unit$reasons (details in session)", "warning")
+    p.dirty = true
+}
+
+pub fn Panel.subscription_warning(mut p: Panel) {
+    if p.subscription_shown || !(p.settings.warnings.get("anthropicExtraUsage") ?? true) { return }
+    p.subscription_shown = true
+    p.chat.note("Anthropic subscription auth is active. Third-party harness usage is billed per token as extra usage outside your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage. Disable this warning in /settings.", "warning")
+    p.dirty = true
+}
+
+priv fn check_subscription(mut p: Panel, agent: Agent) needs { std.sys.Process, std.sys.Env } {
+    if p.subscription_shown || !(p.settings.warnings.get("anthropicExtraUsage") ?? true) { return }
+    let id = agent.selected ?? return
+    if agent.registry.models[id].provider == "anthropic" && agent.registry.auth.anthropic_subscription() {
+        p.subscription_warning()
+    }
+}

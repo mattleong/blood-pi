@@ -1,0 +1,155 @@
+namespace pi
+
+/// Parse slash-command arguments. A quote opens at an argument boundary, so
+/// contractions and quoted empty values have the same meaning as in Pi.
+pub fn command_args(source: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let current = ""
+    let started = false
+    let quote: u8 = 0
+    let opening: u64 = 0
+    let i: u64 = 0
+    while i < source.len() {
+        let at = i
+        let byte = source.byte(at)
+        i += 1
+        while i < source.len() && !source.is_char_boundary(i) { i += 1 }
+        if quote != 0 {
+            if byte == '\\' && i < source.len() && source.byte(i) == quote {
+                current.push(source[i..i + 1])
+                i += 1
+            } else if byte == quote { quote = 0 }
+            else { current.push(source[at..i]) }
+        } else if !started && (byte == '"' || byte == '\'') {
+            quote = byte
+            opening = at
+            started = true
+        } else if source[at..i].trim().is_empty() {
+            if started {
+                args.push(move current)
+                current = ""
+                started = false
+            }
+        } else {
+            current.push(source[at..i])
+            started = true
+        }
+        if quote != 0 && i == source.len() {
+            quote = 0
+            current = source[opening..opening + 1].clone()
+            i = opening + 1
+        }
+    }
+    if started { args.push(move current) }
+    args
+}
+
+priv fn lookup_argument(args: Vec<str>, key: str) -> Option<str> {
+    if key is "@" | "ARGUMENTS" { return .Some(std.text.join(args, " ")) }
+    let index = std.num.parse_u64(key) ?? return .None
+    if index == 0 { return .Some("") }
+    .Some(args.get(index - 1) ?? "")
+}
+
+priv fn braced_argument(args: Vec<str>, key: str) -> Option<str> {
+    if (try std.text.split_once(key, ":-")) is .Ok(pair) {
+        let value = lookup_argument(args, pair.before) ?? return .None
+        return .Some(if value.is_empty() { pair.after } else { value })
+    }
+    if !key.starts_with("@:") { return .None }
+    let slice = key[2..].clone().split(":")
+    if slice.len() == 0 || slice.len() > 2 { return .None }
+    let number = std.num.parse_u64(slice[0]) ?? return .None
+    let start = std.num.min(args.len(), std.num.max(1, number) - 1)
+    let len = if slice.len() == 2 { std.num.parse_u64(slice[1]) ?? return .None } else { args.len() }
+    let end = start + std.num.min(len, args.len() - start)
+    .Some(std.text.join([args[i].clone() for i in start..end], " "))
+}
+
+/// Expand each placeholder exactly once. Dollar signs in arguments are data.
+pub fn substitute_args(content: str, args: Vec<str>) -> str {
+    let out = ""
+    let offset: u64 = 0
+    while (try content.find_from("$$", offset)) is .Ok(at) {
+        out.push(content[offset..at])
+        offset = at + 1
+        let tail = content[offset..]
+        let replacement: Option<str> = .None
+        if tail.starts_with("{") {
+            if (try tail.find("}")) is .Ok(end) {
+                replacement = braced_argument(args, tail[1..end])
+                if replacement.is_some() { offset += end + 1 }
+            }
+        } else {
+            let n: u64 = 0
+            if tail.starts_with("ARGUMENTS") { n = 9 }
+            else if tail.starts_with("@") { n = 1 }
+            else {
+                while n < tail.len() && tail.byte(n) >= '0' && tail.byte(n) <= '9' { n += 1 }
+            }
+            if n > 0 { replacement = lookup_argument(args, tail[..n]); offset += n }
+        }
+        if replacement is .Some(value) { out.push(value) } else { out.push("$$") }
+    }
+    out.push(content[offset..])
+    out
+}
+
+pub struct Markdown {
+    pub fields: Map<str, str> = Map.new(),
+    pub body: str,
+}
+
+priv fn unquote(s: str) -> str {
+    if s.len() < 2 { return s.clone() }
+    if s.starts_with("\"") && s.ends_with("\"") {
+        return std.json.decode<str>(s) ?? s[1..s.len() - 1].clone()
+    }
+    if s.starts_with("'") && s.ends_with("'") { return s[1..s.len() - 1].clone().replace("''", "'") }
+    if (try std.text.split_once(s, " #")) is .Ok(pair) { return pair.before.trim() }
+    s.clone()
+}
+
+pub fn strip_bom(s: str) -> str { if s.starts_with("﻿") { s[3..].clone() } else { s.clone() } }
+
+/// Read the scalar metadata supported by prompt, skill and theme discovery.
+pub fn markdown(raw: str) -> Markdown {
+    let text = strip_bom(raw).replace("\r\n", "\n").replace("\r", "\n")
+    if !text.starts_with("---\n") { return Markdown { body: text } }
+    let end = text.find_from("\n---", 3) ?? return Markdown { body: text }
+    let fields: Map<str, str> = Map.new()
+    let lines = text[4..std.num.max(4, end)].clone().split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        i += 1
+        if line.starts_with(" ") || line.starts_with("#") { continue }
+        let pair = std.text.split_once(line, ":") ?? continue
+        let value = pair.after.trim()
+        if value is ">" | ">-" | "|" | "|-" {
+            let joiner = if value.starts_with(">") { " " } else { "\n" }
+            let items: Vec<str> = []
+            while i < lines.len() && (lines[i].starts_with(" ") || lines[i].is_empty()) {
+                items.push(lines[i].trim())
+                i += 1
+            }
+            value = std.text.join(items, joiner).trim()
+        } else { value = unquote(value) }
+        fields.insert(pair.before.trim(), move value)
+    }
+    Markdown { fields, body: text[end + 4..].trim() }
+}
+
+test "quoted command arguments, defaults, slices and dollar signs are nonrecursive" {
+    let args = command_args(r#"one "two words" 'x' "" can't "$1""#)
+    assert args.len() == 6 && args[3] == "" && args[4] == "can't"
+    assert substitute_args(r#"$1 ${@:2:2} ${4:-default} $6"#, args) == r#"one two words x default $1"#
+    assert substitute_args(r#"$ARGUMENTS/$@/${@:-none}"#, []) == "//none"
+    assert command_args("'unclosed text").len() == 2
+}
+
+test "frontmatter supports folded descriptions and preserves prompt text" {
+    let parsed = markdown("---\r\nname: 'hello'\r\ndescription: >-\r\n  one\r\n  two\r\n---\r\nhello $$1\n")
+    assert parsed.fields.get("description")? == "one two"
+    assert parsed.body == "hello $$1"
+}

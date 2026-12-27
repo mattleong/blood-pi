@@ -1,0 +1,175 @@
+namespace pi.previews
+
+priv fn agent_summary(mut s: Summary, e: Entry, body: str, home: str) {
+    if agent_notice(mut s, e) { return }
+    if e.name == "agent_contact_parent" && contact_panel(mut s, e, body) { return }
+    if e.name == "agent_lifecycle" && control_panel(mut s, e, home) { return }
+    if e.name is "agent_lifecycle" | "agent_await" && agent_action_failure(mut s, e, body) { return }
+    if e.name == "agent_await" && wait_panel(mut s, e, home) { return }
+    if e.name == "agent_send" && send_panel(mut s, e, body) { return }
+    if e.name == "agent_read" && e.state == .Error { read_failure(mut s, e, body); return }
+    if e.name == "agent_start" && start_panel(mut s, e) { return }
+    if e.name == "agent_profiles" && profiles_panel(mut s, e) { return }
+    if e.name == "agent_read" && inspect_panel(mut s, e) { return }
+    s.conversation = true
+    let data = e.details
+    if e.name == "agent_worktree" { workspace_summary(mut s, e, body, home); return }
+    if e.notice {
+        s.action = match e.name {
+            "pi-subagents-completed" => "report", "pi-subagents-question" => "question", _ => "message",
+        }
+    }
+    s.subject = pi.wire.text(data, "name", pi.wire.text(e.args, "name"))
+    if s.state == .Ok && e.name is "agent_read" | "agent_profiles" { s.state = .Info }
+    if pi.wire.text(data, "action") == "failure" { s.issue(.Error, pi.wire.text(data, "message")) }
+    if data.get_view("startEntries") is .Some(.List { items }) {
+        if items.len() > 1 { s.fact(counted(items.len(), "agent")) }
+        for i in 0..std.num.min(32, items.len()) {
+            let c = items[i]
+            let name = pi.wire.text(c, "name", pi.wire.text(c, "profile"))
+            let failed = pi.wire.text(c, "status") == "failed"
+            if items.len() == 1 { s.subject = name.clone() }
+            if failed {
+                let text = pi.wire.text(pi.wire.field(c, "failure"), "message", "Could not start $name")
+                if data.get_view("startFailures") is .Some(.List { items: failures }) {
+                    for j in 0..std.num.min(32, failures.len()) {
+                        if pi.wire.count(failures[j], "index") == i { text = pi.wire.text(failures[j], "message", text); break }
+                    }
+                }
+                s.issue(.Error, text)
+            }
+            if e.args.get_view("agents") is .Some(.List { items: jobs }) && i < jobs.len() {
+                s.authored_text(name, pi.wire.text(jobs[i], "task"))
+            }
+            s.detail(pi.wire.text(c, "runId"))
+            s.detail(pi.wire.text(c, "model"))
+            s.detail(pi.wire.text(c, "workspaceId"))
+        }
+    }
+    if data.get_view("missingIds") is .Some(.List { items }) && items.len() != 0 { s.issue(.Unconfirmed, "Some agents were unavailable") }
+    for key in ["cards", "runs", "entries", "agents"] {
+        let .Some(.List { items }) = data.get_view(key) else { continue }
+        if items.len() != 1 { s.fact(counted(items.len(), "agent")) }
+        for i in 0..std.num.min(64, items.len()) {
+            let c = items[i]
+            let name = pi.wire.text(c, "name")
+            let state = pi.wire.text(c, "state", pi.wire.text(c, "outcome"))
+            if items.len() == 1 {
+                s.subject = name.clone()
+                if !(state is "completed" | "running") { s.fact(state) }
+            } else { s.field(name, state) }
+            s.detail(pi.wire.text(c, "runId", pi.wire.text(c, "id")))
+            if (e.name == "agent_await" || e.notice) && state == "failed" {
+                s.state = .Error
+                s.issue(.Error, pi.wire.text(c, "error", "$name failed"))
+            }
+            let note = pi.wire.field(c, "attention")
+            if pi.wire.text(note, "kind") == "question" {
+                if s.state != .Error { s.state = .Attention }
+                s.issue(.Attention, pi.wire.text(note, "message"))
+            }
+            agent_card(mut s, c, name, e.name == "agent_read")
+            s.authored_text(name, pi.wire.text(c, "displayReport"))
+            s.detail(pi.wire.text(c, "reportPath"))
+            s.detail(pi.wire.text(c, "model"))
+        }
+        break
+    }
+    if e.notice && e.name == "pi-subagents-agent-message" {
+        s.subject = pi.wire.text(data, "fromName", pi.wire.text(data, "from"))
+        s.authored_text("Message", pi.wire.text(data, "text"))
+    }
+    if e.notice && e.name == "pi-subagents-question" {
+        s.authored_text("Question", pi.wire.text(data, "question"))
+        s.state = .Attention
+    }
+    if pi.wire.flag(data, "cancelled") {
+        s.state = .Cancelled
+        if pi.wire.count(data, "timedOutSeconds") > 0 { s.fact("timed out") }
+        else if pi.wire.flag(data, "endedByUserInput") { s.fact("user input") }
+    }
+    if pi.wire.flag(data, "contentOmitted") { s.fact("details omitted") }
+    if data.get_view("actionFailures") is .Some(.List { items }) {
+        for i in 0..std.num.min(12, items.len()) {
+            let severity = if pi.wire.flag(items[i], "unconfirmed") { State.Unconfirmed } else { State.Error }
+            s.issue(severity, pi.wire.text(items[i], "message"), pi.wire.text(items[i], "code"))
+        }
+    }
+    s.authored_text("Message", pi.wire.text(e.args, "message", pi.wire.text(data, "displayMessage")))
+    s.authored_text("Reply", pi.wire.text(data, "displayReply"))
+    s.authored_text("Task", pi.wire.text(e.args, "task"))
+    s.detail(pi.wire.text(data, "runId"))
+    let message = pi.wire.text(pi.wire.field(data, "attention"), "message")
+    if !message.is_empty() { s.state = .Attention; s.issue(.Attention, message) }
+    let delivery = pi.wire.text(data, "disposition", pi.wire.text(data, "delivery"))
+    if delivery is "queued" | "held" | "resumed" | "answered" { s.fact(delivery) }
+}
+
+
+/// Replay only the display receipt, never a saved prompt or a file it
+/// mentions. A failed agent is information when the user is browsing it.
+priv fn agent_card(mut s: Summary, card: std.json.Value, name: str, reading: bool) {
+    let question = pi.wire.text(pi.wire.field(card, "question"), "message")
+    let source = pi.wire.text(card, "source")
+    let text = pi.wire.text(card, "text", pi.wire.text(card, "finalText"))
+    if !question.is_empty() || source == "question" {
+        if s.state != .Error { s.state = .Attention }
+        s.authored_text(name, if question.is_empty() { text } else { question })
+    } else { s.authored_text(name, text) }
+    if pi.wire.flag(card, "textCut") || pi.wire.flag(card, "finalTextTruncated") { s.fact("partial text") }
+    s.field(name, pi.wire.text(card, "task"))
+    s.field(name, pi.wire.text(card, "status"))
+    s.detail(pi.wire.text(pi.wire.field(card, "reportArchive"), "path"))
+    s.detail(pi.wire.text(card, "facts"))
+    if card.get_view("issues") is .Some(.List { items }) {
+        for i in 0..std.num.min(6, items.len()) {
+            let row = items[i]
+            let note = pi.wire.text(row, "message")
+            if pi.wire.text(row, "severity") == "attention" { s.issue(.Attention, note) }
+            else { s.detail(note) }
+        }
+    }
+    let level = if reading { State.Info } else { State.Unconfirmed }
+    s.issue(level, pi.wire.text(card, "warning"))
+    s.issue(level, pi.wire.text(card, "systemWarning"))
+    for key in ["facts", "notes", "warnings"] {
+        let .Some(.List { items }) = card.get_view(key) else { continue }
+        for i in 0..std.num.min(10, items.len()) {
+            let line = items[i].as_str() ?? continue
+            if key == "warnings" { s.issue(level, line) }
+            else if key == "notes" { s.field(name, line) }
+            else { s.detail(line) }
+        }
+    }
+}
+
+test "subagent read, wait and historical report receipts replay without loading a file" {
+    let fixtures = [
+        r#"{"version":1,"action":"agent_read","agents":[{"name":"Vega","state":"running","text":"A","source":"question","textCut":true}]}"#,
+        r#"{"version":2,"action":"await","cards":[{"name":"Vega","state":"completed","finalText":"B","reportArchive":{"path":"/never/open/this"}}]}"#,
+        r#"{"runs":[{"name":"Vega","state":"completed","displayReport":"C"}]}"#,
+        r#"{"cards":[],"cancelled":true,"timedOutSeconds":3}"#,
+    ]
+    let words = ["A","B","C"]
+    for i in 0..fixtures.len() {
+        let e = Entry { renderer: .Agent, name: if i == 0 { "agent_read" } else { "agent_await" },
+            state: .Ok, args: .Null, details: std.json.Value.parse(fixtures[i])? }
+        let summary = e.summary("MODEL_ONLY")
+        if i == 3 { assert summary.state == .Cancelled && summary.facts.contains("timed out"); continue }
+        assert summary.subject == "Vega"
+        assert summary.authored.len() == 1 && summary.authored[0].1 == words[i]
+        if i == 0 { assert summary.state == .Attention && summary.facts.contains("partial text") }
+        if i == 1 { assert summary.technical.contains("/never/open/this") }
+    }
+}
+
+test "peer notices replay only the structured ownership and task" {
+    let d = std.json.Value.parse(r#"{"version":1,"kind":"peers","total":1,"ownership":"read only","peers":[{"id":"agent-1","name":"Writer","task":"Check docs","ownership":"docs"}]}"#)?
+    let entry = Entry.message(Policy {}, "pi-subagents-peer-notice", .Some(d)) ?? fail pi.problem("Missing peer notice")
+    let receipt = entry.summary("private instructions")
+    assert receipt.state == .Info && receipt.subject == "Writer"
+    assert receipt.records == ["This agent: read only", "Writer: agent-1"]
+    let .Some(panel) = receipt.agent else { fail pi.problem("Missing peer panel") }
+    assert panel.view().rows.len() == 1
+    assert panel.view().rows[0].text == "Writer · docs · Check docs"
+}

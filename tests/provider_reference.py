@@ -1,0 +1,220 @@
+"""Compare complete loopback request/response traces with the installed Pi release."""
+
+import json
+import os
+from pathlib import Path
+import re
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import bedrock
+import cli
+import cloud
+import compat
+import grammar
+import models
+import providers
+import updates
+import websocket
+
+
+# The individual scenarios also check provider-specific headers, accounting,
+# resolved model IDs and options before we compare request bodies and events.
+SCENARIOS = {
+    providers.Providers: "pi_messages interactions mistral responses anthropic google anthropic_budget google_budget",
+    updates.Updates: "responses search chat anthropic mistral",
+    compat.Compatibility: "responses chat short_only anthropic",
+    grammar.Grammar: "chat responses",
+    bedrock.Bedrock: "stream claude bedrock_budget",
+    cloud.Clouds: "azure azure_chat gateway workers vertex",
+    models.Models: "classifiers images llama invalid_result_keeps_usage model_resolution_and_option_guard",
+    websocket.WebSockets: ("continuation missing_continuation_retries_full_history limit_reconnects_once "
+                           "sse_fallback_once no_retry_after_start provider_error_blocks_fallback "
+                           "malformed_response_is_never_reissued_over_http "
+                           "websocket_close_keeps_diagnostics_and_never_falls_back_after_output"),
+}
+
+
+def capture(binary, directory):
+    directory.mkdir()
+    with patch.dict(os.environ, PI_CAPTURE=str(directory)), patch("cli.BIN", binary), patch("cloud.BIN", binary):
+        for suite, names in SCENARIOS.items():
+            for name in names.split():
+                # The same adapter has several scenarios. Preserve each one.
+                dst = directory / f"{suite.__name__}-{name}"
+                dst.mkdir()
+                os.environ["PI_CAPTURE"] = str(dst)
+                suite("test_" + name).debug()
+                if not list(dst.glob("*.json")):
+                    raise AssertionError(f"No traces produced by {dst.name}")
+
+
+def canonical(value):
+    if isinstance(value, list):
+        return [canonical(item) for item in value]
+    if isinstance(value, dict):
+        skip = {"timestamp", "durationMs", "wall_time_seconds", "stack"}
+        if value.get("type") == "session":
+            skip.add("id")
+        return {k: canonical(v) for k, v in value.items() if k not in skip}
+    if isinstance(value, str):
+        value = value.replace("You are a coding assistant running inside blood pi, a coding agent harness.",
+                              "You are a coding assistant running inside pi, a coding agent harness.")
+        value = re.sub(r"blood-pi-[a-z0-9_-]{6,12}/", "blood-pi-SCRATCH/", value)
+        value = re.sub(r"/pi-codemode-[a-f0-9-]{16,36}\.", "/pi-codemode-IMAGE.", value)
+        if value.startswith("Invalid Codex WebSocket JSON: "):
+            # JS and Blood parsers render the offending token differently.
+            return "Invalid Codex WebSocket JSON"
+        if value == "WebSocket upgrade failed (HTTP 426).":
+            return "WebSocket error"
+        value = re.sub(r"<docs>.*?</docs>", "<docs/>", value, flags=re.S)
+        value = re.sub(r"/[^\n]+?/docs/codemode.md", "/docs/codemode.md", value)
+        value = re.sub(r'("timestamp":)\d{13}', r"\g<1>0", value)
+        value = re.sub(r"Wall time [\d.]+ seconds", "Wall time TIME seconds", value)
+    return value
+
+
+def trace(path, *, upstream=False):
+    capture = json.loads(path.read_text())
+    # Headers contain credentials, dynamic endpoint ports and client identities.
+    capture["requests"] = [[p, body] for p, headers, body in capture["requests"]]
+    if path.name == "script-llama-cpp-classify.json":
+        # Pi tokenizes each label alongside the template request. Only these
+        # independent calls can arrive out of order. Keep every duplicate and
+        # require their entire group before its corresponding completion.
+        calls = capture["requests"]
+        start = 0
+        for i, (endpoint, _) in enumerate(calls):
+            if endpoint in {"/tokenize", "/apply-template"}:
+                continue
+            calls[start:i] = sorted(calls[start:i], key=lambda item: json.dumps(item, sort_keys=True))
+            start = i + 1
+    for event in capture["events"]:
+        if event["type"] == "session":
+            session = event["id"]
+            capture = json.loads(json.dumps(capture).replace(session, "SESSION"))
+            break
+    normalize_pending(capture["events"], upstream=upstream)
+    return canonical(capture)
+
+
+def check_prefix(early, final):
+    """A Pi pending event may alias the provider's in-progress block list."""
+    if len(early) > len(final):
+        raise AssertionError("Unexpected pending content")
+    for block, result in zip(early, final):
+        if not isinstance(block, dict) or not isinstance(result, dict):
+            raise AssertionError("Non-object content block")
+        if any(block.get(k) != result.get(k) for k in ("type", "id", "name")):
+            raise AssertionError("Streaming block identity changed")
+        for key, value in block.items():
+            if key in ("text", "thinking") and isinstance(value, str):
+                if isinstance(result.get(key), str) and result[key].startswith(value):
+                    continue
+            if key == "arguments" and value == {} and result.get("type") == "toolCall":
+                continue
+            if key not in result or result[key] != value:
+                raise AssertionError(f"Pending block differs from final {key}")
+
+
+def normalize_pending(events, *, upstream=False):
+    # Pi's agent-loop.ts shallow-copies the pending message. An SSE read
+    # can populate its block list before the event reaches the JSON writer.
+    # Keep all updates, their order and the final message under comparison.
+    pending = []
+    for event in events:
+        message = event.get("message", {})
+        if event["type"] == "message_start" and message.get("stopReason") == "pending":
+            if pending:
+                raise AssertionError("Overlapping pending messages")
+            if not isinstance(message.get("content"), list):
+                raise AssertionError("Missing initial blocks")
+            if not upstream and message["content"]:
+                raise AssertionError("bpi must snapshot the start before the first delta")
+            pending = [message]
+        elif event["type"] == "message_update" and pending:
+            pending.append(event)
+        elif event["type"] == "message_end" and pending:
+            first, *deltas = pending
+            if upstream:
+                check_prefix(first["content"], message["content"])
+                first["content"] = []
+            # A WebSocket burst can publish final usage before the queued
+            # deltas drain. Both snapshots still have to match the endpoints.
+            if first.get("api") == "openai-codex-responses":
+                for delta in deltas:
+                    if delta["usage"] not in (first["usage"], message["usage"]):
+                        raise AssertionError("Unexpected interim usage")
+                    delta["usage"] = first["usage"]
+            pending = []
+    if pending:
+        raise AssertionError("Unterminated streaming message")
+
+
+def first_difference(left, right, path="trace"):
+    if isinstance(left, dict) and isinstance(right, dict):
+        if left.keys() != right.keys():
+            return f"{path} keys differ at {sorted(left.keys() ^ right.keys())}"
+        for key in left:
+            if left[key] != right[key]:
+                return first_difference(left[key], right[key], f"{path}.{key}")
+    elif isinstance(left, list) and isinstance(right, list):
+        if len(left) != len(right):
+            return f"{path} lengths {len(left)} (bpi) and {len(right)} (Pi)"
+        for i, (x, y) in enumerate(zip(left, right)):
+            if x != y:
+                return first_difference(x, y, f"{path}[{i}]")
+    return f"{path} differs between bpi and Pi"
+
+
+class PendingSnapshots(unittest.TestCase):
+    def events(self, early):
+        return [
+            dict(type="message_start", message=dict(stopReason="pending", content=early, api="pi-messages")),
+            dict(type="message_update", assistantMessageEvent=dict(type="text_delta", delta="Done")),
+            dict(type="message_end", message=dict(stopReason="stop", content=[dict(type="text", text="Done")])),
+        ]
+
+    def test_only_upstream_permits_a_matching_pending_prefix(self):
+        for text in ("", "Do", "Done"):
+            early = [dict(type="text", text=text)]
+            events = self.events(early)
+            normalize_pending(events, upstream=True)
+            self.assertEqual(events, self.events([]))
+            with self.assertRaises(AssertionError):
+                normalize_pending(self.events(early))
+        for bad in ([dict(type="text", text="wrong")], [dict(type="thinking", thinking="")],
+                    [dict(type="text", text="", extra=True)], [dict(type="text", text="")] * 2):
+            with self.assertRaises(AssertionError):
+                normalize_pending(self.events(bad), upstream=True)
+
+    def test_pending_tool_identity_and_output_are_checked(self):
+        tool = dict(type="toolCall", id="c", name="read", arguments={"path": "a"})
+        check_prefix([{**tool, "arguments": {}}], [tool])
+        for change in [dict(arguments={"path": "b"}), dict(id="other"), dict(name="write")]:
+            with self.assertRaises(AssertionError):
+                check_prefix([{**tool, **change}], [tool])
+
+
+@unittest.skipUnless(os.getenv("PI_REFERENCE_BINARY"), "set PI_REFERENCE_BINARY to a Pi 1.12.0 executable")
+class ProviderReference(unittest.TestCase):
+    def compare(self, ours, official):
+        paths = {p.relative_to(official) for p in official.rglob("*.json")}
+        self.assertEqual(paths, {p.relative_to(ours) for p in ours.rglob("*.json")})
+        for path in sorted(paths):
+            with self.subTest(scenario=str(path)):
+                actual, expected = trace(ours / path), trace(official / path, upstream=True)
+                if actual != expected:
+                    self.fail(first_difference(actual, expected))
+
+    def test_request_and_event_compatibility(self):
+        with TemporaryDirectory() as temp:
+            ours, official = Path(temp) / "bpi", Path(temp) / "pi"
+            capture(cli.BIN, ours)
+            capture(os.environ["PI_REFERENCE_BINARY"], official)
+            self.compare(ours, official)
+
+
+if __name__ == "__main__":
+    unittest.main()

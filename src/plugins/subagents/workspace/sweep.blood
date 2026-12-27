@@ -1,0 +1,86 @@
+namespace pi.workspace
+
+pub struct Sweep {
+    pub paths: pi.Paths,
+    pub hooks: pi.agents.Hooks,
+    pub env: std.sys.EnvMap,
+}
+
+priv struct Sweeps {
+    counter: u64 = 0,
+    requested: Map<u64, Sweep> = Map.new(),
+    results: Map<u64, Option<str>> = Map.new(),
+}
+
+priv fn drop_sweeps(move sweeps: std.sync.Mutex<Sweeps>) { let _ = std.sync.Mutex.into_inner(move sweeps) }
+
+priv layer Watch(ticket: u64): pi.Progress needs { Writers } {
+    fn send(move _update: pi.Update) {}
+    fn cancelled() -> bool { !Writers.scanning(ticket) }
+}
+
+priv const RETIRE_AFTER_MS: u64 = 30 * 24 * 60 * 60 * 1000
+
+priv fn candidate(record: Record, now: u64) -> bool {
+    record.status is .Open | .Proposal | .Frozen | .Prepared &&
+        record.changed_at > 0 && now >= record.changed_at && now - record.changed_at >= RETIRE_AFTER_MS
+}
+
+/// Recheck under the operation and writer locks. A newer edit replaces
+/// an obsolete frozen patch. Incomplete or unsafe records stay untouched.
+priv fn sweep_one(g: Git, target: Sweep, base: str, id: str, now: u64) -> bool
+    needs { IO, Writers, pi.Progress } fails { pi.agents.Failure } {
+    let lock = operation_lock(base, id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let s = Space.read(base, id, g.root)?
+    if !candidate(s.record, now) || s.owner_active() || Writers.busy(s.dir) { return false }
+    let lease = s.guard_worker(target.paths.agent)? ?? return false
+    defer { lease.release() ?? () }
+    checkpoint()?
+    s.verify(g)?
+    let worker = capture(s.worker(), s.dir, true, s.record.included_paths)?
+    if !worker.dropped.is_empty() { return false }
+    if s.record.revision is .Some(v) {
+        if worker.tree != v.tree {
+            s.record.revision = .None
+            s.record.preparation = .None
+            s.record.status = .Open
+        }
+    }
+    let revision = s.freeze(g)?
+    let patch = std.sys.Fs.read_regular_bounded_nofollow("${s.dir}/revision.diff", MAX_PATCH) catch { e => fail io(e) }
+    if patch.view_of() != git_patch(g, s.record.baseline, revision.commit)?.view_of() { return false }
+    s.validate_worker(g, revision)?
+    s.record.disposition = "orphan-swept"
+    s.user_discard(g, target.hooks)?
+    true
+}
+
+priv fn scan(target: Sweep) -> str needs { IO, Writers, pi.Progress } {
+    let base = target.paths.global(ROOT)
+    if (try private_dir(base)).is_err() { return "" }
+    let now = pi.milliseconds()
+    let expired: Vec<str> = []
+    for entry in move (std.sys.Fs.list(base) ?? return "") {
+        if pi.Progress.cancelled() { return "" }
+        if !valid_id(entry.name) { continue }
+        let s = Space.load(base, entry.name) ?? continue
+        if candidate(s.record, now) && !s.owner_active() { expired.push(move entry.name) }
+    }
+    if expired.is_empty() { return "" }
+    let g = Git.repository(target.paths.cwd) ?? return ""
+    let count: u64 = 0
+    for id in expired {
+        if pi.Progress.cancelled() { break }
+        if sweep_one(g, target, base, id, now) ?? false { count += 1 }
+    }
+    if count == 0 { return "" }
+    "Retired $count inactive worktrees at least 30 days old. Recovery patches are in $base/<workspaceId>/revision.diff."
+}
+
+pub fn sweep(ticket: u64) needs { pi.kernel.Services } {
+    let target = Writers.take_sweep(ticket) ?? return
+    let message = provide { std.sys.Env.Fixed(target.env.clone()), Watch(ticket) } { scan(target) }
+    Writers.swept(ticket, move message)
+    pi.kernel.Dispatcher.notify()
+}

@@ -1,0 +1,196 @@
+namespace pi
+
+/// Keep ordered references apart from model indices. A catalog can change
+/// while the picker is open and unavailable entries must survive a save.
+priv struct ModelScope {
+    order: Vec<str> = [],
+    indices: Map<str, u64> = Map.new(),
+    enabled: Vec<str> = [],
+    unrestricted: bool = false,
+    edited: bool = false,
+    dirty: bool = false,
+    saved: bool = false,
+}
+
+priv fn ModelScope.refresh(mut s: ModelScope, a: Agent) fails { Problem } {
+    s.order.clear()
+    s.indices = Map.new()
+    for i in available_indices(a, false) {
+        let id = a.registry.models[i].key()
+        s.indices.insert(id.clone(), i)
+        s.order.push(move id)
+    }
+    if !s.edited {
+        let patterns = scope_patterns(a, a.config)
+        s.unrestricted = patterns.is_empty()
+        s.enabled = [a.registry.models[item.index].key() for item in a.scope]
+        for pattern in patterns {
+            let hits = scope_pattern(a.registry, pattern)?
+            if hits.indices.is_empty() && !s.enabled.contains(pattern) { s.enabled.push(pattern.clone()) }
+        }
+    }
+    if s.unrestricted { s.enabled = s.order.clone() }
+}
+
+priv fn ModelScope.change(mut s: ModelScope, targets: Vec<str>, enable: bool) {
+    if enable {
+        for key in targets {
+            if !s.enabled.contains(key) { s.enabled.push(key.clone()) }
+        }
+    } else {
+        s.enabled = [key.clone() for key in s.enabled if !targets.contains(key)]
+    }
+    s.unrestricted = s.enabled.len() == s.order.len() && (s.enabled.find_index { key => s.indices.get_view(key).is_none() }).is_none()
+    if s.unrestricted { s.enabled = s.order.clone() }
+}
+
+priv fn ModelScope.apply(s: ModelScope, mut a: Agent) needs { Display } {
+    let selections: Vec<Selection> = []
+    for id in s.enabled {
+        let index = s.indices.get(id) ?? continue
+        selections.push(Selection { index })
+    }
+    // A cycle containing none or all of the usable models falls back to
+    // normal cycling. Keep the explicit references in the picker for saving.
+    if selections.len() == s.order.len() { selections.clear() }
+    a.scope = selections
+    a.live_scope = if s.unrestricted { .Some([]) } else { .Some(s.enabled.clone()) }
+    Display.models(a)
+}
+
+priv fn ModelScope.action(mut s: ModelScope, a: Agent, menu: tui.Menu, action: tui.MenuOp, key: str) -> bool {
+    match action {
+        .EnableAll | .Clear => {
+            let targets = [menu.choices[i].key.clone() for i in menu.visible]
+            s.change(targets, action == .EnableAll)
+        },
+        .Provider => {
+            let index = s.indices.get(key) ?? return false
+            let provider = a.registry.models[index].provider
+            let ids: Vec<str> = []
+            for id in s.order {
+                let i = s.indices.get(id) ?? continue
+                if a.registry.models[i].provider == provider { ids.push(id.clone()) }
+            }
+            let enable = (ids.find_index { id => !s.enabled.contains(id) }).is_some()
+            s.change(ids, enable)
+        },
+        .Earlier | .Later if !s.unrestricted => {
+            let n = s.enabled.find_index { id => id == key } ?? return false
+            if action == .Earlier && n > 0 { s.enabled.swap(n, n - 1) }
+            else if action == .Later && n + 1 < s.enabled.len() { s.enabled.swap(n, n + 1) }
+            else { return false }
+        },
+        _ => return false,
+    }
+    true
+}
+
+priv fn ModelScope.persist(mut s: ModelScope, mut a: Agent) needs { App } fails { Problem } {
+    let value: Option<std.json.Value> = if s.unrestricted { .None } else { .Some(wire.value(s.enabled)) }
+    change_field(a.config.paths.global("settings.json"), "enabledModels", value)?
+    refresh_model_preferences(mut a.config, a.options)
+    s.dirty = false
+    s.saved = true
+}
+
+priv fn cycle_menu() -> tui.Menu {
+    let menu = tui.Menu.new([])
+    menu.max_rows = 8
+    menu.model_picker = true
+    menu.clear_query = true
+    menu.instructions = [
+        ("tui.select.confirm", "toggle"), ("app.models.enableAll", "all"), ("app.models.clearAll", "clear"),
+        ("app.models.toggleProvider", "provider"), ("app.models.reorderUp", "move up"),
+        ("app.models.reorderDown", "move down"), ("app.models.save", "save"), ("tui.select.cancel", "close"),
+    ]
+    menu.shortcuts = [
+        ("app.models.enableAll", .EnableAll), ("app.models.clearAll", .Clear), ("app.models.save", .Save),
+        ("app.models.toggleProvider", .Provider), ("app.models.reorderUp", .Earlier), ("app.models.reorderDown", .Later),
+    ]
+    menu
+}
+
+priv fn ModelScope.render(s: ModelScope, a: Agent, mut menu: tui.Menu, cycle: str, failures: Vec<str>, key: str) needs { Display } {
+    let previous = menu.selected
+    let missing: u64 = 0
+    let active: Set<str> = Set.new()
+    menu.choices.clear()
+    for id in s.enabled {
+        let _ = active.insert(id.clone())
+        if (try s.indices.get(id)) is .Ok(i) {
+            let row = tui.model_choice(a.registry.models[i], .Cycle)
+            row.checked = .Some(true)
+            menu.choices.push(move row)
+        } else {
+            missing += 1
+            menu.choices.push(.{ key: id.clone(), title: "$id [unavailable]", help: "Model unavailable", tags: id.clone() })
+        }
+    }
+    for id in s.order {
+        if active.contains(id) { continue }
+        let index = s.indices.get(id) ?? continue
+        let row = tui.model_choice(a.registry.models[index], .Cycle)
+        row.checked = .Some(false)
+        menu.choices.push(move row)
+    }
+    let count = if s.unrestricted { "all enabled" } else { "${s.enabled.len() - missing}/${s.order.len()} enabled" }
+    if missing > 0 { count.push(" · $missing unavailable") }
+    if s.dirty { count.push(" (unsaved)") }
+    menu.title = "Models for $cycle cycling · $count"
+    menu.status = model_refresh_status(a, failures)
+    if menu.status.is_empty() {
+        menu.status = if s.saved { "Model selection saved to settings" }
+            else { "Session-only. ${key_text(Display.binding("app.models.save"))} to save to settings." }
+    }
+    let pattern = menu.query.value()
+    menu.filter(pattern)
+    if !menu.visible.is_empty() {
+        menu.selected = std.num.min(previous, menu.visible.len() - 1)
+        if !key.is_empty() { menu.selected = menu.visible.find_index { i => menu.choices[i].key == key } ?? menu.selected }
+    }
+    menu.dirty = true
+}
+
+priv fn scoped_models(mut a: Agent) needs { App } fails { Problem } {
+    kernel.Dispatcher.dialog(true)
+    defer kernel.Dispatcher.dialog(false)
+    schedule_catalogs(mut a)
+    let cycle = key_text(Display.binding("app.model.cycleForward"))
+    let failures: Vec<str> = []
+    let menu = cycle_menu()
+    let state = ModelScope {}
+    state.refresh(a)?
+    state.render(a, mut menu, cycle, failures, "")
+    loop {
+        if collect_catalogs(mut a, mut failures)? {
+            let key = if menu.current() is .Some(row) { row.key.clone() } else { "" }
+            state.refresh(a)?
+            if state.edited { state.apply(mut a) } else { Display.models(a) }
+            state.render(a, mut menu, cycle, failures, key)
+        }
+        let focus = ""
+        match Display.step_menu(mut menu)? {
+            .Cancel => return,
+            .Run { op: .Save, .. } => {
+                state.persist(mut a)?
+                state.render(a, mut menu, cycle, failures, "")
+                continue
+            },
+            .Accept { key, .. } => {
+                let enable = !state.enabled.contains(key)
+                state.change([key.clone()], enable)
+            },
+            .Run { op, key, .. } => {
+                if !state.action(a, menu, op, key) { continue }
+                if op is .Earlier | .Later { focus = key.clone() }
+            },
+            _ => continue,
+        }
+        state.edited = true
+        state.dirty = true
+        state.saved = false
+        state.apply(mut a)
+        state.render(a, mut menu, cycle, failures, focus)
+    }
+}

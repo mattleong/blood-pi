@@ -1,0 +1,75 @@
+namespace pi.tui
+
+/// SignalWatcher owns signal dispositions and delivery. This service
+/// supplies readiness only. Unsupported terminals use a short timed wait.
+pub service WindowEvents {
+    fn watch(mut queue: std.sys.Poller) -> Option<WindowWatch>
+    fn drain(watch: WindowWatch) -> bool
+    fn close(mut queue: std.sys.Poller, move watch: WindowWatch)
+}
+
+pub linear struct WindowWatch { priv fd: i32 }
+
+priv const SIGNAL_TOKEN: u64 = 4
+
+pub layer WindowEvents.Local: WindowEvents needs { std.sys.Poll, std.os.Libc } {
+    fn watch(mut queue: std.sys.Poller) -> Option<WindowWatch> {
+        if !std.os.macos() || !queue.is_system() { return .None }
+        .Some(WindowWatch { fd: watch_signals(mut queue) ?? return .None })
+    }
+    fn drain(watch: WindowWatch) -> bool { drain_signals(watch.fd) }
+    fn close(mut queue: std.sys.Poller, move watch: WindowWatch) {
+        let WindowWatch { fd } = move watch
+        std.sys.Poll.deregister(mut queue, fd) ?? ()
+        std.sys.close_raw(fd)
+    }
+}
+
+priv fn signal_queue() -> Option<i32> needs { std.os.Libc } {
+    let guard = std.sys.WatchedSpawn.hold()
+    defer guard.release()
+    provide { std.os.KqueueSys } {
+        let fd = std.os.KqueueSys.kqueue() ?? return .None
+        let _ = std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC) ?? { std.sys.close_raw(fd); return .None }
+        .Some(fd)
+    }
+}
+
+priv fn watch_signals(mut queue: std.sys.Poller) -> Option<i32> needs { std.sys.Poll, std.os.Libc } {
+    let fd = signal_queue() ?? return .None
+    provide { std.os.KqueueSys } {
+        let event = std.os.Kevent64.zero()
+        for signal in [std.os.SIGWINCH, std.os.SIGINT, std.os.SIGTERM, std.os.SIGHUP, std.os.SIGQUIT] {
+            let change = std.os.Kevent64.change(signal.to_u64(), std.os.EVFILT_SIGNAL,
+                std.os.EV_ADD | std.os.EV_CLEAR, 0)
+            let _ = std.os.KqueueSys.kevent64_one(fd, change, 1, mut event, 0, 0, .None) ?? {
+                std.sys.close_raw(fd)
+                return .None
+            }
+        }
+    }
+    std.sys.Poll.register(mut queue, fd, .{ raw: SIGNAL_TOKEN }, std.sys.Interest.of(.Readable)) ?? {
+        std.sys.close_raw(fd)
+        return .None
+    }
+    .Some(fd)
+}
+
+priv fn drain_signals(fd: i32) -> bool needs { std.os.Libc } {
+    let change = std.os.Kevent64.zero()
+    let event = std.os.Kevent64.zero()
+    let zero = std.os.Timespec { sec: 0, nsec: 0 }
+    provide { std.os.KqueueSys } {
+        // The kernel coalesces repeated signals. Keep draining bounded
+        // even if the user drags a window continuously.
+        for _ in 0..5 {
+            let n = std.os.KqueueSys.kevent64_one(fd, change, 0, mut event, 1, 0, .Some(zero)) ?? return false
+            if n == 0 { break }
+        }
+    }
+    true
+}
+
+priv fn clear_signal_watch(mut t: Terminal) needs { WindowEvents } {
+    if std.mem.take(mut t.window) is .Some(watch) { WindowEvents.close(mut t.poller, move watch) }
+}

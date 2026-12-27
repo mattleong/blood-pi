@@ -1,0 +1,154 @@
+namespace pi
+
+priv fn refresh_session(mut a: Agent) needs { App } fails { Problem } {
+    Display.refresh(a, true)?
+    for warning in move std.mem.take(mut a.notices) { notice(warning)? }
+}
+
+priv fn transition(mut a: Agent, move change: SessionChange) needs { App } fails { Problem } {
+    if change is .Resume(path) {
+        let target = resume_target(a, path)?
+        let recovery: Option<SessionRecovery> = if missing_workspace(target, a.config.paths.cwd) {
+            .Some(recover_session(mut target, a.config, a.options.persist)?)
+        } else { .None }
+        if recovery == .Some(.Cancel) { notice("Resume cancelled")?; return }
+        provide { ProjectTrust.Dialog } { a.use_session(move target)? }
+        refresh_session(mut a)?
+        match recovery {
+            .Some(.Continue) => notice("Resumed session in ${a.config.paths.cwd}")?,
+            .Some(.Fork) => notice("Forked into new session ${a.session.header.id} in ${a.config.paths.cwd}")?,
+            _ => {},
+        }
+        return
+    }
+    let result = provide { ProjectTrust.Dialog } { a.change(change)? }
+    if result.cancelled { notice("Session change cancelled.")?; return }
+    refresh_session(mut a)?
+    if result.text is .Some(text) { Display.present(.SetEditorText(text.clone()))? }
+}
+
+priv fn fork_picker(mut a: Agent) needs { App } fails { Problem } {
+    let choices: Vec<tui.Choice> = []
+    for i in a.session.path() {
+        let entry = a.session.entries[i]
+        if entry.record is .Message(.User { content, .. }) {
+            choices.push(tui.Choice.item(entry.id, tui.line(ai.text_content(content)), entry.timestamp))
+        }
+    }
+    if choices.is_empty() { fail problem("No user messages to fork from.") }
+    choices.reverse()
+    let menu = tui.Menu.new(move choices, "Fork from a previous message")
+    if Display.choose(move menu)? is .Accept { key, .. } { transition(mut a, .Fork { id: key.clone() })? }
+}
+
+priv fn session_info(a: Agent) -> str needs { std.sys.Clock } {
+    let stats = a.stats()
+    let t = stats.tokens
+    let name = a.session.name()
+    let rows: Vec<str> = ["## Session Info", ""]
+    if !name.is_empty() { rows.push("Name: $name") }
+    rows.push("File: ${stats.session_file ?? "In-memory"}")
+    rows.push("ID: ${stats.session_id}")
+    rows.push("Working directory: ${a.config.paths.cwd}")
+    rows.push("")
+    rows.push("## Messages")
+    rows.push("Total: ${stats.total_messages}")
+    rows.push("User: ${stats.user_messages}")
+    rows.push("Assistant: ${stats.assistant_messages}")
+    rows.push("Tools: ${stats.tool_calls} calls, ${stats.tool_results} results")
+    rows.push("")
+    rows.push("## Tokens")
+    token_statement(t, mut rows)
+    rows.push("")
+    rows.push("## Cache Warming")
+    rows.push("Mode: ${a.config.global.cache_warming}")
+    rows.push("Status: ${a.warmer.status(a.config.global.cache_warming, milliseconds())}")
+    if a.warmer.decision is .Some(d) && d.priced && a.config.global.cache_warming != "off" {
+        rows.push("Cache miss penalty: $$${std.text.fmt_f64_fixed(d.miss_cost, 3)}")
+        rows.push("Refresh cost: $$${std.text.fmt_f64_fixed(d.warm_cost, 3)}")
+    }
+    breakdown(a, mut rows, stats.cost)
+    std.text.join(rows, "\n")
+}
+
+priv fn entry_title(entry: Entry) -> str {
+    match entry.record {
+        .Message(.User { content, .. }) => "user: ${ai.text_content(content)}",
+        .Message(.Assistant(m)) => {
+            let text = ai.text_content(m.content)
+            if text.is_empty() {
+                for part in m.content {
+                    if part is .ToolCall { name, .. } { text.push("[$name] ") }
+                }
+            }
+            if text.is_empty() { text = m.error_message.clone() }
+            "assistant: $text"
+        },
+        .Message(.ToolResult(result)) => "tool: ${result.tool_name}",
+        .Message(.BashExecution(shell)) => "$$ ${shell.command}",
+        .Message(.System(_)) => "[system prompt]",
+        .Message(m) => m.text(),
+        .BranchSummary { .. } => "[branch summary]",
+        .Compaction { .. } => "[compaction]",
+        .ModelChange { provider, model_id } => "model: $provider/$model_id",
+        .ThinkingLevelChange(level) => "thinking: ${level.name()}",
+        .SessionInfo(name) => "name: $name",
+        .Custom { custom_type, .. } | .CustomMessage { custom_type, .. } => "[$custom_type]",
+        .Label { target_id, label } => "label: $target_id $label",
+        .ContextEdit { .. } => "[context edit]",
+        _ => "",
+    }
+}
+
+pub struct TreeSelection {
+    pub id: str,
+    pub summary: BranchSummary = .Skip,
+}
+
+priv fn tree_menu(a: Agent, target: str, initial: str = "") needs { Display } fails { Problem } {
+    if a.session.entries.is_empty() { notice("No entries in session")?; return }
+    Display.open_tree(a, target, initial)
+}
+
+/// A turn can settle while the selector is open. Interrupt only after the
+/// final confirmation, then let the owner drain the turn before branching.
+priv fn poll_tree(mut a: Agent, wait: u64) -> bool needs { Display } fails { Problem } {
+    match Display.tree(mut a, wait)? {
+        .Absent => return false,
+        .Pending | .Cancelled => {},
+        .Current => notice("Already at this point")?,
+        .Selected(selection) => {
+            if a.phase == .Compacting {
+                notice("Wait for the current compaction or tree navigation to finish before navigating the session tree.", "error")?
+                return true
+            }
+            if a.phase != .Idle {
+                restore_queue(mut a)?
+                a.aborted = true
+            }
+            Display.later(.Navigate(move selection))
+        },
+    }
+    true
+}
+
+priv fn navigate_to(mut a: Agent, move selection: TreeSelection) needs { App } fails { Problem } {
+    let plan = a.session.plan(selection.id)?
+    let show = !(selection.summary is .Skip) && !plan.departed.is_empty()
+    if show { Display.summarizing(true)? }
+    let outcome = try a.navigate(plan, selection.summary)
+    if show { Display.summarizing(false)? }
+    let result = outcome?
+    if result.cancelled {
+        if a.shutting_down { return }
+        if !a.aborted { notice("Navigation cancelled")?; return }
+        notice("Branch summarization cancelled")?
+        tree_menu(a, "", selection.id)?
+        return
+    }
+    Display.refresh(a, true)?
+    if result.text is .Some(text) && !text.is_empty() && Display.editor().trim().is_empty() {
+        Display.present(.SetEditorText(text.clone()))?
+    }
+    notice("Navigated to selected point")?
+}

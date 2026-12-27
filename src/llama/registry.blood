@@ -1,0 +1,80 @@
+namespace pi
+
+priv fn llama_address(auth: Auth) -> Option<str> needs { std.sys.Env } {
+    if auth.stored.get_view(llama.PROVIDER) is .Some(entry) && entry is .ApiKey { env, .. } {
+        let url = env.get("LLAMA_BASE_URL") ?? ""
+        if !url.trim().is_empty() { return .Some(url) }
+    }
+    let url = std.sys.Env.var("LLAMA_BASE_URL") ?? return .None
+    if url.trim().is_empty() { .None } else { .Some(url) }
+}
+
+priv fn llama_secret() -> str needs { std.sys.Env } {
+    let key = std.sys.Env.var("LLAMA_API_KEY") ?? ""
+    if key.is_empty() { "local" } else { key }
+}
+
+priv fn llama_router(auth: Auth) -> llama.Router needs { Runtime } fails { Problem } {
+    let address = llama_address(auth) ?? fail problem("Configure llama.cpp with /login llama.cpp")
+    let credential = auth.resolve(llama.PROVIDER)?
+    llama.Router.new(address, credential.secret)?
+}
+
+/// Catalogs can outlive the server configuration. Route every restored entry
+/// to the configured origin and keep authentication out of the model store.
+priv fn cached_llama(paths: Paths, auth: Auth) -> Vec<ai.Model> needs { std.sys.Fs, std.sys.Env } {
+    let address = llama_address(auth) ?? return []
+    let url = llama.normalize(address) ?? return []
+    let store = read_object(paths.global("models-store.json")) ?? return []
+    let cached = wire.field(wire.field(store, llama.PROVIDER), "models")
+    let restored: Vec<ai.Model> = []
+    for record in move wire.items(move cached) {
+        let m = std.json.decode<ai.Model>(record.encode()) ?? continue
+        if m.provider != llama.PROVIDER || m.id.is_empty() { continue }
+        match m.kind {
+            .Chat if m.api == "openai-completions" => m.base_url = "$url/v1",
+            .Classifier if m.api == "typesafe-system-one" => m.base_url = "$url/v1",
+            .Classifier if m.api == "llama-cpp-classify" => m.base_url = url.clone(),
+            _ => continue,
+        }
+        m.headers = Map.new()
+        restored.push(move m)
+    }
+    restored
+}
+
+priv fn llama_enabled(a: Agent) -> bool {
+    a.config.plugins.has(.Llama)
+}
+
+priv fn sync_llama(mut a: Agent, router: llama.Router) -> Vec<llama.Entry>
+    needs { Runtime, Progress } fails { Problem } {
+    let catalog = llama.entries(router.list()?)
+    let models = router.models(catalog, a.registry.models)?
+    let stored = wire.object([
+        ("models", wire.array([m.describe() for m in models])),
+        ("checkedAt", wire.number(milliseconds())),
+    ])
+    change_field(a.config.paths.global("models-store.json"), llama.PROVIDER, .Some(stored))?
+    a.replace_models(llama.PROVIDER, move models)?
+    catalog
+}
+
+priv fn refresh_llama(mut a: Agent) needs { Runtime } fails { Problem } {
+    let client = llama_router(a.registry.auth)?
+    provide { Progress.Quiet } { let _ = sync_llama(mut a, client)? }
+}
+
+priv fn llama_login() -> std.json.Value needs { Runtime, Login } fails { Problem } {
+    let default_url = std.sys.Env.var("LLAMA_BASE_URL") ?? llama.DEFAULT_URL.clone()
+    let entered = Login.ask("llama.cpp server URL [$default_url]", false)?
+    let url = llama.normalize(if entered.is_empty() { default_url.clone() } else { entered.clone() })?
+    let key = Login.ask("API key (optional)", true)?
+    let router = llama.Router.new(url, key)?
+    provide { Progress.Quiet } { let _ = router.list()? }
+    let result = std.json.object()
+    result.push("type", .Str("api_key"))
+    if !key.is_empty() { result.push("key", .Str(key)) }
+    result.push("env", wire.object([("LLAMA_BASE_URL", .Str(url))]))
+    result.finish()
+}

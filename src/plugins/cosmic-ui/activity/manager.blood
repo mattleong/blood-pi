@@ -1,0 +1,253 @@
+namespace pi.activity
+
+pub enum Decision { Continue, Close, Invoke { target: Target } }
+
+pub struct Manager {
+    pub selection: Selection,
+    pub tree: Tree = Tree {},
+    pub refresh_at: u64 = 0,
+    pub current: u64 = 0,
+    pub filter: pi.tui.Editor = pi.tui.Editor.new(),
+    pub filtering: bool = false,
+    pub filter_origin: str = "",
+    pub filtered_folds: Set<str> = Set.new(),
+    pub details: bool = false,
+    pub single: bool = false,
+    pub technical: bool = false,
+    pub following: bool = false,
+    pub previous_state: Option<State> = .None,
+    pub help: bool = false,
+    pub help_offset: u64 = 0,
+    pub help_limit: u64 = 0,
+    pub offset: u64 = 0,
+    pub page: u64 = 10,
+    pub max_scroll: u64 = 0,
+    pub pending: Option<Target> = .None,
+    pub conversation: Option<std.Box<pi.agents.Viewer>> = .None,
+    pub detail: Detail = Detail {},
+    pub message: str = "",
+    pub loaded: str = "",
+    pub assignment: u64 = 0,
+    pub revision: u64 = 0,
+}
+
+pub fn Manager.inspect(m: Manager) -> Option<u64> {
+    if m.current >= m.tree.rows.len() { return .None }
+    m.tree.rows[m.current].source
+}
+
+priv fn Manager.select(mut m: Manager, to: u64) {
+    m.current = std.num.min(to, std.num.max(1, m.tree.rows.len()) - 1)
+    let id = if m.tree.rows.is_empty() { "" } else { m.tree.rows[m.current].id.clone() }
+    let assignment = if m.inspect() is .Some(i) { m.tree.items[i].assignment } else { 0 }
+    let state: Option<State> = if m.inspect() is .Some(i) { .Some(m.tree.items[i].state) } else { .None }
+    let transition = m.previous_state != state
+    m.previous_state = state
+    if m.selection.id == id && id == m.loaded && !id.is_empty() && assignment == m.assignment {
+        // Follow the tail until a terminal state or a question replaces
+        // it. The answer, error, or question is at the top.
+        if transition && m.following && state != .Some(.Running) {
+            m.revision = std.u64.MAX
+            m.following = false
+            m.offset = 0
+        }
+        return
+    }
+    m.assignment = assignment
+    m.selection.id = id
+    m.offset = 0
+    m.loaded = ""
+    m.detail = Detail {}
+    m.following = if m.inspect() is .Some(i) { m.tree.items[i].state == .Running && m.tree.items[i].can_follow() } else { false }
+}
+
+pub fn Manager.update(mut m: Manager, move items: Vec<Item>, focus: Option<Kind> = .None, initial: bool = false) {
+    m.tree = Tree.build(move items, m.filter.text)
+    let target = m.selection.id.clone()
+    if initial {
+        m.tree.flatten(Set.new())
+        target = m.tree.first(focus, m.selection.id)
+        if focus.is_some() || target != m.selection.id || m.tree.counts.input > 0 {
+            m.selection.focus = ""
+            m.tree.open_path(target, mut m.selection)
+        }
+    }
+    let filtered = !m.filter.text.is_empty()
+    if filtered { m.tree.flatten(m.filtered_folds) }
+    else {
+        m.tree.flatten(m.selection.folded, true, m.selection.history)
+        // A running selection can become part of a folded history branch
+        // between two frames. Reveal it on settlement without jumping away.
+        if !initial && m.tree.index.contains(target) && !m.tree.rows.any({ r => r.id == target }) {
+            m.tree.open_path(target, mut m.selection)
+            m.tree.flatten(m.selection.folded, true, m.selection.history)
+        }
+    }
+    if !m.selection.focus.is_empty() {
+        if !filtered && !m.tree.rows.any({ r => r.id == m.selection.focus }) { m.selection.focus = "" }
+        m.tree.isolate(m.selection.focus)
+    }
+    let row = m.tree.rows.find_index { r => r.id == target } ?? m.tree.rows.find_index { r =>
+        if r.source is .Some(i) { m.tree.items[i].matches(m.filter.text) } else { false }
+    } ?? 0
+    m.select(row)
+    if m.tree.rows.is_empty() { m.details = false }
+    if m.pending is .Some(t) && !(m.tree.index.get_view(t.id) is .Some(i) && t.valid(m.tree.items[i])) {
+        m.pending = .None
+        m.message = "That action is no longer available."
+    }
+}
+
+pub fn Manager.needs_detail(m: Manager, item: Item) -> bool {
+    if m.pending.is_some() { return false }
+    let refresh = !m.details || m.following || !item.state.live() && m.offset == 0
+    m.loaded != item.id || m.revision == std.u64.MAX || refresh && m.revision != item.revision
+}
+
+pub fn Manager.install(mut m: Manager, id: str, revision: u64, move detail: Detail) {
+    m.loaded = id.clone()
+    m.revision = revision
+    m.detail = detail
+}
+
+priv fn Manager.next_input(mut m: Manager) {
+    let start = if m.inspect() is .Some(i) && m.tree.items[i].state == .User { i + 1 } else { 0 }
+    let count = m.tree.items.len()
+    for n in 0..count {
+        let k = (start + n) % count
+        if m.tree.items[k].state != .User { continue }
+        let id = m.tree.items[k].id.clone()
+        if !m.tree.items[k].matches(m.filter.text) { m.reset_filter() }
+        m.selection.focus = ""
+        m.filtered_folds.clear()
+        m.tree.open_path(id, mut m.selection)
+        m.selection.id = id.clone()
+        m.details = false
+        return
+    }
+}
+
+priv fn Manager.collapse(mut m: Manager, left: bool, inspect: bool) {
+    if m.details { if left || inspect && m.single { m.details = false }; return }
+    if m.tree.rows.is_empty() { return }
+    let row = m.tree.rows[m.current]
+    let branch = row.branch
+    let member = row.source.is_some()
+    let id = row.id.clone()
+    let folded = row.folded
+    if left && (!branch || folded) {
+        if !row.parent.is_empty() { m.selection.id = row.parent.clone() }
+        return
+    }
+    if !left && member && (inspect || !folded) { m.details = true; return }
+    if !branch || !member && !inspect && !left && !folded { return }
+    if !m.filter.text.is_empty() {
+        if folded { let _ = m.filtered_folds.remove(id) }
+        else { let _ = m.filtered_folds.insert(id) }
+    } else if folded {
+        let _ = m.selection.folded.remove(id)
+        let _ = m.selection.history.insert(id)
+    } else {
+        let _ = m.selection.history.remove(id)
+        let _ = m.selection.folded.insert(id)
+    }
+}
+
+priv fn Manager.step(mut m: Manager, down: bool, amount: u64) {
+    if m.details {
+        m.offset = if down { std.num.min(m.max_scroll, m.offset + amount) } else { m.offset - std.num.min(m.offset, amount) }
+        if !down { m.following = false }
+    } else {
+        m.select(if down { m.current + amount } else { m.current - std.num.min(m.current, amount) })
+    }
+}
+
+priv fn Manager.reset_filter(mut m: Manager) {
+    m.filtering = false
+    m.filter.reset()
+    m.filtered_folds.clear()
+    if m.selection.id.is_empty() { m.selection.id = m.filter_origin.clone() }
+    m.filter_origin = ""
+}
+
+pub fn Manager.key(mut m: Manager, input: pi.tui.Input, keys: pi.tui.Bindings, columns: u64) -> Decision needs { pi.tui.Dictionary } {
+    let raw = input.name()
+    if raw is "eof" | "ctrl+c" { return .Close }
+    let key = match keys.action("tui.select", raw) {
+        "cancel" => "escape", "confirm" => "enter", "pageUp" => "pageUp", "pageDown" => "pageDown",
+        "up" => "up", "down" => "down", _ => raw.clone(),
+    }
+    m.message = ""
+    if m.pending is .Some(target) {
+        if key is "y" | "Y" | "enter" {
+            let selected = target.clone()
+            m.pending = .None
+            return .Invoke(move selected)
+        }
+        if key is "n" | "N" | "escape" | "q" { m.pending = .None }
+        return .Continue
+    }
+    if m.filtering {
+        if key == "enter" { m.filtering = false }
+        else if key == "escape" { m.reset_filter() }
+        else { let _ = m.filter.handle(input, keys, columns); m.filtered_folds.clear() }
+        return .Continue
+    }
+    if key == "q" { return .Close }
+    if m.help {
+        match key {
+            "up" | "k" => m.help_offset = remaining(m.help_offset, 1),
+            "down" | "j" => m.help_offset = std.num.min(m.help_limit, m.help_offset + 1),
+            "pageUp" | "ctrl+u" => m.help_offset = remaining(m.help_offset, m.page),
+            "pageDown" | "ctrl+d" => m.help_offset = std.num.min(m.help_limit, m.help_offset + m.page),
+            "home" | "g" => m.help_offset = 0,
+            "end" | "G" => m.help_offset = m.help_limit,
+            _ => m.help = false,
+        }
+        return .Continue
+    }
+    if input is .Mouse(event) {
+        if event.button == .Up { m.step(false, 3) }
+        if event.button == .Down { m.step(true, 3) }
+        return .Continue
+    }
+    match key {
+        "escape" => {
+            if m.details { m.details = false }
+            else if !m.filter.text.is_empty() { m.reset_filter() }
+            else { return .Close }
+        },
+        "?" => { m.help_offset = 0; m.help = true },
+        "z" => m.selection.focus = if m.selection.focus.is_empty() { m.selection.id.clone() } else { "" },
+        "w" => m.next_input(),
+        "j" | "down" => m.step(true, 1),
+        "k" | "up" => m.step(false, 1),
+        "pageUp" | "pageup" | "ctrl+u" => m.step(false, m.page),
+        "pageDown" | "pagedown" | "ctrl+d" => m.step(true, m.page),
+        "g" | "home" => m.step(false, m.tree.rows.len() + m.max_scroll),
+        "G" | "end" => m.step(true, m.tree.rows.len() + m.max_scroll),
+        "h" | "left" => m.collapse(true, false),
+        "l" | "right" | "enter" => m.collapse(false, key == "enter"),
+        "t" => { if m.inspect().is_some() { m.technical = !m.technical } },
+        "r" => m.revision = std.u64.MAX,
+        "f" => {
+            if m.inspect() is .Some(i) && m.tree.items[i].can_follow() {
+                m.following = !m.following
+                if m.following { m.revision = std.u64.MAX }
+            }
+        },
+        "/" => {
+            if m.details || m.tree.items.is_empty() { return .Continue }
+            if m.filter.text.is_empty() { m.filter_origin = m.selection.id.clone() }
+            m.filtering = true
+            m.details = false
+        },
+        _ => {
+            if m.tree.rows.is_empty() { return .Continue }
+            let target = m.tree.target(m.tree.rows[m.current], key) ?? return .Continue
+            if target.action.confirm.is_empty() { return .Invoke(move target) }
+            m.pending = .Some(move target)
+        },
+    }
+    .Continue
+}

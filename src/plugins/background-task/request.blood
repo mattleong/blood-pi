@@ -1,0 +1,140 @@
+namespace pi.background
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Action { Start, List, Status, Logs, Wait, Stop, StopAll, Clear }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Notify { Exit, Failure }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Until { Output, Exit }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Request {
+    pub action: Action,
+    pub command: str = "",
+    pub cwd: str = "",
+    pub name: str = "",
+    pub timeout_seconds: Option<f64> = .None,
+    pub notify: Option<Notify> = .None,
+    pub id: str = "",
+    pub state: str = "all",
+    pub until: Option<Until> = .None,
+    pub contains: Vec<str> = [],
+    pub after_cursor: Option<u64> = .None,
+    pub tail_lines: u64 = 200,
+    pub wait_seconds: Option<f64> = .None,
+    pub force: bool = false,
+}
+
+priv fn allows(action: Action, name: str) -> bool {
+    if name == "action" { return true }
+    match action {
+        .Start => name is "command" | "name" | "cwd" | "timeoutSeconds" | "notify",
+        .List => name == "state",
+        .Status => name == "id",
+        .Logs => name is "id" | "afterCursor" | "tailLines" | "waitSeconds",
+        .Wait => name is "id" | "until" | "contains" | "afterCursor" | "waitSeconds",
+        .Stop => name is "id" | "force",
+        .StopAll => name == "force",
+        .Clear => false,
+    }
+}
+
+priv fn placeholder(value: std.json.Value) -> bool {
+    if value is .Str(s) { return s.trim().is_empty() }
+    if value is .List { items } {
+        for i in 0..items.len() { if !(items[i] is .Str(s) && s.trim().is_empty()) { return false } }
+        return true
+    }
+    value.is_null() || value == .Bool(false) || value.as_f64() == .Some(0.0)
+}
+
+priv fn alternatives(value: std.json.Value) -> Vec<str> fails { Failure } {
+    if value is .Str(s) { return if s.is_empty() { [] } else { [s.clone()] } }
+    let words = std.json.decode<Vec<str>>(value.encode()) ?? fail invalid("contains", "contains must be one text or a list of texts.")
+    words.retain { word => !word.is_empty() }
+    words
+}
+
+priv fn field_list(fields: Vec<str>) -> str {
+    if fields.len() < 3 { return std.text.join(fields, " or ") }
+    let last = fields.len() - 1
+    "${std.text.join([fields[i].clone() for i in 0..last], ", ")}, or ${fields[last]}"
+}
+
+priv fn check_wait(req: Request) fails { Failure } {
+    if req.until == .Some(.Exit) {
+        if !req.contains.is_empty() || req.after_cursor.is_some() {
+            let key = if req.contains.is_empty() { "afterCursor" } else { "contains" }
+            fail failure(.UnexpectedArgument { fields: [key] }, "contains and afterCursor are valid only when waiting for output.")
+        }
+        return
+    }
+    if req.contains.is_empty() || req.contains.len() > 8 || (req.contains.any { text => text.contains("\0") || pi.kernel.units(text) > 256 }) {
+        fail invalid("contains", "Output waits require contains: one text or up to 8 alternatives, each non-empty, at most 256 characters, and with no NUL byte.")
+    }
+}
+
+/// Retain only the selected action's fields after the portable schema
+/// check. Models often fill an unused field with zero, false or blanks.
+/// Literal whitespace still counts as output on a search.
+pub fn parse(args: std.json.Value) -> Request fails { Failure } {
+    let name = pi.wire.text(args, "action")
+    let action = std.json.decode<Action>(std.json.encode(name)) ?? fail invalid("action", "Unknown background task action.")
+    let fields = std.json.object()
+    fields.push("action", pi.wire.value(action))
+    let rejected_fields: Vec<str> = []
+    let exit_wait = action == .Wait && pi.wire.text(args, "until") == "exit"
+    for key in ["command", "cwd", "name", "timeoutSeconds", "notify", "id", "state", "until", "contains", "afterCursor", "tailLines", "waitSeconds", "force"] {
+        let .Some(value) = args.get_view(key) else { continue }
+        if !allows(action, key) {
+            if !placeholder(value) { rejected_fields.push(key.clone()) }
+            continue
+        }
+        if value.is_null() || (key == "tailLines" || exit_wait && key is "afterCursor" | "contains") && placeholder(value) { continue }
+        if key == "contains" { fields.push(key, pi.wire.value(alternatives(value)?)) }
+        else { fields.push(key, value) }
+    }
+    if !rejected_fields.is_empty() {
+        let label = field_list(rejected_fields)
+        fail failure(.UnexpectedArgument { fields: move rejected_fields }, "The $name action does not accept $label.")
+    }
+    let req = std.json.decode<Request>(fields.finish().encode()) catch {
+        e => fail failure(.InvalidArgument { fields: [] }, "Invalid arguments for background_task: ${e.format()}"),
+    }
+    req.id = req.id.trim().clone()
+    req.name = req.name.trim().clone()
+    if action == .Logs && req.after_cursor.is_some() && pi.wire.count(args, "tailLines") > 0 {
+        fail failure(.ConflictingArguments { fields: ["afterCursor", "tailLines"] }, "The logs action accepts afterCursor or tailLines, not both.")
+    }
+    if action == .Wait && req.until.is_none() { fail missing(name, "until") }
+    if action is .Status | .Logs | .Wait | .Stop && req.id.is_empty() { fail missing(name, "id") }
+    if action == .Start {
+        if req.command.trim().is_empty() { fail missing(name, "command") }
+        if req.command.contains("\0") || req.cwd.contains("\0") { fail invalid(if req.command.contains("\0") { "command" } else { "cwd" }, "A process argument cannot contain a NUL byte.") }
+        if req.command.len() > 65536 {
+            fail invalid("command", "Background command must not exceed 64 KiB of UTF-8; write a longer script to a file and run that.")
+        }
+        if pi.kernel.units(req.name) > 256 { fail invalid("name", "Background task name must not exceed 256 characters.") }
+        if req.timeout_seconds is .Some(timeout) && (!timeout.is_finite() || timeout <= 0.0) {
+            fail invalid("timeoutSeconds", "Background timeout must be a positive finite number of seconds; omit it for no timeout.")
+        }
+    }
+    if action == .Wait { check_wait(req)? }
+    req.tail_lines = std.num.min(req.tail_lines, 2000)
+    req
+}
+
+test "stop and clear reject a stray nonempty id even when other fields are placeholders" {
+    for action in ["clear", "stop_all"] {
+        let wide = pi.wire.object([("action", pi.wire.string(action)), ("id", .Str("task-1"))])
+        assert (try parse(wide)) is .Err(e) && e.fault is .UnexpectedArgument { fields } && fields == ["id"]
+    }
+    let query = std.json.Value.parse(r#"{"action":"wait","id":"test","contains":[" ",""],"until":"exit","force":false,"afterCursor":0}"#)?
+    assert parse(query)?.contains.is_empty()
+}

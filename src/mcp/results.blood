@@ -1,0 +1,98 @@
+namespace pi.mcp
+
+priv fn save(temp: str, bytes: [u8], suffix: str) -> str needs { std.sys.Random, std.sys.Fs } fails { pi.Problem } {
+    let path = pi.scratch_path(temp, "pi-mcp", suffix)?
+    let file = pi.private_file(path) catch { e => fail pi.io_problem(e) }
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, bytes) catch { e => fail pi.io_problem(e) }
+    path
+}
+
+pub fn limit(mut output: pi.tools.Output, temp: str) needs { std.sys.Random, std.sys.Fs } {
+    let combined = pi.ai.text_content(output.content, "\n")
+    if combined.len() <= 20480 { return }
+    let start: u64 = 10240
+    let end = combined.len() - 10240
+    while !combined.is_char_boundary(start) { start -= 1 }
+    while !combined.is_char_boundary(end) { end += 1 }
+    let removed: u64 = 0
+    for _ in combined[start..end].chars() { removed += 1 }
+    let lines = combined.split("\n").len() - if combined.ends_with("\n") { 1 } else { 0 }
+    let text = "Warning: truncated output (original token count: ${(combined.len() + 3) / 4})\nTotal output lines: $lines\n\n"
+    text.push("${combined[..start]}…$removed chars truncated…${combined[end..]}")
+    match try save(temp, combined, ".txt") {
+        .Ok(file) => {
+            let details = output.details.clone() ?? pi.wire.object([])
+            output.details = .Some(pi.wire.overlay(details, pi.wire.object([("fullOutputPath", pi.wire.string(file))])))
+            text.push("\n\n[Full output: $file (read it with offset/limit)]")
+        },
+        .Err(e) => text.push("\n\n[Could not save the full output: ${e.message}]"),
+    }
+    let content: Vec<pi.ai.Block> = [pi.ai.Block.text(move text)]
+    for block in move std.mem.take(mut output.content) {
+        if block is .Image { .. } { content.push(move block) }
+    }
+    output.content = move content
+}
+
+priv fn resource_block(value: std.json.Value, temp: str) -> pi.ai.Block
+    needs { std.sys.Fs, std.sys.Random } fails { pi.Problem } {
+    if value.get_view("text").is_some() { return pi.ai.Block.text(pi.wire.text(value, "text")) }
+    let mime = pi.wire.text(value, "mimeType", "application/octet-stream")
+    let uri = pi.wire.text(value, "uri")
+    let data = pi.wire.text(value, "blob")
+    if mime.starts_with("image/") { return .Image { data, mime_type: mime } }
+    let bytes = std.enc.base64_decode_vec(data, .Standard) ?? fail pi.problem("Invalid MCP resource data.")
+    if mime.starts_with("text/") || mime.contains("json") || mime.contains("xml") {
+        return pi.ai.Block.text(std.text.from_utf8_lossy(bytes))
+    }
+    let file = save(temp, bytes, ".bin")?
+    pi.ai.Block.text("[Binary resource $uri ($mime, ${bytes.len()}B) saved to $file]")
+}
+
+pub fn result(server: str, name: str, payload: std.json.Value, temp: str) -> pi.tools.Outcome
+    needs { std.sys.Fs, std.sys.Random } fails { pi.Problem } {
+    let details = pi.wire.object([("server", pi.wire.string(server)), ("tool", pi.wire.string(name))])
+    let output = pi.tools.Output { content: [], details: .Some(details), structured_content: .Some(payload.clone()) }
+    for block in pi.wire.items(pi.wire.field(payload, "content")) {
+        match pi.wire.text(block, "type") {
+            "text" => output.content.push(pi.ai.Block.text(pi.wire.text(block, "text"))),
+            "image" => output.content.push(.Image {
+                data: pi.wire.text(block, "data"), mime_type: pi.wire.text(block, "mimeType"),
+            }),
+            "resource" => output.content.push(resource_block(pi.wire.field(block, "resource"), temp)?),
+            "resource_link" => {
+                let uri = pi.wire.text(block, "uri")
+                let title = pi.wire.text(block, "title", pi.wire.text(block, "name"))
+                output.content.push(pi.ai.Block.text("[Resource $uri \"$title\". Read it with read_mcp_resource (server \"$server\")]"))
+            },
+            "audio" => output.content.push(pi.ai.Block.text("[Audio: ${pi.wire.text(block, "mimeType")}]")),
+            _ => {},
+        }
+    }
+    if output.content.is_empty() {
+        let body = if payload.get_view("structuredContent") is .Some(value) { value.encode() } else { "(no content)" }
+        output.content.push(pi.ai.Block.text(move body))
+    }
+    limit(mut output, temp)
+    pi.tools.Outcome { output, is_error: pi.wire.flag(payload, "isError") }
+}
+
+pub fn resource_tool(name: str) -> bool {
+    name is "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource"
+}
+
+pub fn Pool.call(mut pool: Pool, call: Call, args: std.json.Value, temp: str) -> pi.tools.Outcome
+    needs { IO, std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { pi.Problem } {
+    // An expired HTTP session can replace a catalog while executing the
+    // request. Make that transport's tables writable before the handshake.
+    if pool.servers.any({ server => !server.session_id.is_empty() && server.connection is .Http(_) }) { pool.edit() }
+    if resource_tool(call.tool) { return resource_call(mut pool, call.tool, args, temp)? }
+    let (index, tool) = pool.lookup(call.tool) ?? fail pi.problem("Tool ${call.tool} not found")
+    let name = pool.tools(index) { table => table[tool].name.clone() }
+    let request = pi.wire.object([("name", pi.wire.string(name)), ("arguments", args.clone())])
+    let progress = Call { id: call.id.clone(), tool: call.tool.clone(), server: pool.servers[index].name.clone(), remote: name.clone() }
+    let data = pool.servers[index].request("tools/call", move request, progress)?
+    result(pool.servers[index].name, name, data, temp)?
+}

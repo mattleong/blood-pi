@@ -1,0 +1,147 @@
+namespace pi.cosmic
+
+/// Fit plain, whole contributions before applying terminal escapes. A
+/// shortened link never carries OSC 8, and a Git counter group stays intact.
+@derive(Copy, Eq)
+priv enum Side { Left, Right }
+
+priv struct Piece {
+    key: str,
+    text: str,
+    role: str,
+    priority: u64,
+    side: Side = .Left,
+    compact: str = "",
+    link: str = "",
+    prefix: str = "",
+    spans: Vec<(str, str)> = [],
+    order: u64 = 0,
+}
+
+priv fn add(mut pieces: Vec<Piece>, settings: Settings, move item: Piece) {
+    if item.text.is_empty() || !settings.visible(item.key) { return }
+    let exact = settings.order.find_index { key => item.key == key }
+    let group = exact ?? (settings.order.find_index { key => item.key.starts_with("$key.") } ?? 500)
+    item.order = group * 100 + pieces.len()
+    pieces.push(move item)
+}
+
+priv fn value_of(item: Piece, compact: bool) -> str {
+    if compact && !item.compact.is_empty() { item.compact.clone() } else { item.text.clone() }
+}
+
+priv fn styled(item: Piece, theme: pi.tui.Theme, compact: bool) -> str {
+    if !item.spans.is_empty() {
+        let parts: Vec<str> = []
+        for (role, text) in item.spans {
+            if compact && item.key == "git.lines" && text == "lines" { continue }
+            parts.push(theme.paint(role, text))
+        }
+        return std.text.join(parts, " ")
+    }
+    let value = value_of(item, compact)
+    if !item.prefix.is_empty() && value.starts_with(item.prefix) {
+        return "${theme.paint("warning", item.prefix)}${theme.paint(item.role, value[item.prefix.len()..].clone())}"
+    }
+    let painted = theme.paint(item.role, value)
+    if item.link.is_empty() { painted } else { "\x1b]8;;${item.link}\x1b\\$painted\x1b]8;;\x1b\\" }
+}
+
+priv fn room_after(total: u64, used: u64) -> u64 { total - std.num.min(total, used) }
+
+priv fn align(left: str, right: str, cells: u64) -> str {
+    if right.is_empty() { return left.clone() }
+    let width = pi.tui.width(pi.tui.plain(left)) + pi.tui.width(pi.tui.plain(right))
+    let pad = std.text.repeat(" ", room_after(cells, width))
+    "$left$pad$right"
+}
+
+priv fn side_width(pieces: Vec<Piece>, side: Side, compact: bool) -> u64 {
+    let cells: u64 = 0
+    for part in pieces {
+        if part.side != side { continue }
+        if cells > 0 { cells += 3 }
+        cells += pi.tui.width(value_of(part, compact))
+    }
+    cells
+}
+
+priv struct Fit {
+    keep: Vec<u64> = [],
+    clipped: str = "",
+    shortened: bool = false,
+    cells: u64 = 0,
+}
+
+priv fn fit(parts: Vec<Piece>, side: Side, cells: u64, compact: bool) -> Fit {
+    let block = Fit { cells: side_width(parts, side, compact) }
+    for i in 0..parts.len() {
+        if parts[i].side == side { block.keep.push(i) }
+    }
+    while block.cells > cells && block.keep.len() > 1 {
+        let low: u64 = 0
+        for i in 1..block.keep.len() {
+            if parts[block.keep[i]].priority < parts[block.keep[low]].priority { low = i }
+        }
+        let cut = block.keep.remove(low) ?? break
+        block.cells -= pi.tui.width(value_of(parts[cut], compact)) + 3
+    }
+    if block.cells > cells && !block.keep.is_empty() {
+        block.shortened = true
+        if cells > 0 {
+            let text = value_of(parts[block.keep[0]], compact)
+            let end = pi.tui.fit(text, cells - 1)
+            block.clipped = "${text[..end].trim_end()}…"
+        }
+        block.cells = pi.tui.width(block.clipped)
+    }
+    block
+}
+
+priv struct Line {
+    left: Fit,
+    right: Fit,
+    compact: bool,
+}
+
+priv fn Line.count(line: Line) -> u64 { line.left.keep.len() + line.right.keep.len() }
+
+priv fn Line.choose(parts: Vec<Piece>, width: u64, compact: bool) -> Line {
+    let reserved: u64 = 0
+    for item in parts {
+        if item.key is "model" | "branch" {
+            reserved = std.num.min((width + 1) / 2, pi.tui.width(value_of(item, compact)) + 2)
+            break
+        }
+    }
+    let right = fit(parts, .Right, width - reserved, compact)
+    let left = fit(parts, .Left, room_after(width, right.cells + (if right.cells > 0 { 2 } else { 0 })), compact)
+    Line { left, right, compact }
+}
+
+priv fn Fit.paint(block: Fit, parts: Vec<Piece>, theme: pi.tui.Theme, compact: bool) -> str {
+    if block.shortened { return theme.paint("text", block.clipped) }
+    let labels = [styled(parts[index], theme, compact) for index in block.keep]
+    std.text.join(labels, theme.paint("dim", " · "))
+}
+
+priv fn fitted(mut parts: Vec<Piece>, theme: pi.tui.Theme, width: u64, compact: bool, mut omitted: Set<str>) -> str {
+    parts.sort_by { a, b =>
+        if a.order < b.order { .Less } else if a.order > b.order { .Greater } else { .Equal }
+    }
+    let line = Line.choose(parts, width, compact)
+    let clipped = line.left.shortened || line.right.shortened
+    if !compact && (clipped || line.count() < parts.len()) {
+        let alternate = Line.choose(parts, width, true)
+        if clipped || alternate.count() > line.count() { line = move alternate }
+    }
+    for i in 0..parts.len() {
+        if !(line.left.cells > 0 && line.left.keep.contains(i) || line.right.cells > 0 && line.right.keep.contains(i)) {
+            let _ = omitted.insert(parts[i].key.clone())
+        }
+    }
+    let start = line.left.paint(parts, theme, line.compact)
+    let end = line.right.paint(parts, theme, line.compact)
+    if line.left.cells == 0 { return end }
+    align(start, end, width)
+}

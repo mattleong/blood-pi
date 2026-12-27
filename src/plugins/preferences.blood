@@ -1,0 +1,138 @@
+namespace pi.plugins
+
+@derive(Copy, Eq)
+pub enum Unit { Count, Bytes, Seconds, Millis }
+
+@derive(Copy, Eq)
+pub enum Format {
+    Toggle, Choice, Text, Quantity { unit: Unit, low: u64, high: u64 },
+}
+
+pub fn range(unit: Unit, low: u64, high: u64) -> Format { .Quantity { unit, low, high } }
+
+pub struct Field {
+    pub key: str,
+    pub label: str,
+    pub help: str,
+    pub format: Format,
+    pub values: Vec<str> = [],
+}
+
+pub fn setting(key: str, label: str, help: str, format: Format, move values: Vec<str> = []) -> Field {
+    if format == .Toggle && values.is_empty() { values = ["on", "off"] }
+    Field { key: key.clone(), label: label.clone(), help: help.clone(), format, values }
+}
+
+pub struct Sheet {
+    pub title: str,
+    pub command: str,
+    pub file: str,
+    pub fields: Vec<Field>,
+    pub defaults: std.json.Value,
+    pub project: bool = true,
+}
+
+priv fn scale(unit: Unit, suffix: str) -> Option<f64> {
+    if suffix.is_empty() { return .Some(1.0) }
+    if unit == .Bytes {
+        return match suffix {
+            "b" => .Some(1.0), "k" | "kb" | "kib" => .Some(1024.0),
+            "m" | "mb" | "mib" => .Some(1048576.0), "g" | "gb" | "gib" => .Some(1073741824.0), _ => .None,
+        }
+    }
+    if unit == .Count { return .None }
+    let millis = match suffix {
+        "ms" => 1.0, "s" => 1000.0, "m" => 60000.0, "h" => 3600000.0, _ => return .None,
+    }
+    .Some(if unit == .Seconds { millis / 1000.0 } else { millis })
+}
+
+/// Parse exactly representable quantities in the destination unit. Bare
+/// numbers use that unit and cannot be mixed with suffixed duration parts.
+pub fn quantity(raw: str, unit: Unit) -> Option<u64> {
+    let rest = std.text.lower(raw.trim())
+    let total = 0.0
+    let first = true
+    while !rest.is_empty() {
+        let i: u64 = 0
+        while i < rest.len() && (rest.byte(i) >= '0' && rest.byte(i) <= '9' || rest.byte(i) == '.') { i += 1 }
+        let value = std.num.parse_f64(rest[..i]) ?? return .None
+        if !value.is_finite() || value < 0.0 { return .None }
+        let suffix = rest[i..].trim()
+        let n: u64 = 0
+        while n < suffix.len() && suffix.byte(n) >= 'a' && suffix.byte(n) <= 'z' { n += 1 }
+        let name = suffix[..n].clone()
+        rest = suffix[n..].trim()
+        if name.is_empty() && (!first || !rest.is_empty()) { return .None }
+        if (unit == .Count || unit == .Bytes) && !rest.is_empty() { return .None }
+        total += value * (scale(unit, name) ?? return .None)
+        first = false
+    }
+    if first || !total.is_finite() || total > 9007199254740991.0 || total.to_u64().to_f64() != total { return .None }
+    .Some(total.to_u64())
+}
+
+priv fn unit_text(n: u64, unit: Unit) -> str {
+    if n == 0 && unit == .Bytes { return "0 B" }
+    if n == 0 && unit != .Count { return "0s" }
+    match unit {
+        .Count => "$n",
+        .Bytes if n % 1048576 == 0 => "${n / 1048576} MB",
+        .Bytes if n % 1024 == 0 => "${n / 1024} KB",
+        .Bytes => "$n B",
+        .Millis if n % 1000 != 0 => "${n}ms",
+        .Millis => unit_text(n / 1000, .Seconds),
+        .Seconds if n % 3600 == 0 => "${n / 3600}h",
+        .Seconds if n % 60 == 0 => "${n / 60}m",
+        .Seconds if n > 60 => "${n / 60}m ${n % 60}s",
+        .Seconds => "${n}s",
+    }
+}
+
+pub fn Field.parse(field: Field, raw: str) -> Option<std.json.Value> fails { pi.Problem } {
+    let text = raw.trim()
+    if text == "inherit" { return .None }
+    let key = field.key
+    match field.format {
+        .Toggle => match std.text.lower(text) {
+            "on" | "true" | "yes" => .Some(.Bool(true)),
+            "off" | "false" | "no" => .Some(.Bool(false)),
+            _ => fail pi.problem("$key must be on, off or inherit."),
+        },
+        .Text => {
+            if text.is_empty() || text.contains("\0") { fail pi.problem("Specify $key or inherit.") }
+            .Some(.Str(text))
+        },
+        .Choice => {
+            if !field.values.contains(text) { fail pi.problem("Expected $key to be one of ${std.text.join(field.values, ", ")}, or inherit.") }
+            .Some(.Str(text))
+        },
+        .Quantity { unit, low, high } => {
+            let n = quantity(text, unit)
+            if n is .Some(v) && v >= low && v <= high { return .Some(pi.wire.number(v)) }
+            fail pi.problem("$key must be from ${unit_text(low, unit)} to ${unit_text(high, unit)}, or inherit.")
+        },
+    }
+}
+
+pub fn Field.show(field: Field, value: std.json.Value) -> str {
+    if value is .Null { return "inherit" }
+    if field.format is .Quantity { unit, .. } && value.as_f64() is .Some(n) && n >= 0.0 && n < 1e15 {
+        return unit_text(n.to_u64(), unit)
+    }
+    if value is .Bool(b) { return if b { "on" } else { "off" } }
+    pi.tui.line(value.as_str() ?? value.encode())
+}
+
+pub fn Sheet.current(s: Sheet, cfg: pi.Config, project: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Stdio } {
+    let global = pi.wire.overlay(s.defaults, pi.optional_object(cfg.paths.global(s.file)))
+    if project && cfg.trusted && s.project { pi.wire.overlay(global, pi.optional_object(cfg.paths.project(s.file))) } else { global }
+}
+
+test "unit quantities accept binary sizes and compound times without truncation" {
+    assert quantity("1.5MiB", .Bytes) == .Some(1572864)
+    assert quantity("1m 30s", .Seconds) == .Some(90)
+    assert quantity("500ms", .Seconds).is_none()
+    assert quantity("1.5s", .Millis) == .Some(1500)
+    for invalid in ["1.5", "0.1k", "10x", "-1k", "k", "3 4", "", "NaN"] { assert quantity(invalid, .Bytes).is_none() }
+}

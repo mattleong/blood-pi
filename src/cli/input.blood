@@ -1,0 +1,110 @@
+namespace pi
+
+pub fn input_ready(timeout_ms: i32 = 0, signal: Option<std.os.BorrowedFd> = .None) -> bool needs { std.sys.Poll } {
+    let poller = std.sys.Poll.open() ?? return false
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, 0, .{ raw: 1 }, std.sys.Interest.of(.Readable)) ?? return false
+    if signal is .Some(fd) { std.sys.Poll.register_fd(mut poller, fd, .{ raw: 2 }, std.sys.Interest.of(.Readable)) ?? return false }
+    let events: Vec<std.sys.PollEvent> = []
+    let timeout: Option<u64> = if timeout_ms < 0 { .None } else { .Some(timeout_ms.to_u64() * 1_000_000) }
+    if (std.sys.Poll.wait(mut poller, mut events, timeout) ?? 0) == 0 { return false }
+    events.any { event => event.token.raw == 1 }
+}
+
+priv struct Frames {
+    priv direct: Option<bool> = .None,
+    priv lines: kernel.Lines = kernel.Lines.new(),
+    priv queued: Vec<str> = [],
+    priv compaction: Option<(RequestId, str)> = .None,
+    priv cancellations: Vec<RequestId> = [],
+    priv shells: Map<u64, RequestId> = Map.new(),
+}
+
+priv fn Frames.read(mut f: Frames, wait: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, Termination } fails { Problem } {
+    if f.direct.is_none() { f.direct = .Some(direct_stdin()) }
+    loop {
+        if f.lines.take("RPC command")? is .Some(line) { return .Some(move line) }
+        if f.lines.eof || Termination.status() != 0 { return .None }
+        if f.direct != .Some(true) && !Termination.readable(if wait { -1 } else { 0 }) {
+            if !wait { return .None }
+            continue
+        }
+        let count = std.sys.Stdio.read_in(mut f.lines.pending) catch { e => fail io_problem(e) }
+        f.lines.eof = count == 0
+    }
+}
+
+/// The same line buffer is used by both idle dispatch and live control polling.
+pub service Inbox {
+    fn next(wait: bool) -> Option<str> fails { Problem }
+    fn answer(id: str) -> std.json.Value fails { Problem }
+    fn ended() -> bool
+    fn after_idle(move target: RequestId)
+    fn defer_compaction(target: RequestId, instructions: str) -> bool
+    fn take_compaction() -> Option<(RequestId, str)>
+    fn track_shell(ticket: u64, move target: RequestId)
+    fn finish_shell(ticket: u64) -> Option<RequestId>
+    fn idle() fails { Problem }
+}
+
+priv fn discard_frames(move input: std.sync.Mutex<Frames>) {
+    let _ = std.sync.Mutex.into_inner(move input)
+}
+
+/// A regular file remains readable at EOF. A readiness event for stdin
+/// will never arrive on some kernels for a file or a null device.
+priv fn direct_stdin() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let stat = std.sys.stdin_stat() ?? return true
+    if stat.kind == .File { return true }
+    let character = (stat.mode & 0o170000) == 0o020000
+    character && !std.sys.Stdio.is_tty(0)
+}
+
+pub layer Inbox.Lines: Inbox needs { std.sys.Stdio, std.sys.Fs, Termination } {
+    let input: std.sync.Mutex<Frames> = std.sync.Mutex.new<Frames>(Frames {})
+    defer discard_frames(move input)
+    fn defer_compaction(target: RequestId, instructions: str) -> bool {
+        input.with { mut f =>
+            if f.compaction.is_some() { return false }
+            f.compaction = .Some((target.clone(), instructions.clone()))
+            true
+        }
+    }
+    fn take_compaction() -> Option<(RequestId, str)> {
+        input.with { mut f => std.mem.take(mut f.compaction) }
+    }
+    fn track_shell(ticket: u64, move target: RequestId) {
+        input.with { mut f => f.shells.insert(ticket, move target) }
+    }
+    fn finish_shell(ticket: u64) -> Option<RequestId> { input.with { mut f => f.shells.remove(ticket) } }
+    fn after_idle(move target: RequestId) { input.with { mut f => f.cancellations.push(move target) } }
+    fn idle() fails { Problem } {
+        let replies = input.with { mut f => std.mem.take(mut f.cancellations) }
+        for target in replies { target.ok()? }
+    }
+    fn ended() -> bool { input.with { mut frames => frames.lines.eof } }
+    fn next(wait: bool) -> Option<str> fails { Problem } {
+        let line: Option<str> = input.with { mut frames =>
+            if !frames.queued.is_empty() { return .Some(frames.queued.remove(0) ?? return .None) }
+            frames.read(wait)?
+        }
+        line
+    }
+
+    fn answer(id: str) -> std.json.Value fails { Problem } {
+        input.with { mut frames =>
+            loop {
+                let line = frames.read(true)? ?? return std.json.Value.Null
+                let response = std.json.Value.parse(line) ?? .Null
+                if wire.text(response, "type") == "extension_ui_response" && wire.text(response, "id") == id {
+                    if wire.flag(response, "cancelled") { return .Null }
+                    return response.get("confirmed") ?? wire.field(response, "value")
+                }
+                if frames.queued.len() >= 4096 { fail problem("RPC input queue is full.") }
+                let cancel = wire.text(response, "type") == "abort"
+                frames.queued.push(move line)
+                if cancel { return .Null }
+            }
+        }
+    }
+}

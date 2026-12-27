@@ -1,0 +1,279 @@
+namespace pi.background
+
+/// Half-open event range. A line tail can start inside its first event.
+/// Byte counts are raw retained UTF-8, excluding labels and separators.
+@derive(Copy)
+priv struct Slice {
+    first: u64 = 0,
+    end: u64,
+    offset: u64 = 0,
+    position: Position,
+}
+
+priv fn Log.first_line_whole(log: Log) -> bool {
+    let streams = [false, false]
+    for i in 0..log.chunks.len() {
+        let chunk = log.chunks.get(i) ?? break
+        let stream: u64 = if chunk.stderr { 1 } else { 0 }
+        if !streams[stream] && !chunk.starts_line { return false }
+        streams[stream] = true
+        if chunk.text.contains("\n") { return true }
+    }
+    !log.chunks.is_empty()
+}
+
+priv fn Log.window(log: Log, after: Option<u64>, lines: u64) -> Slice {
+    let count = log.chunks.len()
+    let slice = Slice { end: count, position: log.position(after) }
+    if after is .Some(cursor) {
+        let floor = slice.position.earliest_available_cursor
+        slice.first = std.num.min(count, std.num.max(floor, cursor) - floor)
+        return slice
+    }
+    let left = std.num.max(lines, 1)
+    let i = count
+    while i > 0 {
+        i -= 1
+        let event = log.chunks.get(i) ?? break
+        let j = event.text.len()
+        if i + 1 == count && event.text.ends_with("\n") { j -= 1 }
+        while j > 0 {
+            j -= 1
+            if event.text.byte(j) != 10 { continue }
+            left -= 1
+            if left == 0 {
+                if j + 1 == event.text.len() { slice.first = i + 1 }
+                else { slice.first = i; slice.offset = j + 1 }
+                return slice
+            }
+        }
+    }
+    if left > 1 || !log.first_line_whole() { slice.position.skipped_bytes = log.dropped }
+    slice
+}
+
+priv fn render(mut output: str, text: str, stderr: bool, previous: Option<bool>) {
+    let new_line = output.is_empty() || output.ends_with("\n")
+    if !new_line && previous != .Some(stderr) { output.push("\n"); new_line = true }
+    if !stderr { output.push(text); return }
+    if new_line { output.push("[stderr] ") }
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == 10 && i + 1 < text.len() {
+            output.push(text[start..i + 1])
+            output.push("[stderr] ")
+            start = i + 1
+        }
+    }
+    output.push(text[start..])
+}
+
+/// Whole events keep forward cursors resumable. Budget the largest
+/// possible transition between streams before joining the chosen range.
+priv fn Log.rendered(log: Log, from: u64, to: u64, offset: u64) -> str from {} {
+    let out = ""
+    let previous: Option<bool> = .None
+    for i in from..to {
+        let chunk = log.chunks.get(i) ?? break
+        let skip = if i == from { offset } else { 0 }
+        render(mut out, chunk.text[skip..], chunk.stderr, previous)
+        previous = .Some(chunk.stderr)
+    }
+    out
+}
+
+pub fn Log.page(log: Log, after: Option<u64>, lines: u64 = 200, bytes: u64 = 1048576, rows: u64 = 1048577) -> Page {
+    log.bounded(log.window(after, lines), after, bytes, rows)
+}
+
+priv fn Log.bounded(log: Log, slice: Slice, after: Option<u64>, bytes: u64, rows: u64) -> Page {
+    let forward = after.is_some()
+    let used: u64 = 0
+    let raw: u64 = 0
+    let height: u64 = 1
+    let count: u64 = 0
+    let pending: u64 = 0
+    let total = slice.end - slice.first
+    while count < total {
+        let i = if forward { slice.first + count } else { slice.end - count - 1 }
+        let chunk = log.chunks.get(i) ?? break
+        let offset = if i == slice.first { slice.offset } else { 0 }
+        let length = chunk.text.len() - offset
+        let delta = std.text.count(chunk.text[offset..], "\n") + 1
+        let cost = length + 1 + (if chunk.stderr { delta * 9 } else { 0 })
+        if count > 0 && (used + cost > bytes || height + delta > rows) { break }
+        used += cost
+        height += delta
+        raw += length
+        count += 1
+    }
+    let first = if forward { slice.first } else { slice.end - count }
+    let end = first + count
+    let offset = if first == slice.first { slice.offset } else { 0 }
+    let pos = slice.position
+    if forward && end < slice.end {
+        pos.next_cursor = pos.earliest_available_cursor + end
+        for i in end..slice.end {
+            if log.chunks.get(i) is .Some(event) { pending += event.text.len() }
+        }
+    } else if !forward {
+        pending = log.used - OVERHEAD * log.chunks.len() - raw
+        if first != slice.first { pos.skipped_bytes = 0; pos.skipped_bytes_is_lower_bound = false }
+    }
+    let output = log.rendered(first, end, offset)
+    let page = Page { position: pos, output, after, omitted: pending, truncated: pending > 0 }
+    if count == 1 && (page.output.len() > bytes || std.text.count(page.output, "\n") >= rows) {
+        let size = page.output.len()
+        let room = std.num.max(rows, 1) - 1
+        if forward {
+            let stop = std.num.min(size, bytes)
+            let breaks: u64 = 0
+            for i in 0..stop {
+                if page.output.byte(i) != 10 { continue }
+                if breaks == room { stop = i; break }
+                breaks += 1
+            }
+            while stop > 0 && stop < size && (page.output.byte(stop) & 192) == 128 { stop -= 1 }
+            page.output = page.output[..stop].clone()
+        } else { page.output = tail(page.output, room, bytes) }
+        page.cut_bytes = size - page.output.len()
+        page.cut_cursor = pos.earliest_available_cursor + end
+        page.truncated = page.truncated || page.cut_bytes != 0
+    }
+    page
+}
+
+/// Waits need the latest whole lines rather than a resumable event page.
+/// Only assemble enough recent text for a 4 KiB answer.
+pub fn Log.recent(log: Log) -> Page {
+    let slice = log.window(.None, 20)
+    let start = slice.end
+    let size: u64 = 0
+    while start > slice.first && size <= 4096 {
+        start -= 1
+        if log.chunks.get(start) is .Some(c) { size += c.text.len() }
+    }
+    let content = log.rendered(start, slice.end, if start == slice.first { slice.offset } else { 0 })
+    let text = tail(content, 20, 4096)
+    if content.len() > text.len() && content.byte(content.len() - text.len() - 1) != 10 {
+        if (try text.find("\n")) is .Ok(end) && end + 1 < text.len() { text = text[end + 1..].clone() }
+    }
+    Page { position: slice.position, output: text }
+}
+
+priv fn read_header(task: Snapshot, position: Position) -> str {
+    "[${task.id} state=${task.state.name()} cursor=${position.next_cursor} earliest=${position.earliest_available_cursor}]\n"
+}
+
+priv fn read_loss(position: Position, after: Option<u64>) -> str {
+    if position.skipped_bytes == 0 { return "" }
+    let lower = if position.skipped_bytes_is_lower_bound { "At least " } else { "" }
+    let size = pi.plugins.display_bytes(position.skipped_bytes)
+    let context = if after is .Some(cursor) { "of output after cursor $cursor was discarded before this read" }
+        else { "of the requested output was discarded" }
+    "[$lower$size $context; it cannot be recovered.]\n"
+}
+
+/// Model text is bounded by Pi's text and line budgets. CodeMode has a
+/// separate structured page. Each advances only through the events shown.
+pub fn Log.pages(log: Log, task: Snapshot, after: Option<u64>, lines: u64) -> (Page, Page) {
+    let slice = log.window(after, lines)
+    let reserve = read_header(task, slice.position).len() + read_loss(slice.position, after).len() + 320
+    let bytes = pi.tools.MAX_BYTES - std.num.min(reserve, pi.tools.MAX_BYTES)
+    let printed = log.bounded(slice, after, bytes, pi.tools.MAX_LINES - 3)
+    let data = if printed.cut_bytes != 0 || printed.truncated && printed.omitted > 0 {
+        log.page(after, lines)
+    } else { printed.clone() }
+    (move data, move printed)
+}
+
+priv fn Page.resume(page: Page) -> u64 {
+    if page.after.is_some() { page.position.next_cursor } else { page.position.earliest_available_cursor }
+}
+
+pub fn Page.omission(page: Page) -> std.json.Value {
+    let b = std.json.object()
+    b.push("omitted", .Str(if page.after.is_some() { "later" } else { "earlier" }))
+    b.push("omittedBytes", pi.wire.number(page.omitted))
+    b.push("resumeAfterCursor", pi.wire.number(page.resume()))
+    if page.cut_bytes != 0 { b.push("cutBytes", pi.wire.number(page.cut_bytes)) }
+    b.finish()
+}
+
+pub fn Page.message(page: Page, task: Snapshot) -> str {
+    let text = read_header(task, page.position)
+    text.push(read_loss(page.position, page.after))
+    if page.truncated {
+        let parts: Vec<str> = []
+        if page.cut_bytes != 0 {
+            let amount = pi.plugins.display_bytes(page.cut_bytes)
+            parts.push("Cursor ${page.cut_cursor} is larger than this result; $amount of it is not shown and cannot be paged.")
+        }
+        if page.omitted != 0 {
+            let cursor = page.resume()
+            let amount = pi.plugins.display_bytes(page.omitted)
+            parts.push(if page.after.is_some() {
+                "More output follows: $amount retained after cursor $cursor. Continue with afterCursor=$cursor."
+            } else {
+                "Showing the newest output; $amount of earlier retained output is not shown. Read it from afterCursor=$cursor."
+            })
+        }
+        text.push("[${std.text.join(parts, " ")}]\n")
+    }
+    text.push(if page.output.is_empty() { "(no new output)" } else { page.output })
+    text
+}
+
+test "forward log pages join at event boundaries with independent text and structured cursors" {
+    let log = Log {}
+    let block = std.text.repeat("💡", 1000)
+    let snapshot = Snapshot { id: "task-0000000001", command: "log", cwd: "/", started_at: 1, state: .Exited }
+    for i in 0..300 { log.append(block, false, i, 2097152) }
+    let (data, text) = log.pages(snapshot, .Some(0), 200)
+    assert data.truncated && text.truncated
+    assert data.position.next_cursor == 262 && text.position.next_cursor == 12
+    assert text.message(snapshot).len() <= pi.tools.MAX_BYTES
+    assert text.omitted == 1152000 && data.omitted == 152000
+    assert pi.wire.count(text.omission(), "resumeAfterCursor") == 12
+    let last = log.page(.Some(data.position.next_cursor))
+    assert !last.truncated && last.position.next_cursor == log.cursor
+    let together = data.output.clone()
+    together.push(last.output)
+    assert together == std.text.repeat(block, 300)
+    let recent = log.page(.None)
+    assert recent.position.next_cursor == 300 && recent.resume() == 0 && recent.omitted == data.omitted
+}
+
+test "text pages track raw retained bytes when adding stderr labels and trimming inside an event" {
+    let log = Log {}
+    log.append("a\n\n", false, 1, 4096)
+    log.append("last\nerr\n", true, 1, 4096)
+    let snapshot = Snapshot { id: "task-0000000001", command: "log", cwd: "/", started_at: 1, state: .Exited }
+    let two = log.page(.None, 2)
+    assert two.output == "[stderr] last\n[stderr] err\n"
+    assert two.truncated && two.omitted == 3
+    let last = log.page(.None, 1)
+    assert last.output == "[stderr] err\n" && last.omitted == 8
+    assert last.message(snapshot).contains("8 bytes of earlier retained output")
+    let empty = log.page(.Some(2))
+    assert !empty.truncated && empty.message(snapshot).ends_with("(no new output)")
+}
+
+test "a whole oldest line is available despite eviction and a partial one reports its lost prefix" {
+    let log = Log {}
+    log.append("first\n", false, 1, 4096)
+    log.append("second\n", false, 2, 4096)
+    let _ = log.drop_one()
+    assert log.page(.None, 1).position.skipped_bytes == 0
+    assert log.page(.None, 2).position.skipped_bytes == 6
+    log.append("sen", false, 3, 4096)
+    log.append("tence\n", false, 4, 4096)
+    let _ = log.drop_one()
+    let _ = log.drop_one()
+    assert log.page(.None, 1).position.skipped_bytes == 16
+    assert log.page(.Some(1)).position.skipped_bytes == 10
+    log.trim_evictions(2)
+    let position = log.page(.Some(1)).position
+    assert position.skipped_bytes == 3 && position.skipped_bytes_is_lower_bound
+    assert log.page(.Some(0)).position.skipped_bytes == 16
+}

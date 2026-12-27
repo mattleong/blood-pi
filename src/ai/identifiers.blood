@@ -1,0 +1,114 @@
+namespace pi.ai
+
+/// Stable IDs for replay follow Pi's two 32-bit accumulators over UTF-16.
+/// These values are provider labels, never credentials.
+priv fn base36(n: u32) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let value = n
+    let result = ""
+    loop {
+        let index = (value % 36).to_u64()
+        result = "${digits[index..index + 1]}$result"
+        value /= 36
+        if value == 0 { return result }
+    }
+}
+
+priv fn mix_unit(mut a: u32, mut b: u32, unit: u32) {
+    a = (a ^ unit).wrapping_mul(2654435761)
+    b = (b ^ unit).wrapping_mul(1597334677)
+}
+
+priv fn short_hash(seed: str) -> str {
+    let a: u32 = 0xdeadbeef
+    let b: u32 = 0x41c6ce57
+    for c in seed.chars() {
+        if c <= 0xffff { mix_unit(mut a, mut b, c) }
+        else {
+            let scalar = c - 0x10000
+            mix_unit(mut a, mut b, 0xd800 + (scalar >> 10))
+            mix_unit(mut a, mut b, 0xdc00 + (scalar & 1023))
+        }
+    }
+    a = (a ^ (a >> 16)).wrapping_mul(2246822507) ^ (b ^ (b >> 13)).wrapping_mul(3266489909)
+    b = (b ^ (b >> 16)).wrapping_mul(2246822507) ^ (a ^ (a >> 13)).wrapping_mul(3266489909)
+    "${base36(b)}${base36(a)}"
+}
+
+priv fn clean_id(id: str, max: u64 = 64, trim: bool = false) -> str {
+    let clean = ""
+    for scalar in id.chars() {
+        if clean.len() >= max { break }
+        if scalar < 128 && (std.text.is_ascii_alnum(scalar.to_u8()) || scalar == 45 || scalar == 95) {
+            std.text.push_scalar(mut clean, scalar)
+        } else {
+            clean.push("_")
+            if scalar > 0xffff && clean.len() < max { clean.push("_") }
+        }
+    }
+    if !trim { return clean }
+    let end = clean.len()
+    while end > 0 && clean.byte(end - 1) == '_' { end -= 1 }
+    clean[..end].clone()
+}
+
+priv fn mistral_id(id: str, attempt: u64 = 0) -> str {
+    let normalized = ""
+    for c in id.chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { std.text.push_scalar(mut normalized, c) }
+    }
+    if attempt == 0 && normalized.len() == 9 { return normalized }
+    if normalized.is_empty() { normalized = id.clone() }
+    if attempt > 0 { normalized.push(":$attempt") }
+    let hash = short_hash(normalized)
+    hash[..std.num.min(hash.len(), 9)].clone()
+}
+
+priv fn foreign_id(m: Model, source: Assistant, id: str, mut used: Set<str>) -> str {
+    match m.api {
+        "mistral-conversations" => {
+            let attempt: u64 = 0
+            loop {
+                let label = mistral_id(id, attempt)
+                if used.insert(label.clone()) { return label }
+                attempt += 1
+            }
+        },
+        "anthropic-messages" | "bedrock-converse-stream" => clean_id(id),
+        "google-generative-ai" | "google-vertex" if google_ids(m) => clean_id(id),
+        "openai-completions" => {
+            if (try std.text.split_once(id, "|")) is .Ok(parts) {
+                let prefix = clean_id(parts.before, 40)
+                let suffix = clean_id(parts.after, 40)
+                if suffix.is_empty() { return prefix }
+                if prefix.len() + suffix.len() < 40 { return "${prefix}_$suffix" }
+                let hash = short_hash(id)
+                let end = std.num.min(8, hash.len())
+                let start = std.num.min(39 - end, prefix.len())
+                return "${prefix[..start]}_${hash[..end]}"
+            }
+            if m.provider == "openai" && id.len() > 40 { return clean_id(id, 40) }
+            id.clone()
+        },
+        "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => {
+            let compound = m.provider is "openai" | "openai-codex" | "opencode" || m.provider == "azure" && m.api == "azure-openai-responses"
+            if compound && (try std.text.split_once(id, "|")) is .Ok(parts) {
+                let item = if source.provider != m.provider || source.api != m.api { "fc_${short_hash(parts.after)}" }
+                    else { clean_id(parts.after, 64, true) }
+                if !item.starts_with("fc_") { item = clean_id("fc_$item", 64, true) }
+                return "${clean_id(parts.before, 64, true)}|$item"
+            }
+            clean_id(id, 64, true)
+        },
+        _ => id.clone(),
+    }
+}
+
+test "IDs match JavaScript replay across Unicode and foreign provider boundaries" {
+    assert short_hash("12345") == "199tfwb1y8fbit"
+    assert short_hash("🥧") == "luaxth1p8cy26"
+    assert short_hash("toolcall0") == "135hokky26qx7"
+    assert mistral_id("toolcall:0") == "toolcall0"
+    assert mistral_id("123-456_789") == "123456789"
+    assert clean_id("call+1/=|abc__") == "call_1___abc__"
+}

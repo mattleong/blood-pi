@@ -1,0 +1,235 @@
+namespace pi
+
+/// The session picker needs message text, names and parent links. Read a
+/// single JSONL record at a time and leave system prompts, image bytes,
+/// thinking content and tool output out of the search index.
+priv struct SessionSummary {
+    info: SessionInfo,
+    identity: str,
+    parent: str = "",
+    local: bool = true,
+    activity: i64 = 0,
+    first: str = "",
+    name: str = "",
+    text: str = "",
+    count: u64 = 0,
+}
+
+priv fn SessionSummary.include(mut row: SessionSummary, bytes: [u8]) {
+    let entry = std.json.decode_value_bytes(bytes, 128) ?? return
+    match wire.text(entry, "type") {
+        "session_info" => row.name = wire.text(entry, "name").trim(),
+        "message" => {
+            let msg = entry.get_view("message") ?? return
+            row.count += 1
+            let role = wire.text(msg, "role")
+            if !(role is "assistant" | "user") { return }
+            let ms = wire.field(msg, "timestamp").as_u64() ?? session_ms(wire.text(entry, "timestamp"))
+            if ms <= 8_640_000_000_000_000 { row.activity = std.num.max(row.activity, ms.to_i64()) }
+            let content = msg.get_view("content") ?? return
+            let lines: Vec<str> = []
+            match content {
+                .Str(s) => lines.push(s.clone()),
+                .List { items } => {
+                    for i in 0..items.len() {
+                        let block = items.get(i)
+                        if wire.text(block, "type") == "text" { lines.push(wire.text(block, "text")) }
+                    }
+                },
+                _ => {},
+            }
+            let text = std.text.join(lines, "\n")
+            if role == "user" && row.first.is_empty() { row.first = tui.clip(tui.line(text).trim(), 250) }
+            if !row.text.is_empty() { row.text.push("\n") }
+            row.text.push(std.text.lower(text))
+        },
+        _ => {},
+    }
+}
+
+priv fn session_ms(text: str) -> u64 {
+    let instant = std.time.parse_rfc3339(text) ?? return 0
+    std.num.max(0, instant.ns).to_u64() / 1_000_000
+}
+
+/// Normalize existing files and directory aliases while preserving the
+/// original session path for I/O and display.
+priv fn session_identity(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    std.sys.Fs.resolve(path) ?? path.clone()
+}
+
+priv fn summarize_file(move info: SessionInfo) -> Option<SessionSummary> needs { std.sys.Fs, Progress } {
+    let fd = std.sys.Fs.open(info.path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? return .None
+    if stat.kind != .File { return .None }
+    let identity = session_identity(info.path)
+    let parent = session_identity(info.header.parent_session)
+    let index = SessionSummary { info, identity, parent }
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let pending = std.bytes.Bytes.new()
+    let remaining = stat.len
+    while remaining > 0 {
+        if Progress.cancelled() { return .None }
+        buf.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut buf, std.num.min(remaining, 65536)) ?? return .None
+        if n == 0 { break }
+        remaining -= n
+        let bytes = buf.view_of()
+        let i: u64 = 0
+        while i < n {
+            let end = std.bytes.find_byte(bytes, i, n, '\n')
+            if pending.len() == 0 && end < n { index.include(bytes[i..end]) }
+            else {
+                pending.push_bytes(bytes[i..end])
+                if end < n { index.include(pending.view_of()); pending.clear() }
+            }
+            i = end + 1
+        }
+    }
+    if !pending.is_empty() { index.include(pending.view_of()) }
+    if index.activity <= 0 {
+        let created = session_ms(index.info.header.timestamp)
+        index.activity = if created > 0 { created.to_i64() } else { index.info.modified / 1_000_000 }
+    }
+    .Some(index)
+}
+
+priv struct SessionScan {
+    directory: str,
+    cwd: str,
+    other: str = "",
+    custom: bool,
+}
+
+priv struct SessionBatch {
+    all: bool,
+    loaded: u64,
+    total: u64,
+    rows: Vec<SessionSummary>,
+}
+
+priv fn session_files(dir: str, mut paths: Vec<str>) needs { std.sys.Fs, Progress } {
+    let names = std.sys.Fs.list(dir) ?? return
+    for item in names {
+        if Progress.cancelled() { break }
+        if item.kind == .File && item.name.ends_with(".jsonl") { paths.push(std.path.join(dir, item.name)) }
+    }
+}
+
+/// Publish the current folder first. Other projects are not even enumerated
+/// until the user requests them. The owner merges each batch exactly once.
+priv fn scan_folder(scan: SessionScan, all: bool, batches: std.sync.Channel<SessionBatch>)
+    needs { std.sys.Fs, std.sys.Clock, Progress, kernel.Dispatcher } {
+    let paths: Vec<str> = []
+    if all {
+        let dirs = std.sys.Fs.list(scan.other) ?? []
+        let here = session_identity(scan.directory)
+        for dir in dirs {
+            if Progress.cancelled() { return }
+            if dir.kind != .Dir { continue }
+            let path = std.path.join(scan.other, dir.name)
+            if session_identity(path) != here { session_files(path, mut paths) }
+        }
+    } else { session_files(scan.directory, mut paths) }
+    if !scan.custom && (try std.path.parent(scan.other)) is .Ok(agent) {
+        for info in move root_sessions(agent, scan.other) {
+            let local = session_identity(info.header.cwd) == scan.cwd
+            if local != all { paths.push(info.path.clone()) }
+        }
+    }
+    paths.sort()
+    let total = paths.len()
+    let loaded: u64 = 0
+    let tick = std.sys.Clock.now()
+    let rows: Vec<SessionSummary> = []
+    while !paths.is_empty() {
+        if Progress.cancelled() { return }
+        let path = paths.pop() ?? break
+        loaded += 1
+        if session_header(path) is .Some(info) && summarize_file(info) is .Some(row) {
+            let local = !all && (!scan.custom || session_identity(row.info.header.cwd) == scan.cwd)
+            rows.push(SessionSummary { local, ..row })
+        }
+        let now = std.sys.Clock.now()
+        if loaded < total && (loaded == 16 || now - tick >= 100_000_000) {
+            let batch = SessionBatch { all, loaded, total, rows: std.mem.take(mut rows) }
+            if batches.send(move batch) is .Err(_) { return }
+            kernel.Dispatcher.notify()
+            tick = now
+        }
+    }
+    let _ = batches.send(SessionBatch { all, loaded, total, rows })
+    kernel.Dispatcher.notify()
+}
+
+priv fn scan_sessions(scan: SessionScan, requests: std.sync.Channel<bool>, batches: std.sync.Channel<SessionBatch>)
+    needs { std.sys.Fs, std.sys.Clock, Progress, kernel.Dispatcher } {
+    scan_folder(scan, false, batches)
+    if scan.custom || Progress.cancelled() { return }
+    let _ = requests.recv() ?? return
+    scan_folder(scan, true, batches)
+}
+
+priv struct ThreadRow {
+    index: u64,
+    prefix: str,
+}
+
+/// The newest activity in a subtree orders the whole group. Propagate
+/// ranks from leaves upward without recursion. Imported cycles have no
+/// natural root; a final visited walk emits those components once each.
+priv fn thread_order(sessions: Vec<SessionSummary>, threaded: bool, all: bool, named: bool) -> Vec<ThreadRow> {
+    let visible = [i for i in 0..sessions.len() if (all || sessions[i].local) && (!named || !sessions[i].name.is_empty())]
+    if !threaded { return [ThreadRow { index: i, prefix: "" } for i in visible] }
+    let paths: Map<str, u64> = Map.new()
+    let children: Vec<Vec<u64>> = []
+    let parent: Vec<Option<u64>> = []
+    for i in 0..sessions.len() {
+        children.push([])
+        parent.push(.None)
+    }
+    for i in visible { paths.insert(sessions[i].identity.clone(), i) }
+    let roots: Vec<u64> = []
+    for i in visible {
+        if (try paths.get(sessions[i].parent)) is .Ok(p) && p != i {
+            children[p].push(i)
+            parent[i] = .Some(p)
+        } else { roots.push(i) }
+    }
+    let rank = [s.activity for s in sessions]
+    let counts = [v.len() for v in children]
+    let pending = [i for i in visible if counts[i] == 0]
+    while !pending.is_empty() {
+        let i = pending.pop() ?? break
+        let p = parent[i] ?? continue
+        rank[p] = std.num.max(rank[p], rank[i])
+        counts[p] -= 1
+        if counts[p] == 0 { pending.push(p) }
+    }
+    roots.sort_by_key { i => -rank[i] }
+    for i in 0..sessions.len() {
+        if children[i].len() > 1 { children[i].sort_by_key { child => -rank[child] } }
+        if counts[i] != 0 { roots.push(i) }
+    }
+    let visited: Set<u64> = Set.new()
+    let rows: Vec<ThreadRow> = []
+    for root in roots {
+        let stack: Vec<(u64, str, str)> = [(root, "", "")]
+        while !stack.is_empty() {
+            let (i, lead, marker) = stack.pop() ?? break
+            if visited.contains(i) { continue }
+            let _ = visited.insert(i)
+            rows.push(ThreadRow { index: i, prefix: "$lead$marker" })
+            let next = if lead.len() >= 64 || marker.is_empty() { lead.clone() }
+                else if marker == "└─ " { "$lead   " } else { "$lead│  " }
+            let n = children[i].len()
+            while n > 0 {
+                n -= 1
+                stack.push((children[i][n], next.clone(), if n + 1 == children[i].len() { "└─ " } else { "├─ " }))
+            }
+        }
+    }
+    rows
+}

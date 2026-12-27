@@ -1,0 +1,428 @@
+namespace pi.tui
+
+@derive(Copy, Eq)
+priv enum Kind { User, Assistant, Markdown, Thinking, Pending, Success, Error, Shell, Notice, Warning, Info, Summary }
+
+priv struct Bubble {
+    priv kind: Kind,
+    priv heading: str = "",
+    priv body: str = "",
+    priv detail: str = "",
+    priv report: bool = false,
+    priv dim: bool = false,
+    priv warm: Option<f64> = .None,
+    priv card: Option<ToolCard> = .None,
+    priv images: Vec<u64> = [],
+    priv toggle: Option<bool> = .None,
+}
+
+pub struct Chat {
+    priv items: Vec<Bubble> = [],
+    priv tools: Map<str, u64> = Map.new(),
+    priv agent_questions: Vec<QuestionRow> = [],
+    priv peers: pi.intercom.Names = pi.intercom.Names.new(),
+    priv streaming: Option<u64> = .None,
+    priv provisional: Map<u64, u64> = Map.new(),
+    priv running: Map<str, (u64, u64)> = Map.new(),
+    priv tick_at: u64 = 0,
+    pub format: MarkdownStyle = MarkdownStyle {},
+    pub policy: Option<pi.previews.Policy> = .None,
+    priv syntax: Option<Theme> = .None,
+    priv shells: ShellQueue = ShellQueue {},
+    pub expand_key: str = "ctrl+o",
+    pub interrupt_key: str = "escape",
+    priv offsets: Vec<u64> = [],
+    priv columns: u64 = 0,
+    pub rows: Vec<str> = [],
+    pub gallery: Gallery = Gallery {},
+    pub revision: u64 = 0,
+    pub report_due: bool = false,
+    pub expanded: bool = false,
+    pub hide_thinking: bool = false,
+    pub padding: u64 = 1,
+}
+
+pub fn Chat.new(hide: bool = false, padding: u64 = 1) -> Chat {
+    Chat { hide_thinking: hide, padding }
+}
+
+/// A font change can rescale images without changing the text grid.
+pub fn Chat.update_cells(mut chat: Chat, cells: CellSize) -> bool {
+    if chat.gallery.cells == cells { return false }
+    chat.gallery.cells = cells
+    chat.invalidate()
+    true
+}
+
+pub fn Chat.invalidate(mut chat: Chat, from: u64 = 0) {
+    hide_shells(mut chat)
+    if from == 0 { chat.syntax = .None }
+    if from >= chat.offsets.len() { return }
+    let first = chat.offsets[from]
+    if chat.gallery.positions.find_index({ p => p.y >= first }) is .Some(index) { chat.gallery.positions.truncate(index) }
+    chat.rows.truncate(first)
+    chat.offsets.truncate(from)
+}
+
+pub fn Chat.note(mut chat: Chat, message: str, level: str = "info") {
+    let kind: Kind = match level {
+        "warning" => .Warning, "error" => .Error, "markdown" | "session" => .Markdown, "notice" => .Notice, _ => .Info,
+    }
+    let report = level == "session"
+    if report { chat.report_due = true }
+    chat.items.push(Bubble { kind, body: message.clone(), report })
+}
+
+pub fn Chat.complete_reports(mut chat: Chat, report: str) {
+    if !chat.report_due { return }
+    for i in 0..chat.items.len() {
+        if !chat.items[i].report { continue }
+        chat.invalidate(i)
+        chat.items[i].body = report.clone()
+        chat.items[i].report = false
+    }
+    chat.report_due = false
+}
+
+/// Adjacent refresh receipts with the same reason are a single rolling
+/// cost line. Any intervening turn, status or different note starts a new one.
+pub fn Chat.warmed(mut chat: Chat, cost: f64, note: str) {
+    let n = chat.items.len()
+    if n > 0 && chat.items[n - 1].detail == note && chat.items[n - 1].warm is .Some(old) {
+        let total = old + cost
+        chat.invalidate(n - 1)
+        chat.items[n - 1].warm = .Some(total)
+        chat.items[n - 1].body = pi.warmed(total, note)
+    } else {
+        chat.items.push(Bubble { kind: .Info, body: pi.warmed(cost, note), detail: note.clone(), warm: .Some(cost) })
+    }
+}
+
+priv fn Chat.tool(mut chat: Chat, id: str, name: str, args: std.json.Value) -> u64 {
+    if (try chat.tools.get(id)) is .Ok(existing) { return existing }
+    let index = chat.items.len()
+    chat.tools.insert(id.clone(), index)
+    chat.items.push(Bubble { kind: .Pending, card: .Some(tool_card(name, args, chat.policy, chat.peers)) })
+    index
+}
+
+priv fn Chat.tool_output(mut chat: Chat, id: str, name: str, content: Vec<pi.ai.Block>, details: Option<std.json.Value>, kind: Kind, duration: Option<u64> = .None, recorded_at: u64 = 0) {
+    let i = chat.tool(id, name, .Null)
+    chat.invalidate(i)
+    chat.items[i].kind = kind
+    let card = std.mem.take(mut chat.items[i].card) ?? return
+    card.duration = duration
+    let body = pi.ai.text_content(content)
+    if details is .Some(data) {
+        card.file = pi.wire.text(data, "fullOutputPath")
+        card.unsupported = pi.wire.text(data, "imageUnsupportedByModel")
+        if name == "codemode" && card.native.is_none() {
+            let calls = pi.wire.field(data, "calls")
+            card.calls = std.json.decode<Vec<pi.codemode.Call>>(calls.encode()) ?? []
+        }
+    }
+    let header: pi.previews.Header = if name == "codemode" { pi.previews.program_header(content) } else { .Missing }
+    if header != .Missing && content[0] is .Text { text, .. } {
+        let at = std.num.min(text.len() + 1, body.len())
+        body = body[at..].clone()
+    }
+    if name == "edit" && card.native.is_none() && details is .Some(data) { body = pi.wire.text(data, "diff", body) }
+    if kind != .Pending { let _ = chat.running.remove(id) }
+    if card.native.is_some() && chat.policy is .Some(policy) {
+        let native = std.mem.take(mut card.native) ?? return
+        let entry = native.take()
+        if entry.name == name {
+            let state: pi.previews.State = match kind { .Error => .Error, .Pending => .Running, _ => .Ok }
+            entry.recorded_at = recorded_at
+            entry.script = header
+            if entry.renderer is .Mcp | .Resource {
+                entry.image_count = 0
+                for part in content { if part is .Image { .. } { entry.image_count += 1 } }
+            }
+            entry.text_only = content.len() == 1 && content[0] is .Text { .. }
+            entry.result(policy.settings, state, body, details)
+            if entry.renderer == .Image { entry.image_result(policy, content) }
+            if entry.session is .Some(report) { chat.peers.remember(report.view()) }
+            card.native = .Some(std.Box.new(move entry))
+        } else { card = tool_card(name, .Null) }
+    }
+    chat.items[i].card = .Some(move card)
+    chat.items[i].images.clear()
+    for b in content {
+        if b is .Image { data, mime_type } {
+            if remember(mut chat.gallery, data) is .Some(index) { chat.items[i].images.push(index) }
+            else { body.push("\n[Image: [${line(mime_type)}]]") }
+        }
+    }
+    chat.items[i].body = body
+}
+
+priv fn replay_tool(policy: pi.previews.Policy, args: std.json.Value, result: pi.ai.ToolResult) -> Chat {
+    let chat = Chat { policy: .Some(policy.clone()) }
+    let _ = chat.tool(result.tool_call_id, result.tool_name, args)
+    chat.message(.ToolResult(result.clone()))
+    chat
+}
+
+pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
+    match message {
+        .User { content, .. } => {
+            let body = pi.ai.text_content(content)
+            chat.items.push(Bubble { kind: .User, body })
+        },
+        .Assistant(a) => {
+            let notices: Vec<Bubble> = []
+            if chat.streaming is .Some(start) {
+                chat.invalidate(start)
+                // Only the model's provisional bubbles are being replaced.
+                // Commands and notices received alongside the stream survive.
+                while chat.items.len() > start {
+                    let item = chat.items.pop() ?? break
+                    if item.kind is .Assistant | .Thinking | .Pending { continue }
+                    notices.push(move item)
+                }
+                chat.streaming = .None
+                chat.provisional.clear()
+            }
+            for block in a.content {
+                match block {
+                    .Text { text, .. } if !text.trim().is_empty() => chat.items.push(Bubble { kind: .Assistant, body: text.clone() }),
+                    .Thinking { thinking, .. } => chat.items.push(Bubble { kind: .Thinking, body: thinking.clone() }),
+                    .ToolCall { id, name, arguments, .. } => {
+                        // Providers may reuse an id on a later turn.
+                        let _ = chat.tools.remove(id)
+                        let _ = chat.tool(id, name, arguments)
+                    },
+                    _ => {},
+                }
+            }
+            if a.stop_reason == .Error { chat.note(a.error_message, "error") }
+            else if a.stop_reason == .Aborted { chat.note("Aborted", "warning") }
+            else if a.stop_reason == .Length { chat.note("Response reached the output token limit.", "warning") }
+            notices.reverse()
+            chat.items.append_move(move notices)
+        },
+        .ToolResult(r) => chat.tool_output(r.tool_call_id, r.tool_name, r.content, r.details, if r.is_error { .Error } else { .Success }, r.duration_ms, r.timestamp),
+        .BashExecution(shell) => chat.finish_shell(shell),
+        .Custom { custom_type, content, display: true, details, .. } => {
+            let images: Vec<u64> = []
+            let labels: Vec<str> = []
+            for block in content {
+                if block is .Image { data, mime_type } {
+                    if remember(mut chat.gallery, data) is .Some(index) {
+                        images.push(index)
+                        if !chat.gallery.enabled || chat.gallery.protocol == .None { labels.push(chat.gallery.pictures[index].label.clone()) }
+                    } else { labels.push("[Image: [${line(mime_type)}]]") }
+                }
+            }
+            if chat.policy is .Some(policy) && pi.previews.Entry.message(policy, custom_type, details) is .Some(e) {
+                if e.name == "pi-subagents-question" { chat.track_question(mut e) }
+                if e.renderer == .Image { e.image_result(policy, content) }
+                if e.session is .Some(report) { chat.peers.remember(report.view()) }
+                let card = ToolCard { title: Rich {}, view: .Custom(""), native: .Some(std.Box.new(move e)) }
+                chat.items.push(Bubble { kind: .Notice, card: .Some(move card), images })
+            } else {
+                let body = pi.ai.text_content(content)
+                for label in labels { body.push("\n$label") }
+                chat.items.push(Bubble { kind: .Notice, heading: custom_type.clone(), body, images })
+            }
+        },
+        .CompactionSummary { summary, .. } => chat.items.push(Bubble { kind: .Summary, heading: "Compacted context", body: summary.clone() }),
+        .BranchSummary { summary, .. } => chat.items.push(Bubble { kind: .Summary, heading: "Branch summary", body: summary.clone() }),
+        _ => {},
+    }
+}
+
+priv fn Chat.delta(mut chat: Chat, kind: Kind, text: str) {
+    let n = chat.items.len()
+    if n == 0 || chat.streaming == .Some(n) || chat.items[n - 1].kind != kind {
+        chat.items.push(Bubble { kind, body: text.clone() })
+    } else {
+        chat.invalidate(n - 1)
+        chat.items[n - 1].body.push(text)
+    }
+}
+
+pub fn Chat.event(mut chat: Chat, event: pi.Event, now: u64 = 0) {
+    match event {
+        .MessageStart(.Assistant(_)) => chat.streaming = .Some(chat.items.len()),
+        .MessageEnd(message) => chat.message(message),
+        .MessageUpdate { assistant_message_event, .. } => match assistant_message_event {
+            .TextDelta { delta, .. } => chat.delta(.Assistant, delta),
+            .ThinkingDelta { delta, .. } => chat.delta(.Thinking, delta),
+            .ToolcallStart { content_index, tool_name, .. } if chat.streaming.is_some() => {
+                if chat.policy is .Some(p) && p.resolve(tool_name).is_some() {
+                    chat.provisional.insert(content_index, chat.items.len())
+                    chat.items.push(Bubble { kind: .Pending, card: .Some(tool_card(tool_name, .Null, chat.policy, chat.peers)) })
+                }
+            },
+            .ToolcallEnd { content_index, tool_call } => {
+                if chat.provisional.remove(content_index) is .Some(i) && i < chat.items.len() &&
+                    tool_call is .ToolCall { name, arguments, .. } {
+                    chat.invalidate(i)
+                    chat.items[i].card = .Some(tool_card(name, arguments, chat.policy, chat.peers))
+                }
+            },
+            _ => {},
+        },
+        .ToolExecutionStart { parent_tool_call_id, .. } | .ToolExecutionUpdate { parent_tool_call_id, .. } |
+        .ToolExecutionEnd { parent_tool_call_id, .. } if !parent_tool_call_id.is_empty() => {},
+        .ToolExecutionStart { tool_call_id, tool_name, args, .. } => {
+            let i = chat.tool(tool_call_id, tool_name, args)
+            if now != 0 && chat.policy is .Some(p) && p.settings.tool_call_timing && p.resolve(tool_name).is_some() {
+                chat.running.insert(tool_call_id.clone(), (i, now))
+            }
+        },
+        .ToolExecutionUpdate { tool_call_id, tool_name, partial_result, .. } =>
+            chat.tool_output(tool_call_id, tool_name, partial_result.content, partial_result.details, .Pending),
+        .ToolExecutionEnd { tool_call_id, tool_name, result, is_error, duration_ms, .. } =>
+            chat.tool_output(tool_call_id, tool_name, result.content, result.details, if is_error { .Error } else { .Success }, duration_ms),
+        .BashExecutionUpdate { delta, .. } => shell_delta(mut chat, delta),
+        _ => {},
+    }
+}
+
+priv fn compact_output(text: str, cells: u64, count: u64, tail: bool, hint: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cleaned = plain(text).trim_end()
+    if cleaned.is_empty() { return out }
+    let spans = wrap_ranges(cleaned, cells)
+    let n = spans.len()
+    let take = std.num.min(n, count)
+    let from = if tail { n - take } else { 0 }
+    if n > take && tail { out.push("... (${n - take} earlier lines$hint)") }
+    for i in from..from + take { out.push(cleaned[spans[i].start..spans[i].end].clone()) }
+    if n > take && !tail { out.push("... (${n - take} more lines$hint)") }
+    out
+}
+
+priv fn expand_hint(key: str) -> str {
+    if key.is_empty() { "" } else { ", $key to expand" }
+}
+
+priv fn render(item: Bubble, theme: Theme, cells: u64, expanded: bool, gallery: Gallery, format: MarkdownStyle, live: bool, expand_key: str) -> Vec<str> {
+    let rows: Vec<str> = []
+    if item.card is .Some(card) {
+        return render_tool(card, item, theme, cells, expanded, gallery, expand_hint(expand_key))
+    }
+    if !item.heading.is_empty() { rows.push("$BOLD${theme.paint("toolTitle", clip(line(item.heading), cells))}$RESET") }
+    match item.kind {
+        .Summary if !expanded && !expand_key.is_empty() => rows.push(theme.paint("muted", clip("($expand_key to expand)", cells))),
+        .User | .Assistant | .Summary | .Markdown => {
+            let context: MarkdownContext = if item.kind == .Markdown { .Notice } else if live { .Streaming } else { .Transcript }
+            rows.append_move(markdown(item.body.trim_end(), theme, cells, format, context))
+        },
+        _ => {
+            let role = match item.kind {
+                .Warning => "warning", .Error => "error",
+                .Thinking => "thinkingText", .Notice => "customMessageText", _ => "muted",
+            }
+            let text = plain(item.body.trim_end())
+            for range in wrap_ranges(text, cells) {
+                let row = theme.paint(role, clip(text[range.start..range.end].clone(), cells))
+                if item.kind == .Thinking { rows.push("$ITALIC$row\x1b[23m") } else { rows.push(row.clone()) }
+            }
+        },
+    }
+    rows
+}
+
+priv fn Bubble.background(item: Bubble) -> str {
+    match item.kind {
+        .User => "userMessageBg",
+        .Pending => "toolPendingBg",
+        .Success => "toolSuccessBg",
+        .Error if item.card.is_some() => "toolErrorBg",
+        .Summary | .Notice => "customMessageBg",
+        _ => "",
+    }
+}
+
+pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) {
+    // iTerm has no crop command. Keep an image within one screen and
+    // reserve room for its tool caption, response and navigation row.
+    let limit = if chat.gallery.protocol == .Iterm && height > 0 { std.num.max(1, height * 2 / 3) } else { std.u64.MAX }
+    let reflow = chat.gallery.row_limit != limit && !chat.gallery.pictures.is_empty()
+    chat.gallery.row_limit = limit
+    if columns != chat.columns || reflow {
+        chat.invalidate()
+        chat.columns = columns
+    }
+    if chat.offsets.len() != chat.items.len() { hide_shells(mut chat); chat.revision += 1 }
+    let n = std.num.min(chat.padding, columns / 4)
+    let gap = std.text.repeat(" ", n)
+    let room = std.num.max(1, columns - n * 2)
+    let empty = std.text.repeat(" ", columns)
+    for i in chat.offsets.len()..chat.items.len() {
+        chat.offsets.push(chat.rows.len())
+        let item = chat.items[i]
+        if item.kind == .Thinking && chat.hide_thinking { continue }
+        let expanded = item.toggle ?? chat.expanded
+        if item.kind == .Shell {
+            shell_rows(mut chat.rows, item, theme, columns, gap, expanded, chat.expand_key, chat.interrupt_key, .Recorded)
+            continue
+        }
+        let bg = item.background()
+        let images = true
+        let margin = n
+        let available = room
+        let output = if item.card is .Some(card) && card.native is .Some(boxed) && chat.policy is .Some(policy) {
+            let compact = policy.settings.tool_call_collapsed_style == "compact"
+            if compact || policy.settings.tool_call_background != "on" {
+                // A native renderer supplies its own border or indentation.
+                bg = ""
+                margin = 0
+                available = std.num.max(1, columns)
+            }
+            if compact && !expanded { images = false }
+            if chat.syntax.is_none() { chat.syntax = .Some(code_theme(theme, policy.settings.shiki_theme)) }
+            match chat.syntax {
+                .Some(syntax) => render_preview(policy, boxed.view(), card, item, syntax, available, expanded, chat.gallery, true, chat.expand_key),
+                .None => render_preview(policy, boxed.view(), card, item, theme, available, expanded, chat.gallery, true, chat.expand_key),
+            }
+        } else { render(item, theme, room, expanded, chat.gallery, chat.format, chat.streaming is .Some(start) && i >= start, chat.expand_key) }
+        chat.rows.push("")
+        if !bg.is_empty() { chat.rows.push(theme.background(bg, empty)) }
+        for row in move output {
+            let text = if margin == 0 { move row } else { "$gap$row" }
+            if !bg.is_empty() {
+                let w = width(plain(text))
+                if w < columns { text.push(std.text.repeat(" ", columns - w)) }
+                chat.rows.push(theme.background(bg, text.replace(RESET, "\x1b[22;23;24;29;39m")))
+            } else { chat.rows.push(move text) }
+        }
+        if images && chat.gallery.enabled && chat.gallery.protocol != .None {
+            for index in item.images { reserve_picture(mut chat.gallery, index, available, margin, mut chat.rows) }
+        }
+        if !bg.is_empty() { chat.rows.push(theme.background(bg, empty)) }
+    }
+    pending_rows(mut chat, theme, columns, gap)
+}
+
+test "incremental assistant content is replaced once at message end" {
+    let chat = Chat.new()
+    let theme = Theme.load("dark", .None, false)?
+    let a = pi.ai.Assistant { model: "m", api: "test", provider: "p", timestamp: 1, content: [.Text { text: "Final" }] }
+    chat.event(.MessageStart(.Assistant(a.clone())))
+    chat.event(.MessageUpdate {
+        usage: pi.ai.Usage {}, assistant_message_event: .TextDelta { content_index: 0, delta: "Stream" },
+    })
+    chat.layout(theme, 40)
+    assert chat.rows == ["", " Stream"]
+    chat.event(.MessageEnd(.Assistant(a)))
+    chat.layout(theme, 40)
+    assert chat.rows == ["", " Final"]
+}
+
+/// A late subscriber receives a snapshot of an unfinished answer. The next
+/// MessageEnd replaces this preview using the same path as live streaming.
+pub fn Chat.preview(mut chat: Chat, text: str) {
+    if chat.streaming is .Some(i) {
+        chat.invalidate(i)
+        chat.items.truncate(i)
+        chat.streaming = .None
+    }
+    if text.is_empty() { return }
+    chat.streaming = .Some(chat.items.len())
+    chat.delta(.Assistant, text)
+}

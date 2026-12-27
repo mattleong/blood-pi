@@ -1,0 +1,107 @@
+namespace pi.tui
+
+priv fn sub_rows(rail: str, label: str, value: str, theme: Theme, cells: u64, mut rows: Vec<str>) {
+    if value.is_empty() { return }
+    let rich = Rich {}
+    rich.add("$label ", "accent")
+    rich.add(value, "muted")
+    for row in move rich.rows(theme, cells) { rows.push("$rail$row") }
+}
+
+priv fn sub_call(p: pi.previews.Policy, b: pi.previews.Branch, c: pi.previews.Child, last: bool,
+                 theme: Theme, cells: u64, expanded: bool, mut rows: Vec<str>) {
+    let prefix = if cells < 8 { "" } else { theme.paint("dim", if last { "└─ " } else { "├─ " }) }
+    let rail = if cells < 8 { "" } else { theme.paint("dim", if last { "   " } else { "│  " }) }
+    let room = if cells < 8 { cells } else { cells - 3 }
+    let s = pi.previews.Summary { action: b.label.clone(), subject: b.subject.clone(), state: b.state }
+    if c.cost > 0.0 { s.fact(price(c.cost)) }
+    let time = if p.settings.tool_call_timing && c.duration is .Some(ms) && (ms >= 1000 || expanded) {
+        pi.previews.milliseconds(ms)
+    } else { "" }
+    if expanded {
+        let first = true
+        for line in move expanded_heading(s, true, time, theme, room) {
+            if first { rows.push("$prefix$line") } else { rows.push("$rail$line") }
+            first = false
+        }
+        if c.issue() is .Some(issue) {
+            s.issues.push(move issue)
+            let issues: Vec<str> = []
+            issue_rows(s, theme, room, true, mut issues)
+            for line in move issues { rows.push("$rail$line") }
+        }
+        sub_rows(rail, "Arguments", c.arguments(), theme, room, mut rows)
+    } else {
+        let info = c.issue()
+        if info is .Some(issue) { s.fact(issue.message) }
+        let title = heading(s, theme, room, true, false, time)
+        rows.push("$prefix$title")
+        if info is .Some(issue) && !plain(title).contains(issue.message) {
+            sub_rows(rail, "✗", issue.message, theme, room, mut rows)
+        }
+    }
+}
+
+priv fn call_tree(policy: pi.previews.Policy, e: pi.previews.Entry, theme: Theme, cells: u64, expanded: bool, mut rows: Vec<str>) {
+    let tree = e.tree
+    let settled = e.state != .Running
+    if !tree.available {
+        if expanded && settled { rows.push(theme.paint("dim", clip("No readable call ledger is available", cells))) }
+        return
+    }
+    let view: pi.previews.TreeView = if expanded {
+        if settled { .Expanded } else { .ExpandedLive }
+    } else if settled { .Settled } else { .Live }
+    let display = tree.branches(policy, view)
+    for i in 0..display.items.len() {
+        let branch = display.items[i]
+        let last = i + 1 == display.items.len()
+        sub_call(policy, branch, tree.children[branch.start], last, theme, cells, expanded, mut rows)
+    }
+    if expanded && !tree.complete() {
+        let available = tree.children.len()
+        let inspected = available + tree.rejected
+        let total = inspected + tree.omitted
+        let label = Rich {}
+        label.add("$available validated records; $inspected of $total records inspected; ${tree.rejected} inspected records unavailable; ${tree.omitted} older records not inspected", "muted")
+        rows.append_move(label.rows(theme, cells))
+    }
+}
+
+priv fn script_body(policy: pi.previews.Policy, e: pi.previews.Entry, theme: Theme, cells: u64, expanded: bool, mut rows: Vec<str>) {
+    let code = plain(pi.wire.text(e.args, "code"))
+    if code.contains("background_task") { code = pi.plugins.redact(code) }
+    let room = if expanded { inner_width(cells) } else { cells }
+    let body = source_rows(code, "js", theme, room, if expanded { std.u64.MAX } else { 8 }, false, 1, policy.settings.syntax_highlighting)
+    if expanded && !e.discovery.label.is_empty() {
+        let note = Rich {}
+        note.add("Discovery labels describe the program source. Recorded calls show what ran.", "dim")
+        let lines = note.rows(theme, room)
+        lines.append_move(move body)
+        body = move lines
+    }
+    let fallback = e.script == .Missing && e.state != .Running
+    section(mut rows, if expanded && !fallback { "Program" } else { "" }, theme, cells, move body)
+    if !expanded && !e.discovery.label.is_empty() && e.tree.available && (!e.discovery.exclusive || !e.tree.children.is_empty()) {
+        rows.push(theme.paint("muted", clip(pi.previews.counted(e.tree.children.len(), "call"), cells)))
+    }
+    if !expanded && e.script == .Missing && e.state != .Running { return }
+    let data: Vec<str> = []
+    call_tree(policy, e, theme, if expanded { cells } else { inner_width(cells) }, expanded, mut data)
+    if expanded { rows.append_move(move data) }
+    else { indent(mut rows, move data, inset(cells)) }
+}
+
+priv fn call_input(e: pi.previews.Entry, theme: Theme, cells: u64, settings: pi.previews.Settings, mut rows: Vec<str>) {
+    if e.args is .Null { return }
+    let input = if e.renderer is .Mcp | .Resource | .Templates | .Resources {
+        pi.previews.diagnostic_json(e.args).encode()
+    } else { e.args.encode() }
+    let text = std.json.format_pretty(input) ?? ""
+    if text == "{}" || text.is_empty() { return }
+    if !(e.renderer is .Search | .Question) && e.args.len() == 1 && text.starts_with("{") && text.ends_with("}") && pi.previews.lines_of(text) == 3 {
+        text = text[1..text.len() - 1].trim()
+    }
+    let body = source_rows(pi.plugins.redact(text), "json", theme, inner_width(cells), std.u64.MAX, false, 1, settings.syntax_highlighting)
+    section(mut rows, "Arguments", theme, cells, move body)
+}

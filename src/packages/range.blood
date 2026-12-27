@@ -1,0 +1,109 @@
+namespace pi.semver
+
+/// A range endpoint retains how many components were specified. For
+/// example, ~1, ~1.0 and ~1.0.0 can have the same lower bound.
+priv struct Endpoint {
+    priv floor: Version,
+    priv components: u64,
+}
+
+priv fn endpoint(token: str) -> Option<Endpoint> {
+    if parse(token) is .Some(version) { return .Some(Endpoint { floor: version, components: 3 }) }
+    let raw = if token.starts_with("v") { token[1..].clone() } else { token.clone() }
+    if raw.is_empty() || raw.ends_with(".") { return .None }
+    let parts = raw.split(".")
+    if parts.len() > 3 { return .None }
+    let numbers = [0u64; 3]
+    let count: u64 = 0
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part is "*" | "x" | "X" { continue }
+        let value = component(part) ?? return .None
+        if count == i { numbers[i] = value; count += 1 }
+    }
+    .Some(Endpoint { floor: Version { major: numbers[0], minor: numbers[1], patch: numbers[2] }, components: count })
+}
+
+priv fn same_prefix(a: Version, b: Version, count: u64) -> bool {
+    (count < 1 || a.major == b.major) && (count < 2 || a.minor == b.minor) && (count < 3 || a.patch == b.patch)
+}
+
+@derive(Copy)
+priv struct RangeTest {
+    priv accepts: bool = true,
+    priv prerelease: bool = false,
+}
+
+priv fn RangeTest.add(mut r: RangeTest, installed: Version, op: str, target: Endpoint) {
+    let v = target.floor
+    let n = target.components
+    if !v.pre.is_empty() && same_prefix(installed, v, 3) { r.prerelease = true }
+    let equal = same_prefix(installed, v, n)
+    let cmp = installed.compare(v)
+    let accepted = match op {
+        ">" => cmp == .Greater && (n == 3 || !equal),
+        ">=" => cmp != .Less || n == 0,
+        "<" => cmp == .Less && (n == 3 || !equal),
+        "<=" => cmp != .Greater || n < 3 && equal,
+        "~" | "~>" => n == 0 || cmp != .Less && same_prefix(installed, v, std.num.min(n, 2)),
+        "^" => {
+            let kept: u64 = if v.major != 0 { 1 } else if v.minor != 0 { 2 } else { 3 }
+            n == 0 || cmp != .Less && same_prefix(installed, v, std.num.min(n, kept))
+        },
+        _ => if n == 3 { cmp == .Equal } else { equal },
+    }
+    r.accepts = r.accepts && accepted
+}
+
+priv fn range_clause(installed: Version, clause: str) -> Option<bool> {
+    let terms = std.text.split_whitespace(clause)
+    let result = RangeTest {}
+    if terms.len() == 3 && terms[1] == "-" {
+        result.add(installed, ">=", endpoint(terms[0]) ?? return .None)
+        result.add(installed, "<=", endpoint(terms[2]) ?? return .None)
+    } else {
+        let index: u64 = 0
+        while index < terms.len() {
+            let term = terms[index]
+            index += 1
+            let operator = for prefix in ["<=", ">=", "~>", "~", "^", "<", ">", "="] {
+                if term.starts_with(prefix) { break prefix.clone() }
+            } else { "" }
+            let value = if term.len() > operator.len() { term[operator.len()..].clone() }
+                else if index < terms.len() { index += 1; terms[index - 1].clone() }
+                else { return .None }
+            let bound = endpoint(value) ?? return .None
+            result.add(installed, operator, bound)
+        }
+    }
+    // Prerelease versions require an explicit comparator for that tuple.
+    .Some(result.accepts && (installed.pre.is_empty() || result.prerelease))
+}
+
+/// None means a registry tag or another non-range spec. Installed tags are
+/// resolved only on an explicit update or a temporary package refresh.
+pub fn satisfies(installed: Version, range: str) -> Option<bool> {
+    let accepted = false
+    for clause in range.split("||") {
+        let matches = range_clause(installed, clause) ?? return .None
+        accepted = accepted || matches
+    }
+    .Some(accepted)
+}
+
+test "npm versions and ranges respect partial boundaries and prereleases" {
+    let cases = [
+        ("1.3.0", "~1.2.9", false), ("1.3.0", "^1.2.9", true), ("0.2.4", "^0.2", true),
+        ("0.3.0", "^0.2", false), ("0.0.4", "^0.0.3", false), ("0.0.4", "^0.0", true),
+        ("1.2.7", "1.0.0 - 1.2", true), ("1.3.0", "1.0.0 - 1.2", false),
+        ("2.1.5", "1.x || >=2.0.0 <2.2", true), ("2.3.0", "1.x || >=2.0.0 <2.2", false),
+        ("1.0.0-beta.2", ">= 1.0.0-beta.1 < 2", true), ("1.0.1-alpha", ">=1.0.0-beta.1 <2", false),
+        ("1.0.0-beta.2", "*", false), ("1.0.0", "*", true), ("1.0.1", "v1.0.1+abc", true),
+        ("2.5.1", ">2.5", false), ("3.0.0", ">2.5", true), ("2.4.0", "2.4.X", true),
+    ]
+    for (value, range, matches) in cases {
+        let version = parse(value) ?? fail std.NotFound {}
+        assert satisfies(version, range) == .Some(matches)
+        assert satisfies(version, "next").is_none()
+    }
+}

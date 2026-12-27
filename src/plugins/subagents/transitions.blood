@@ -1,0 +1,249 @@
+namespace pi.agents
+
+/// Keep ledger as soon as a provider finishes. A status read, like Pi's
+/// turn-level statistics, includes the turn only after its tools finish.
+priv fn Run.close_turn(mut run: Run) {
+    if run.turn_usage is .Some(totals) { run.card.usage = totals }
+    run.turn_usage = .None
+}
+
+pub fn Run.observe(mut run: Run, event: pi.Event, now: u64) {
+    run.card.progress.last = now
+    match event {
+        .TurnEnd { .. } => run.close_turn(),
+        .TurnStart => { run.stream = ""; run.card.activity = "Thinking" },
+        .MessageUpdate { assistant_message_event, .. } => {
+            let .TextDelta { delta, .. } = assistant_message_event else { return }
+            if run.stream.len() >= 4096 { return }
+            run.stream.push(delta)
+            if run.stream.len() > 4096 { run.stream = pi.background.limit(run.stream, 4096) }
+            run.card.activity = "Writing"
+        },
+        .MessageEnd(msg) => {
+            run.trace.append(msg)
+            if msg is .Assistant(reply) {
+                let usage = reply.usage
+                let totals = run.turn_usage ?? run.card.usage
+                totals.add(usage)
+                run.turn_usage = .Some(totals)
+                if usage.total_tokens != 0 || usage.cost.total > 0.0 {
+                    run.ledger.push(.Usage {
+                        kind: "subagent", provider: reply.provider.clone(), model: reply.model.clone(),
+                        usage: usage.clone(), note: run.card.title(),
+                    })
+                }
+                let text = pi.ai.text_content(reply.content)
+                if !(reply.stop_reason == .Aborted && reply.content.is_empty()) {
+                    run.assistant = Report.capture(pi.tui.plain(text).trim())
+                }
+                if !text.is_empty() { run.note(text) }
+                run.stream = ""
+            }
+        },
+        .ToolExecutionStart { tool_name, tool_call_id, .. } => {
+            run.card.progress.begin(tool_call_id, tool_name, now)
+            run.card.activity = "Running $tool_name"
+            run.note("→ $tool_name")
+        },
+        .ToolExecutionEnd { tool_name, tool_call_id, is_error, .. } => {
+            run.card.progress.end(tool_call_id, is_error, now)
+            run.card.activity = if is_error { "$tool_name failed" } else { "$tool_name complete" }
+            if is_error { run.note("✗ $tool_name") }
+        },
+        .SummarizationRetryScheduled { attempt, .. } | .AutoRetryStart { attempt, .. } => run.card.activity = "Retrying ($attempt)",
+        .CompactionStart { .. } => run.card.activity = "Compacting",
+        _ => return,
+    }
+    run.changed()
+}
+
+priv fn Run.finish(mut run: Run, state: State, error: str, move report: Report, now: u64) {
+    run.close_turn()
+    run.card.state = state
+    run.card.error = if state == .Failed { pi.kernel.clipped(error, 8192) } else { "" }
+    run.card.ended = now
+    run.card.progress.last = now
+    run.card.progress.open.clear()
+    run.card.activity = ""
+    run.card.question = ""
+    run.changed()
+    run.cancel_question()
+    run.answer = .None
+    run.stream = ""
+    if state == .Completed {
+        run.card.generation = run.card.who.generation
+        if !report.text.is_empty() { run.assistant = Report {} }
+    }
+    if state == .Failed && !report.path.is_empty() {
+        report.text = ""
+        run.card.error_file = .Some(report.clone())
+    }
+    if state.finished() {
+        let receipt = Receipt { card: run.card.clone(), report: if state == .Completed { report } else { Report {} } }
+        run.results.push(move receipt)
+    }
+}
+
+/// A stop lasts until the entire covered tree has settled, including
+/// sealed runs still handing off a report. Repeated stops share the fence.
+pub fn Table.finish_stops(mut t: Table) {
+    for i in 0..t.runs.len() {
+        if !t.runs[i].card.stopping_family || !t.runs[i].card.state.finished() { continue }
+        let caller = t.runs[i].card.who
+        let waiting = for other in t.runs {
+            if !other.card.state.finished() && t.ancestor(caller, other.card.who) { break true }
+        } else { false }
+        if !waiting {
+            t.runs[i].card.stopping_family = false
+            t.runs[i].changed()
+        }
+    }
+}
+
+/// Pending guidance belongs to this assignment. Pause, failure and stop
+/// must not inject an undelivered message into the next assignment.
+pub fn Table.drop_mail(mut t: Table, target: Caller) {
+    t.letters.retain { item => item.root != target.root || item.to != target.id }
+}
+
+pub fn Table.settle(mut t: Table, ticket: u64, move agent: pi.Agent, error: Option<AssignmentError>, move report: Report, now: u64) {
+    let i = t.by_ticket(ticket) ?? { agent.release_tools(); return }
+    let state: State = match t.runs[i].signal {
+        .Stop => State.Stopped,
+        .Interrupt => .Paused,
+        .Continue => if error.is_none() { State.Completed } else { State.Failed },
+    }
+    let (direct, total) = t.tree_counts(i)
+    t.runs[i].card.direct_children = direct
+    t.runs[i].card.descendants = total
+    t.runs[i].card.workspace = agent.native.agents.workspace.clone()
+    t.runs[i].park(move agent)
+    let reason = if error is .Some(issue) && state == .Failed {
+        t.runs[i].card.user_error = pi.kernel.clipped(issue.display, 8192)
+        issue.message.clone()
+    } else { "" }
+    t.runs[i].finish(state, reason, move report, now)
+    if !t.letters.is_empty() { t.drop_mail(t.runs[i].card.who.clone()) }
+    t.finish_stops()
+}
+
+pub fn Table.control(mut t: Table, caller: Caller, id: str, action: Signal, now: u64) -> Card fails { Failure } {
+    let i = t.by_id(caller.root, id) ?? fail failure("run_not_found", "Unknown run $id.")
+    if !t.ancestor(caller, t.runs[i].card.who) { fail failure("not_descendant", "You can control only your own descendants.") }
+    if action == .Interrupt {
+        if t.runs[i].sealed || !t.runs[i].card.state.receives() { fail failure("interrupt_state_invalid", "$id is not running.") }
+        t.runs[i].signal = .Interrupt
+        t.runs[i].cancel_question()
+        t.runs[i].card.state = .Pausing
+        t.runs[i].changed()
+    } else {
+        let target = t.runs[i].card.who.clone()
+        t.runs[i].card.stopping_family = true
+        // Descendants always follow their parent in reservation order.
+        for j in i..t.runs.len() {
+            if j != i && !t.ancestor(target, t.runs[j].card.who) { continue }
+            if t.runs[j].card.state.finished() { continue }
+            // A settled reply owns its archive. Stop descendants but let a
+            // worker finish handing off a report it has already sealed.
+            if t.runs[j].sealed && t.runs[j].card.state == .Running { continue }
+            t.runs[j].signal = .Stop
+            t.runs[j].cancel_question()
+            if t.runs[j].card.state == .Paused {
+                t.runs[j].finish(.Stopped, "", Report {}, now)
+            } else {
+                t.runs[j].card.state = .Stopping
+                t.runs[j].changed()
+            }
+        }
+    }
+    if action == .Stop { t.finish_stops() }
+    let card = t.runs[i].card.clone()
+    let (direct, total) = t.tree_counts(i)
+    card.direct_children = direct
+    card.descendants = total
+    card
+}
+
+pub fn Table.retire(mut t: Table, root: str, now: u64) -> bool {
+    let done = true
+    let _ = t.ordinals.remove(root)
+    let _ = t.parents.remove(root)
+    let _ = t.environments.remove(root)
+    for run in mut t.runs {
+        if run.card.who.root != root { continue }
+        if run.card.pane.state is .Visible | .Hidden | .Opening {
+            run.card.pane.state = .Closing
+            run.changed()
+        }
+        if run.card.state.finished() { continue }
+        if run.card.state == .Paused { run.finish(.Stopped, "", Report {}, now); continue }
+        if run.sealed && run.card.state == .Running { done = false; continue }
+        run.signal = .Stop
+        run.cancel_question()
+        run.card.state = .Stopping
+        done = false
+    }
+    done
+}
+
+/// Only delivered leaf runs can be forgotten. Never break ancestry,
+/// interrupt an active await, or lose usage when trimming history.
+pub fn Table.trim(mut t: Table, root: str) {
+    if t.runs.len() <= 50 { return }
+    let done: u64 = 0
+    for run in t.runs {
+        if run.card.who.root == root && run.card.state.finished() { done += 1 }
+    }
+    if done <= 50 { return }
+    let i: u64 = 0
+    while done > 50 && i < t.runs.len() {
+        if t.evictable(i, root) {
+            let run = t.runs.remove(i) ?? return
+            run.release()
+            done -= 1
+        } else { i += 1 }
+    }
+}
+
+priv fn Table.evictable(t: Table, i: u64, root: str) -> bool {
+    let run = t.runs[i]
+    if run.card.stopping_family || run.card.pane.state.live() || run.card.who.root != root || !run.card.state.finished() || run.claimant.is_some() || !run.ledger.is_empty() { return false }
+    for receipt in run.results { if !receipt.delivered { return false } }
+    for other in t.runs { if other.card.who.parent == run.card.who.id && other.card.who.root == root { return false } }
+    for letter in t.letters { if letter.root == root && letter.to == run.card.who.id { return false } }
+    true
+}
+
+pub fn Table.closed(mut t: Table, root: str) {
+    let _ = t.ordinals.remove(root)
+    let _ = t.parents.remove(root)
+    let _ = t.environments.remove(root)
+    let i = t.runs.len()
+    while i > 0 {
+        i -= 1
+        if t.runs[i].card.who.root == root { let run = t.runs.remove(i) ?? return; run.release() }
+    }
+    let j = t.letters.len()
+    while j > 0 {
+        j -= 1
+        if t.letters[j].root == root { let _ = t.letters.remove(j) ?? return }
+    }
+}
+
+test "the usage card follows turn boundaries while the session ledger an interrupted tool exactly once" {
+    let t = Table {}
+    defer t.dispose()
+    let _ = fixture(mut t, Caller { root: "one" }, "A")?
+    let msg = pi.ai.Message.Assistant(pi.ai.Assistant {
+        provider: "lab", model: "demo", api: "test", timestamp: 1, stop_reason: .ToolUse,
+        usage: pi.ai.Usage { input: 100, output: 9, total_tokens: 109 },
+    })
+    t.runs[0].observe(.MessageEnd(msg.clone()), 1)
+    assert t.runs[0].ledger.len() == 1 && t.runs[0].card.usage.total_tokens == 0
+    t.runs[0].observe(.TurnEnd { message: msg.clone(), tool_results: [] }, 2)
+    assert t.runs[0].card.usage.total_tokens == 109
+    t.runs[0].observe(.MessageEnd(msg.clone()), 3)
+    assert t.runs[0].card.usage.total_tokens == 109
+    t.runs[0].finish(.Paused, "", Report {}, 4)
+    assert t.runs[0].ledger.len() == 2 && t.runs[0].card.usage.total_tokens == 218
+}

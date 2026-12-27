@@ -1,0 +1,166 @@
+namespace pi
+
+/// Branch summaries use Pi's structured prompt, optionally extended
+/// with a focus or wholly replaced by an SDK caller's instructions.
+pub enum BranchSummary {
+    Skip,
+    Standard,
+    Focus { text: str },
+    Replace { text: str },
+}
+
+pub struct Navigation {
+    pub target_id: str,
+    pub old_leaf: Option<str>,
+    pub new_leaf: Option<str>,
+    pub editor_text: Option<str> = .None,
+    pub departed: Vec<u64> = [],
+}
+
+pub fn Session.plan(session: Session, target: str) -> Navigation fails { Problem } {
+    let entry = session.entries[session.index(target)?]
+    let plan = Navigation {
+        target_id: target.clone(), old_leaf: session.leaf.clone(), new_leaf: .Some(target.clone()),
+    }
+    match entry.record {
+        .Message(.User { content, .. }) => plan.editor_text = .Some(ai.text_content(content, "")),
+        .CustomMessage { content, .. } => plan.editor_text = .Some(ai.text_content(as_blocks(content), "")),
+        _ => {},
+    }
+    if plan.editor_text.is_some() { plan.new_leaf = entry.parent_id.clone() }
+    let old = session.path()
+    let new = session.path_to(plan.new_leaf)
+    let shared: u64 = 0
+    while shared < old.len() && shared < new.len() && old[shared] == new[shared] { shared += 1 }
+    plan.departed = old.slice(shared, old.len())
+    plan
+}
+
+priv struct BranchInput {
+    messages: Vec<ai.Message> = [],
+    files: Artifacts = Artifacts {},
+    tokens: u64 = 0,
+}
+
+priv fn branch_message(entry: Entry, edits: Map<str, Option<std.json.Value>>) -> Option<ai.Message> {
+    match entry.record {
+        .Message(.ToolResult(_)) => .None,
+        .Message(m) => project_edit(entry, m.clone(), edits),
+        .CustomMessage { content, custom_type, display, details } => project_edit(entry, .Custom {
+            content: as_blocks(content), custom_type: custom_type.clone(), timestamp: entry.time(), display, details: details.clone(),
+        }, edits),
+        .Compaction { summary, tokens_before, .. } => .Some(.CompactionSummary {
+            summary: summary.clone(), tokens_before, timestamp: entry.time(),
+        }),
+        .BranchSummary { summary, from_id, .. } => .Some(.BranchSummary {
+            summary: summary.clone(), from_id: .Some(from_id.clone()), timestamp: entry.time(),
+        }),
+        _ => .None,
+    }
+}
+
+/// An edit applies only on its own branch. Historical summaries carry
+/// provenance even when they fall outside this request's context window.
+priv fn prepare_branch(session: Session, plan: Navigation, budget: u64) -> BranchInput {
+    let result = BranchInput {}
+    let edits: Map<str, Option<std.json.Value>> = Map.new()
+    for i in plan.departed {
+        match session.entries[i].record {
+            .ContextEdit { target_id, replacement } => edits.insert(target_id.clone(), replacement.clone()),
+            .BranchSummary { details: .Some(data), from_hook, .. } if from_hook != .Some(true) =>
+                inherit_operations(mut result.files, data),
+            _ => {},
+        }
+    }
+    let receipts = ask.Receipts.new()
+    for i in session.path() {
+        if session.entries[i].record is .Custom { custom_type, data: .Some(data) } && custom_type == ask.RECEIPT {
+            receipts.record(data)
+        }
+    }
+    let i = plan.departed.len()
+    while i > 0 {
+        i -= 1
+        let entry = session.entries[plan.departed[i]]
+        if !receipts.accepts(entry.record) { continue }
+        let message = branch_message(entry, edits) ?? continue
+        collect_operations(mut result.files, message)
+        let tokens = message.estimated_tokens()
+        if budget > 0 && result.tokens + tokens > budget {
+            if entry.record is .Compaction { .. } | .BranchSummary { .. } && result.tokens.to_f64() < budget.to_f64() * 0.9 {
+                result.tokens += tokens
+                result.messages.push(move message)
+            }
+            break
+        }
+        result.tokens += tokens
+        result.messages.push(move message)
+    }
+    result.messages.reverse()
+    result
+}
+
+priv fn branch_summary(mut a: Agent, plan: Navigation, request: BranchSummary) -> Record
+    needs { Runtime, Interaction } fails { Problem } {
+    let model = a.model()?
+    let reserve = a.config.effective.branch_summary.reserve_tokens
+    let window = if model.context_window == 0 { 128000 } else { model.context_window }
+    let input = prepare_branch(a.session, plan, std.num.max(reserve, window) - reserve)
+    let from_id = plan.old_leaf.clone() ?? "root"
+    if input.messages.is_empty() {
+        return .BranchSummary { summary: "No content to summarize", from_id, details: .Some(wire.value(Artifacts {})) }
+    }
+    let text = conversation(input.messages, mut input.files)
+    let instructions = "<conversation>\n$text\n</conversation>\n\n"
+    match request {
+        .Replace(text) if !text.is_empty() => instructions.push(text),
+        .Focus(text) if !text.is_empty() => instructions.push("$BRANCH_SUMMARY_PROMPT\n\nAdditional focus: $text"),
+        _ => instructions.push(BRANCH_SUMMARY_PROMPT),
+    }
+    a.aborted = false
+    a.phase = .Compacting
+    let answer = try summarize(mut a, model, instructions, .Branch)
+    a.phase = .Idle
+    let response = answer?
+    let summary = "$BRANCH_SUMMARY_PREAMBLE${ai.text_content(response.content, "")}"
+    input.files.append(mut summary)
+    .BranchSummary {
+        summary, from_id, usage: .Some(response.usage), details: .Some(wire.value(input.files)),
+    }
+}
+
+pub fn Agent.navigate(mut a: Agent, plan: Navigation, request: BranchSummary = .Skip, label: str = "")
+    -> SessionResult needs { Runtime, Interaction } fails { Problem } {
+    if a.phase != .Idle { fail problem("Cannot switch branches while the agent is running.") }
+    if a.session.leaf != plan.old_leaf { fail problem("The active branch changed during navigation.") }
+    if plan.old_leaf == plan.new_leaf { return SessionResult { text: plan.editor_text.clone() } }
+    let summary: Option<Record> = .None
+    if !(request is .Skip) && !plan.departed.is_empty() {
+        summary = .Some(branch_summary(mut a, plan, request) catch {
+            e => {
+                if a.aborted { return SessionResult { cancelled: true } }
+                fail e
+            },
+        })
+    }
+    a.warmer.stop("conversation context changed")
+    let stopped = stop_agents(mut a, .Branch)
+    if stopped != 0 {
+        Interaction.present(.Notify { message: "${agents.subagent_count(stopped)} stopped. Check the working tree for partial changes.", level: "warning" })?
+    }
+    if plan.new_leaf is .Some(id) { a.session.branch(id)? } else { a.session.leaf = .None }
+    if summary is .Some(record) {
+        let _ = a.session.append(record.clone()) catch {
+            e => { a.session.leaf = plan.old_leaf.clone(); fail e },
+        }
+    }
+    if !label.is_empty() {
+        let id = if summary.is_some() { a.session.leaf.clone() ?? plan.target_id.clone() } else { plan.target_id.clone() }
+        let _ = a.session.append(.Label { target_id: id, label: label.clone() })?
+    }
+    a.refresh_tasks()
+    a.native.questions = ask.Queue {}
+    start_agents(mut a)
+    a.restore_tools()?
+    SessionResult { text: plan.editor_text.clone() }
+}

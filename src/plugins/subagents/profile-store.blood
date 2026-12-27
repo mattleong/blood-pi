@@ -1,0 +1,158 @@
+namespace pi.agents
+
+/// An editor keeps the exact document it opened. Recheck under the write
+/// lock so a later save cannot silently replace a concurrent edit.
+pub struct Document {
+    pub file: str,
+    pub present: bool,
+    pub data: std.json.Value,
+}
+
+pub fn Document.read(file: str) -> Document needs { std.sys.Fs } fails { pi.Problem } {
+    let present = std.sys.Fs.exists(file) catch { e => fail pi.io_problem(e) }
+    let data = pi.read_object(file)?
+    if present && pi.wire.field(data, "version").as_f64() != .Some(6.0) {
+        fail pi.problem("Expected version 6 in $file.")
+    }
+    Document { file: file.clone(), present, data }
+}
+
+pub fn Document.check(doc: Document) needs { std.sys.Fs } fails { pi.Problem } {
+    let now = Document.read(doc.file)?
+    if doc.present != now.present || doc.data != now.data {
+        fail pi.problem("Settings changed elsewhere. Reopen this screen and review the latest values.")
+    }
+}
+
+pub fn Document.commit(doc: Document, move patch: std.json.Value)
+    -> Document needs { std.sys.Fs } fails { pi.Problem } {
+    let data = updated(patch, "", "version", .Some(pi.wire.number(6)))
+    let text = std.json.format_pretty(data.encode()) ?? fail pi.problem("Could not encode profile settings.")
+    let file = doc.file
+    try {
+        pi.ensure_parent(file)?
+        std.sys.Fs.with_lock("$file.blood-lock", .Exclusive) {
+            doc.check()?
+            std.sys.Fs.write_atomic(file, "$text\n")?
+        }?
+    } catch {
+        std.sys.IoError { kind, path: file_name } => fail pi.problem("$file_name: ${kind.message()}"),
+        _ => ?,
+    }
+    Document { file: file.clone(), present: true, data }
+}
+
+pub enum SetAction {
+    Create { profiles: std.json.Value },
+    Copy { to: str },
+    Rename { to: str },
+    Default,
+    Inherit,
+    Delete,
+    Route { profile: Profile, declaration: Option<std.json.Value> },
+}
+
+priv fn insert_set(data: std.json.Value, name: str, set: std.json.Value) -> std.json.Value fails { pi.Problem } {
+    if !valid_set(name) { fail pi.problem("Use a name of 1–64 characters starting and ending with a letter or digit.") }
+    let sets = pi.wire.field(data, "profileSets")
+    if sets.get_view(name).is_some() { fail pi.problem("A profile set already has this name.") }
+    if pi.wire.keys(sets).len() >= 32 { fail pi.problem("At most 32 saved profile sets per scope.") }
+    updated(data, "profileSets", name, .Some(set.clone()))
+}
+
+pub fn edit_set(data: std.json.Value, name: str, action: SetAction) -> std.json.Value fails { pi.Problem } {
+    if action is .Inherit { return updated(data, "", "defaultProfileSet", .None) }
+    if data.get_view("profileSets") is .Some(existing) && !existing.is_object() {
+        fail pi.problem("Fix the profileSets object before editing saved sets.")
+    }
+    if action is .Create(entries) {
+        if pi.wire.keys(entries).len() != profiles().len() { fail pi.problem("Expected all five profiles.") }
+        for p in profiles() {
+            if Route.parse(pi.wire.field(entries, p.name())) is .Invalid {
+                fail pi.problem("Fix or disable ${p.name()} before saving this set.")
+            }
+        }
+        return insert_set(data, name, pi.wire.object([("profiles", entries.clone())]))?
+    }
+    let sets = pi.wire.field(data, "profileSets")
+    let set = sets.get(name) ?? fail pi.problem("This profile set is no longer available.")
+    let chosen = pi.wire.text(data, "defaultProfileSet") == name
+    if action is .Delete {
+        if chosen { fail pi.problem("Clear this scope's default before deleting it.") }
+        return updated(data, "profileSets", name, .None)
+    }
+    if !valid_set(name) || !set.is_object() { fail pi.problem("Invalid saved profile set.") }
+    match action {
+        .Copy(to) => insert_set(data, to, set)?,
+        .Rename(to) => {
+            if to == name { return data.clone() }
+            let trimmed = updated(data, "profileSets", name, .None)
+            let next = insert_set(trimmed, to, set)?
+            if chosen { updated(next, "", "defaultProfileSet", .Some(pi.wire.string(to))) } else { next }
+        },
+        .Default => {
+            let entries = set_data(data, name) ?? fail pi.problem("Invalid saved profile set.")
+            for id in pi.wire.keys(entries) {
+                if Profile.parse(id).is_none() || Route.parse(pi.wire.field(entries, id)) is .Invalid {
+                    fail pi.problem("Repair invalid routes before selecting this set.")
+                }
+            }
+            updated(data, "", "defaultProfileSet", .Some(pi.wire.string(name)))
+        },
+        .Route { profile, declaration } => {
+            let routes = pi.wire.field(set, "profiles")
+            let changed = updated(routes, "", profile.name(), declaration)
+            let value = updated(set, "", "profiles", .Some(changed))
+            updated(data, "profileSets", name, .Some(value))
+        },
+        _ => fail pi.problem("Unsupported profile operation."),
+    }
+}
+
+pub fn Document.apply(doc: Document, name: str, change: SetAction)
+    -> Document needs { std.sys.Fs } fails { pi.Problem } {
+    let next = edit_set(doc.data, name, change)?
+    doc.commit(move next)?
+}
+
+test "two editors retain unrelated settings and refuse stale documents even when starting empty" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("bpi-profiles")?
+        defer base.close_quiet()
+        let doc = Document.read("${base.path()}/.blood-pi/pi-subagents.json")?
+        let other = Document.read(doc.file)?
+        let initial = doc.commit(std.json.Value.parse(r#"{"keep":{"nested":42}}"#)?)?
+        let profiles = (Policy {}).export_set()?
+        assert (try other.apply("Stale", .Create(profiles.clone()))).is_err()
+        let first = initial.apply("A", .Create(profiles))?
+        let chosen = first.apply("A", .Default)?
+        assert (try chosen.apply("A", .Delete)).is_err()
+        let moved = chosen.apply("A", .Rename("B"))?
+        assert (try chosen.apply("A", .Copy("C"))).is_err()
+        assert pi.wire.text(moved.data, "defaultProfileSet") == "B"
+        let copy = moved.apply("B", .Copy("C"))?
+        let cleared = copy.apply("B", .Inherit)?
+        let last = cleared.apply("B", .Delete)?
+        assert last.data == Document.read(last.file)?.data
+        assert pi.wire.count(pi.wire.field(last.data, "keep"), "nested") == 42
+        assert pi.wire.keys(pi.wire.field(last.data, "profileSets")) == ["C"]
+        assert pi.wire.field(last.data, "defaultProfileSet") is .Null
+    }
+}
+
+test "a session can replace only fallback routes and reset to its selected snapshot" {
+    let builtin = Policy {}
+    let selected = updated(builtin.export_set()?, "", "oracle", .Some(.Str("disabled")))
+    let explorer = Candidate.builtin(.Explorer).value()
+    let fallback = Candidate.builtin(.Reviewer).value()
+    let route = pi.wire.array([explorer, fallback])
+    let edits = pi.wire.object([("explorer", route), ("oracle", std.json.Value.Str("disabled"))])
+    let session = pi.wire.object([("baseProfiles", selected.clone()), ("set", .Str("QA")), ("profiles", edits)])
+    let active = Policy {}
+    active.apply_session(session)
+    assert active.changed.contains("explorer") && !active.changed.contains("oracle")
+    assert active.badge() == "QA*"
+    let reset = Policy {}
+    reset.apply_session(pi.wire.without(session, "profiles"))
+    assert reset.badge() == "QA" && reset.export_set()? == selected
+}

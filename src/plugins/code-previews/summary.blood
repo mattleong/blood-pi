@@ -1,0 +1,254 @@
+namespace pi.previews
+
+@derive(Copy, Eq)
+pub enum Direction { None, Outgoing, Incoming }
+
+/// Keep the domain outcome independent of the host's execution state.
+/// For example, listing a failed job and waiting for it have distinct
+/// outcomes even though the same receipt describes the job.
+pub struct Summary {
+    pub state: State,
+    pub paused: bool = false,
+    pub action: str,
+    pub subject: str = "",
+    pub narrow: str = "",
+    pub facts: Vec<str> = [],
+    pub issues: Vec<Issue> = [],
+    pub fields: Vec<(str, str)> = [],
+    pub authored: Vec<(str, str)> = [],
+    pub technical: Vec<str> = [],
+    pub records: Vec<str> = [],
+    pub observation: str = "",
+    pub conversation: bool = false,
+    pub direction: Direction = .None,
+    pub has_body: bool = false,
+    pub output_end: Option<u64> = .None,
+    pub notes: str = "",
+    pub script_detail: str = "",
+    pub inline_answer: bool = false,
+    pub agent: Option<std.Box<AgentPanel>> = .None,
+    pub question: Option<std.Box<pi.ask.Transcript>> = .None,
+}
+
+pub fn Summary.glyph(s: Summary) -> str {
+    if s.paused && s.state == .Info { return "‖" }
+    if s.direction == .Outgoing { return "→" }
+    if s.direction == .Incoming { return "←" }
+    s.state.glyph()
+}
+
+pub fn Summary.fact(mut s: Summary, text: str) {
+    if !text.is_empty() { s.facts.push(pi.tui.line(text)) }
+}
+
+/// Coalesce repeat observations while retaining distinct detail lines.
+/// Receipts may arrive in a different order on replay.
+pub fn Summary.issue(mut s: Summary, state: State, message: str, detail: str = "") {
+    if message.is_empty() { return }
+    let clean = pi.tui.clip(pi.plugins.redact(pi.tui.line(message).trim()), 360)
+    if clean.is_empty() { return }
+    let more = pi.plugins.redact(detail)
+    for i in 0..s.issues.len() {
+        if s.issues[i].message != clean { continue }
+        if state == .Error || state == .Warning && s.issues[i].state == .Info { s.issues[i].state = state }
+        if more.is_empty() { return }
+        let lines = s.issues[i].detail.lines()
+        for line in more.lines() { if !line.is_empty() && !lines.contains(line) { lines.push(line.clone()) } }
+        s.issues[i].detail = std.text.join(lines, "\n")
+        return
+    }
+    if s.issues.len() < 12 { s.issues.push(Issue { state, message: clean, detail: more }) }
+}
+
+pub fn Summary.field(mut s: Summary, name: str, text: str) {
+    if !text.trim().is_empty() { s.fields.push((name.clone(), pi.tui.plain(text))) }
+}
+
+pub fn Summary.authored_text(mut s: Summary, name: str, text: str) {
+    if text.trim().is_empty() || s.authored.len() >= 32 { return }
+    s.authored.push((name.clone(), pi.tui.plain(text)))
+}
+
+pub fn Summary.detail(mut s: Summary, text: str) {
+    if text.is_empty() || s.technical.len() >= 64 { return }
+    s.technical.push(pi.tui.line(text))
+}
+
+priv fn first_line(text: str) -> str {
+    let s = text.trim()
+    let end = s.find("\n") ?? s.len()
+    let first = pi.tui.line(s[..end]).trim()
+    for prefix in ["Error: ", "Tool error: ", "Script failed: "] {
+        if first.starts_with(prefix) { first = first[prefix.len()..].trim() }
+    }
+    if first.is_empty() || first == "Script failed" { return "No error details available" }
+    first
+}
+
+pub fn lines_of(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let n: u64 = if text.ends_with("\n") { 0 } else { 1 }
+    for i in 0..text.len() { if text.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+priv fn narrowed(command: str) -> str {
+    if command.contains("\n") || command.contains("&") || command.contains("|") || command.contains(";") { return "" }
+    let words = std.text.split_whitespace(command)
+    if words.len() < 4 || !(words[0] is "npm" | "pnpm" | "yarn") { return "" }
+    let i: u64 = 1
+    if words[i] is "--filter" | "-F" | "--workspace" | "-w" | "workspace" { i += 2 }
+    else if words[i].starts_with("--filter=") || words[i].starts_with("--workspace=") { i += 1 }
+    else { return "" }
+    if i < words.len() && words[i] is "exec" | "run" { i += 1 }
+    if i >= words.len() { return "" }
+    "${words[0]} … ${std.text.join([words[j].clone() for j in i..words.len()], " ")}"
+}
+
+pub fn changes(text: str) -> str { Delta.read(text).label() }
+
+priv fn program_summary(mut s: Summary, e: Entry, body: str, file: str) {
+    let tree = e.tree
+    s.subject = e.discovery.label.clone()
+    if e.script == .Missing && e.state != .Running { return }
+    if tree.available && !(tree.children.is_empty() && tree.complete() && e.discovery.exclusive) {
+        let count = counted(tree.children.len(), "call")
+        if tree.complete() { s.fact(count) } else { s.fact("$count listed") }
+    }
+    if tree.failures > 0 { s.fact("${tree.failures} failed") }
+    if e.script == .Failed {
+        let line = body.trim()
+        if line is "Script aborted" | "Script aborted: stopped" {
+            s.state = .Cancelled
+            s.issue(.Info, "Script was stopped")
+        } else {
+            let error = if file.is_empty() { pi.plugins.quote(body).line } else { "" }
+            if error.is_empty() { error = "The script failed" }
+            let reported = tree.children.any { call => call.issue() is .Some(issue) && issue.message == error }
+            if !reported { s.issue(.Error, error, if error == body || !file.is_empty() { "" } else { body.clone() }) }
+            else if body.contains("\n") { s.script_detail = pi.plugins.redact(body[(body.find("\n") ?? 0) + 1..].trim()) }
+        }
+    } else if e.script == .Completed && e.state == .Unconfirmed && tree.complete() && !tree.unsettled {
+        s.issue(.Warning, "Script completion could not be confirmed")
+    }
+    if !tree.available { s.issue(.Warning, "Call details are unavailable") }
+    else if !tree.complete() { s.issue(.Warning, "Call details are incomplete") }
+    else if tree.unsettled && e.script == .Completed { s.issue(.Warning, "Some call outcomes are unconfirmed") }
+}
+
+pub struct Context {
+    pub file: str = "",
+    pub unsupported: str = "",
+    pub home: str = "",
+}
+
+pub fn Entry.summary(e: Entry, body: str, context: Context = Context {}) -> Summary {
+    let s = Summary { state: e.state, action: e.name.clone(), has_body: !body.is_empty() }
+    let args = e.args
+    match e.renderer {
+        .Read | .Write | .Edit | .Find | .List | .Grep => path_facts(mut s, e, body),
+        .Bash => {
+            let cmd = pi.wire.text(args, "command").trim()
+            s.subject = pi.plugins.redact(cmd)
+            s.narrow = narrowed(s.subject)
+            s.fact(e.counter)
+            if e.exit is .Some(exit) && !exit.cancelled { s.issue(.Error, exit.message, exit.detail) }
+            let timeout = pi.wire.count(args, "timeout")
+            if timeout > 0 { s.fact("${timeout}s timeout") }
+        },
+        .Program => { program_summary(mut s, e, body, context.file); s.has_body = true },
+        .Image => image_summary(mut s, e, body),
+        .Search | .Mcp | .Resource | .Resources | .Templates => remote_summary(mut s, e, body),
+        .Task => task_summary(mut s, e, context.home),
+        .Agent => agent_summary(mut s, e, body, context.home),
+        .Question => question_summary(mut s, e, body),
+        .Session => session_summary(mut s, e, context.home),
+    }
+    if e.invalid is .Some(invalid) && s.agent.is_none() {
+        if e.args.len() == 0 {
+            s.subject = ""
+            s.narrow = ""
+        }
+        s.facts.clear()
+        s.issue(.Error, invalid.reason, invalid.detail)
+    } else if s.state == .Error && e.renderer is .Read | .Edit | .Write | .List | .Find | .Grep {
+        file_issue(mut s, body, e.renderer == .Edit)
+    }
+    if s.state == .Error && e.script != .Failed && !s.issues.any({ issue => issue.state == .Error }) { s.issue(.Error, first_line(body)) }
+    output_limits(mut s, e, body, context.file, context.unsupported)
+    for warning in e.warnings { s.issue(.Warning, warning) }
+    if !e.secret.is_empty() {
+        let risks: Vec<str> = []
+        for kind in e.secret {
+            risks.push(if kind is "API key" | "AWS secret key" { "an $kind" } else { "a $kind" })
+        }
+        s.issue(.Warning, "May contain ${std.text.join(risks, ", ")}")
+    }
+    if s.state != .Running {
+        if s.issues.any({ i => i.state == .Error }) { s.state = .Error }
+        else if !(s.state is .Error | .Cancelled | .Unconfirmed) && s.issues.any({ i => i.state == .Warning }) { s.state = .Warning }
+    }
+    if s.issues.len() > 1 && e.name != "agent_worktree" {
+        let delayed: Vec<Issue> = []
+        let visible: Vec<Issue> = []
+        for issue in move s.issues {
+            if issue.state == .Info { delayed.push(move issue) }
+            else { visible.push(move issue) }
+        }
+        visible.append_move(move delayed)
+        s.issues = move visible
+    }
+    s.action = pi.tui.line(s.action)
+    s.subject = pi.tui.line(s.subject)
+    s.narrow = pi.tui.line(s.narrow)
+    if !s.fields.is_empty() || !s.authored.is_empty() || !s.technical.is_empty() { s.has_body = true }
+    s
+}
+
+/// Omission markers within the body already offer expansion. The
+/// heading only needs a disclosure for information hidden elsewhere.
+pub fn Summary.disclose(s: Summary, e: Entry, settings: Settings, pictures: bool) -> bool {
+    if s.agent is .Some(panel) {
+        if e.notice && s.action == "shared checkout" && s.records.is_empty() && panel.view().rows.is_empty() {
+            return settings.tool_call_collapsed_style == "compact"
+        }
+        return panel.view().disclosed
+    }
+    if e.renderer == .Question { return s.has_body || s.state == .Unconfirmed && settings.tool_call_collapsed_style == "compact" }
+    if e.renderer == .Session { return s.has_body && (settings.tool_call_collapsed_style == "compact" || e.session.is_some()) }
+    if e.renderer == .Task {
+        if settings.tool_call_collapsed_style != "compact" {
+            if e.task.is_none() && e.state == .Ok { return false }
+            if e.task is .Some(boxed) && boxed.view() is .Result(record) {
+                if record is .List { tasks } | .StopAll { tasks } { return tasks.len() <= 8 && s.has_body }
+                if record is .Logs { .. } && e.inline_omission { return false }
+            }
+        }
+        return s.has_body
+    }
+    if settings.tool_call_collapsed_style != "compact" && e.renderer == .Write && settings.write_content_preview &&
+        e.args.get_view("content") is .Some(.Str(content)) && lines_of(content) > settings.write_collapsed_lines { return false }
+    if settings.tool_call_collapsed_style != "compact" && e.renderer is .Mcp | .Resource | .Resources | .Templates {
+        return e.state == .Error || !e.saved.is_empty() ||
+            e.shortened is .Some(cut) && cut.footer is .Failed(_)
+    }
+    if s.issues.any({ issue => issue.state == .Info || !issue.detail.is_empty() }) || e.invalid.is_some() { return true }
+    if settings.tool_call_collapsed_style == "compact" {
+        if pictures || e.diff.is_some() { return true }
+        if e.renderer == .Bash { return e.counter != "" || !s.notes.is_empty() || s.has_body }
+        return s.has_body
+    }
+    if e.state == .Error && e.renderer is .Read | .Write | .Edit | .Find | .Grep | .List { return true }
+    if !s.notes.is_empty() { return true }
+    if e.renderer == .Search { return e.loaded.is_none() }
+    match e.renderer {
+        .Read => !settings.read_content_preview && s.has_body,
+        .Write => !settings.write_content_preview && e.args.get_view("content").is_some(),
+        .Edit => !settings.edit_diff_preview && s.has_body,
+        .Bash => !settings.bash_result_preview && s.has_body || s.subject != pi.wire.text(e.args, "command"),
+        .Find => !settings.find_result_preview && s.has_body,
+        .List => !settings.ls_result_preview && s.has_body,
+        .Grep => !settings.grep_result_preview && s.has_body,
+        _ => s.has_body || pictures,
+    }
+}

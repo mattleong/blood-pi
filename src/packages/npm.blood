@@ -1,0 +1,70 @@
+namespace pi
+
+/// Keep cached package resolution local. Only a missing or mismatched
+/// installation, a temporary source, or an update request can start npm.
+priv fn installed_release(directory: str) -> Option<semver.Version> needs { std.sys.Fs } {
+    let manifest = read_object(std.path.join(directory, "package.json")) ?? return .None
+    semver.parse(wire.text(manifest, "version"))
+}
+
+priv fn cached_npm(directory: str, version: str) -> bool needs { std.sys.Fs } {
+    let installed = installed_release(directory) ?? return false
+    version.is_empty() || (semver.satisfies(installed, version) ?? true)
+}
+
+priv fn registry_version(reply: str, range: str) -> Option<semver.Version> {
+    let data = std.json.Value.parse(reply) ?? return .None
+    let versions: Vec<std.json.Value> = if data.is_array() { wire.items(move data) } else { [move data] }
+    let highest: Option<semver.Version> = .None
+    for item in versions {
+        let release = semver.parse(item.as_str() ?? continue) ?? continue
+        if !range.is_empty() && !(semver.satisfies(release, range) ?? true) { continue }
+        if highest is .Some(prev) && release.compare(prev) != .Greater { continue }
+        highest = .Some(move release)
+    }
+    highest
+}
+
+priv fn npm_view(command: Vec<str>, name: str, version: str) -> (str, Vec<str>) fails { Problem } {
+    let spec = if version.is_empty() { name.clone() } else { "$name@$version" }
+    npm_invocation(command, ["view", spec, "version", "--json"])?
+}
+
+/// A failed version check allows an explicit update to try installation.
+/// Refreshing a temporary -e package is best effort and uses its cache.
+priv fn npm_outdated(directory: str, name: str, version: str, command: Vec<str>, explicit: bool)
+    -> bool needs { PackageIO } {
+    if semver.parse(version).is_some() { return false }
+    let installed = installed_release(directory) ?? return true
+    let (program, args) = npm_view(command, name, version) ?? return explicit
+    let cwd = std.sys.Fs.resolve(".") ?? return explicit
+    let raw = package_command(program, cwd, move args, 10_000_000_000) ?? return explicit
+    let release = registry_version(raw, version) ?? return explicit
+    release.compare(installed) == .Greater
+}
+
+priv fn npm_install_spec(name: str, version: str) -> str {
+    if version.is_empty() { "$name@latest" } else { "$name@$version" }
+}
+
+priv fn update_npm_group(base: str, move specs: Vec<str>, command: Vec<str>) needs { PackageIO } fails { Problem } {
+    if specs.is_empty() { return }
+    let lock = std.path.join(base, ".blood-pi-packages.lock")
+    ensure_parent(lock) catch { e => fail io_problem(e) }
+    try {
+        std.sys.Fs.with_lock(lock, .Exclusive) {
+            npm_package(base, "install", specs, command)?
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail problem("$path: ${kind.message()}"),
+        _ => ?,
+    }
+}
+
+test "npm list responses are unordered and filtered to the configured version range" {
+    let reply = r#"["1.3.2", "2.0.0", "1.3.3-alpha", "1.2.9"]"#
+    assert registry_version(reply, "^1.1") == semver.parse("1.3.2")
+    assert registry_version(reply, "~1.2.1") == semver.parse("1.2.9")
+    assert registry_version(reply, "v3").is_none()
+    assert registry_version(r#""3.0.0-rc.0""#, "next") == semver.parse("3.0.0-rc.0")
+}

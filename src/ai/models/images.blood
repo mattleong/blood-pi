@@ -1,0 +1,126 @@
+namespace pi.ai
+
+@derive(std.Json)
+pub struct ImagesContext { pub input: Vec<Block> }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ImagesOptions {
+    @std.Json(omit_empty) pub size: str = "",
+    @std.Json(omit_empty) pub aspect_ratio: str = "",
+    @std.Json(omit_empty) pub session_id: str = "",
+    @std.Json(omit_empty) pub metadata: Option<std.json.Value> = .None,
+}
+
+@derive(std.Json)
+pub struct ImagesResult {
+    @std.Json(flatten) pub result: ModelResult,
+    pub output: Vec<Block> = [],
+}
+
+pub fn ImagesContext.validate(context: ImagesContext) fails { pi.Problem } {
+    if context.input.is_empty() { fail pi.problem("context.input must be a non-empty array of blocks") }
+    for i in 0..context.input.len() {
+        if !(context.input[i] is .Text { .. } | .Image { .. }) {
+            fail pi.problem("context.input[$i] must be a text or image block")
+        }
+    }
+}
+
+priv fn image_request(m: Model, context: ImagesContext, options: ImagesOptions) -> std.json.Value fails { pi.Problem } {
+    let fields: Vec<(str, std.json.Value)> = [("model", pi.wire.string(m.id))]
+    if m.api == "pi-image" {
+        if !m.images() {
+            for block in context.input {
+                if block is .Image { .. } { fail pi.problem("Pi Image model ${m.id} does not support image input") }
+            }
+        }
+        fields.push(("context", pi.wire.value(context)))
+        let opts = pi.wire.value(options)
+        if !pi.wire.keys(opts).is_empty() { fields.push(("options", opts)) }
+        return pi.wire.object(move fields)
+    }
+    let chat = m.api == "openrouter-chat-images"
+    let prompt: Vec<str> = []
+    let parts: Vec<std.json.Value> = []
+    for part in context.input {
+        match part {
+            .Text { text, .. } if chat => parts.push(prompt_text(text)),
+            .Text { text, .. } => prompt.push(text.clone()),
+            .Image { data, mime_type } => parts.push(chat_image(data, mime_type)),
+            _ => {},
+        }
+    }
+    let config: Vec<(str, std.json.Value)> = []
+    if !options.aspect_ratio.is_empty() { config.push(("aspect_ratio", pi.wire.string(options.aspect_ratio))) }
+    if !options.size.is_empty() { config.push((if chat { "image_size" } else { "resolution" }, pi.wire.string(options.size))) }
+    if chat {
+        let modalities: Vec<str> = if m.output.contains("text") { ["image", "text"] } else { ["image"] }
+        fields.push(("messages", pi.wire.array([role_content("user", pi.wire.array(move parts))])))
+        fields.push(("stream", .Bool(false)))
+        fields.push(("modalities", pi.wire.value(modalities)))
+        if !config.is_empty() { fields.push(("image_config", pi.wire.object(move config))) }
+    } else {
+        let text = std.text.join(prompt, "\n\n").trim()
+        if text.is_empty() { fail pi.problem("Image generation request requires a text prompt") }
+        fields.push(("prompt", pi.wire.string(text)))
+        fields.push(("response_format", .Str("b64_json")))
+        if !parts.is_empty() { fields.push(("input_references", pi.wire.array(move parts))) }
+        fields.append_move(move config)
+    }
+    pi.wire.object(move fields)
+}
+
+priv fn image_output(raw: std.json.Value) -> Vec<Block> fails { pi.Problem } {
+    if !raw.is_array() { fail pi.problem("Pi Image returned an unexpected response") }
+    let content: Vec<Block> = []
+    for value in move pi.wire.items(raw.clone()) {
+        let index = content.len()
+        let block = std.json.decode<Block>(value.encode()) ?? fail pi.problem("Pi Image returned an invalid output block at index $index")
+        match block {
+            .Text { text, .. } => content.push(Block.text(text.clone())),
+            .Image { data, mime_type } if !data.is_empty() && !mime_type.is_empty() => content.push(move block),
+            .Image { .. } => fail pi.problem("Pi Image returned an invalid image block at index $index"),
+            _ => fail pi.problem("Pi Image returned an unknown output block type at index $index"),
+        }
+    }
+    content
+}
+
+priv fn images(m: Model, context: ImagesContext, options: ImagesOptions, key: pi.Credential, mut meta: ModelResult)
+    -> Vec<Block> needs { pi.http.Routing, std.sys.Clock, std.sys.Process, pi.Progress } fails { pi.Problem } {
+    context.validate()?
+    let path = match m.api {
+        "pi-image" => "/image",
+        "openrouter-images" => "/images",
+        "openrouter-chat-images" => "/chat/completions",
+        _ => fail pi.problem("Unsupported image API: ${m.api}"),
+    }
+    let data = image_request(m, context, options)?
+    let body = json_post(m, m.endpoint(path), move data, key, false, options.session_id)?
+    if !body.is_object() { fail pi.problem("Provider returned an unexpected response") }
+    let usage = pi.wire.field(body, "usage")
+    if m.api == "pi-image" {
+        meta.response_id = pi.wire.text(body, "responseId")
+        meta.usage = pi_usage(m, usage)
+        return image_output(pi.wire.field(body, "output"))?
+    }
+    let chat = m.api == "openrouter-chat-images"
+    meta.usage = router_image_usage(m, usage, !chat)
+    if chat {
+        meta.response_id = pi.wire.text(body, "id")
+        return router_chat_images(body)?
+    }
+    router_images(body)?
+}
+
+/// One request per generation. Replaying a billable image request after
+/// an ambiguous network failure could purchase the same generation twice.
+pub fn generate_images(m: Model, context: ImagesContext, key: pi.Credential, options: ImagesOptions = ImagesOptions {})
+    -> ImagesResult needs { pi.http.Routing, std.sys.Clock, std.sys.Process, pi.Progress } {
+    let meta = ModelResult.start(m)
+    let output = images(m, context, options, key, mut meta) catch {
+        error => { meta.reject(error.message); [] },
+    }
+    ImagesResult { result: meta, output }
+}

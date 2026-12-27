@@ -1,0 +1,172 @@
+namespace pi.activity
+
+priv fn list_rows(m: Manager, theme: pi.tui.Theme, width: u64, height: u64, now: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if height == 0 || width == 0 { return rows }
+    let marked: u64 = 0
+    let count = m.tree.rows.len()
+    let room = remaining(width, 2)
+    for i in remaining(m.current, height)..std.num.min(count, m.current + height + 1) {
+        let row = m.tree.rows[i]
+        let selected = i == m.current
+        if selected { marked = rows.len() }
+        let group = row.source.is_none()
+        let lines: Vec<str> = if group {
+            let arrow = if row.folded { "▸" } else { "▾" }
+            let title = "$arrow ${row.section.section()}"
+            let facts = row.counts.attention()
+            row.counts.progress(mut facts)
+            let text = if facts.is_empty() { "$title · ${row.counts.total}" } else { "$title · ${std.text.join(facts, " · ")}" }
+            [pi.tui.clip(text, room)]
+        } else { m.member(i, room, now) }
+        for j in 0..lines.len() {
+            let prefix = if selected && j == 0 { "› " } else { "  " }
+            let typeface = if selected { "accent" } else if group || row.history || j > 0 { "muted" } else { "text" }
+            let label = pi.tui.clip("$prefix${lines[j]}", width)
+            rows.push(theme.paint(typeface, if selected { "${pi.tui.BOLD}$label" } else { label }))
+        }
+    }
+    if rows.len() <= height { return rows }
+    let start = std.num.min(rows.len() - height, remaining(marked, (height - 1) / 2))
+    rows.slice(start, start + height)
+}
+
+priv fn add_lines(mut rows: Vec<str>, text: str, width: u64) {
+    for line in pi.tui.plain(text).split("\n") {
+        if line.is_empty() { rows.push(""); continue }
+        for span in pi.tui.wrap_ranges(line, width) { rows.push(line[span.start..span.end].clone()) }
+    }
+}
+
+priv fn action_label(actions: Vec<Action>, sections: bool) -> str {
+    let labels: Vec<str> = []
+    for action in actions {
+        if action.section == sections { labels.push("[${action.key}] ${action.label}") }
+    }
+    std.text.join(labels, "  ")
+}
+
+priv fn trail(m: Manager, index: u64) -> str {
+    let path: Vec<str> = []
+    let cursor = index
+    for _ in 0..m.tree.items.len() {
+        let item = m.tree.items[cursor]
+        path.push(pi.tui.line(item.title))
+        if item.id == m.selection.focus { break }
+        if item.parent.is_empty() { path.push(item.kind.section()); break }
+        cursor = m.tree.index.get(item.parent) ?? break
+    }
+    path.reverse()
+    std.text.join(path, " › ")
+}
+
+priv fn rollup(m: Manager, index: u64, width: u64, now: u64, mut rows: Vec<str>) {
+    let children = m.tree.children[index]
+    if children.is_empty() { return }
+    let counts = Counts {}
+    for n in children { counts.observe(m.tree.items[n]) }
+    rows.push("")
+    let facts = counts.attention()
+    counts.progress(mut facts)
+    if facts.is_empty() { facts.push(counts.describe()) }
+    add_lines(mut rows, std.text.join(facts, " · "), width)
+    let end = std.num.min(children.len(), 6)
+    for j in 0..end {
+        let child = m.tree.items[children[j]]
+        let line = "${child.mark(now)} ${pi.tui.line(child.title)}"
+        if !child.summary.is_empty() { line.push(" · ${pi.tui.line(child.summary)}") }
+        rows.push(pi.tui.clip(pi.plugins.redact(line), width))
+    }
+    if children.len() > end { rows.push("… ${children.len() - end} more") }
+}
+
+priv fn render_section(section: Section, expanded: bool, theme: pi.tui.Theme, width: u64, mut rows: Vec<str>) {
+    rows.push("")
+    if !section.title.is_empty() {
+        rows.push(theme.paint("muted", pi.tui.clip("${pi.tui.BOLD}${section.title}", width)))
+    }
+    let text = if expanded && !section.expanded.is_empty() { section.expanded } else { section.body }
+    match section.format {
+        .Markdown => rows.append_move(pi.tui.notice_markdown(text, theme, width)),
+        .Facts => {
+            let start = rows.len()
+            add_lines(mut rows, text, width)
+            for i in start..rows.len() { rows[i] = theme.paint("muted", rows[i]) }
+        },
+        .Plain => add_lines(mut rows, text, width),
+    }
+}
+
+priv fn detail_rows(m: Manager, theme: pi.tui.Theme, width: u64, now: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let row = m.tree.rows[m.current]
+    let .Some(i) = row.source else {
+        rows.push(theme.paint("accent", row.section.section()))
+        add_lines(mut rows, row.counts.describe(), width)
+        for item in m.tree.items {
+            if item.kind != row.section { continue }
+            let actions = action_label(item.actions, true)
+            if !actions.is_empty() { add_lines(mut rows, actions, width); break }
+        }
+        return rows
+    }
+    let item = m.tree.items[i]
+    let ownership = trail(m, i)
+    let title = if pi.tui.width(ownership) <= width { ownership } else { pi.tui.line(item.title) }
+    rows.push(theme.paint("accent", pi.tui.clip(title, width)))
+    let route = if item.kind == .Agent { item.identities(false)[0].clone() } else { item.route.clone() }
+    if !route.is_empty() { add_lines(mut rows, route, width) }
+    let status = "${item.mark(now)} ${item.state.label()}  ${item.elapsed(now)}"
+    rows.push(theme.paint(item.state.role(), pi.tui.clip(status.trim_end(), width)))
+    let loaded = m.loaded == item.id
+    if !item.summary.is_empty() && (!loaded || !item.state.live() || item.in_pane) &&
+        !m.detail.sections.any({ s => s.body.starts_with(item.summary) }) {
+        add_lines(mut rows, pi.plugins.redact(item.summary), width)
+    }
+    rollup(m, i, width, now, mut rows)
+    if loaded {
+        for section in m.detail.sections { render_section(section, m.details, theme, width, mut rows) }
+    }
+    if m.technical {
+        rows.push("")
+        rows.push(theme.paint("muted", "Technical"))
+        add_lines(mut rows, "ID  ${item.id}\nSession  ${item.owner}\nRevision  ${item.revision}", width)
+        if row.depth > 0 { add_lines(mut rows, "Ownership  $ownership", width) }
+        if loaded { for (name, value) in m.detail.technical { add_lines(mut rows, "$name  $value", width) } }
+    }
+    let actions = action_label(item.actions, false)
+    if !actions.is_empty() { rows.push(""); add_lines(mut rows, actions, width) }
+    rows
+}
+
+priv fn hint(m: Manager) -> str {
+    if m.filtering { return "Filter  /${pi.tui.line(m.filter.text)}▏  enter apply · esc clear" }
+    if m.pending is .Some(target) { return "${target.action.confirm}  [y] Yes  [n] No" }
+    if !m.message.is_empty() { return pi.tui.line(m.message) }
+    let text = "q Close · ? Help"
+    if m.tree.counts.input > 0 { text.push(" · w Next input") }
+    if m.tree.rows.is_empty() { return text }
+    if m.inspect() is .Some(i) {
+        let item = m.tree.items[i]
+        for action in item.actions { if !action.section { text.push(" · ${action.key} ${action.label}") } }
+        if item.can_follow() { text.push(if m.following { " · f Unfollow" } else { " · f Follow" }) }
+    }
+    text.push(if m.details { " · j/k Scroll · esc Back" } else { " · enter Inspect · / Filter" })
+    text
+}
+
+priv fn help_rows(m: Manager, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    add_lines(mut rows, "Activity controls\n\n↑↓ j k   Move or scroll\n←→ h l   Fold, expand or inspect\nPgUp PgDn   Move a page\nEnter   Inspect source or toggle section\n/   Filter by name, model or state\nw   Next item needing your input\nz   Focus or restore branch\nt   Technical details\nr   Refresh detail\nf   Follow newest output\nEsc   Back or clear filter\nq   Close\n", width)
+    if !m.tree.rows.is_empty() {
+        let row = m.tree.rows[m.current]
+        if row.source is .Some(idx) { add_lines(mut rows, action_label(m.tree.items[idx].actions, false), width) }
+        for item in m.tree.items {
+            if item.kind != row.section { continue }
+            let section = action_label(item.actions, true)
+            if !section.is_empty() { add_lines(mut rows, section, width); break }
+        }
+    }
+    rows
+}
+

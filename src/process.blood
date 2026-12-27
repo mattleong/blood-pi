@@ -1,0 +1,99 @@
+namespace pi
+
+@derive(Copy, Eq)
+pub enum ProcessState { Running, Ended { status: std.sys.Exit }, TimedOut, Aborted }
+
+/// Poll stdout while keeping a deadline even when a grandchild holds the pipe
+/// open or the process closes stdout long before exiting.
+pub struct Reader {
+    pub started: u64,
+    pub timeout_ns: u64 = 0,
+    pub idle_ns: u64 = 0,
+    pub bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536),
+    priv eof: bool = false,
+    priv last_data: u64 = 0,
+}
+
+pub fn Reader.next(mut r: Reader, mut child: std.sys.IoChild) -> ProcessState
+    needs { std.sys.Clock, Progress } fails { Problem } {
+    r.bytes.clear()
+    if Progress.cancelled() { return .Aborted }
+    let now = std.sys.Clock.now()
+    let slice: u64 = 25_000_000
+    if r.timeout_ns != 0 {
+        let elapsed = now - r.started
+        if elapsed >= r.timeout_ns { return .TimedOut }
+        slice = std.num.min(slice, r.timeout_ns - elapsed)
+    }
+    if r.idle_ns > 0 && now - std.num.max(r.last_data, r.started) >= r.idle_ns { return .TimedOut }
+    if !r.eof {
+        let n = child.read_stdout_within(mut r.bytes, slice) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .Running,
+            e => fail io_problem(e),
+        }
+        if n > 0 { r.last_data = now; return .Running }
+        r.eof = true
+    }
+    let status = child.wait_within(slice) catch { e => fail io_problem(e) }
+    if status is .Some(exit) { return .Ended(exit) }
+    .Running
+}
+
+pub fn finish_child(move child: std.sys.IoChild, state: ProcessState) needs { std.sys.Process } fails { Problem } {
+    if state is .Ended(_) {
+        let _ = child.close_exit() catch { e => fail io_problem(e) }
+    } else { child.abort() }
+}
+
+pub fn private_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+}
+
+pub fn scratch_path(dir: str, prefix: str, suffix: str) -> str needs { std.sys.Random } fails { Problem } {
+    std.path.join(dir, "$prefix-${uuid()?}$suffix")
+}
+
+pub fn Reader.start(timeout_ns: u64 = 0, idle_ns: u64 = 0) -> Reader needs { std.sys.Clock } {
+    Reader { started: std.sys.Clock.now(), timeout_ns, idle_ns }
+}
+
+/// Create the replacement with owner-only access, including when the old
+/// file was created by another program with broader permissions.
+pub fn private_atomic(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 0o600)?
+    file.write_all(bytes) catch { e => { file.abort(); fail e } }
+    file.commit()?
+}
+
+/// Capture arbitrary bytes from a bounded, cancellable helper process.
+/// A nonzero exit may signal an unavailable clipboard format or probe.
+/// A truncated response is never interpreted as successful input.
+pub fn capture_limited(command: std.sys.Command, timeout: u64, limit: u64)
+    -> Option<std.bytes.Bytes> needs { std.sys.Clock, std.sys.Process, Progress } fails { Problem } {
+    if Progress.cancelled() { fail problem("Cancelled.") }
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(command, options) catch { e => fail io_problem(e) }
+    let response: Option<std.bytes.Bytes> = {
+        errdefer child.abort()
+        child.close_stdin()
+        let data = std.bytes.Bytes.new()
+        let reader = Reader.start(timeout)
+        let success = false
+        loop {
+            match reader.next(mut child)? {
+                .Running => {
+                    if data.len() + reader.bytes.len() > limit { fail problem("Response too large.") }
+                    data.push_bytes(reader.bytes.view_of())
+                },
+                .Ended(status) => { success = status == .Code(0); break },
+                .TimedOut => fail problem("Command timed out."),
+                .Aborted => fail problem("Cancelled."),
+            }
+        }
+        if success { .Some(move data) } else { .None }
+    }
+    let _ = child.close_exit() catch { e => fail io_problem(e) }
+    response
+}

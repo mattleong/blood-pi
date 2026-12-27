@@ -1,0 +1,142 @@
+namespace pi.previews
+
+/// Receipts describe a past call. Reconstruct its alias before accepting
+/// either the remote identity or the associated output metadata.
+priv fn receipt(e: Entry) -> Option<Remote> {
+    let .Some(.Str(server)) = e.details.get_view("server") else { return .None }
+    let .Some(.Str(tool)) = e.details.get_view("tool") else { return .None }
+    if pi.kernel.units(server) > 4096 || pi.kernel.units(tool) > 4096 { return .None }
+    if e.details.get_view("fullOutputPath") is .Some(path) &&
+        !(path is .Str(text) && pi.kernel.units(text) <= 4096) { return .None }
+    if e.renderer == .Mcp {
+        if tool.trim().is_empty() || !matches(r#"^[A-Za-z0-9_-]+$"#, server) { return .None }
+        if e.aliases is .Some(remote) && !(remote.server == server && remote.tool == tool) { return .None }
+        if pi.mcp.tool_name(server, tool) != e.name && pi.mcp.tool_name(server, tool, true) != e.name { return .None }
+    } else if tool != e.name || server != pi.wire.text(e.args, "server").trim() { return .None }
+    .Some(Remote { server: server.clone(), tool: tool.clone() })
+}
+
+priv struct Listing {
+    count: u64,
+    more: bool,
+    failures: Vec<(str, str)> = [],
+    hidden: u64 = 0,
+}
+
+/// A count cannot be inferred from an arbitrary JSON array or from a
+/// partial read. Check every row, including failures outside the preview.
+priv fn listing(e: Entry, body: str, server: str) -> Option<Listing> {
+    if !e.text_only || body.len() > 262144 || pi.kernel.units(body) > 65536 { return .None }
+    let data = std.json.Value.parse(body) ?? return .None
+    if data.get_view("server") is .Some(raw) {
+        if !(raw is .Str(text) && text == server) { return .None }
+    } else if !server.is_empty() { return .None }
+    let (field, uri) = if e.renderer == .Resources { ("resources", "uri") } else { ("resourceTemplates", "uriTemplate") }
+    let .Some(.List { items }) = data.get_view(field) else { return .None }
+    for i in 0..items.len() {
+        let item = items[i]
+        if !(item.get_view("server") is .Some(.Str(_)) && item.get_view("name") is .Some(.Str(_)) &&
+            item.get_view(uri) is .Some(.Str(_))) { return .None }
+    }
+    let out = Listing { count: items.len(), more: false }
+    if data.get_view("nextCursor") is .Some(cursor) {
+        if !(cursor is .Str(_)) { return .None }
+        out.more = true
+    }
+    if data.get_view("errors") is .Some(errors) {
+        let .List { items: failed } = errors else { return .None }
+        for i in 0..failed.len() {
+            let item = failed[i]
+            let .Some(.Str(name)) = item.get_view("server") else { return .None }
+            let .Some(.Str(reason)) = item.get_view("error") else { return .None }
+            if out.failures.len() < 3 { out.failures.push((name.clone(), reason.clone())) }
+            else { out.hidden += 1 }
+        }
+    }
+    .Some(move out)
+}
+
+priv fn listing_summary(mut s: Summary, e: Entry, body: str, server: str) {
+    let .Some(page) = listing(e, body, server) else {
+        if server.is_empty() { s.issue(.Warning, "Listing failures couldn't be checked") }
+        return
+    }
+    let noun = if e.renderer == .Resources { "resource" } else { "template" }
+    s.fact(counted(page.count, noun))
+    for (name, reason) in page.failures {
+        let label = pi.plugins.quote(name, 60).line
+        if label.is_empty() { label = "A server" }
+        let text = pi.plugins.quote(reason, 100, true)
+        let line = "$label couldn't be listed"
+        if !text.line.is_empty() { line.push(": ${text.line}") }
+        s.issue(.Warning, line, text.detail)
+    }
+    if page.hidden > 0 { s.issue(.Warning, "${counted(page.hidden, "more server")} couldn't be listed") }
+    if page.more { s.issue(.Info, "More ${noun}s are available") }
+}
+
+priv fn remote_summary(mut s: Summary, e: Entry, body: str) {
+    let server = pi.wire.text(e.args, "server").trim()
+    s.has_body = s.has_body || e.args.len() > 0
+    if e.renderer == .Search {
+        s.action = "find tools"
+        s.subject = pi.kernel.prose(pi.plugins.redact(pi.wire.text(e.args, "query").trim()), 160)
+    } else if e.renderer == .Mcp {
+        s.action = "MCP call"
+        s.subject = if e.confirmed is .Some(remote) { "${remote.server} / ${remote.tool}" } else { nested_remote(e.name) ?? e.name.clone() }
+    } else {
+        s.action = resource_label(e.name)
+        s.subject = pi.plugins.redact(server)
+        if e.renderer == .Resource {
+            let uri = pi.wire.text(e.args, "uri").trim()
+            if !uri.is_empty() {
+                if !s.subject.is_empty() { s.subject.push(" / ") }
+                s.subject.push(if sensitive_text(uri, false) { "[REDACTED]" } else { uri })
+            }
+        }
+    }
+    if s.state == .Running {
+        if e.renderer != .Search && !body.is_empty() { s.fact(pi.plugins.quote(pi.kernel.prefix(body, 1024), 80).line) }
+        return
+    }
+    if s.state == .Error {
+        let message = if e.shortened is .Some(cut) && cut.end <= body.len() { body[cut.start..cut.end].clone() } else { pi.kernel.prefix(body, 8192) }
+        let cause = pi.plugins.quote(pi.kernel.prefix(message, 8192), 120, true).line
+        let fallback = match e.renderer {
+            .Mcp => "The MCP tool reported an error", .Search => "Tool search failed", _ => "The resource request failed",
+        }
+        s.issue(.Error, if cause.is_empty() { fallback } else { cause })
+        return
+    }
+    if s.state != .Ok { return }
+    s.state = .Info
+    if e.renderer == .Search {
+        if e.loaded is .Some(n) { s.fact("${counted(n, "tool")} listed") } else { s.state = .Unconfirmed }
+    } else if e.confirmed.is_none() { s.state = .Unconfirmed }
+    else if e.renderer is .Resources | .Templates { listing_summary(mut s, e, body, server) }
+    else if e.saved.is_empty() && e.shortened.is_none() {
+        let counts: Vec<str> = []
+        let n = lines_of(body.trim())
+        if n > 0 { counts.push(counted(n, "line")) }
+        if e.image_count != 0 { counts.push(counted(e.image_count, "image")) }
+        s.fact(std.text.join(counts, ", "))
+    }
+}
+
+priv fn preview_remote(mut s: Summary, e: Entry) {
+    s.facts.clear()
+    if e.renderer != .Mcp { return }
+    s.action = (nested_remote(e.name) ?? e.name.clone()).replace(" / ", "/")
+    s.subject = ""
+    let .Object { keys, .. } = e.args else { return }
+    let fields: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let .Some(value) = e.args.get_view(key) else { continue }
+        let text = if diagnostic_key(key) { "[REDACTED]" }
+            else { pi.tui.clip(pi.tui.line(diagnostic_json(value).encode()), 80) }
+        fields.push("${pi.tui.clip(pi.tui.line(key), 60)}=$text")
+        if fields.len() == 6 && fields.len() < keys.len() { fields.push("…"); break }
+    }
+    s.subject = std.text.join(fields, " ")
+}

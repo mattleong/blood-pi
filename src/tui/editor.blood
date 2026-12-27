@@ -1,0 +1,510 @@
+namespace pi.tui
+
+priv struct Snapshot {
+    priv text: str,
+    priv at: u64,
+    priv paste_count: u64,
+    priv pastes: Vec<Paste>,
+}
+
+priv struct Paste {
+    priv marker: str,
+    priv body: u64,
+}
+
+@derive(Copy, Eq)
+priv enum Edit { Other, Type, Space, Delete, KillBefore, KillAfter, Yank }
+
+pub struct Editor {
+    pub text: str = "",
+    pub at: u64 = 0,
+    pub history: Vec<str> = [],
+    priv goal: Option<u64> = .None,
+    priv snapped: Option<u64> = .None,
+    priv scroll: u64 = 0,
+    priv undo: Vec<Snapshot> = [],
+    priv redo: Vec<Snapshot> = [],
+    // Snapshots share immutable paste bodies. Editing a marker only
+    // changes the small table that maps its visible number to a body.
+    priv bodies: Vec<str> = [],
+    priv pastes: Vec<Paste> = [],
+    priv paste_count: u64 = 0,
+    priv kills: Vec<str> = [],
+    priv last: Edit = .Other,
+    priv recalled: u64 = 0,
+    priv draft: Option<Snapshot> = .None,
+    priv jump: Option<bool> = .None,
+}
+
+pub fn Editor.new() -> Editor { Editor {} }
+
+pub fn Editor.value(e: Editor) -> str {
+    if e.pastes.is_empty() { return e.text.clone() }
+    // Scan the draft once. Literal marker text inside a paste is data.
+    let result = ""
+    let offset: u64 = 0
+    while offset < e.text.len() {
+        let start = std.text.find_from(e.text, "[paste #", offset) ?? break
+        result.push(e.text[offset..start])
+        if marker_at(e, start) is .Some((index, size)) {
+            result.push(e.bodies[e.pastes[index].body])
+            offset = start + size
+        } else { result.push("["); offset = start + 1 }
+    }
+    result.push(e.text[offset..])
+    result
+}
+
+priv fn editor_text(text: str) -> str {
+    plain(text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", "    "))
+}
+
+priv fn Editor.leave_history(mut e: Editor) {
+    e.recalled = 0
+    e.draft = .None
+}
+
+pub fn Editor.reset(mut e: Editor, text: str = "") {
+    e.text = editor_text(text)
+    e.at = e.text.len()
+    e.undo.clear()
+    e.redo.clear()
+    e.bodies.clear()
+    e.scroll = 0
+    e.pastes.clear()
+    e.paste_count = 0
+    e.goal = .None
+    e.snapped = .None
+    e.jump = .None
+    e.leave_history()
+    e.last = .Other
+}
+
+/// A programmatic replacement (external editor, queue restore, tree) is
+/// one undoable action. A submission uses reset to retire the draft.
+pub fn Editor.set_text(mut e: Editor, text: str) {
+    let next = editor_text(text)
+    if e.text != next || !e.pastes.is_empty() { e.checkpoint() }
+    e.leave_history()
+    e.text = next
+    e.pastes.clear()
+    e.jump = .None
+    e.scroll = 0
+    e.locate(e.text.len())
+}
+
+pub fn Editor.remember(mut e: Editor, text: str) {
+    let entry = editor_text(text).trim().clone()
+    if entry.is_empty() { return }
+    e.history.retain { h => h != entry }
+    if e.history.len() == 100 { let _ = e.history.remove(0) ?? return }
+    e.history.push(move entry)
+}
+
+pub fn Editor.take(mut e: Editor, remember: bool = true) -> str {
+    let result = e.value()
+    if remember { e.remember(result) }
+    e.reset()
+    result
+}
+
+priv fn Editor.before(e: Editor, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    if e.text.byte(at - 1) == ']' && marker_covering(e, at - 1) is .Some(span) && span.end == at {
+        return span.start
+    }
+    std.text.prev_grapheme(e.text, at)
+}
+
+priv fn Editor.after(e: Editor, at: u64) -> u64 {
+    if at >= e.text.len() { return e.text.len() }
+    let marker = marker_width(e, at)
+    if marker > 0 { return at + marker }
+    std.text.next_grapheme(e.text, at)
+}
+
+priv fn Editor.locate(mut e: Editor, at: u64) {
+    e.goal = .None
+    e.snapped = .None
+    e.last = .Other
+    e.at = at
+    if marker_covering(e, at) is .Some(span) { e.at = span.start }
+}
+
+priv fn Editor.snapshot(e: Editor) -> Snapshot {
+    Snapshot { text: e.text.clone(), at: e.at, paste_count: e.paste_count, pastes: e.pastes.clone() }
+}
+
+priv fn Editor.checkpoint(mut e: Editor) {
+    if e.undo.len() >= 200 { let _ = e.undo.remove(0) ?? return }
+    e.undo.push(e.snapshot())
+    e.redo.clear()
+    e.bodies.truncate(e.paste_count)
+}
+
+priv fn Editor.edit(mut e: Editor, start: u64, end: u64, text: str, kind: Edit) {
+    if start > end || end > e.text.len() || !e.text.is_char_boundary(start) || !e.text.is_char_boundary(end) { return }
+    e.leave_history()
+    if start == end && text.is_empty() {
+        if kind == .Delete { e.last = .Other }
+        return
+    }
+    if kind != .Type || !(e.last is .Type | .Space) { e.checkpoint() }
+    if kind is .KillBefore | .KillAfter {
+        let deleted = e.text[start..end].clone()
+        if (e.last is .KillBefore | .KillAfter) && !e.kills.is_empty() {
+            let previous = e.kills.pop() ?? ""
+            deleted = if kind == .KillBefore { "$deleted$previous" } else { "$previous$deleted" }
+        }
+        if !deleted.is_empty() { e.kills.push(move deleted) }
+        if e.kills.len() > 60 { let _ = e.kills.remove(0) ?? "" }
+    }
+    if start != e.at || !text.is_empty() || kind == .KillAfter && end != e.end() && start != e.end() {
+        e.goal = .None
+        e.snapped = .None
+    }
+    e.text = "${e.text[..start]}$text${e.text[end..]}"
+    e.at = start + text.len()
+    e.last = kind
+}
+
+pub fn Editor.replace(mut e: Editor, start: u64, end: u64, text: str) {
+    e.edit(start, end, editor_text(text), .Other)
+}
+
+pub fn Editor.insert(mut e: Editor, text: str) { e.replace(e.at, e.at, text) }
+
+/// tmux can encode pasted tabs and line breaks as Ctrl+letter CSI-u.
+/// Decode only those controls, then apply the ordinary paste filter.
+priv fn decode_paste_keys(text: str) -> str {
+    let result = ""
+    let offset: u64 = 0
+    while offset < text.len() {
+        let start = std.text.find_from(text, "\x1b[", offset) ?? break
+        result.push(text[offset..start])
+        offset = start + 2
+        let end = offset
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        if text[end..].starts_with(";5u") {
+            let code = std.num.parse_u64(text[offset..end]) ?? 0
+            if (code >= 65 && code <= 90) || (code >= 97 && code <= 122) {
+                match code & 31 {
+                    9 => result.push("\t"),
+                    10 => result.push("\n"),
+                    13 => result.push("\r"),
+                    _ => {},
+                }
+                offset = end + 3
+                continue
+            }
+        }
+        result.push("\x1b[")
+    }
+    result.push(text[offset..])
+    result
+}
+
+pub fn Editor.paste(mut e: Editor, text: str) {
+    let clean = editor_text(decode_paste_keys(text))
+    if e.at > 0 && (clean.starts_with("/") || clean.starts_with("~") || clean.starts_with(".")) {
+        let last = e.text.byte(e.at - 1)
+        if last == '_' || std.text.is_ascii_alnum(last) { clean = " $clean" }
+    }
+    let chars: u64 = 0
+    let lines: u64 = 1
+    for c in clean.chars() {
+        chars += if c > 65535 { 2 } else { 1 }
+        if c == 10 { lines += 1 }
+    }
+    if lines <= 10 && chars <= 1000 { e.insert(clean); return }
+    let id = e.pastes.len() + 1
+    let detail = if lines > 10 { "+$lines lines" } else { "$chars chars" }
+    let marker = "[paste #$id $detail]"
+    e.insert(marker)
+    e.pastes.push(Paste { marker, body: e.bodies.len() })
+    e.bodies.push(move clean)
+    e.paste_count = e.bodies.len()
+}
+
+priv fn Editor.backspace(mut e: Editor) {
+    let start = e.before(e.at)
+    let removed = marker_at(e, start)
+    e.edit(start, e.at, "", .Delete)
+    let (index, _) = removed ?? return
+    let _ = e.pastes.remove(index) ?? return
+    // Backspace retires a paste number. Adjust references on both sides
+    // of the cursor, including the transition from two digits to one.
+    for i in index..e.pastes.len() {
+        let label = e.pastes[i].marker.clone()
+        let next = label.replace("#${i + 2} ", "#${i + 1} ")
+        let short = "[paste #${i + 2}]"
+        let replacement = "[paste #${i + 1}]"
+        let before = e.text[..e.at].clone().replace(label, next).replace(short, replacement)
+        let after = e.text[e.at..].clone().replace(label, next).replace(short, replacement)
+        e.text = "$before$after"
+        e.at = before.len()
+        e.pastes[i].marker = next
+    }
+}
+
+priv fn Editor.restore(mut e: Editor, redo: bool) {
+    e.leave_history()
+    let old = if redo { e.redo.pop() ?? return } else { e.undo.pop() ?? return }
+    let current = Snapshot { text: std.mem.take(mut e.text), at: e.at, paste_count: e.paste_count, pastes: e.pastes.clone() }
+    if redo { e.undo.push(move current) } else { e.redo.push(move current) }
+    e.paste_count = old.paste_count
+    e.pastes = old.pastes
+    e.text = old.text
+    e.locate(old.at)
+}
+
+priv fn Editor.recall(mut e: Editor, up: bool) {
+    e.last = .Other
+    if up && e.recalled >= e.history.len() || !up && e.recalled == 0 { return }
+    if e.recalled == 0 {
+        e.checkpoint()
+        e.draft = .Some(e.snapshot())
+    }
+    e.scroll = 0
+    e.recalled = if up { e.recalled + 1 } else { e.recalled - 1 }
+    if e.recalled == 0 {
+        let draft = std.mem.take(mut e.draft) ?? return
+        e.text = draft.text
+        e.paste_count = draft.paste_count
+        e.pastes = draft.pastes
+        e.locate(draft.at)
+    } else {
+        e.text = e.history[e.history.len() - e.recalled].clone()
+        e.locate(if up { 0 } else { e.text.len() })
+    }
+}
+
+priv fn Editor.start(e: Editor) -> u64 { (e.text[..e.at].rfind("\n") ?? return 0) + 1 }
+priv fn Editor.end(e: Editor) -> u64 { std.text.find_from(e.text, "\n", e.at) ?? e.text.len() }
+
+priv fn word_class(s: str, at: u64) -> u8 {
+    let c = std.text.Char(std.text.scalar_at(s, at))
+    if std.text.is_whitespace(c) { return 0 }
+    if s.byte(at) == '_' || std.text.is_alphanumeric(c) {
+        return if east_asian(std.text.scalar_at(s, at)) { 3 } else { 1 }
+    }
+    2
+}
+
+priv fn Editor.word(e: Editor, left: bool) -> u64 needs { Dictionary } {
+    let i = e.at
+    let kind: u8 = 0
+    let anchor = e.at
+    while (left && i > 0) || (!left && i < e.text.len()) {
+        let p = if left { e.before(i) } else { i }
+        if e.text.byte(p) == '\n' {
+            if i == e.at { return if left { p } else { p + 1 } }
+            break
+        }
+        let end = if left { i } else { e.after(i) }
+        if e.text.byte(p) == '[' && end - p > 1 {
+            if kind == 0 { return if left { p } else { end } }
+            break
+        }
+        let next = word_class(e.text, p)
+        if kind != 0 && kind != next { break }
+        if kind == 0 { anchor = i }
+        kind = next
+        i = if left { p } else { end }
+    }
+    if kind == 3 {
+        let start = std.num.min(i, anchor)
+        let end = std.num.max(i, anchor)
+        if Dictionary.offset(e.text[start..end], left) is .Some(offset) { return start + offset }
+    }
+    i
+}
+
+priv fn Editor.move_horizontal(mut e: Editor, destination: u64) {
+    e.last = .Other
+    if destination != e.at { e.locate(destination) }
+}
+
+pub fn Editor.row(e: Editor, rows: Vec<Span>) -> u64 {
+    let i = rows.len()
+    while i > 0 {
+        i -= 1
+        if e.at >= rows[i].start { return i }
+    }
+    0
+}
+
+priv fn Editor.vertical(mut e: Editor, up: bool, cells: u64, page: u64 = 0) {
+    let rows = edit_rows(e, cells)
+    let current = e.row(rows)
+    if page == 0 && (up && current == 0 || !up && current + 1 == rows.len()) {
+        if e.recalled > 0 || up && e.at == 0 { e.recall(up) }
+        else { e.locate(if up { e.start() } else { e.end() }) }
+        return
+    }
+    let delta = std.num.max(page, 1)
+    let index = if up { current - std.num.min(current, delta) } else { std.num.min(rows.len() - 1, current + delta) }
+    let source = rows[current]
+    let column = e.snapped ?? edit_column(e.text[source.start..e.at])
+    // Rewrapping a short row can put the cursor in the middle again.
+    let preferred = if column >= column_limit(e, source) { e.goal ?? column } else { column }
+    loop {
+        let target = rows[index]
+        let actual = std.num.min(preferred, column_limit(e, target))
+        let at = column_offset(e, target, actual)
+        if index > current && marker_covering(e, at) is .Some(marker) && marker.start < target.start {
+            // A paste can span several visual rows. Skipping its interior
+            // prevents Down from returning to the same marker forever.
+            while index + 1 < rows.len() && rows[index + 1].start < marker.end { index += 1 }
+            if index + 1 < rows.len() { index += 1; continue }
+            at = marker.end
+        }
+        e.locate(at)
+        if actual < preferred { e.goal = .Some(preferred) }
+        if e.at < target.start || edit_column(e.text[target.start..e.at]) < actual {
+            e.snapped = .Some(actual)
+        }
+        return
+    }
+}
+
+priv fn Editor.yank_text(mut e: Editor, cycle: bool) {
+    if e.kills.is_empty() || (cycle && e.last != .Yank) { return }
+    let size = e.kills.len()
+    let start = e.at
+    if cycle {
+        if size < 2 { return }
+        let prior = e.kills[size - 1]
+        if !e.text[..e.at].ends_with(prior) { return }
+        start -= prior.len()
+        let value = e.kills.pop() ?? return
+        e.kills.insert(0, move value) ?? return
+    }
+    let text = e.kills[size - 1].clone()
+    e.edit(start, e.at, text, .Yank)
+}
+
+/// Returns false for keys reserved for submission, completion or the host.
+pub fn Editor.handle(mut e: Editor, input: Input, keys: Bindings, cells: u64, height: u64 = 32) -> bool needs { Dictionary } {
+    let name = input.name()
+    if e.jump is .Some(forward) {
+        e.jump = .None
+        if input is .Text(value) | .RepeatText(value) {
+            if forward && e.at < e.text.len() {
+                e.locate(std.text.find_from(e.text, value, e.after(e.at)) ?? e.at)
+            } else if !forward { e.locate(e.text[..e.at].rfind(value) ?? e.at) }
+            return true
+        }
+        if keys.action("tui.editor", name) is "jumpForward" | "jumpBackward" { return true }
+    }
+    if keys.matches("tui.input.newLine", name) { e.insert("\n"); return true }
+    match keys.action("tui.editor", name) {
+        "cursorLeft" => e.move_horizontal(e.before(e.at)),
+        "cursorRight" => e.locate(e.after(e.at)),
+        "cursorLineStart" => e.locate(e.start()),
+        "cursorLineEnd" => e.locate(e.end()),
+        "cursorWordLeft" => e.move_horizontal(e.word(true)),
+        "cursorWordRight" => e.move_horizontal(e.word(false)),
+        "pageUp" => e.vertical(true, cells, std.num.max(5, height * 3 / 10)),
+        "pageDown" => e.vertical(false, cells, std.num.max(5, height * 3 / 10)),
+        "cursorUp" => e.vertical(true, cells),
+        "cursorDown" => e.vertical(false, cells),
+        "historyPrevious" => e.recall(true),
+        "historyNext" => e.recall(false),
+        "deleteCharBackward" => e.backspace(),
+        "deleteCharForward" => e.edit(e.at, e.after(e.at), "", .Delete),
+        "deleteWordBackward" => e.edit(e.word(true), e.at, "", .KillBefore),
+        "deleteWordForward" => e.edit(e.at, e.word(false), "", .KillAfter),
+        "deleteToLineStart" => {
+            let start = if e.at == e.start() { e.before(e.at) } else { e.start() }
+            e.edit(start, e.at, "", .KillBefore)
+        },
+        "deleteToLineEnd" => {
+            let end = if e.at == e.end() { e.after(e.at) } else { e.end() }
+            e.edit(e.at, end, "", .KillAfter)
+        },
+        "undo" => e.restore(false),
+        "yank" => e.yank_text(false),
+        "yankPop" => e.yank_text(true),
+        "jumpForward" => e.jump = .Some(true),
+        "jumpBackward" => e.jump = .Some(false),
+        _ if name == "ctrl+shift+-" => e.restore(true),
+        _ => match input {
+            .Paste(text) => e.paste(text),
+            .Text(text) | .RepeatText(text) => {
+                let kind: Edit = if !text.is_empty() && text.trim().is_empty() { .Space } else { .Type }
+                e.edit(e.at, e.at, plain(text), kind)
+            },
+            _ => return false,
+        },
+    }
+    true
+}
+
+@derive(Copy)
+pub struct EditorOptions {
+    pub hardware: bool = false,
+    pub masked: bool = false,
+}
+
+pub struct EditorWindow {
+    pub frame: Frame,
+    pub above: u64,
+    pub below: u64,
+}
+
+/// Keep the viewport stationary until the caret crosses an edge. Leave
+/// a cell for the caret at exact width, using the right margin if present.
+pub fn Editor.prompt(mut e: Editor, cells: u64, rows: u64, hardware: bool = false) -> EditorWindow {
+    let ranges = edit_rows(e, cells)
+    let current = e.row(ranges)
+    let height = std.num.min(std.num.max(1, rows), std.num.max(5, rows * 3 / 10))
+    let count = std.num.min(height, ranges.len())
+    let above = std.num.min(e.scroll, std.num.min(current, ranges.len() - count))
+    if current >= above + count { above = current - count + 1 }
+    e.scroll = above
+    let frame = paint_editor(e, ranges, current, above, count, cells + 1, .{ hardware })
+    EditorWindow { frame, above, below: ranges.len() - count - above }
+}
+
+pub fn prompt_border(columns: u64, hidden: u64, top: bool) -> str {
+    if hidden == 0 { return std.text.repeat("─", columns) }
+    let arrow = if top { "↑" } else { "↓" }
+    let label = " $arrow $hidden more "
+    let size = width(label)
+    if size + 2 <= columns {
+        let n = (columns - size) / 2
+        return "${std.text.repeat("─", n)}$label${std.text.repeat("─", columns - n - size)}"
+    }
+    if columns <= 3 { return std.text.repeat(".", columns) }
+    clip("───$label", columns, "...")
+}
+
+pub fn Editor.render(e: Editor, columns: u64, height: u64, options: EditorOptions = EditorOptions {}) -> Frame {
+    let ranges = edit_rows(e, std.num.max(columns, 2) - 1)
+    let current = e.row(ranges)
+    let count = std.num.min(ranges.len(), std.num.max(height, 1))
+    let first = std.num.min(ranges.len() - count, std.num.max(current, count / 2) - count / 2)
+    paint_editor(e, ranges, current, first, count, columns, options)
+}
+
+priv fn paint_editor(e: Editor, ranges: Vec<Span>, current: u64, first: u64, count: u64, columns: u64, options: EditorOptions) -> Frame {
+    let EditorOptions { hardware, masked } = options
+    let cursor = Cursor { x: std.text.str_width_range(e.text, ranges[current].start, e.at), y: current - first, hardware }
+    let frame = Frame { cursor }
+    for i in first..first + count {
+        let range = ranges[i]
+        let text = if masked { std.text.repeat("•", std.text.str_width_range(e.text, range.start, range.end)) }
+            else { e.text[range.start..range.end].clone() }
+        if i == current && !hardware {
+            let at = if masked { fit(text, cursor.x) } else { e.at - range.start }
+            if at < text.len() {
+                let marker = if masked { 0 } else { marker_width(e, e.at) }
+                let next = if marker > 0 && at + marker <= text.len() { at + marker } else { std.text.next_grapheme(text, at) }
+                text = "${text[..at]}$REVERSE${text[at..next]}\x1b[27m${text[next..]}"
+            } else if cursor.x < columns { text.push("$REVERSE \x1b[27m") }
+        }
+        frame.rows.push(move text)
+    }
+    frame
+}

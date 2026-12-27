@@ -1,0 +1,90 @@
+namespace pi.ai
+
+/// Diagnose provider guidance before starting a new turn. A usage limit can
+/// arrive with HTTP 429 and an invitation to retry once the limit is reset.
+priv fn hard_limit(text: str) -> bool {
+    for marker in [
+        "gousagelimiterror", "freeusagelimiterror", "monthly usage limit reached", "available balance",
+        "insufficient_quota", "out of budget", "quota exceeded", "billing", "subscription_sharing_usage_limit_exceeded",
+        "subscription_sharing_workplace_individual_usage_limit_exceeded", "monthly google ai ultra allowance reached",
+        "is not available on the google ai ultra plan",
+    ] {
+        if text.contains(marker) { return true }
+    }
+    let limits = r#""code"\s*:\s*"?1308(?:[^0-9]|$)|reached (?:your monthly|today's) .*?(?:allowance|limit)"#
+    let pattern = regex.Matcher.compile(limits, .{}) ?? return false
+    regex.is_match(pattern, text)
+}
+
+priv fn transient_status(text: str) -> bool {
+    // Some gateways embed the status inside an identifier. The surrounding
+    // characters distinguish a status from e.g. an amount or a model SKU.
+    let codes = r#"(?:^|[^a-z0-9])(?:429|500|502|503|504|520|524|525)(?:$|[^a-z0-9])|(?:^|[^a-z0-9_])(?:econnreset|econnaborted|econnrefused|etimedout|epipe)(?:$|[^a-z0-9_])|"type"\s*:\s*"api_error""#
+    let pattern = regex.Matcher.compile(codes, .{}) ?? return false
+    regex.is_match(pattern, text)
+}
+
+priv fn temporary_failure(text: str) -> bool {
+    let patterns: Vec<str> = [
+        "rate.?limit", "service.?(?:is.?)?(?:temporarily.?)?unavailable", "provider.?(?:is.?)?temporarily.?unavailable",
+        "server.?error", "internal.?error", "provider.?returned.?(?:an.?)?error", "upstream.?request.?failed",
+        "http/?2 stream failed", "upstream.?sse.?stream.?failed", "network.?error",
+        "connection.?(?:error|refused|lost|closed)", r#"request to \S+ failed, reason:"#,
+        "upstream.?connect", "timed? out", "websocket.?(?:closed|error|connection.?limit.?reached)",
+    ]
+    let pattern = regex.Matcher.compile(std.text.join(patterns, "|"), .{}) ?? return false
+    regex.is_match(pattern, text)
+}
+
+pub fn retryable_failure(message: str) -> bool {
+    if message.is_empty() { return false }
+    let text = std.text.lower(message)
+    if hard_limit(text) { return false }
+    if text.starts_with("throttling error:") || transient_status(text) { return true }
+    for marker in [
+        "overloaded", "server_busy", "servers are currently busy", "currently experiencing high demand",
+        "model is at capacity", "admission ceiling", "too many requests", "rate increased too quickly",
+        "exceeded request buffer limit while retrying upstream", "unable to forward upstream", "upstream_stream_read_error",
+        "stream was interrupted", "other side closed", "fetch failed", "getaddrinfo", "connection reset by peer",
+        "enotfound", "eai_again", "reset before headers", "socket hang up", "socket connection was closed",
+        "timeout", "terminated", "schema_enforcement_failed", "ended without", "stream ended before message_stop",
+        "stream ended before a terminal response event", "http2 request did not get a response", "provider finish_reason: error",
+        "provider stopped with: error", "provider stopped with: malformed_response", "returned an empty response",
+        "stopped before completing the response", "stream disconnected before completion", "cut short after the reply had begun",
+        "ended the response before it was complete", "connection to the provider was reset",
+        "reported a failure while generating the response", "pending stream has been canceled",
+        "retry delay", "you can retry your request", "try your request again", "please retry your request",
+        "repeat the request later", "resourceexhausted", "subscription_sharing_usage_unavailable",
+        "subscription_sharing_user_unavailable", "connection failed.", "no http response.",
+    ] {
+        if text.contains(marker) { return true }
+    }
+    for code in [5u64, 6, 7, 16, 18, 28, 35, 52, 55, 56, 92] {
+        if text.contains("curl: ($code)") { return true }
+    }
+    temporary_failure(text)
+}
+
+pub fn Assistant.retryable(a: Assistant) -> bool {
+    a.stop_reason == .Error && retryable_failure(a.error_message)
+}
+
+test "retry guidance accepts transient faults and excludes limits even on status 429" {
+    for msg in [
+        "EPIPE", "getaddrinfo ENOTFOUND local", "Network connection lost.", "websocket_connection_limit_reached",
+        "service is temporarily unavailable", "upstream SSE stream failed", "Error 520.", "Response: 500",
+        "You can retry your request", "Try your request again.", "HTTP/2 stream failed",
+        r#"{"type": "api_error"}"#, "429 subscription_sharing_usage_unavailable", "The stream was interrupted.",
+        "model is at capacity", "request to https://example.invalid failed, reason: socket", "internal_error",
+        "rate-limit", "Request timed out", "curl: (92) stream failed", "Connection refused",
+    ] { assert retryable_failure(msg) }
+    for msg in [
+        "", "connection limit reached", "failed to parse ID 55000", "abc429", "503z", "api key invalid",
+        "429 quota exceeded", "billing: rate limit", "insufficient_quota 429", "429 reached today's free allowance",
+        r#"429 {"code":"1308"}"#, "503 reached your monthly spend limit", "connection count 4290",
+        "429 subscription_sharing_usage_limit_exceeded", "429 subscription_sharing_workplace_individual_usage_limit_exceeded",
+        "429 Monthly Google AI Ultra allowance reached", "429 is not available on the Google AI Ultra plan",
+        "Please retry your request. Out of budget.", "caller_ECONNRESET_error",
+    ] { assert !retryable_failure(msg) }
+    assert retryable_failure(r#"429 {"code":"13080"}"#)
+}

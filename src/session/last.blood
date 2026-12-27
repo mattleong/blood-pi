@@ -1,0 +1,56 @@
+namespace pi
+
+/// Shared by agent_read and session_read. A tool-only reply is the latest
+/// assistant turn even if it contains no prose. An empty abort isn't.
+pub struct LatestReply {
+    pub text: Option<str> = .None,
+    pub truncated: bool = false,
+}
+
+priv const REPLY_LIMIT: u64 = 32 * 1024
+
+/// Assistant blocks are already in memory. Copy only the visible prefix
+/// instead of materializing another complete reply for each subscriber.
+pub fn LatestReply.from_blocks(blocks: Vec<ai.Block>) -> LatestReply {
+    let body = ""
+    for block in blocks {
+        let .Text { text, .. } = block else { continue }
+        let left = REPLY_LIMIT - body.len()
+        if text.len() <= left { body.push(text); continue }
+        body.push(text[..std.text.floor_char_boundary(text, left)])
+        return LatestReply { text: .Some(move body), truncated: true }
+    }
+    LatestReply { text: .Some(move body) }
+}
+
+pub fn LatestReply.observe(message: ai.Message) -> Option<LatestReply> {
+    let .Assistant(reply) = message else { return .None }
+    if reply.stop_reason == .Aborted && reply.content.is_empty() { return .None }
+    .Some(LatestReply.from_blocks(reply.content))
+}
+
+pub fn Session.latest_reply(session: Session) -> LatestReply {
+    let pos = session.leaf.clone()
+    // A corrupt parent cycle cannot extend the walk past the log length.
+    for _ in 0..session.entries.len() {
+        let id = pos ?? break
+        let index = session.index(id) ?? break
+        let entry = session.entries[index]
+        if entry.record is .Message(message) && LatestReply.observe(message) is .Some(latest) { return latest }
+        pos = entry.parent_id.clone()
+    }
+    LatestReply {}
+}
+
+test "the parent snapshot joins only text and stops cleanly at a split code point" {
+    let prefix = std.text.repeat("x", REPLY_LIMIT - 2)
+    let blocks: Vec<ai.Block> = [.Text { text: prefix.clone() }, .Thinking { thinking: "internal" }, .Text { text: "🌘more" }]
+    let latest = LatestReply.from_blocks(blocks)
+    assert latest.truncated && latest.text == .Some(prefix.clone())
+    blocks[2] = .Text { text: "é" }
+    let exact = LatestReply.from_blocks(blocks)
+    assert !exact.truncated && exact.text == .Some("${prefix}é")
+    blocks.push(.Text { text: "tail" })
+    let longer = LatestReply.from_blocks(blocks)
+    assert longer.truncated && longer.text == exact.text
+}

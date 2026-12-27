@@ -1,0 +1,390 @@
+namespace pi.agents
+
+priv fn fixture(mut t: Table, parent: Caller, id: str) -> Caller fails { Failure } {
+    let who = Caller { access: .ReadOnly, parent: parent.id.clone(), id: id.clone(), depth: parent.depth + 1, root: parent.root.clone() }
+    let choice = RouteChoice { source: "builtin", index: 0, effort: .Low, model: "lab/demo", access: .ReadOnly }
+    let card = Card { who, choice, profile: .Explorer, task: "find references", name: id.clone(), started: 0, state: .Running }
+    t.reserve(parent, Limits {}, move card)?
+}
+
+test "the nearest active ancestor receives questions and only an ancestor can answer" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "one" }
+    let first = fixture(mut t, root, "A")?
+    let peer = fixture(mut t, root, "B")?
+    let _ = fixture(mut t, first, "C")?
+    t.runs[2].contact("question", "Which file?")?
+    assert t.drain(root, false).questions.is_empty()
+    assert t.drain(first, false).questions.len() == 1
+    let msg = Letter { root: "other", from: "main", to: "C", text: "Read this" }
+    let sent = t.send(peer, msg.clone(), Limits {}, 0)?
+    assert sent.kind == "guided" && sent.parked
+    assert t.letters[0].from == "B" && t.letters[0].root == "one"
+    let _ = t.control(root, "A", .Interrupt, 1)?
+    assert t.drain(root, false).questions.len() == 1 && t.drain(root, false).questions.is_empty()
+    let answered = t.send(root, move msg, Limits {}, 0)?
+    assert answered.kind == "answered" && t.runs[2].answer == .Some("Read this")
+    let _ = t.control(root, "A", .Stop, 2)?
+    assert t.runs[2].signal == .Stop && t.runs[1].signal == .Continue
+}
+
+test "await and automatic delivery share an exclusive report claim" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "two" }
+    let _ = fixture(mut t, root, "A")?
+    let _ = fixture(mut t, root, "B")?
+    let req = Wait { ids: ["A", "B"], any: true }
+    t.claim(root, req)?
+    assert t.poll(root, req, false)?.is_none()
+    let card = t.runs[0].card.clone()
+    card.state = .Completed
+    t.runs[0].card = card.clone()
+    t.runs[0].results.push(Receipt { card, report: Report { text: "done" } })
+    assert t.drain(root, false).reports.is_empty()
+    assert (try t.claim(root, req)) is .Err(_)
+    let observed = t.poll(root, req, false)? ?? fail failure("unexpected", "not ready")
+    assert observed.outcome == "finished" && !observed.targets[0].delivered
+    t.release(root, req)
+    assert t.drain(root, false).reports.is_empty()
+    let _ = fixture(mut t, root, "C")?
+    assert (try t.check(root, Limits { max_active_runs: 2 })) is .Err(_)
+}
+
+test "idle activity snapshots track claims, removal and revision changes" {
+    let table = Table {}
+    defer table.dispose()
+    let owner = Caller { root: "test" }
+    let _ = fixture(mut table, owner, "worker")?
+    let displayed: Vec<pi.activity.Item> = [table.runs[0].item(true)]
+    assert table.matches_panel("test", displayed)
+    table.runs[0].claimant = .Some(Claim { ticket: 0, after: 0 })
+    assert !table.matches_panel("test", displayed)
+    table.runs[0].claimant = .None
+    table.runs[0].note("update")
+    assert !table.matches_panel("test", displayed)
+    table.runs[0].card.state = .Completed
+    assert !table.matches_panel("test", displayed)
+    assert table.matches_panel("test", [])
+    table.runs[0].card.state = .Failed
+    assert !table.matches_panel("test", [])
+}
+
+test "a root mailbox records recipient state without accepting messages after retirement" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "session" }
+    let child = fixture(mut t, root, "child")?
+    t.parents.insert(root.root.clone(), Parent {})
+    let note = Letter { from: "", to: "main", root: "", text: "   hello  " }
+    assert t.send(child, note.clone(), Limits {}, 0)?.main_state == "busy"
+    t.update_parent(root.root, .Turn { busy: false, interrupted: true })
+    assert t.send(child, note.clone(), Limits {}, 0)?.main_state == "held"
+    t.update_parent(root.root, .Resume)
+    assert t.send(child, note.clone(), Limits {}, 0, 0, true)?.main_state == "held"
+    assert t.send(child, note.clone(), Limits {}, 0)?.main_state == "idle"
+    assert t.letters[0].text == "hello" && t.letters[0].label.contains("child of main")
+    assert t.letters[0].serial != t.letters[1].serial
+    let _ = t.retire(root.root, 0)
+    assert (try t.send(child, note.clone(), Limits {}, 0)) is .Err(_)
+}
+
+test "an ended wait leaves a racing report and question for the next parent delivery" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "ended" }
+    let _ = fixture(mut t, root, "A")?
+    let _ = fixture(mut t, root, "B")?
+    let req = Wait { ids: ["A", "B"] }
+    t.claim(root, req)?
+    t.runs[0].card.state = .Completed
+    let card = t.runs[0].card.clone()
+    t.runs[0].results.push(Receipt { card, report: Report { text: "done" } })
+    t.runs[1].contact("question", "One more?")?
+    let ended = t.poll(root, req, true)? ?? fail failure("unexpected", "not observed")
+    assert ended.outcome == "timed_out"
+    assert ended.targets.len() == 2 && ended.attention.is_empty()
+    assert t.runs[1].asked.is_empty()
+    t.release(root, req)
+    let batch = t.drain(root, false)
+    assert batch.reports.len() == 1 && batch.questions.len() == 1
+    assert batch.reports[0].report.text == "done"
+}
+
+test "contact budgets count characters, preserve warning evidence and announce truncation" {
+    let text = "🌊".repeat(32768)
+    let result = retained_contact(text)?
+    assert pi.kernel.units(result) <= 16384 && pi.kernel.units(result) >= 16383
+    assert result.ends_with(" … [message cut to 16,384 of 65,536 characters]")
+    assert (try retained_contact("${text}x")) is .Err(_)
+}
+
+test "long parallel tools, failure streaks and idle periods are ordered advisory signs" {
+    let t = Table {}
+    defer t.dispose()
+    let parent = Caller { root: "stall" }
+    let _ = fixture(mut t, parent, "A")?
+    let req = Wait { ids: ["A"] }
+    t.claim(parent, req)?
+    let card = t.runs[0].card.clone()
+    assert card.stall(119999).is_none()
+    assert card.stall(120000) == .Some(.Idle { seconds: 120 })
+    card.progress.begin("first", "bash", 1000)
+    assert card.stall(299999).is_none()
+    for i in 0..3 {
+        card.progress.begin("call$i", "read", 3000)
+        card.progress.end("call$i", true, 4000)
+    }
+    card.progress.begin("last", "grep", 290000)
+    assert card.stall(300999) == .Some(.FailingTools { count: 3 })
+    assert card.stall(301000) == .Some(.ToolOpen { tool: "bash", seconds: 300 })
+    let sign = pi.wire.field(card.status(true, 421000), "stall")
+    assert pi.wire.text(sign, "kind") == "tool-open" && pi.wire.count(sign, "seconds") == 420
+    t.runs[0].card = card.clone()
+    assert t.poll(parent, req, false)?.is_none()
+    card.progress.end("first", false, 421000)
+    assert card.stall(550000).is_none()
+    card.progress.end("last", false, 551000)
+    assert card.stall(671000) == .Some(.Idle { seconds: 120 })
+    for state in [State.Paused, State.WaitingForParent, State.Completed, State.Failed, State.Stopped] {
+        card.state = state
+        assert card.stall(690000).is_none()
+    }
+}
+
+test "a stale draft cannot answer a different question, guide a later assignment or resume a finished child" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "drafts" }
+    let _ = fixture(mut t, root, "A")?
+    let guidance = t.runs[0].card.address()
+    t.runs[0].contact("question", "Use branch alpha?")?
+    let first = t.runs[0].card.address()
+    let msg = Letter { root: root.root.clone(), to: "A", from: "main", text: "yes", user: true, expected: .Some(guidance) }
+    assert (try t.send(root, msg.clone(), Limits {}, 1)) is .Err(_)
+    msg.expected = .Some(first)
+    assert t.send(root, msg.clone(), Limits {}, 2)?.kind == "answered"
+    t.runs[0].contact("question", "Use branch beta?")?
+    assert (try t.send(root, msg.clone(), Limits {}, 3)) is .Err(_)
+    assert t.runs[0].card.question == "Use branch beta?" && t.runs[0].answer.is_none()
+    t.runs[0].card.state = .Completed
+    let .Err(err) = try t.send(root, msg.clone(), Limits {}, 4) else { fail failure("unexpected", "resumed") }
+    assert err.code == "target_changed"
+    t.runs[0].card.who.epoch += 1
+    t.runs[0].card.state = .Running
+    msg.expected = .Some(guidance)
+    assert (try t.send(root, msg.clone(), Limits {}, 5)) is .Err(_)
+    assert t.letters.is_empty() && t.runs[0].card.messages == 0
+}
+
+test "the remaining parent budget chooses whole saved reports by size and emits them in caller order" {
+    let t = Table {}
+    defer t.dispose()
+    let parent = Caller { root: "outbox" }
+    let _ = fixture(mut t, parent, "A")?
+    let rows: Vec<Receipt> = []
+    for name in ["large", "small", "tiny"] {
+        let c = t.runs[0].card.clone()
+        c.state = .Completed
+        c.name = name.clone()
+        let text = if name == "large" { "large".repeat(1400) } else { name.clone() }
+        let report = Report { text, path: "${name}.md", complete: true }
+        rows.push(Receipt { card: c, report })
+    }
+    let text = "Header"
+    let expected = "$text${rows[1].body()}${rows[2].body()}"
+    append_reports(mut text, rows, expected.len())
+    assert text == expected
+    rows[1].report.path = ""
+    rows[2].report.original = 99999
+    assert rows[1].body().is_empty() && rows[2].body().is_empty()
+}
+
+test "only messages sent to the caller during this wait can end it" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "session" }
+    t.parents.insert("session", Parent {})
+    let req = Wait { ids: ["A"] }
+    let target = fixture(mut t, root, "A")?
+    let peer = fixture(mut t, root, "B")?
+    let old = Letter { from: "", root: "", to: "main", text: "earlier" }
+    let _ = t.send(peer, old.clone(), Limits {}, 0)?
+    t.claim(root, req)?
+    let _ = t.send(peer, Letter { from: "", root: "", to: "A", text: "peer only" }, Limits {}, 1)?
+    assert t.poll(root, req, false)?.is_none()
+    let _ = t.send(target, Letter { from: "", root: "", to: "main", text: "current" }, Limits {}, 2)?
+    let got = t.poll(root, req, false)? ?? fail failure("unexpected", "no message")
+    assert got.outcome == "message" && got.messages.len() == 1 && got.messages[0].text == "current"
+    t.release(root, req)
+    t.claim(root, req)?
+    assert t.poll(root, req, false)?.is_none()
+    assert t.drain(root, false).messages.len() == 2
+    assert t.drain(target, false).messages.len() == 1
+}
+
+test "an attention preview never claims the question's only full notice" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "notice" }
+    let _ = fixture(mut t, root, "A")?
+    let _ = fixture(mut t, root, "B")?
+    let req = Wait { ids: ["A"] }
+    t.claim(root, req)?
+    let full = "${"line ".repeat(100)}\nlast line"
+    t.runs[1].contact("question", full)?
+    let result = t.poll(root, req, false)? ?? fail failure("unexpected", "no question")
+    assert result.outcome == "attention" && result.attention.len() == 1
+    let parent = result.result_of(req, 500)
+    assert !pi.ai.text_content(parent.output.content).contains("last line")
+    let notice = t.drain(root, false)
+    assert notice.questions.len() == 1 && notice.questions[0].question == full
+    assert t.drain(root, false).questions.is_empty()
+}
+
+test "messages that wait for startup cannot cross the first assignment boundary" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "starting" }
+    let _ = fixture(mut t, root, "A")?
+    t.runs[0].card.state = .Starting
+    let msg = Letter { from: "main", to: "A", root: root.root.clone(), text: "hello" }
+    let .Err(early) = try t.send(root, msg.clone(), Limits {}, 1) else { fail failure("unexpected", "sent before startup") }
+    assert early.code == "agent_starting"
+    let long = msg.clone()
+    long.text = "x".repeat(65537)
+    let .Err(large) = try t.send(root, move long, Limits {}, 2) else { fail failure("unexpected", "long message accepted") }
+    assert large.code == "message_too_large"
+    msg.starting = true
+    t.runs[0].card.state = .Running
+    assert t.send(root, msg.clone(), Limits {}, 3)?.kind == "guided"
+    t.runs[0].card.who.epoch = 2
+    assert (try t.send(root, msg.clone(), Limits {}, 4)) is .Err(_)
+    assert t.letters.len() == 1
+}
+
+test "archiving an admitted final reply rejects late guidance and interrupt" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "saving" }
+    let _ = fixture(mut t, root, "A")?
+    t.runs[0].sealed = true
+    let send = Letter { from: "main", to: "A", root: root.root.clone(), text: "one more" }
+    assert (try t.send(root, move send, Limits {}, 1)) is .Err(_)
+    let .Err(err) = try t.control(root, "A", .Interrupt, 2) else { fail failure("unexpected", "interrupted") }
+    assert err.code == "interrupt_state_invalid"
+    assert t.control(root, "A", .Stop, 3)?.state == .Running
+    assert t.runs[0].signal == .Continue
+}
+
+test "only a shared writer makes workspace peer notices relevant" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "coordination" }
+    let _ = fixture(mut t, root, "reader")?
+    let _ = fixture(mut t, root, "other")?
+    let _ = fixture(mut t, root, "writer")?
+    assert t.coordination(0).is_none()
+    t.runs[1].card.cwd = "elsewhere"
+    t.runs[2].card.who.access = .Writer
+    let writer = t.coordination(2) ?? fail failure("unexpected", "no reader")
+    assert writer.details.total == 1 && writer.details.peers[0].id == "reader"
+    assert writer.text.contains("Never edit files")
+    let reader = t.coordination(0) ?? fail failure("unexpected", "no writer")
+    assert reader.details.total == 1 && reader.details.peers[0].id == "writer"
+    assert !reader.text.contains("Never edit files")
+    assert t.coordination(1).is_none() && t.coordination(0).is_none()
+    t.runs[2].card.state = .WaitingForParent
+    assert t.coordination(0).is_none()
+    t.runs[2].card.state = .Completed
+    let closed = t.coordination(0) ?? fail failure("unexpected", "no closing notice")
+    assert closed.details.total == 0 && closed.text.contains("No shared-checkout writer")
+    assert t.coordination(0).is_none()
+}
+
+test "stopping a terminal parent covers sealed and running descendants until the last handoff" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "project" }
+    let owner = fixture(mut t, root, "A")?
+    let active = fixture(mut t, owner, "B")?
+    let saving = fixture(mut t, active, "C")?
+    let sibling = fixture(mut t, root, "D")?
+    t.runs[0].card.state = .Completed
+    t.runs[2].sealed = true
+    let card = t.control(root, "A", .Stop, 1)?
+    assert card.state == .Completed && card.stopping_family
+    assert t.runs[1].signal == .Stop && t.runs[2].signal == .Continue
+    assert t.stopping(owner) && t.stopping(saving) && !t.stopping(sibling)
+    let msg = Letter { root: root.root.clone(), from: "main", to: "A", text: "continue" }
+    assert (try t.send(root, move msg, Limits {}, 2)) is .Err(Failure { code: "agent_unavailable", .. })
+    let _ = t.control(root, "B", .Stop, 2)?
+    t.runs[1].card.state = .Stopped
+    t.finish_stops()
+    assert t.stopping(owner) && t.stopping(active)
+    t.check(sibling, Limits {})?
+    assert (try t.check(saving, Limits {})).is_err()
+    t.runs[2].card.state = .Completed
+    t.finish_stops()
+    assert !t.stopping(owner) && !t.stopping(active) && !t.stopping(saving)
+}
+
+test "undelivered guidance is assignment scoped and an interruption closes the mailbox" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "project" }
+    let target = fixture(mut t, root, "interrupted")?
+    let other = fixture(mut t, root, "sibling")?
+    let msg = Letter { root: root.root.clone(), from: "main", to: target.id.clone(), text: "one" }
+    let _ = t.send(root, msg.clone(), Limits {}, 1)?
+    let _ = t.send(root, Letter { to: other.id.clone(), ..msg.clone() }, Limits {}, 1)?
+    let _ = t.control(root, target.id, .Interrupt, 2)?
+    assert (try t.send(root, move msg, Limits {}, 3)) is .Err(Failure { code: "interrupt_in_flight", .. })
+    t.drop_mail(target)
+    assert !t.has_mail(target) && t.has_mail(other)
+}
+
+test "a parent preview presents the outstanding question once without leaking the tool receipt" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "one" }
+    let _ = fixture(mut t, root, "A")?
+    t.runs[0].note("Checking **routes**\nRead the directory")
+    t.runs[0].contact("question", "Which branch?")?
+    let snapshot = t.runs[0].preview()
+    t.runs[0].card.question = "A different assignment"
+    let d = snapshot.detail()
+    assert d.sections[0].title == "Question for parent" && d.sections[0].body == "Which branch?"
+    assert d.sections[1].title == "Task" && d.sections[1].body == "find references"
+    assert d.sections[2].title == "Recent activity" && !d.sections[2].body.contains("Which branch?")
+    assert d.sections[2].expanded.contains("\nRead the directory")
+}
+
+test "closing interleaved sessions preserves ticket lookup and sibling boundaries" {
+    let t = Table {}
+    defer t.dispose()
+    let a = Caller { root: "kept" }
+    let b = Caller { root: "departing" }
+    let gone = fixture(mut t, b, "old")?
+    let one = fixture(mut t, a, "A")?
+    let gap = fixture(mut t, b, "A")?
+    let two = fixture(mut t, a, "B")?
+    let leaf = fixture(mut t, two, "C")?
+    let last = fixture(mut t, b, "B")?
+    assert t.by_ticket(gone.ticket) == .Some(0) && t.by_ticket(last.ticket) == .Some(5)
+    t.closed(b.root)
+    for stale in [gone.ticket, gap.ticket, last.ticket, last.ticket + 1, 0] { assert t.by_ticket(stale).is_none() }
+    assert t.by_ticket(one.ticket) == .Some(0) && t.by_ticket(two.ticket) == .Some(1)
+    assert t.by_ticket(leaf.ticket) == .Some(2)
+    let new_run = fixture(mut t, b, "C")?
+    assert t.by_ticket(new_run.ticket) == .Some(3)
+    let _ = t.control(a, two.id, .Stop, 3)?
+    assert t.stopping(two) && t.stopping(leaf) && !t.stopping(one) && !t.stopping(new_run)
+    assert t.runs[0].signal == .Continue && t.runs[1].signal == .Stop
+    assert t.runs[2].signal == .Stop && t.runs[3].signal == .Continue
+    t.closed(a.root)
+    assert t.by_ticket(leaf.ticket).is_none() && t.by_ticket(new_run.ticket) == .Some(0)
+    t.closed(b.root)
+    assert t.by_ticket(new_run.ticket).is_none()
+}

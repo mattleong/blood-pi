@@ -1,0 +1,203 @@
+namespace pi.cosmic
+
+@derive(Eq, std.Json)
+pub struct Repository {
+    pub branch: str = "",
+    pub added: u64 = 0,
+    pub removed: u64 = 0,
+    pub conflicts: u64 = 0,
+    pub staged: u64 = 0,
+    pub modified: u64 = 0,
+    pub untracked: u64 = 0,
+    pub ahead: u64 = 0,
+    pub behind: u64 = 0,
+    pub number: u64 = 0,
+    pub url: str = "",
+}
+
+priv fn digits(text: str, prefix: str) -> u64 {
+    let start = (text.find(prefix) ?? return 0) + prefix.len()
+    let end = start
+    while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+    std.num.parse_u64(text[start..end]) ?? 0
+}
+
+pub fn Repository.read(status: str, diff: str) -> Repository {
+    let repo = Repository {}
+    for line in status.lines() {
+        if line.starts_with("## ") {
+            let name = line[3..].clone()
+            for lead in ["No commits yet on ", "Initial commit on "] {
+                if name.starts_with(lead) { name = name[lead.len()..].clone() }
+            }
+            let end = name.find("...") ?? name.len()
+            repo.branch = pi.tui.line(name[..end])
+            repo.ahead = digits(line, "ahead ")
+            repo.behind = digits(line, "behind ")
+            continue
+        }
+        if line.len() < 2 { continue }
+        let code = line[..2]
+        if code == "!!" { continue }
+        if code == "??" { repo.untracked += 1; continue }
+        if code is "AA" | "DD" || code.contains("U") { repo.conflicts += 1; continue }
+        if code.byte(0) != ' ' { repo.staged += 1 }
+        if code.byte(1) != ' ' { repo.modified += 1 }
+    }
+    for line in diff.lines() {
+        let fields = line.split("\t")
+        if fields.len() < 3 { continue }
+        let added = std.num.parse_u64(fields[0]) ?? continue
+        let removed = std.num.parse_u64(fields[1]) ?? continue
+        if added > 1000000000000 || removed > 1000000000000 { continue }
+        repo.added += added
+        repo.removed += removed
+    }
+    repo
+}
+
+pub struct Probe {
+    pub cwd: str = "",
+    pub git: str = "",
+    pub gh: str = "",
+    pub changes: bool = false,
+    pub pr: bool = false,
+    pub repo: Repository = Repository {},
+}
+
+priv fn command(path: str, cwd: str, move args: Vec<str>, timeout: u64) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command(path)
+    cmd.cwd = cwd.clone()
+    cmd.args = args
+    cmd.timeout_ns = timeout * 1000000
+    let result = std.sys.Process.run_status(cmd) ?? return ""
+    if result.status == .Code(0) { result.stdout } else { "" }
+}
+
+priv fn Probe.git_call(probe: Probe, move args: Vec<str>) -> str needs { std.sys.Process } {
+    let flags: Vec<str> = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "color.ui=false"]
+    flags.append_move(move args)
+    command(probe.git, probe.cwd, move flags, 2000)
+}
+
+priv fn safe_link(url: str) -> bool {
+    if !url.starts_with("https://") || url.len() > 4096 || url.len() <= 8 || url.byte(8) == '/' { return false }
+    for c in url.chars() {
+        if c <= 32 || c >= 127 && c <= 160 || c == 92 || c == 8232 || c == 8233 { return false }
+    }
+    true
+}
+
+priv fn Probe.check(probe: Probe) -> Repository needs { std.sys.Process } {
+    let repo = Repository {}
+    if probe.changes {
+        let status = probe.git_call(["status", "--short", "--branch", "--untracked-files=normal", "--ignore-submodules=all"])
+        if status.is_empty() { return repo }
+        repo = Repository.read(status, "")
+        if repo.staged + repo.modified + repo.conflicts > 0 {
+            let diff = probe.git_call(["diff", "--no-ext-diff", "--no-textconv", "--numstat", "HEAD", "--"])
+            repo = Repository.read(status, diff)
+        }
+    } else { repo.branch = pi.tui.line(probe.git_call(["branch", "--show-current"]).trim()) }
+    if repo.branch == probe.repo.branch { repo.number = probe.repo.number; repo.url = probe.repo.url.clone() }
+    if !probe.gh.is_empty() && !repo.branch.is_empty() && (probe.pr || repo.branch != probe.repo.branch) {
+        let result = command(probe.gh, probe.cwd, ["pr", "view", "--json", "number,url"], 3000)
+        let pr = std.json.Value.parse(result) ?? .Null
+        repo.number = pi.wire.count(pr, "number")
+        let url = pi.wire.text(pr, "url")
+        // Only place an explicit, control-free HTTPS target in an OSC 8 link.
+        repo.url = if safe_link(url) { url } else { "" }
+    }
+    repo
+}
+
+/// One display owns a single checkout. Keep probes independent of the
+/// session lock and discard late results from a replaced checkout.
+pub shareable service Probes {
+    fn submit(move job: Probe) -> u64
+    fn take(ticket: u64) -> Option<Probe>
+    fn finish(ticket: u64, move repo: Repository)
+    fn receive(ticket: u64) -> Option<Repository>
+    fn cancel()
+}
+
+priv struct Slot {
+    ticket: u64 = 0,
+    pending: Option<Probe> = .None,
+    ready: Option<Repository> = .None,
+}
+
+priv fn free_slot(move slot: std.sync.Mutex<Slot>) { let _ = std.sync.Mutex.into_inner(move slot) }
+
+pub layer Probes.Local: Probes needs { pi.kernel.Dispatcher } {
+    let slot: std.sync.Mutex<Slot> = std.sync.Mutex.new<Slot>(Slot {})
+    defer free_slot(move slot)
+    fn submit(move job: Probe) -> u64 {
+        let ticket = slot.with { mut s =>
+            s.ticket += 1
+            s.pending = .Some(move job)
+            s.ready = .None
+            s.ticket
+        }
+        pi.kernel.Dispatcher.schedule(.Repository(ticket))
+        ticket
+    }
+    fn take(ticket: u64) -> Option<Probe> {
+        slot.with { mut s =>
+            if s.ticket != ticket { return .None }
+            std.mem.take(mut s.pending)
+        }
+    }
+    fn finish(ticket: u64, move repo: Repository) {
+        slot.with { mut s => if s.ticket == ticket { s.ready = .Some(move repo) } }
+        pi.kernel.Dispatcher.notify()
+    }
+    fn receive(ticket: u64) -> Option<Repository> {
+        slot.with { mut s =>
+            if s.ticket != ticket { return .None }
+            std.mem.take(mut s.ready)
+        }
+    }
+    fn cancel() {
+        slot.with { mut s => s.ticket += 1; s.pending = .None; s.ready = .None }
+    }
+}
+
+pub fn probe(ticket: u64) needs { Probes, std.sys.Process } {
+    let check = Probes.take(ticket) ?? return
+    Probes.finish(ticket, check.check())
+}
+
+pub struct Checkout {
+    pub probe: Probe = Probe {},
+    pub ticket: u64 = 0,
+    pub due: u64 = 0,
+    pub pr_due: u64 = 0,
+}
+
+pub fn Checkout.active(repo: Checkout) -> bool { !repo.probe.git.is_empty() }
+
+pub fn Checkout.update(mut c: Checkout, now: u64) -> bool needs { Probes } {
+    if !c.active() { return false }
+    if c.ticket > 0 {
+        let .Some(result) = Probes.receive(c.ticket) else { return false }
+        c.ticket = 0
+        c.due = now + 2000000000
+        if result == c.probe.repo { return false }
+        c.probe.repo = result.clone()
+        return true
+    }
+    if now >= c.due {
+        c.probe.pr = now >= c.pr_due
+        if c.probe.pr { c.pr_due = now + 30000000000 }
+        c.ticket = Probes.submit(c.probe.clone())
+    }
+    false
+}
+
+test "repository projection separates conflicts, changes and branch divergence" {
+    let repo = Repository.read("## dev...origin/dev [ahead 3, behind 4]\nMM a\n?? b\nUU c\nDD d\n", "2\t1\ta\n-\t-\tb\n")
+    assert repo.branch == "dev" && repo.ahead == 3 && repo.behind == 4
+    assert repo.conflicts == 2 && repo.untracked == 1 && repo.staged == 1 && repo.modified == 1
+    assert repo.added == 2 && repo.removed == 1
+}

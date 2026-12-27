@@ -1,0 +1,216 @@
+namespace pi.agents
+
+pub struct Failure {
+    pub code: str,
+    pub message: str,
+    pub disposition: str = "failed",
+    pub display: str = "",
+    pub selected: Option<ResolvedStart> = .None,
+}
+
+pub fn failure(code: str, message: str) -> Failure {
+    Failure { code: code.clone(), message: message.clone() }
+}
+
+/// Keep model recovery instructions out of the user's saved diagnostics.
+pub fn guided(code: str, display: str, message: str) -> Failure {
+    Failure { code: code.clone(), display: display.clone(), message: message.clone() }
+}
+
+pub fn Failure.diagnostic(err: Failure) -> str {
+    let text = if err.display.is_empty() { err.message } else { err.display }
+    pi.kernel.clipped(pi.tui.plain(text), 512)
+}
+
+pub fn Failure.projection(err: Failure) -> std.json.Value {
+    let line = std.text.join(std.text.split_whitespace(pi.tui.line(err.message)), " ")
+    pi.wire.object([
+        ("code", pi.wire.string(err.code)), ("message", .Str(pi.kernel.clipped(line, 1024))),
+        ("disposition", pi.wire.string(err.disposition)),
+    ])
+}
+
+pub struct ResolvedStart {
+    pub profile: Profile,
+    pub choice: RouteChoice,
+}
+
+@derive(std.Json)
+pub struct Override {
+    pub model: str,
+    @std.Json(omit_empty) pub effort: str = "",
+}
+
+pub struct Request {
+    pub task: str,
+    pub name: str,
+    pub profile: Profile,
+    pub role: str = "",
+    pub model: Option<Override> = .None,
+    pub context: Option<History> = .None,
+    pub isolation: Option<Isolation> = .None,
+    pub role_isolation: bool = false,
+}
+
+pub struct Caller {
+    pub id: str = "main",
+    pub parent: str = "",
+    pub depth: u64 = 0,
+    pub access: Access = .Writer,
+    pub scripted: bool = false,
+    pub ticket: u64 = 0,
+    pub root: str = "",
+    pub epoch: u64 = 0,
+    pub generation: u64 = 1,
+}
+
+pub fn Caller.child(c: Caller) -> bool { c.depth > 0 }
+
+/// Session labels collapse controls and whitespace. Count surrogate
+/// pairs at the same boundary used by Pi's run records.
+pub fn display_name(raw: str) -> str {
+    let out = ""
+    let left: u64 = 80
+    let gap = false
+    for c in raw.chars() {
+        if c < 32 || c >= 127 && c < 160 || std.text.is_whitespace(std.text.Char(c)) || c == 65279 {
+            gap = !out.is_empty()
+            continue
+        }
+        let cost: u64 = if c > 65535 { 2 } else { 1 }
+        if gap {
+            if left < 1 + cost { break }
+            left -= 1
+            out.push(" ")
+            gap = false
+        }
+        if left < cost { break }
+        std.text.push_scalar(mut out, c)
+        left -= cost
+        if left == 0 { break }
+    }
+    out
+}
+
+pub fn Request.parse(raw: std.json.Value, p: Policy, caller: Caller) -> Request fails { Failure } {
+    if !raw.is_object() { fail failure("invalid_launch", "Each launch must be an object.") }
+    let fields = std.json.object()
+    for key in pi.wire.keys(raw) {
+        let value = pi.wire.field(raw, key)
+        if value is .Null || value is .Str(s) && s.trim().is_empty() { continue }
+        if !(key is "name" | "task" | "profile" | "agent" | "model" | "context" | "isolation") {
+            fail failure("launch_override_not_allowed", "A launch cannot set ${pi.tui.line(key)}.")
+        }
+        if caller.child() && key is "model" | "isolation" {
+            fail failure("launch_override_not_allowed", "Only the main agent may set $key.")
+        }
+        if key != "model" && value.as_str().is_none() { fail failure("invalid_launch", "$key must be text.") }
+        fields.push(key, value)
+    }
+    let item = fields.finish()
+    let task = pi.wire.text(item, "task").trim()
+    if task.is_empty() { fail failure("task_required", "Subagent task is required.") }
+    if pi.kernel.units(task) > 131072 { fail failure("task_too_large", "The task exceeds 131,072 characters.") }
+    let role = pi.wire.text(item, "agent").trim()
+    let profile_name = pi.wire.text(item, "profile").trim()
+    if !role.is_empty() && !profile_name.is_empty() { fail failure("agent_profile_conflict", "Set either agent or profile.") }
+    let profile = if !role.is_empty() {
+        if p.invalid_roles.contains(role) { fail failure("agent_invalid", "The named agent has an invalid declaration.") }
+        let .Some(custom) = p.roles.get_view(role) else { fail failure("agent_unknown", "Unknown agent. Check agent_profiles.") }
+        custom.profile
+    } else {
+        if profile_name.is_empty() { fail failure("profile_required", "Set profile, or name a configured custom agent with agent.") }
+        Profile.parse(profile_name) ?? fail failure("invalid_profile", "Unknown profile. Check agent_profiles.")
+    }
+    let custom = p.roles.get_view(role)
+    let context: Option<History> = if item.get_view("context") is .Some(value) {
+        .Some(std.json.decode<History>(value.encode()) ?? fail failure("context_invalid", "Expected context auto, fresh or fork."))
+    } else if custom is .Some(entry) { entry.context } else { .None }
+    let isolation: Option<Isolation> = if item.get_view("isolation") is .Some(value) {
+        .Some(std.json.decode<Isolation>(value.encode()) ?? fail failure("isolation_invalid", "Expected worktree or shared-checkout."))
+    } else if custom is .Some(entry) { entry.isolation } else { .None }
+    let model: Option<Override> = .None
+    if item.get_view("model") is .Some(value) {
+        let invalid = failure("model_override_invalid", "Expected model { model: provider/id or parent, effort?: level }.")
+        if !pi.wire.only_keys(value, ["model", "effort"]) { fail invalid }
+        let override = std.json.decode<Override>(value.encode()) ?? fail invalid
+        if !valid_selector(override.model) || !override.effort.is_empty() && override.effort != "default" && pi.ai.Thinking.parse(override.effort).is_none() { fail invalid }
+        model = .Some(override)
+    }
+    let name = display_name(pi.wire.text(item, "name"))
+    let role_isolation = isolation.is_some() && item.get_view("isolation").is_none()
+    Request { task, name, profile, role, model, context, isolation, role_isolation }
+}
+
+pub fn Request.candidates(r: Request, policy: Policy) -> (str, Vec<Candidate>) fails { Failure } {
+    let route = policy.resolve(r.profile)
+    let candidates: Vec<Candidate> = []
+    let source = route.source
+    if r.model is .Some(override) {
+        let choice = Candidate.builtin(r.profile)
+        choice.model = override.model.clone()
+        choice.effort = pi.ai.Thinking.parse(override.effort)
+        candidates.push(move choice)
+        source = "override"
+    } else {
+        let invalid = route.route is .Invalid
+        match move route.route {
+            .Disabled | .Invalid => {
+                let profile = r.profile.name()
+                let prefix = if r.role.is_empty() { "" } else { "Agent ${r.role} routes to profile $profile. " }
+                let reason = if invalid { "has an invalid $source route. Repair pi-subagents.json before launching." }
+                    else if source == "session" { "is temporarily disabled by a session override. Clear it in /subagents profiles." }
+                    else { "is disabled and has no eligible candidate." }
+                fail failure("profile_no_eligible_model", "${prefix}Profile $profile $reason")
+            },
+            .Candidates(choices) => candidates = choices,
+        }
+    }
+    for candidate in mut candidates {
+        if policy.roles.get_view(r.role) is .Some(role) {
+            if role.write_intent is .Some(intent) { candidate.access = intent }
+            if role.effort.is_some() && (r.model.is_none() || candidate.effort.is_none()) { candidate.effort = role.effort }
+        }
+        if r.context is .Some(context) { candidate.context = context }
+    }
+    (source, candidates)
+}
+
+pub struct RouteChoice {
+    pub source: str,
+    pub index: u64,
+    pub candidate: u64 = 0,
+    pub effort: pi.ai.Thinking,
+    pub model: str,
+    pub speed: pi.openai.Tier = .Normal,
+    pub mode: History = .Fresh,
+    pub access: Access,
+    pub isolation: Isolation = .SharedCheckout,
+    pub skipped: Vec<Skipped> = [],
+    pub parent_model: bool = false,
+    pub model_override: Option<Override> = .None,
+    pub next: str = "",
+    pub warning: str = "",
+}
+
+pub fn RouteChoice.label(choice: RouteChoice) -> str { "${choice.model}:${choice.effort.name()}" }
+
+pub fn guard(access: Access, caller: Caller, script: bool) fails { Failure } {
+    if access == .ReadOnly { return }
+    if script { fail guided("scripted_writer_not_supported", "Codemode scripts can only start read-only agents", "Codemode scripts can only start read-only agents\n\nStart writers from the main agent directly.") }
+    if caller.scripted { fail failure("scripted_subtree_writer_not_supported", "A script-origin run cannot start writers. Report the change to the main agent.") }
+    if caller.access == .ReadOnly { fail failure("read_only_parent_writer_not_supported", "A read-only agent cannot start writers. Report the needed change to your parent.") }
+}
+
+test "task and name limits follow the Pi UTF-16 boundary" {
+    let ocean = std.text.repeat("🌊", 65536)
+    let input = pi.wire.object([("task", .Str(ocean.clone())), ("profile", .Str("explorer"))])
+    let p = Policy {}
+    let launch = Request.parse(input, p, Caller {})?
+    assert launch.task.len() == 262144
+    let too_long = updated(input, "", "task", .Some(.Str("${ocean}a")))
+    assert (try Request.parse(too_long, p, Caller {})) is .Err(Failure { code: "task_too_large", .. })
+    assert display_name(" \t Inspector\n  1\x1b  \x7f") == "Inspector 1"
+    assert display_name(ocean) == std.text.repeat("🌊", 40)
+    assert display_name("a$ocean") == "a${std.text.repeat("🌊", 39)}"
+}

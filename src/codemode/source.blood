@@ -1,0 +1,124 @@
+namespace pi.codemode
+
+pub struct Script {
+    pub code: str,
+    pub max_output_tokens: u64 = 10000,
+    pub timeout_ms: u64 = 0,
+}
+
+priv const PREFIX: str = "// @options:"
+priv const FIELDS: str = "`max_output_tokens` and `timeout_ms`"
+
+pub fn parse(text: str) -> Script fails { pi.Problem } {
+    if text.trim().is_empty() {
+        fail pi.problem(r#"Expected JavaScript source text (non-empty). Provide JS only, optionally with a first line `// @options: {"max_output_tokens": 1000}`."#)
+    }
+    let first = ""
+    let n: u64 = 0
+    for line in text.lines() {
+        n += 1
+        if n == 1 { first = line.trim() }
+        else if line.trim().starts_with(PREFIX) {
+            fail pi.problem("The $PREFIX line must be the first line of the input; found one on line $n")
+        }
+    }
+    if !first.starts_with(PREFIX) { return Script { code: text.clone() } }
+    let end = text.find("\n") ?? text.len()
+    let code = text[end..].clone()
+    if code.trim().is_empty() { fail pi.problem("The @options line must be followed by JavaScript source on subsequent lines") }
+    let directive = first[PREFIX.len()..].trim()
+    let data = std.json.Value.parse(directive) catch {
+        e => fail pi.problem("@options must be valid JSON with supported fields $FIELDS: ${e.format()}"),
+    }
+    if !data.is_object() { fail pi.problem("@options must be a JSON object with supported fields $FIELDS") }
+    let result = Script { code }
+    for key in pi.wire.keys(data) {
+        let value = pi.wire.count(data, key, 9007199254740992)
+        match key {
+            "max_output_tokens" => {
+                if value > 9007199254740991 { fail pi.problem("@options field `max_output_tokens` must be a non-negative safe integer") }
+                result.max_output_tokens = value
+            },
+            "timeout_ms" => {
+                if value == 0 || value > 2147483647 { fail pi.problem("@options field `timeout_ms` must be a positive integer up to 2147483647") }
+                result.timeout_ms = value
+            },
+            _ => fail pi.problem("@options only supports $FIELDS; got `$key`"),
+        }
+    }
+    result
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Declaration {
+    pub name: str,
+    pub js_name: str,
+    pub description: str,
+}
+
+@derive(std.Json)
+pub struct Global {
+    pub name: str,
+    pub spread: bool = true,
+}
+
+@derive(std.Json)
+pub struct Start {
+    pub code: str,
+    pub tools: Vec<Declaration>,
+    pub globals: Vec<Global>,
+    pub store: Map<str, str>,
+    pub pending: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "lowercase", rename_all_fields: "camelCase")
+pub enum Packet {
+    Call { id: u64, name: str, args: str = "{}" },
+    Global { id: u64, name: str, args: str = "[]" },
+    Output { kind: str, data: str, mime_type: str = "" },
+    Done { ok: bool, value: str = "", writes: str = "[]" },
+    Failure { message: str },
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub id: u64,
+    pub ok: bool = true,
+    @std.Json(omit_empty) pub value: Option<str> = .None,
+    @std.Json(omit_empty) pub properties: Option<str> = .None,
+}
+
+pub fn Reply.reject(id: u64, message: str) -> Reply { Reply { id, ok: false, value: .Some(message.clone()) } }
+
+pub fn Reply.json(id: u64, value: std.json.Value) -> Reply { Reply { id, value: .Some(value.encode()) } }
+
+pub fn identifier(name: str) -> str {
+    let output = ""
+    for c in name.chars() {
+        if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_' || c == '$' || c >= '0' && c <= '9' && !output.is_empty() {
+            std.text.push_char(mut output, std.text.Char(c))
+        } else { output.push("_") }
+    }
+    if output.is_empty() { "_" } else { output }
+}
+
+pub fn comparable(name: str) -> str {
+    let result = ""
+    for c in std.text.lower(name).chars() {
+        if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { std.text.push_char(mut result, std.text.Char(c)) }
+    }
+    result
+}
+
+test "parse the options line once, preserve line numbers, reject accidental overrides" {
+    let script = parse(" // @options: {\"timeout_ms\":123,\"max_output_tokens\":0}\r\nreturn 1")?
+    assert script.code == "\nreturn 1"
+    assert script.timeout_ms == 123 && script.max_output_tokens == 0
+    assert !(try parse("a\n// @options: {}\nreturn b")).is_ok()
+    assert !(try parse("// @options: {\"timeout_ms\":0}\nx")).is_ok()
+    assert !(try parse("// @options: {\"new\":45}\na")).is_ok()
+    assert identifier("7read.zip") == "_read_zip"
+    assert comparable("READ:File") == comparable("read_file")
+}

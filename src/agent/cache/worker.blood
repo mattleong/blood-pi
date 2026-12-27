@@ -1,0 +1,103 @@
+namespace pi
+
+/// Timers and transcripts stay on the session owner. The scheduler only
+/// receives a ticket once a refresh is due and passes the cost test.
+priv struct Probe {
+    model: ai.Model,
+    transcript: ai.Transcript,
+    auth: Auth,
+    env: std.sys.EnvMap,
+    deadline: u64,
+}
+
+priv struct Receipt {
+    provider: str,
+    model: str,
+    usage: ai.Usage,
+}
+
+priv enum ProbeState {
+    Queued(std.Box<Probe>),
+    Running,
+    Finished(Option<Receipt>),
+}
+
+priv struct Probes {
+    next: u64 = 0,
+    work: Map<u64, ProbeState> = Map.new(),
+}
+
+pub shareable service CacheWork {
+    fn enqueue(move request: Probe) -> u64
+    fn take(ticket: u64) -> Option<Probe>
+    fn running(ticket: u64) -> bool
+    fn finish(ticket: u64, move receipt: Option<Receipt>)
+    fn receive(ticket: u64) -> Option<Option<Receipt>>
+    fn cancel(ticket: u64)
+}
+
+priv fn release_probes(move state: std.sync.Mutex<Probes>) { let _ = std.sync.Mutex.into_inner(move state) }
+
+pub layer CacheWork.Local: CacheWork needs { kernel.Dispatcher } {
+    let state: std.sync.Mutex<Probes> = std.sync.Mutex.new<Probes>(Probes {})
+    defer release_probes(move state)
+    fn enqueue(move request: Probe) -> u64 {
+        let ticket = state.with { mut s =>
+            s.next += 1
+            s.work.insert(s.next, .Queued(std.Box.new(move request)))
+            s.next
+        }
+        kernel.Dispatcher.schedule(.Warm(ticket))
+        ticket
+    }
+    fn take(ticket: u64) -> Option<Probe> {
+        state.with { mut s =>
+            let item = s.work.remove(ticket) ?? return .None
+            let .Queued(job) = move item else { return .None }
+            s.work.insert(ticket, .Running)
+            .Some(job.take())
+        }
+    }
+    fn running(ticket: u64) -> bool { state.with { mut s => s.work.contains(ticket) } }
+    fn finish(ticket: u64, move receipt: Option<Receipt>) {
+        state.with { mut s =>
+            if s.work.contains(ticket) { s.work.insert(ticket, .Finished(move receipt)) }
+        }
+        kernel.Dispatcher.notify()
+    }
+    fn receive(ticket: u64) -> Option<Option<Receipt>> {
+        state.with { mut s =>
+            if !(s.work.get_view(ticket) is .Some(.Finished(_))) { return .None }
+            let .Some(.Finished(result)) = s.work.remove(ticket) else { return .None }
+            .Some(move result)
+        }
+    }
+    fn cancel(ticket: u64) { state.with { mut s => let _ = s.work.remove(ticket) } }
+}
+
+priv layer WarmProgress(ticket: u64): Progress needs { CacheWork } {
+    fn send(move _event: Update) {}
+    fn cancelled() -> bool { !CacheWork.running(ticket) }
+}
+
+priv fn refresh_prompt(model: ai.Model, move t: ai.Transcript, move auth: Auth, deadline: u64)
+    -> ai.Assistant needs { kernel.Services, Progress, std.sys.Env } fails { Problem } {
+    let key = auth.for_model(model)?
+    let level = t.level
+    let request = ai.prepare_owned(model, move t, key)?
+    // A replay must not consume or replace ongoing continuation state.
+    request.connection.mode = .Sse
+    if milliseconds() > deadline || Progress.cancelled() { fail problem("Cache refresh cancelled") }
+    ai.complete_request(model, level, .Ok(move request), milliseconds(), true, ai.Observe {})
+}
+
+pub fn cache_worker(ticket: u64) needs { kernel.Services } {
+    let Probe { model, transcript, auth, env, deadline } = CacheWork.take(ticket) ?? return
+    if milliseconds() > deadline { CacheWork.finish(ticket, .None); return }
+    let result = provide { WarmProgress(ticket), std.sys.Env.Fixed(move env) } {
+        refresh_prompt(model, move transcript, move auth, deadline) ?? { CacheWork.finish(ticket, .None); return }
+    }
+    if result.stop_reason is .Error | .Aborted { CacheWork.finish(ticket, .None); return }
+    let served = if result.response_model.is_empty() { result.model.clone() } else { result.response_model.clone() }
+    CacheWork.finish(ticket, .Some(Receipt { provider: result.provider.clone(), model: served, usage: result.usage.clone() }))
+}

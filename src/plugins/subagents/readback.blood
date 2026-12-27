@@ -1,0 +1,153 @@
+namespace pi.agents
+
+/// The severity describes the read itself. For a waiting agent, only
+/// a question needs immediate attention. Other issues describe history.
+priv struct ReadIssues {
+    id: str,
+    label: str,
+    entries: Vec<std.json.Value> = [],
+}
+
+priv fn ReadIssues.add(mut list: ReadIssues, code: str, message: str, detail: str = "", attention: bool = false) {
+    if list.entries.len() == 6 { return }
+    let b = std.json.object()
+    b.push("severity", .Str(if attention { "attention" } else { "info" }))
+    b.push("code", .Str("${list.id}:$code"))
+    b.push("message", .Str(pi.kernel.clipped(pi.tui.line(message), 240)))
+    if !detail.is_empty() { b.push("detail", .Str(pi.kernel.clipped(detail, 400))) }
+    list.entries.push(b.finish())
+}
+
+priv fn ReadIssues.quote(mut list: ReadIssues, code: str, text: str, fallback: str) {
+    let q = pi.plugins.quote(text, 120, code == "error")
+    let summary = if q.line.is_empty() { "${list.label} $fallback" } else { "${list.label}: ${q.line}" }
+    list.add(code, summary, q.detail)
+}
+
+priv fn ReadIssues.workspace(mut list: ReadIssues, w: pi.workspace.Binding) {
+    let label = list.label.clone()
+    let (message, detail) = match w.status {
+        .AutoDiscarded => ("no changes; workspace discarded", "The writer changed no files, so its workspace was discarded. Nothing needs review."),
+        .Applied => ("workspace applied", "The proposal was applied to the parent's files. Nothing is left to review."),
+        .Discarded => ("workspace discarded", "The proposal was discarded without being applied."),
+        .Proposal | .Frozen | .Prepared => {
+            let n = w.changed_file_count
+            let files = if n == 1 { "1 file" } else { "$n files" }
+            let lines: Vec<str> = []
+            let status = "Worktree ${w.workspace_id} · proposal: $files"
+            if w.diff_stat is .Some(stat) {
+                status.push(", +${stat.added_lines} −${stat.deleted_lines}")
+                for file in stat.files {
+                    let delta = if file.binary == .Some(true) { "binary" } else { "+${file.added_lines} −${file.deleted_lines}" }
+                    lines.push("$delta ${pi.tui.line(file.path)}")
+                }
+                let shown = stat.files.len()
+                if shown > 0 && n > shown { lines.push(if n == shown + 1 { "and 1 more file" } else { "and ${n - shown} more files" }) }
+            }
+            if w.uncaptured_file_count > 0 { status.push(" (+${w.uncaptured_file_count} uncaptured)") }
+            lines.push(move status)
+            if w.uncaptured_file_count > 0 {
+                lines.push("Credential files the writer created, such as .env, are not part of the proposal and stay in the worker tree.")
+            }
+            ("ready to apply ($files)", std.text.join(lines, "\n"))
+        },
+        _ => return,
+    }
+    list.add("workspace-outcome", "$label: $message", detail)
+}
+
+priv fn Receipt.read_issues(r: Receipt) -> Vec<std.json.Value> {
+    let c = r.card
+    let label = if c.name == c.who.id { "Subagent" } else { pi.kernel.prefix(c.name, 60) }
+    let list = ReadIssues { id: c.who.id.clone(), label: label.clone() }
+    if c.state == .WaitingForParent {
+        if c.question.is_empty() {
+            list.add("question-unavailable", "$label is waiting for reply, but its question is unavailable", "", true)
+        } else { list.add("parent-question", "$label asks: ${pi.plugins.question_excerpt(c.question)}", "", true) }
+    }
+    if r.source != "error" {
+        if !c.error.is_empty() { list.quote("error", c.diagnostic(), "reported an error") }
+        else if c.state == .Failed { list.add("run-failed", "$label failed") }
+    }
+    if !c.warnings.child.is_empty() {
+        list.quote("warning", c.warnings.child, "reported a warning")
+        if !c.warnings.system.is_empty() && c.warnings.system != c.warnings.child {
+            list.quote("system-warning", c.warnings.system, "reported a system warning")
+        }
+    } else if !c.warnings.system.is_empty() { list.quote("warning", c.warnings.system, "reported a system warning") }
+    if !c.choice.warning.is_empty() { list.quote("selection-warning", c.choice.warning, "has a launch option warning") }
+    if c.workspace is .Some(w) { list.workspace(w) }
+    if !c.choice.skipped.is_empty() {
+        let lines: Vec<str> = []
+        let n = std.num.min(8, c.choice.skipped.len())
+        for i in 0..n {
+            let row = c.choice.skipped[i]
+            let candidate = "${row.candidate.model}:${row.candidate.effort}"
+            let reason = pi.plugins.quote(row.reason, 120, true).line
+            let shown = if reason.is_empty() { "skipped" } else { reason }
+            lines.push("$candidate: $shown")
+        }
+        let count = if n == 1 { "a configured option was skipped" } else { "$n configured options were skipped" }
+        list.add("selection-skipped", "$label: $count", std.text.join(lines, "\n"))
+    }
+    list.entries
+}
+
+pub fn Receipt.read_facts(r: Receipt, now: u64) -> Vec<str> {
+    let c = r.card
+    let end = std.num.max(c.started, if c.ended > 0 { c.ended } else { now })
+    let line = c.route_fact()
+    if c.choice.model_override.is_some() { line.push(" · override") }
+    if c.who.parent != "main" { line.push(" · child of ${c.who.parent}") }
+    line.push(" · context ${c.choice.mode.name()}")
+    if c.generation > 1 { line.push(" · assignment ${c.generation}") }
+    if c.usage.total_tokens > 0 || c.usage.cost > 0.0 {
+        line.push(" · ${pi.plugins.display_tokens(c.usage.total_tokens)} tokens · ${pi.plugins.display_cost(c.usage.cost)}")
+    }
+    line.push(" · ${pi.plugins.display_duration(end - c.started)}")
+    let facts = [pi.kernel.clipped(pi.tui.line(line), 512)]
+    if !r.report.path.is_empty() {
+        let note = if r.report.complete { "" } else { " (cut at the archive limit)" }
+        let chars = if r.report.chars == 1 { "character" } else { "characters" }
+        let lines = if r.report.lines == 1 { "line" } else { "lines" }
+        let totals = "${r.report.chars} $chars, ${r.report.lines} $lines"
+        facts.push(pi.kernel.clipped(pi.tui.line("Report file: ${r.report.path} · $totals$note"), 512))
+    }
+    if c.state == .Failed && c.who.parent == "main" {
+        facts.push(if c.choice.next.is_empty() { "Route has no further model candidates" }
+            else { pi.kernel.clipped("Next route candidate: ${c.choice.next}", 512) })
+    }
+    facts
+}
+
+/// A parent reads the committed assistant message. Show a pending question
+/// in the UI in preference to that message, leaving the model result intact.
+pub fn readback(item: std.json.Value, receipt: Option<Receipt>, now: u64, budget: u64) -> std.json.Value {
+    let b = std.json.object()
+    for key in ["id", "name", "state", "truncated"] { b.push(key, pi.wire.field(item, key)) }
+    let text = pi.wire.text(item, "text")
+    if receipt is .Some(r) {
+        let c = r.card
+        let question = c.state == .WaitingForParent && !c.question.is_empty()
+        if question { text = c.question.clone() }
+        else if r.source == "error" { text = c.diagnostic() }
+        if !text.is_empty() || !r.report.path.is_empty() {
+            b.push("source", .Str(if question { "question" } else { r.source.clone() }))
+        }
+        let issues = r.read_issues()
+        if !issues.is_empty() { b.push("issues", pi.wire.array(move issues)) }
+        let notes: Vec<str> = []
+        if !c.state.finished() && !c.progress.note.is_empty() { notes.push(pi.kernel.clipped(pi.tui.line(c.progress.note), 512)) }
+        if c.stall(now) is .Some(sign) { notes.push(sign.label()) }
+        if !notes.is_empty() { b.push("notes", pi.wire.value(notes)) }
+        b.push("facts", pi.wire.value(r.read_facts(now)))
+    }
+    text = pi.tui.plain(text).trim()
+    b.push("textStatus", .Str(if text.is_empty() { "none" } else { "text" }))
+    if !text.is_empty() {
+        let display = pi.kernel.clipped(text, budget)
+        if display != text || pi.wire.flag(item, "truncated") { b.push("textCut", .Bool(true)) }
+        b.push("text", .Str(display))
+    }
+    b.finish()
+}

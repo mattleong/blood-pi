@@ -1,0 +1,118 @@
+namespace pi
+
+priv fn shell_arg(value: str) -> str {
+    let simple = !value.is_empty()
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c is '_' | '-' | '.' | '/' | '~' | ':' | '@' { continue }
+        simple = false
+        break
+    }
+    if simple { value.clone() } else { "'${value.replace("'", "'\\''")}'" }
+}
+
+priv fn resume_args(a: Agent) -> Vec<str> {
+    let args: Vec<str> = []
+    let file = a.session.file ?? return args
+    let paths = a.config.paths
+    args.push("bpi")
+    if paths.agent != paths.resolve(DEFAULT_AGENT_DIR) {
+        args.push("--agent-dir")
+        args.push(paths.agent.clone())
+    }
+    if a.config.custom_sessions {
+        args.push("--session-dir")
+        args.push(a.config.sessions.clone())
+    }
+    args.push("--session")
+    let parent = std.path.parent(file) ?? ""
+    let id = a.session.header.id
+    if parent == a.config.sessions && valid_id(id) { args.push(id.clone()) }
+    else { args.push(file.clone()) }
+    args
+}
+
+priv fn reportable(text: str) -> bool {
+    for c in text.chars() { if c < 32 || c >= 127 && c < 160 { return false } }
+    true
+}
+
+priv fn resume_hint(a: Agent) -> Option<str> needs { std.sys.Fs } {
+    let file = a.session.file ?? return .None
+    if !(std.sys.Fs.exists(file) ?? false) { return .None }
+    let args = resume_args(a)
+    let parts: Vec<str> = []
+    for arg in args {
+        if !reportable(arg) { return .None }
+        parts.push(shell_arg(arg))
+    }
+    .Some(std.text.join(parts, " "))
+}
+
+/// Keep the original restriction and resource flags in a terminal restart.
+/// Never replay a relative resource flag from a different working directory.
+priv fn resume_payload(a: Agent) -> str {
+    let dir = a.session.header.cwd
+    if !dir.starts_with("/") || !reportable(dir) { return "" }
+    if dir != a.launch_dir && !a.options.resume_flags.is_empty() { return "" }
+    let args = resume_args(a)
+    if args.is_empty() || args.len() + a.options.resume_flags.len() > 64 { return "" }
+    for flag in a.options.resume_flags { args.push(flag.clone()) }
+    let encoded: Vec<str> = []
+    for arg in args {
+        if !reportable(arg) || arg.len() > 2048 { return "" }
+        encoded.push(std.enc.base64_str(arg, .Standard))
+    }
+    "argv=${std.text.join(encoded, ",")}:cwd=${std.enc.base64_str(dir, .Standard)}"
+}
+
+pub struct ResumeReport {
+    token: str = "",
+    file: str = "",
+    pending: str = "",
+    active: str = "",
+}
+
+priv fn osc7577(fields: str, token: str, pid: u32, seconds: u64) -> str {
+    let body = "pid=$pid:time=$seconds:$fields"
+    let mac = std.enc.hex_32(std.crypto.sha256("$body:$token"))
+    "\x1b]7577;$body:mac=$mac\x1b\\"
+}
+
+priv fn ResumeReport.send(mut r: ResumeReport, fields: str)
+    needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if r.token.is_empty() { return }
+    let pid = std.sys.Process.pid()
+    let seconds = milliseconds() / 1000
+    let osc = osc7577(fields, r.token, pid, seconds)
+    if fields.is_empty() || osc.len() > 2048 { osc = osc7577("clear=1", r.token, pid, seconds) }
+    std.sys.Stdio.write_out_no_sigpipe(osc) ?? return
+    r.active = fields.clone()
+}
+
+pub fn ResumeReport.report(mut r: ResumeReport, force: bool = false)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if r.token.is_empty() { return }
+    let ready = !r.file.is_empty() && !r.pending.is_empty() && (std.sys.Fs.exists(r.file) ?? false)
+    let next = if ready { r.pending.clone() } else { "" }
+    if next != r.active || force && ready { r.send(next) }
+}
+
+pub fn ResumeReport.update(mut r: ResumeReport, a: Agent)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if r.token.is_empty() { return }
+    r.file = a.session.file.clone() ?? ""
+    r.pending = resume_payload(a)
+    r.report()
+}
+
+pub fn ResumeReport.clear(mut r: ResumeReport) needs { std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if !r.active.is_empty() { r.send("") }
+}
+
+test "resume commands quote spaces, quotes and shell metacharacters" {
+    assert shell_arg("/demo/project's files") == "'/demo/project'\\''s files'"
+    assert shell_arg("tmp/$$foo") == "'tmp/$$foo'"
+    assert shell_arg("bpi") == "bpi"
+    assert !reportable("tmp/\x1b]11;?\x07")
+}

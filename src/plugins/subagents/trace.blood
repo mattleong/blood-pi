@@ -1,0 +1,80 @@
+namespace pi.agents
+
+/// Activity can attach after a turn has begun. Retain recent messages for
+/// the terminal without copying inherited history into the supervisor.
+pub struct Trace {
+    pub enabled: bool = false,
+    pub first: u64 = 0,
+    pub weight: u64 = 0,
+    pub messages: std.VecDeque<pi.ai.Message> = std.VecDeque.new<pi.ai.Message>(),
+}
+
+/// Only presentation data crosses the boundary to an optional Rex pane.
+/// The terminal never receives the worker, workspace lease or provider config.
+@derive(std.Json)
+pub struct ViewCard {
+    pub id: str,
+    pub root: str,
+    pub name: str,
+    pub cwd: str,
+    pub profile: Profile,
+    pub route: str,
+    pub tokens: u64,
+    pub state: State,
+    pub resumable: bool,
+    pub question: str,
+    pub error: str,
+    pub activity: str,
+    pub revision: u64,
+    pub address: Address,
+}
+
+priv fn Card.for_display(c: Card) -> ViewCard {
+    ViewCard {
+        id: c.who.id.clone(), root: c.who.root.clone(), name: c.name.clone(), cwd: c.cwd.clone(), profile: c.profile,
+        route: c.choice.label(), tokens: c.usage.total_tokens, state: c.state, resumable: c.resumable(),
+        question: c.question.clone(), error: c.diagnostic(), activity: c.activity.clone(), revision: c.revision, address: c.address(),
+    }
+}
+
+@derive(std.Json)
+pub struct Page {
+    pub card: ViewCard,
+    pub stream: str,
+    pub first: u64,
+    pub messages: Vec<pi.ai.Message> = [],
+}
+
+pub fn Trace.append(mut trace: Trace, message: pi.ai.Message) {
+    // Keep only messages the Activity and Rex viewers can display. A
+    // system revision can contain the entire tool catalog and instructions.
+    if !trace.enabled || message is .System(_) | .Custom { display: false, .. } { return }
+    let cost = message.estimated_tokens()
+    while !trace.messages.is_empty() && (trace.weight + cost > 65536 || trace.messages.len() >= 128) {
+        let previous = trace.messages.pop_front() ?? break
+        trace.weight -= previous.estimated_tokens()
+        trace.first += 1
+    }
+    trace.weight += cost
+    trace.messages.push_back(message.clone())
+}
+
+pub fn Run.page(run: Run, index: u64) -> Page {
+    let start = std.num.max(run.trace.first, index)
+    let page = Page { card: run.card.for_display(), stream: run.stream.clone(), first: start }
+    for i in start - run.trace.first..run.trace.messages.len() {
+        if run.trace.messages.get(i) is .Some(message) { page.messages.push(message.to_owned()) }
+    }
+    page
+}
+
+test "a child viewer only retains visible messages" {
+    let trace = Trace { enabled: true }
+    let system = pi.ai.System { content: "private", tools_added: declarations(), timestamp: 1 }
+    trace.append(.System(move system))
+    trace.append(.Custom { custom_type: "hidden", display: false, content: [pi.ai.Block.text("private")], timestamp: 2 })
+    assert trace.weight == 0 && trace.first == 0 && trace.messages.is_empty()
+    trace.append(.User { content: [pi.ai.Block.text("visible")], timestamp: 3 })
+    trace.append(.Custom { custom_type: "notice", display: true, content: [pi.ai.Block.text("visible")], timestamp: 4 })
+    assert trace.messages.len() == 2 && trace.first == 0 && trace.weight > 0
+}

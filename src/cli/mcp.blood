@@ -1,0 +1,198 @@
+namespace pi
+
+priv const MCP_HELP: str = r#"Usage:
+  bpi mcp add <server> [--env KEY=VALUE] [--cwd dir] -- <command> [args...]
+  bpi mcp add <server> --url <url> [--header KEY=VALUE] [--bearer-token-env-var NAME]
+  bpi mcp remove <server> [-l]
+  bpi mcp list [--json]
+  bpi mcp login <server> [-l] [--timeout seconds]
+  bpi mcp logout <server> [-l]
+
+Use --local (-l) for project configuration. Add accepts --description, --exposure
+(direct, deferred, codemode or hidden), --oauth-client-id, --oauth-client-secret,
+--oauth-client-name, --oauth-callback-port, and --oauth-client-registration.
+"#
+
+priv struct McpArgs {
+    pub command: str,
+    pub name: str = "",
+    pub local: bool = false,
+    pub json: bool = false,
+    pub timeout: u64 = 300,
+    pub trust: Option<bool> = .None,
+    pub entry: std.json.Value = .Null,
+}
+
+priv fn split_assignment(flag: str, input: str) -> (str, str) fails { Problem } {
+    let split = input.find("=") ?? fail problem("$flag requires KEY=VALUE")
+    if split == 0 { fail problem("$flag requires a nonempty key") }
+    (input[..split].clone(), input[split + 1..].clone())
+}
+
+priv fn parse_mcp(args: Vec<str>) -> McpArgs fails { Problem } {
+    let op = args[0]
+    if !(op is "add" | "list" | "remove" | "login" | "logout") { fail problem("Unknown MCP command \"$op\".") }
+    let command = McpArgs { command: op.clone() }
+    let record = std.json.object()
+    let oauth = std.json.object()
+    let headers: Map<str, str> = Map.new()
+    let env: Map<str, str> = Map.new()
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        match flag {
+            "--local" | "-l" => command.local = true,
+            "--json" if op == "list" => command.json = true,
+            "-a" | "--approve" => command.trust = .Some(true),
+            "-na" | "--no-approve" => command.trust = .Some(false),
+            "--timeout" if op == "login" => {
+                let timeout = std.num.parse_u64(option_value(args, flag, mut i)?) ?? 0
+                if timeout == 0 || timeout > 86400 { fail problem("Invalid --timeout.") }
+                command.timeout = timeout
+            },
+            "--" if op == "add" => {
+                if i >= args.len() { fail problem("Missing MCP command after --.") }
+                record.push("command", wire.string(args[i]))
+                record.push("args", wire.value(args.slice(i + 1, args.len())))
+                break
+            },
+            "--url" | "--cwd" | "--exposure" | "--description" if op == "add" => {
+                let value = option_value(args, flag, mut i)?
+                record.push(flag[2..].clone(), .Str(value))
+            },
+            "--header" | "--env" if op == "add" => {
+                let (key, value) = split_assignment(flag, option_value(args, flag, mut i)?)?
+                if flag == "--env" { env.insert(key, value) } else { headers.insert(key, value) }
+            },
+            "--bearer-token-env-var" if op == "add" => {
+                let name = option_value(args, flag, mut i)?
+                if mcp.normalized(name) != name || name.is_empty() { fail problem("Invalid environment variable.") }
+                headers.insert("Authorization", "Bearer $$${"{"}$name}")
+            },
+            "--oauth-client-id" | "--oauth-client-secret" | "--oauth-client-name" | "--oauth-client-registration" if op == "add" => {
+                let key = match flag {
+                    "--oauth-client-id" => "clientId", "--oauth-client-secret" => "clientSecret",
+                    "--oauth-client-name" => "clientName", _ => "clientRegistration",
+                }
+                oauth.push(key, .Str(option_value(args, flag, mut i)?))
+            },
+            "--oauth-callback-port" if op == "add" => {
+                let port = std.num.parse_u64(option_value(args, flag, mut i)?) ?? 0
+                if port == 0 || port > 65535 { fail problem("Invalid callback port.") }
+                oauth.push("callbackPort", wire.number(port))
+            },
+            _ if flag.starts_with("-") => fail problem("Unknown option $flag for mcp $op."),
+            _ => {
+                if op == "list" || !command.name.is_empty() { fail problem("Unexpected MCP argument: $flag") }
+                command.name = flag.clone()
+            },
+        }
+    }
+    if op != "list" && command.name.is_empty() { fail problem("Missing MCP server name.") }
+    if op == "add" {
+        let options = oauth.finish()
+        if !headers.is_empty() { record.push("headers", wire.value(headers)) }
+        if !env.is_empty() { record.push("env", wire.value(env)) }
+        if !wire.keys(options).is_empty() { record.push("oauth", options) }
+        let data = record.finish()
+        let _ = mcp.Config.parse(command.name, data, command.local)?
+        command.entry = data
+    }
+    command
+}
+
+priv fn edit_mcp(path: str, name: str, value: Option<std.json.Value>, merge: bool = false,
+                 expected: Option<std.json.Value> = .None)
+    -> bool needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    ensure_parent(path) catch { e => fail io_problem(e) }
+    try {
+        std.sys.Fs.with_lock("$path.blood-lock", .Exclusive) {
+            let root = read_object(path)?
+            let servers = root.get("mcpServers") ?? wire.object([])
+            if !servers.is_object() { fail problem("Invalid mcpServers in $path.") }
+            if expected is .Some(prior) && prior != wire.field(servers, name) {
+                fail problem("The MCP server $name changed. Run login again to review the new configuration.")
+            }
+            let present = servers.get_view(name).is_some()
+            if !present && value.is_none() { return false }
+            let items = wire.without(servers, name)
+            if value is .Some(data) {
+                for existing in wire.keys(items) {
+                    if mcp.normalized(existing) == mcp.normalized(name) { fail problem("Conflicting MCP names: $name and $existing.") }
+                }
+                let spec = if merge { wire.overlay(wire.field(servers, name), data) } else { data.clone() }
+                items = wire.overlay(items, wire.object([(name.clone(), spec)]))
+            }
+            replace_secret(path, wire.overlay(root, wire.object([("mcpServers", items)])))?
+            true
+        }?
+    } catch {
+        std.sys.IoError { kind, path: file } => fail problem("$file: ${kind.message()}"),
+        _ => ?,
+    }
+}
+
+priv fn mcp_list(cfg: Config, json: bool) -> u8 needs { Runtime } fails { Problem } {
+    let pool = mcp.Pool.load(cfg)
+    defer pool.release()
+    defer pool.close()
+    let path = cfg.paths.global("mcp.json")
+    let project = cfg.paths.project("mcp.json")
+    let ignored = !cfg.trusted && (std.sys.Fs.exists(project) ?? false)
+    let note = "$project is ignored because the project is not trusted. Start bpi in the project to trust it."
+    pool.connect(cfg.paths, read_auth(cfg.paths)?)
+    if json {
+        let doc = pool.report()
+        if ignored { doc = wire.overlay(doc, wire.object([("note", wire.string(note))])) }
+        let text = std.json.format_pretty(doc.encode()) ?? fail problem("Cannot format MCP report.")
+        output("$text\n")?
+    } else {
+        if ignored { output("$note\n")? }
+        if pool.servers.is_empty() && pool.errors.is_empty() { output("No MCP servers configured. Add them to $path or .blood-pi/mcp.json.\n")? }
+        else { output(pool.description())? }
+    }
+    if pool.failed() { 1 } else { 0 }
+}
+
+priv fn mcp_command(paths: Paths, args: Vec<str>) -> u8 needs { Interactive } fails { Problem } {
+    if args.is_empty() || args[0] is "help" | "--help" | "-h" || (args.get(1) ?? "") == "--help" {
+        output(MCP_HELP)?
+        return 0
+    }
+    let cmd = parse_mcp(args)?
+    let cfg = Config.load(paths.clone(), Options { trust: cmd.trust })
+    let path = if cmd.local { paths.project("mcp.json") } else { paths.global("mcp.json") }
+    let scope = if cmd.local { "project" } else { "global" }
+    let name = cmd.name
+    match cmd.command {
+        "add" => {
+            let _ = edit_mcp(path, name, .Some(cmd.entry.clone()))?
+            output("Added $scope MCP server \"$name\" in $path.\n")?
+            if cmd.local && !cfg.trusted { output("The project is not trusted, so $path is ignored until you start bpi in the project and trust it.\n")? }
+            let sign_in = if cmd.entry.get_view("url").is_some() { ". If it requires sign-in: bpi mcp login $name" } else { "" }
+            output("Check it with: bpi mcp list$sign_in\n")?
+        },
+        "remove" => {
+            if !edit_mcp(path, name, .None)? { fail problem("No $scope MCP server named \"$name\" in $path.") }
+            output("Removed $scope MCP server \"$name\" from $path.\n")?
+        },
+        "list" => return mcp_list(cfg, cmd.json)?,
+        "login" | "logout" => {
+            if cmd.local && !cfg.trusted { fail problem("Cannot access a project MCP server in an untrusted project.") }
+            let pool = mcp.Pool.load(cfg)
+            defer pool.release()
+            let index = pool.find_server(name) ?? fail problem("No MCP server named \"$name\".")
+            let server = pool.servers[index].clone()
+            defer server.close()
+            if cmd.local && server.scope != "project" { fail problem("No project MCP server named \"$name\".") }
+            let auth = read_auth(paths)?
+            let result = provide { Login.Terminal } {
+                mcp_action(mut server, paths, auth, cmd.command, cmd.timeout)?
+            }
+            output("$result\n")?
+        },
+        _ => fail problem("Unknown MCP command."),
+    }
+    0
+}

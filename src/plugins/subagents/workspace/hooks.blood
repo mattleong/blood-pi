@@ -1,0 +1,81 @@
+namespace pi.workspace
+
+priv fn invoke(hook: pi.agents.Hook, dir: str, payload: str)
+    needs { IO, pi.Progress } fails { pi.agents.Failure } {
+    let executable = hook.args[0]
+    let binary = if executable.contains("/") { std.path.join(dir, executable) }
+        else { std.sys.which(executable, .BinaryOnly) ?? fail error("workspace_hook", "Worktree hook executable not found.") }
+    let cmd = std.sys.command(if executable.starts_with("/") { executable.clone() } else { binary })
+    cmd.cwd = dir.clone()
+    for i in 1..hook.args.len() { cmd.args.push(hook.args[i].clone()) }
+    cmd.env = .Some(environment())
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    options.stderr = .MergeStdout
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail io(e) }
+    let reader = pi.Reader.start(hook.seconds * 1000000000)
+    let output = std.bytes.Bytes.new()
+    let status: pi.ProcessState = {
+        errdefer child.abort()
+        // Hooks are allowed to exit successfully without consuming stdin.
+        // Broken pipes are checked against the exit status below.
+        child.write_all(std.bytes.of_str(payload)) catch {
+            e => { if e.kind != .BrokenPipe { fail io(e) } },
+        }
+        child.close_stdin()
+        loop {
+            let state = reader.next(mut child) catch { e => fail error("workspace_hook", e.message) }
+            if state != .Running { break state }
+            if output.len() < 4096 { output.push_bytes(reader.bytes.view_of()) }
+        }
+    }
+    pi.finish_child(move child, status) catch { e => fail error("workspace_hook", e.message) }
+    if status == .Aborted { fail cancelled() }
+    if status == .TimedOut { fail error("workspace_hook_timeout", "Worktree hook timed out after ${hook.seconds} seconds.") }
+    if status != .Ended(.Code(0)) {
+        let note = pi.background.limit(pi.tui.line(pi.plugins.redact(output.into_str_lossy())), 1024)
+        fail error("workspace_hook", "Worktree hook failed: $note")
+    }
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Kind { Worker, Prepare }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct HookContext {
+    event: str,
+    workspace_id: str,
+    worktree_path: str,
+    source_cwd: str,
+    kind: Kind,
+    run_id: str,
+}
+
+pub fn Space.hook(s: Space, hooks: pi.agents.Hooks, creating: bool, kind: Kind, tree: str, run: str = "")
+    needs { IO, pi.Progress } fails { pi.agents.Failure } {
+    checkpoint()?
+    if creating && hooks.invalid { fail error("workspace_hook_invalid", "Fix invalid WorktreeCreate hooks in pi-subagents.json.") }
+    let event = if creating { "WorktreeCreate" } else { "WorktreeRemove" }
+    let requests = if creating { hooks.create } else { hooks.remove }
+    if requests.is_empty() { return }
+    let context = HookContext {
+        event, kind, workspace_id: s.record.workspace_id.clone(), worktree_path: tree.clone(),
+        source_cwd: s.record.source_cwd.clone(), run_id: if run.is_empty() { s.record.run_id.clone() } else { run.clone() },
+    }
+    let payload = std.json.encode(context)
+    for hook in requests {
+        checkpoint()?
+        invoke(hook, tree, payload) catch { err => { if creating || err.code == "workspace_cancelled" { fail err } } }
+    }
+    checkpoint()?
+}
+
+priv fn cancelled() -> pi.agents.Failure {
+    error("workspace_cancelled", "The worktree operation was cancelled before publication.")
+}
+
+pub fn checkpoint() needs { pi.Progress } fails { pi.agents.Failure } {
+    if pi.Progress.cancelled() { fail cancelled() }
+}

@@ -1,0 +1,44 @@
+namespace pi
+
+priv fn start_paste(mut p: Panel, mode: clipboard.Mode) needs { clipboard.Reader, std.sys.Env, std.sys.Fs } {
+    let plan = clipboard.sources(mode == .TextOnly)
+    if plan.is_empty() { return }
+    p.paste_ticket = clipboard.Reader.start(move plan)
+    p.paste_mode = mode
+}
+
+priv fn cancel_paste(mut p: Panel) needs { clipboard.Reader } {
+    if p.paste_ticket == 0 { return }
+    clipboard.Reader.cancel(p.paste_ticket)
+    p.paste_ticket = 0
+}
+
+/// Treat the read as an ordered input event. Keep rendering and pumping
+/// agent notifications, but never let Enter overtake an unfinished paste.
+priv fn poll_paste(mut p: Panel, busy: bool) -> bool
+    needs { clipboard.Reader, tui.Console, std.sys.Random } fails { Problem } {
+    let ticket = p.paste_ticket
+    if ticket == 0 { return true }
+    if clipboard.Reader.poll(ticket) is .Some(content) {
+        p.paste_ticket = 0
+        if p.paste_mode == .TextOnly && content is .Text(text) && p.viewport.handle(.Paste(text.clone()), p.keys) {
+            p.dirty = true
+            return true
+        }
+        clipboard.deliver(move content, mut p.editor, p.paste_dir, p.paste_mode) catch {
+            e => { if p.paste_mode == .All { p.chat.note("Failed to paste from clipboard: ${e.message}", "error") } },
+        }
+        p.completion.close()
+        p.dirty = true
+        return true
+    }
+    if p.index == p.pending.len() { p.pending.clear(); p.index = 0 }
+    if !p.pending.is_empty() && p.pending[p.index] is .Key("ctrl+c" | "escape" | "eof") {
+        cancel_paste(mut p)
+        return true
+    }
+    let keys = p.tty.read(if busy { 0 } else { 100 })?
+    if keys.any({ k => k is .Key("ctrl+c" | "escape" | "eof") }) { cancel_paste(mut p) }
+    p.pending.append_move(move keys)
+    false
+}

@@ -1,0 +1,215 @@
+namespace pi
+
+priv const FALLBACK: str = r####"<style>
+#app,#hamburger,#sidebar-overlay{display:none!important}html,body{height:auto!important;overflow:visible!important}noscript{display:block}
+:root{color-scheme:light dark;--bg:#f7f7f4;--ink:#25262a;--muted:#676962;--dim:#dedfd9;--accent:#215d62;--user:#e1eeea}
+@media(prefers-color-scheme:dark){:root{--bg:#181b20;--ink:#e6e6e0;--muted:#abb0bb;--dim:#393f46;--accent:#81cdc2;--user:#212e32}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,sans-serif}
+main{max-width:54rem;margin:auto;padding:3rem 5vw 6rem}header{border-bottom:1px solid var(--dim);padding-bottom:1.8rem}
+h1{font-size:1.9rem;line-height:1.22;letter-spacing:-.04em;margin:.5rem 0}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+nav,time,small,summary{font:13px/1.6 ui-monospace,monospace;color:var(--muted)}
+article{padding:1.25rem 0;border-bottom:1px solid var(--dim);overflow-wrap:anywhere}
+article:target{outline:2px solid var(--accent);outline-offset:.5rem}
+.user{background:var(--user);border:none;padding:1.2rem;margin:1.2rem 0;border-radius:.6rem}
+nav{display:flex;gap:.8rem;flex-wrap:wrap}nav b{color:var(--accent)}nav time{margin-left:auto}
+pre{white-space:pre-wrap;font:14px/1.55 ui-monospace,monospace;max-height:32rem;overflow:auto}
+p{white-space:pre-wrap;margin:.6rem 0}summary{cursor:pointer}img{max-width:100%;height:auto}
+details{margin-top:.5rem}details>pre{padding:.9rem;border-left:2px solid var(--dim)}
+@media print{details>*,pre{max-height:none;overflow:visible}}
+</style>"####
+
+pub fn escape_html(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+priv fn html_blocks(mut page: str, blocks: Vec<ai.Block>) {
+    for block in blocks {
+        match block {
+            .Text { text, .. } => page.push("<p>${escape_html(text)}</p>"),
+            .Thinking { thinking, .. } => page.push("<details><summary>Thinking</summary><pre>${escape_html(thinking)}</pre></details>"),
+            .Image { data, mime_type } => if mime_type is "image/png" | "image/jpeg" | "image/webp" | "image/gif" {
+                page.push("<img alt=\"Attached image\" src=\"data:$mime_type;base64,${escape_html(data)}\">")
+            },
+            .ToolCall { name, arguments, .. } => {
+                let pretty = std.json.format_pretty(arguments.encode()) ?? arguments.encode()
+                page.push("<details><summary>${escape_html(name)}</summary><pre>${escape_html(pretty)}</pre></details>")
+            },
+        }
+    }
+}
+
+priv fn html_message(mut page: str, m: ai.Message) {
+    match m {
+        .User { content, .. } | .Custom { content, .. } => html_blocks(mut page, content),
+        .Assistant(data) => {
+            html_blocks(mut page, data.content)
+            if !data.error_message.is_empty() { page.push("<p>${escape_html(data.error_message)}</p>") }
+            page.push("<small>${escape_html(data.model)} · ${data.usage.total_tokens} tokens</small>")
+        },
+        .ToolResult(tool) => {
+            page.push("<details><summary>${escape_html(tool.tool_name)} result</summary>")
+            html_blocks(mut page, tool.content)
+            page.push("</details>")
+        },
+        _ => page.push("<pre>${escape_html(m.text())}</pre>"),
+    }
+}
+
+priv fn readable_export(session: Session, title: str) -> str {
+    let page = FALLBACK.clone()
+    page.push("<main><header><small>$APP_NAME &nbsp; ${escape_html(session.header.timestamp)}</small>")
+    page.push("<h1>$title</h1><small>${escape_html(session.header.cwd)}</small></header>")
+    for entry in session.entries {
+        let kind = match entry.record {
+            .Message(m) => wire.text(wire.value(m), "role"),
+            _ => wire.text(entry.to_wire(), "type"),
+        }
+        let id = escape_html(entry.id)
+        let label = escape_html(kind)
+        page.push("<article class=\"$label\" id=\"e-$id\"><nav><b>$label</b><a href=\"#e-$id\">$id</a>")
+        if entry.parent_id is .Some(parent) { page.push("<a href=\"#e-${escape_html(parent)}\">↑ parent</a>") }
+        page.push("<time>${escape_html(entry.timestamp)}</time></nav>")
+        if entry.record is .Message(m) && !(m is .System { .. }) { html_message(mut page, m) }
+        else {
+            let text = std.json.format_pretty(entry.line()) ?? entry.line()
+            page.push("<details><summary>Details</summary><pre>${escape_html(text)}</pre></details>")
+        }
+        page.push("</article>")
+    }
+    page.push("</main>")
+    page
+}
+
+pub struct ViewerOptions {
+    pub name: str = "dark",
+    pub theme: std.json.Value = .Null,
+    pub system: Option<str> = .None,
+    pub tools: Vec<ai.Tool> = [],
+    pub previews: Option<previews.Policy> = .None,
+}
+
+priv fn viewer_options(a: Agent) -> ViewerOptions needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    let choice = theme_choices(a).preferred()
+    let system: Option<str> = if (try a.model()) is .Ok(model) { .Some(a.system(model).render()) } else { .None }
+    ViewerOptions { name: choice.name, theme: choice.data, system, tools: a.model_tools(), previews: previews.Policy.for_session(a) }
+}
+
+priv fn viewer_data(session: Session, options: ViewerOptions) -> str {
+    let data = "{\"header\":${std.json.encode(session.header)},\"entries\":["
+    for i in 0..session.entries.len() {
+        if i > 0 { data.push(",") }
+        data.push(session.entries[i].line())
+    }
+    data.push("],\"leafId\":${std.json.encode(session.leaf)}")
+    if options.system is .Some(prompt) {
+        data.push(",\"systemPrompt\":${std.json.encode(prompt)}")
+        let schemas = [wire.object([
+            ("name", wire.string(t.name)), ("description", wire.string(t.description)), ("parameters", t.parameters.clone()),
+        ]) for t in options.tools]
+        data.push(",\"tools\":${wire.array(schemas).encode()}")
+    }
+    if options.previews is .Some(policy) &&
+        (try tui.Theme.load(options.name, .TrueColor, false, options.theme)) is .Ok(theme) {
+        let cards = tui.viewer_previews(session, policy, theme)
+        if !wire.keys(cards).is_empty() { data.push(",\"previewsByEntry\":${cards.encode()}") }
+    }
+    data.push("}")
+    std.enc.base64_str(data, .Standard)
+}
+
+/// The branch tree, filters, deep links, Markdown, code highlighting and
+/// JSONL download are Pi's standalone browser viewer. No remote resources,
+/// native plugin code or terminal control sequences execute in the page.
+pub fn Session.html(session: Session, options: ViewerOptions = ViewerOptions {}) -> str {
+    let name = session.name()
+    let title = if name.is_empty() { "$APP_NAME session" } else { escape_html(name) }
+    let page = viewer.HEAD.clone()
+    page.push(title)
+    page.push(viewer.TITLE)
+    page.push(tui.export_colors(options.name, options.theme))
+    page.push(viewer.STYLES)
+    page.push(readable_export(session, title))
+    page.push(viewer.CONTROLS)
+    page.push(viewer_data(session, options))
+    page.push(viewer.SCRIPTS)
+    page
+}
+
+pub fn Session.export_html(session: Session, destination: str = "", options: ViewerOptions = ViewerOptions {})
+    -> str needs { std.sys.Fs } fails { Problem } {
+    let source = session.file.clone() ?? fail problem("Cannot export in-memory session to HTML")
+    if !(std.sys.Fs.exists(source) ?? false) { fail problem("Nothing to export yet - start a conversation first") }
+    let name = std.path.file_name(source) ?? "export"
+    let stem = std.path.with_extension(name, "") ?? name
+    let path = if destination.is_empty() { "blood-pi-session-$stem.html" } else { destination.clone() }
+    if (std.sys.Fs.resolve(source) ?? source.clone()) == (std.sys.Fs.resolve(path) ?? path.clone()) {
+        fail problem("Choose a different path for the HTML export.")
+    }
+    private_atomic(path, session.html(options)) catch { e => fail io_problem(e) }
+    path
+}
+
+/// Export exactly the active branch. Parent pointers may have referred to
+/// skipped legacy entries, so relink the sequence for a standalone import.
+pub fn Session.branch_jsonl(s: Session, timestamp: str) -> str {
+    let header = Header { id: s.header.id.clone(), timestamp: timestamp.clone(), cwd: s.header.cwd.clone() }
+    let result = "${std.json.encode(header)}\n"
+    let parent: Option<str> = .None
+    for index in s.path() {
+        let entry = s.entries[index]
+        if entry.parent_id == parent { result.push(entry.line()) }
+        else { result.push(wire.overlay(entry.to_wire(), wire.object([("parentId", wire.value(parent))])).encode()) }
+        result.push("\n")
+        parent = .Some(entry.id.clone())
+    }
+    result
+}
+
+pub fn Session.export_file(session: Session, paths: Paths, destination: str = "", options: ViewerOptions = ViewerOptions {}) -> str
+    needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let path = paths.resolve(if destination.is_empty() { "blood-pi-session-${session.header.id}.html" } else { destination })
+    if session.file is .Some(file) {
+        let target = std.sys.Fs.resolve(path) ?? path.clone()
+        let source = std.sys.Fs.resolve(file) ?? file.clone()
+        if target == source { fail problem("Cannot overwrite the active session.") }
+    }
+    if std.text.lower(path).ends_with(".jsonl") {
+        private_atomic(path, session.branch_jsonl(iso_now())) catch { e => fail io_problem(e) }
+        return path
+    }
+    session.export_html(path, options)?
+}
+
+priv fn import_target(directory: str, file: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let name = std.path.file_name(file) ?? fail problem("Missing session filename.")
+    let stem = std.path.with_extension(name, "") ?? name
+    let path = std.path.join(directory, "$stem.jsonl")
+    if path == file { return file.clone() }
+    let i: u64 = 1
+    while std.sys.Fs.exists(path) catch { e => fail io_problem(e) } {
+        path = std.path.join(directory, "$stem-$i.jsonl")
+        i += 1
+    }
+    path
+}
+
+pub fn Agent.import_session(mut a: Agent, source: str) -> SessionResult needs { Runtime } fails { Problem } {
+    let file = a.config.paths.resolve(source)
+    let contents = read_text(file)?
+    let parsed = Session.parse(contents)?
+    let cwd = parsed.header.cwd
+    let status = std.sys.Fs.stat(cwd) catch { e => fail io_problem(e) }
+    if status.kind != .Dir { fail problem("Session working directory does not exist: $cwd") }
+    let destination = import_target(a.config.sessions, file)?
+    if destination == file { return a.change(.Resume(file))? }
+    write_private(destination, contents) catch { e => fail io_problem(e) }
+    let result = a.change(.Resume(destination.clone())) catch {
+        e => {
+            if a.session.file != .Some(destination.clone()) { std.sys.Fs.remove(destination) ?? () }
+            fail e
+        },
+    }
+    if result.cancelled { std.sys.Fs.remove(destination) catch { e => fail io_problem(e) } }
+    result
+}

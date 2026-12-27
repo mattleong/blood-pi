@@ -1,0 +1,133 @@
+namespace pi
+
+priv struct Callback {
+    pub host: str,
+    pub port: u16,
+    pub path: str,
+}
+
+priv fn requested_callback(options: std.json.Value, registered: std.json.Value) -> Callback fails { Problem } {
+    let text = wire.text(options, "callbackUrl", "http://127.0.0.1/callback")
+    let url = std.url.parse(text) ?? fail problem("Invalid OAuth callback URL.")
+    if !mcp.trusted_url(text) || url.scheme != "http" || url.query.is_some() {
+        fail problem("OAuth callback must be a loopback HTTP URL without query or fragment.")
+    }
+    let port = wire.count(options, "callbackPort")
+    if port > 65535 { fail problem("Invalid OAuth callback port.") }
+    let preferred = url.port ?? port.to_u16()
+    if preferred == 0 {
+        for value in wire.items(wire.field(registered, "redirect_uris")) {
+            let old = std.url.parse(value.as_str() ?? continue) ?? continue
+            if old.host == url.host && old.path == url.path && old.scheme == "http" {
+                preferred = old.port ?? continue
+                break
+            }
+        }
+    }
+    Callback { host: url.host, port: preferred, path: url.path }
+}
+
+priv fn register_mcp(d: McpDiscovery, options: std.json.Value, server: std.url.Url, mut redirect: str)
+    -> std.json.Value needs { pi.http.Routing, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let registration = wire.text(options, "clientRegistration", "auto")
+    let metadata = d.metadata()
+    // Rebranded clients follow Pi's DCR default. Only use Pi's public client
+    // metadata document when that method is explicitly requested.
+    if registration == "cimd" {
+        let methods = wire.items(wire.field(metadata, "token_endpoint_auth_methods_supported"))
+        if !wire.flag(metadata, "client_id_metadata_document_supported") || !methods.contains(.Str("none")) {
+            fail problem("The authorization server does not support Client ID Metadata Documents for public clients.")
+        }
+        let url = std.url.parse(redirect) ?? fail problem("Invalid OAuth redirect URL.")
+        if url.path != "/callback" || !(url.host is "127.0.0.1" | "localhost") { fail problem("Unsupported client document redirect URL.") }
+        let base = "https://pi.dev/oauth"
+        if !wire.flag(metadata, "authorization_response_iss_parameter_supported") {
+            let hash = std.crypto.sha256(server.href())
+            let suffix = std.enc.base64_str(hash[..9], .UrlNoPad)
+            base.push("/$suffix")
+            redirect.push("/$suffix")
+        }
+        return wire.object([("client_id", .Str("$base/client.json")), ("token_endpoint_auth_method", .Str("none"))])
+    }
+    if d.authorization_server_metadata.is_some() && metadata.get_view("registration_endpoint").is_none() {
+        fail problem("The authorization server does not support dynamic registration. Configure oauth.clientId.")
+    }
+    let client = wire.object([
+        ("client_name", .Str(wire.text(options, "clientName", APP_NAME))),
+        ("redirect_uris", wire.array([wire.string(redirect)])),
+        ("grant_types", wire.array([.Str("authorization_code"), .Str("refresh_token")])),
+        ("response_types", wire.array([.Str("code")])), ("token_endpoint_auth_method", .Str("none")),
+    ])
+    let req = http.Request.json(d.endpoint("registration_endpoint", "register")?, move client)
+    let reply = auth_payload(auth_http(move req)?)?
+    let _ = required_field(reply, "client_id")?
+    if reply.get_view("redirect_uris").is_none() {
+        return wire.overlay(reply, wire.object([("redirect_uris", wire.array([wire.string(redirect)]))]))
+    }
+    reply
+}
+
+priv fn requested_scope(d: McpDiscovery, options: std.json.Value, challenge: str) -> str {
+    let requested = wire.text(options, "scope")
+    let advertised = challenge_parameter(challenge, "scope")
+    if requested.is_empty() && advertised.is_empty() && d.resource_metadata is .Some(meta) {
+        let supported = wire.items(wire.field(meta, "scopes_supported"))
+        return std.text.join([item.as_str() ?? "" for item in supported], " ")
+    }
+    let list: Vec<str> = []
+    for name in "$requested $advertised".split(" ") {
+        if !name.is_empty() && !list.contains(name) { list.push(name.clone()) }
+    }
+    std.text.join(list, " ")
+}
+
+priv fn start_mcp_login(server: mcp.Server, file: str, timeout: u64)
+    needs { Runtime, Login } fails { Problem } {
+    let url = mcp_url(server)?
+    let options = server.config.oauth.clone() ?? wire.object([])
+    let previous = read_grant(read_object(file)?, server.name, url)
+    let discovery = discover_mcp(url, options, server.challenge)?
+    let old = previous.client_information.clone() ?? wire.object([])
+    let callback = requested_callback(options, old)?
+    let addr = if callback.host == "[::1]" { std.sys.SocketAddr.localhost_v6(callback.port) }
+        else { std.sys.SocketAddr.localhost(callback.port) }
+    let listener = std.sys.Net.listen(addr, .{ reuse_addr: false }) ?? fail problem("Cannot open the MCP callback port.")
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener) catch { e => fail io_problem(e) }
+    let redirect = "http://${callback.host}:$port${callback.path}"
+    let registered = wire.items(wire.field(old, "redirect_uris"))
+    let configured = mcp_client(options)?
+    let info = if configured is .Some(client) { client.clone() }
+        else if registered.contains(wire.string(redirect)) && wire.text(options, "clientRegistration") != "cimd"
+            && previous.discovery is .Some(last) && last.authorization_server_url == discovery.authorization_server_url { old.clone() }
+        else { register_mcp(discovery, options, url, mut redirect)? }
+    let verifier = random_token()?
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    let state = random_token()?
+    let scope = requested_scope(discovery, options, server.challenge)
+    let params: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", required_field(info, "client_id")?),
+        ("redirect_uri", redirect.clone()), ("state", state.clone()),
+        ("code_challenge_method", "S256"), ("code_challenge", challenge),
+    ]
+    if discovery.resource_metadata is .Some(resource) { params.push(("resource", mcp_resource(resource, url)?)) }
+    if !scope.is_empty() { params.push(("scope", scope.clone())) }
+    if scope.split(" ").contains("offline_access") { params.push(("prompt", "consent")) }
+    let endpoint = discovery.endpoint("authorization_endpoint", "authorize")?
+    let delimiter = if endpoint.contains("?") { "&" } else { "?" }
+    let page = "$endpoint$delimiter${form_body(params)}"
+    let path = std.url.parse(redirect) ?? fail problem("Invalid OAuth callback URL.")
+    offer_url(page, true)?
+    let answer = accept_callback(listener, path.path, state, timeout)?
+    let issuer = answer.get("iss") ?? ""
+    if !issuer.is_empty() || wire.flag(discovery.metadata(), "authorization_response_iss_parameter_supported") {
+        if issuer != discovery.authorization_server_url { fail problem("OAuth callback issuer mismatch.") }
+    }
+    let code = answer.get("code") ?? fail problem("Missing authorization code.")
+    let grant = McpGrant { server_url: url.href(), discovery: .Some(discovery) }
+    if configured.is_none() { grant.client_information = .Some(info.clone()) }
+    let _ = grant.exchange(info, [
+        ("grant_type", "authorization_code"), ("code", code), ("code_verifier", verifier), ("redirect_uri", redirect),
+    ])?
+    save_grant(file, server.name, url, .Some(grant))?
+}

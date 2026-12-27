@@ -1,0 +1,163 @@
+namespace pi.ai
+
+pub struct Prepared {
+    pub request: pi.http.Request,
+    pub properties: Map<str, str>,
+    pub connection: Connection,
+    pub effort: str,
+}
+
+pub fn request(model: Model, t: Transcript, key: pi.Credential) -> pi.http.Request fails { pi.Problem } {
+    prepare(model, t, key)?.request
+}
+
+priv fn project(model: Model, move t: Transcript, target: Model) -> Transcript fails { pi.Problem } {
+    let context = replay(t, model) ?? t
+    context.grammars = grammar_tools(context, target)?
+    anchor_updates(mut context, target)
+    sample_tools(mut context, target)?
+    context
+}
+
+pub fn prepare(model: Model, t: Transcript, key: pi.Credential) -> Prepared fails { pi.Problem } {
+    prepare_owned(model, t.clone(), key)?
+}
+
+pub fn prepare_owned(model: Model, move t: Transcript, key: pi.Credential) -> Prepared fails { pi.Problem } {
+    let origin = if model.provider == "github-copilot" { copilot_origin(t) } else { (false, false) }
+    let connection = Connection {
+        session: if t.cache_retention == .None { "" } else { t.session_id.clone() },
+        options: pi.ws.Options { idle_ms: t.idle_ms },
+    }
+    let level = t.level
+    let target = key.route.resolve(model)
+    let properties: Map<str, str> = Map.new()
+    let prepared = if model.api == "pi-messages" { encode_request(target, t, key)? }
+        else {
+            let context = project(model, move t, target)?
+            for name in context.grammars.keys_view() {
+                let rule = context.grammars.get_view(name) ?? continue
+                properties.insert(name.clone(), rule.property.clone())
+            }
+            encode_request(target, context, key)?
+        }
+    if model.provider == "cloudflare-ai-gateway" {
+        let _ = prepared.headers.remove("authorization")
+        let _ = prepared.headers.remove("x-api-key")
+        prepared.header("cf-aig-authorization", "Bearer ${key.secret}")
+    }
+    if model.provider == "github-copilot" { copilot_headers(mut prepared, origin) }
+    for name in key.headers.keys_view() {
+        prepared.header(name, key.headers.get(name) ?? continue)
+    }
+    if model.api == "openai-codex-responses" {
+        prepared.header("chatgpt-account-id", codex_account(key)?)
+        prepared.header("authorization", "Bearer ${key.secret}")
+    }
+    Prepared { request: prepared, properties, connection, effort: provider_effort(target, level, key) }
+}
+
+priv fn encode_request(model: Model, t: Transcript, key: pi.Credential) -> pi.http.Request fails { pi.Problem } {
+    match model.api {
+        "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => responses_request(model, t, key),
+        "bedrock-converse-stream" => bedrock_request(model, t, key)?,
+        "anthropic-messages" => anthropic_request(model, t, key),
+        "google-generative-ai" | "google-vertex" => google_request(model, t, key),
+        "mistral-conversations" => mistral_request(model, t, key),
+        "google-interactions" => interactions_request(model, t, key)?,
+        "pi-messages" => pi_messages_request(model, t, key)?,
+        "openai-completions" => chat_request(model, t, key),
+        _ => fail pi.problem("Unknown model API: ${model.api}"),
+    }
+}
+
+priv fn observed_event(model: Model, data: std.json.Value) needs { pi.Progress } {
+    pi.Progress.send(.Provider { hook: .ProviderStreamEvent, data: pi.wire.object([
+        ("provider", pi.wire.string(model.provider)), ("api", pi.wire.string(model.api)),
+        ("model", pi.wire.string(model.id)), ("data", data.clone()),
+    ]) })
+}
+
+priv fn receive(mut stream: Stream, model: Model, event: str, data: str, observe: bool) -> bool
+    needs { pi.Progress, std.sys.Clock } fails { pi.Problem } {
+    let text = data.trim()
+    if text == "[DONE]" { return false }
+    if text.is_empty() || event == "ping" { return true }
+    let value = std.json.Value.parse(text) catch {
+        e => {
+            let transport = if model.api == "openai-codex-responses" { "Codex SSE" } else { "streaming" }
+            fail pi.problem("Invalid $transport JSON: ${e.format()}")
+        },
+    }
+    if observe { observed_event(model, value) }
+    match model.api {
+        "openai-responses" | "azure-openai-responses" => responses_event(mut stream, model, value)?,
+        "openai-codex-responses" => {
+            let state = Exchange {}
+            codex_event(mut stream, model, value, mut state)?
+        },
+        "anthropic-messages" => anthropic_event(mut stream, model, value)?,
+        "google-generative-ai" | "google-vertex" => google_event(mut stream, model, value)?,
+        "mistral-conversations" => mistral_event(mut stream, model, value)?,
+        "google-interactions" => interactions_event(mut stream, model, value)?,
+        "pi-messages" => pi_messages_event(mut stream, value)?,
+        "openai-completions" => chat_event(mut stream, model, value)?,
+        _ => fail pi.problem("Unknown model API: ${model.api}"),
+    }
+}
+
+@derive(Copy)
+pub struct Observe {
+    pub headers: bool = false,
+    pub billing: bool = false,
+    pub events: bool = false,
+}
+
+priv fn response_event(head: pi.http.Head) needs { pi.Progress } {
+    pi.Progress.send(.Provider { hook: .AfterProviderResponse, data: pi.wire.object([
+        ("status", pi.wire.number(head.status)), ("headers", pi.wire.value(head.headers)),
+    ]) })
+}
+
+priv fn send_request(mut stream: Stream, model: Model, req: pi.http.Request, observe: Observe, piece: str)
+    needs { pi.ws.IO } fails { pi.Problem } {
+    if model.api == "bedrock-converse-stream" { send_bedrock(mut stream, model, req, observe)?; return }
+    let events = pi.http.Events.new()
+    provider_stream(model, req, observe, piece) { _head, bytes =>
+        if model.api != "pi-messages" { stream.start() }
+        try events.feed(bytes) { event, data => receive(mut stream, model, event, data, observe.events)? }
+    }?
+    let _ = events.end { event, data => receive(mut stream, model, event, data, observe.events)? }?
+}
+
+/// Run one provider turn. Protocol and transport failures are ordinary assistant
+/// messages, so sessions can replay the same history after a retry or cancellation.
+pub fn complete(model: Model, t: Transcript, key: pi.Credential, timestamp: u64, silent: bool = false)
+    -> Assistant needs { pi.ws.IO, pi.ws.Sessions } {
+    let prepared = try prepare(model, t, key)
+    complete_request(model, t.level, move prepared, timestamp, silent, Observe {})
+}
+
+pub fn complete_request(model: Model, level: Thinking, move request: Result<Prepared, pi.Problem>,
+                        timestamp: u64, silent: bool, observe: Observe, piece: str = "")
+    -> Assistant needs { pi.ws.IO, pi.ws.Sessions } {
+    let started = std.sys.Clock.now()
+    let stream = Stream.begin(model, level, timestamp, silent)
+    try {
+        let Prepared { request: req, properties, connection, effort } = request?
+        stream.message.provider_thinking_level = move effort
+        stream.properties = move properties
+        if model.api == "openai-codex-responses" && connection.mode != .Sse { req.materialize(piece)? }
+        if model.api != "openai-codex-responses" || !try_websocket(mut stream, model, req, connection, observe)? {
+            send_request(mut stream, model, req, observe, piece)?
+        }
+    } catch {
+        err => stream.error(err.message),
+    }
+    let require_finish = model.api != "openai-completions" || model.compatible("supportsFinishReason", true)
+    let announce = !stream.started && !silent
+    let message = stream.finish(require_finish)
+    message.duration_ms = .Some((std.sys.Clock.now() - started) / 1_000_000)
+    if announce { pi.Progress.send(.AssistantStart(message.clone())) }
+    message
+}

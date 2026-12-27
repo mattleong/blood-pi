@@ -1,0 +1,56 @@
+namespace pi
+
+pub fn Agent.mcp_enabled(a: Agent) -> bool {
+    a.config.plugins.has(.Mcp)
+}
+
+priv fn open_mcp(mut a: Agent) needs { Runtime } {
+    let old = std.mem.replace(mut a.mcp, mcp.Pool.load(a.config))
+    old.release()
+    for server in mut a.mcp.servers { server.connect(a.config.paths, a.registry.auth, true) }
+    for warning in a.mcp.errors { std.sys.Stdio.eprintln("Warning: $warning") }
+    a.library.snippets.insert("tool_search", "Search for tools that are not loaded yet and load the matches")
+}
+
+/// The discovery tools are contributed from configured exposures, even while
+/// a server is offline. A connected server can also have undeclarable tools
+/// which must be reached through a script.
+priv fn mcp_tools(a: Agent, mut available: Vec<ai.Tool>) -> bool {
+    let code = false
+    let search = false
+    for i in 0..a.mcp.servers.len() {
+        let server = a.mcp.servers[i]
+        if !server.config.enabled { continue }
+        if server.config.has_exposure(.Codemode) { code = true }
+        if server.config.has_exposure(.Deferred) { search = true }
+        if server.state != .Connected { continue }
+        a.mcp.tools(i) { table =>
+            for tool in table {
+                if tool.exposure == .Hidden { continue }
+                if tool.exposure == .Codemode { code = true }
+                if tool.exposure == .Direct || a.mcp.loaded.contains(tool.declaration.name) {
+                    available.push(tool.declaration.clone())
+                }
+            }
+        }
+    }
+    let resources = a.mcp.resource_exposure()
+    if resources != .Hidden {
+        for tool in move mcp.resources() {
+            if resources == .Direct || a.mcp.loaded.contains(tool.name) { available.push(move tool) }
+        }
+    }
+    if (search || requested(a, "tool_search")) && mcp.search_tool() is .Some(tool) { available.push(move tool) }
+    code && a.mcp.auto_code
+}
+
+priv fn prompt_mcp(mut a: Agent, args: str) needs { Runtime, Interaction } fails { Problem } {
+    let result = provide { Login.Session } { try session_mcp(mut a, args) }
+    match move result {
+        .Ok(text) => if !text.is_empty() { Interaction.present(.Notify { message: text })? },
+        .Err(error) => {
+            let level = if error.message == MCP_USAGE { "warning" } else { "error" }
+            Interaction.present(.Notify { message: error.message, level })?
+        },
+    }
+}

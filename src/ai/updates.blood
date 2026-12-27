@@ -1,0 +1,134 @@
+namespace pi.ai
+
+/// Later messages name the section being replaced so the earlier prompt can
+/// stay intact, including its cache boundaries.
+pub fn System.render_update(s: System) -> str {
+    let parts: Vec<str> = []
+    if !s.content.is_empty() { parts.push(s.content.clone()) }
+    for key in s.sections.keys_view() {
+        parts.push(match s.sections.get(key) ?? continue {
+            .Some(text) => "Updated system prompt section \"$key\":\n\n$text",
+            .None => "Removed system prompt section \"$key\".",
+        })
+    }
+    std.text.join(parts, "\n\n")
+}
+
+pub fn System.removals(s: System) -> Vec<str> {
+    if s.tools_removed.is_empty() { return [] }
+    let added = tool_positions(s.tools_added)
+    let names = [r.name.clone() for r in s.tools_removed if !added.contains(r.name)]
+    names
+}
+
+@derive(Copy, Eq)
+priv enum Placement {
+    TopLevel,
+    Additions,
+    Changes,
+    AfterInitial,
+}
+
+priv fn placement(m: Model, head: bool) -> Placement {
+    match m.api {
+        "openai-responses" | "azure-openai-responses" | "openai-codex-responses" => {
+            if m.compatible("supportsAdditionalTools") { .Changes }
+            else if m.compatible("supportsToolSearch") { .Additions }
+            else { .TopLevel }
+        },
+        "openai-completions" if m.compatible("supportsMidConvoToolAdditions") => .Additions,
+        "anthropic-messages" if head && m.compatible("supportsMidConvoToolChanges") => .AfterInitial,
+        _ => .TopLevel,
+    }
+}
+
+/// An additions-only API needs a fresh top-level list after the latest
+/// redefinition or removal. Later additions still belong at their original
+/// positions, so a tool load needn't invalidate the entire cached prefix.
+priv fn folded_count(updates: Vec<(u64, System)>, how: Placement, leading: bool) -> u64 {
+    match how {
+        .TopLevel => return updates.len(),
+        .Changes => return 0,
+        .AfterInitial => return 1,
+        .Additions => {},
+    }
+    let n: u64 = if leading { 1 } else { 0 }
+    let names: Set<str> = Set.new()
+    for i in 0..updates.len() {
+        let s = updates[i].1
+        if !s.tools_removed.is_empty() { n = i + 1 }
+        for tool in s.tools_added {
+            if names.contains(tool.name) { n = i + 1 }
+            names.insert(tool.name.clone())
+        }
+    }
+    n
+}
+
+pub fn Model.supports_system_updates(m: Model) -> bool {
+    m.compatible("supportsMidConvoSystemMessages") &&
+        m.api is "openai-completions" | "openai-responses" | "openai-codex-responses" |
+            "azure-openai-responses" | "anthropic-messages" | "mistral-conversations"
+}
+
+priv fn anchor_updates(mut t: Transcript, m: Model) {
+    if !m.supports_system_updates() { return }
+    if t.updates.is_empty() {
+        if t.system.is_empty() && t.tools.is_empty() { return }
+        t.updates.push((0, System { content: t.system.clone(), tools_added: t.tools.clone(), timestamp: 0 }))
+    }
+    let leading = t.updates[0].0 == 0
+    let how = placement(m, leading && !t.updates[0].1.tools_added.is_empty())
+    let folded = folded_count(t.updates, how, leading)
+    let initial = System { timestamp: 0 }
+    for i in 0..folded {
+        if how != .TopLevel { initial.patch(t.updates[i].1) }
+        t.updates[i].1.tools_added.clear()
+        t.updates[i].1.tools_removed.clear()
+    }
+    if how != .TopLevel { t.tools = move initial.tools_added }
+    let separate = leading && m.api == "anthropic-messages"
+    t.system = if separate { t.updates[0].1.render() } else { "" }
+    let rows: Vec<Message> = []
+    let next: u64 = if separate { 1 } else { 0 }
+    for i in 0..t.messages.len() + 1 {
+        while next < t.updates.len() && t.updates[next].0 <= i {
+            let s = std.mem.replace(mut t.updates[next].1, System { timestamp: 0 })
+            rows.push(.System(move s))
+            next += 1
+        }
+        if i < t.messages.len() {
+            rows.push(std.mem.replace(mut t.messages[i], .System(System { timestamp: 0 })))
+        }
+    }
+    t.messages = move rows
+    t.updates.clear()
+}
+
+priv fn claude_effort(m: Model, level: Thinking) -> str {
+    if (m.thinking_level_map.get(level.name()) ?? .None) is .Some(mapped) { return mapped.clone() }
+    match level {
+        .Minimal | .Low => "low",
+        .Medium => "medium",
+        _ => "high",
+    }
+}
+
+priv fn managed_effort(m: Model, level: Thinking) -> bool {
+    m.compatible("supportsMidConvoEffort") && !(m.reasoning && level == .Off && m.supports(.Off))
+}
+
+/// Native effort follows the response in a saved session. In a subsequent
+/// request the matching marker precedes that response.
+pub fn provider_effort(m: Model, level: Thinking, key: pi.Credential) -> str {
+    if !m.compatible("supportsMidConvoEffort") { return "" }
+    match m.api {
+        "anthropic-messages" if managed_effort(m, level) => claude_effort(m, level),
+        "openai-responses" if level != .Off => {
+            if consumer_login(m, key) { "" } else { m.effort(level) }
+        },
+        "openai-codex-responses" if level != .Off => m.effort(level),
+        "openai-codex-responses" if m.reasoning && m.supports(.Off) => (m.thinking_level_map.get("off") ?? .None) ?? "none",
+        _ => "",
+    }
+}

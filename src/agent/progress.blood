@@ -1,0 +1,59 @@
+namespace pi
+
+@derive(Copy, Eq)
+pub enum Observation { AfterProviderResponse, ProviderStreamEvent }
+
+pub enum Update {
+    AssistantStart(ai.Assistant),
+    Assistant { usage: ai.Usage, delta: ai.Delta },
+    Widget { key: str, ticket: u64, text: str },
+    Tool { id: str, name: str, partial: tools.Output },
+    Shell { chunk: str },
+    ModelResponse { sequence: u64, row: u64, elapsed: u64, result: ai.ModelResult, payload: str, images: u64 },
+    Finished { index: u64, outcome: tools.Outcome, elapsed: u64 },
+    Billing { state: Option<Billing> },
+    Provider { hook: Observation, data: std.json.Value },
+}
+
+/// Providers and tools never assume a terminal, an output mode or a specific scheduler.
+pub shareable service Progress {
+    fn send(move update: Update)
+    fn cancelled() -> bool
+}
+
+pub layer Progress.Quiet: Progress {
+    fn send(move _update: Update) {}
+    fn cancelled() -> bool { false }
+}
+
+priv fn drop_sender(move sink: std.sync.Sink<Update>) { sink.release() }
+priv fn drop_token(move token: std.sync.Shared<std.sync.Atomic<bool>>) { std.sync.Shared.release_atomic(move token) }
+
+pub layer Progress.Pipe(move events: std.sync.Sink<Update>, move aborted: std.sync.Shared<std.sync.Atomic<bool>>): Progress {
+    defer drop_sender(move events)
+    defer drop_token(move aborted)
+    fn send(move update: Update) {
+        let _ = events.send(move update)
+    }
+    fn cancelled() -> bool { aborted.with { flag => flag.load(.Acquire) } }
+}
+
+test "a scoped producer sends structured updates and sees cancellation" {
+    provide { std.tasks.PoolTasks } {
+        let queue = std.sync.Channel.new<Update>(4)
+        defer queue.release()
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stop)
+        scope {
+            let work = fork {
+                provide { Progress.Pipe(queue.sink(), stop.share()) } {
+                    Progress.send(.Shell { chunk: "ready" })
+                    Progress.cancelled()
+                }
+            }
+            let update = try queue.recv()
+            assert !work.join_ok()
+            assert update? is .Shell { chunk: "ready" }
+        }
+    }
+}

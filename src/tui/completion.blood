@@ -1,0 +1,246 @@
+namespace pi.tui
+
+pub struct Completions {
+    pub paths: pi.Paths,
+    pub commands: Vec<Choice> = [],
+    pub arguments: Map<str, Vec<Choice>> = Map.new(),
+}
+
+@derive(Copy)
+priv enum Target {
+    Inactive,
+    Command,
+    Argument,
+    Path(PathToken),
+}
+
+/// One menu at a time. Replacing or closing this state drops the walker and
+/// prevents a stale result from replacing a different token.
+pub struct Completion {
+    pub menu: Menu = Menu { query: Editor {} },
+    priv target: Target = .Inactive,
+    priv start: u64 = 0,
+    priv prefix: str = "",
+    priv retained: Option<u64> = .None,
+    priv through: str = "",
+    priv ready: u64 = 0,
+    priv single: bool = false,
+    priv search: Option<FileSearch> = .None,
+    priv forced: bool = false,
+}
+
+pub fn Completion.new() -> Completion { Completion {} }
+
+pub fn Completion.active(c: Completion) -> bool { !c.menu.visible.is_empty() || c.search.is_some() || c.ready != 0 }
+
+pub fn Completion.pending(c: Completion) -> bool { c.search.is_some() }
+
+pub fn Completion.close(mut c: Completion) { c = Completion {} }
+
+priv fn Completion.token(c: Completion, e: Editor) -> PathToken {
+    let keep = e.at >= c.through.len() && e.text.starts_with(c.through)
+    path_token(e, if keep { c.retained } else { .None })
+}
+
+pub fn Completion.wait(c: Completion, limit: u64) -> u64 needs { std.sys.Clock } {
+    if c.pending() { return 0 }
+    if c.ready == 0 { return limit }
+    let now = std.sys.Clock.now()
+    if now >= c.ready { return 0 }
+    std.num.min(limit, (c.ready - now + 999999) / 1000000)
+}
+
+pub fn Completion.tick(mut c: Completion, mut e: Editor, source: Completions) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    if c.ready != 0 && c.ready <= std.sys.Clock.now() {
+        c.suggest(e, source)
+        return true
+    }
+    let changed = c.pending() && c.advance()
+    if c.single && !c.pending() {
+        c.single = false
+        if c.menu.visible.len() == 1 { let _ = c.insert(mut e, true); return true }
+    }
+    changed
+}
+
+/// Let bursts of input settle before walking a project. A keystroke can
+/// cancel the whole pending walk, including a result from an old directory.
+pub fn Completion.edited(mut c: Completion, e: Editor, source: Completions, input: Input, keys: Bindings)
+    needs { std.sys.Clock, std.sys.Fs } {
+    let action = keys.action("tui.editor", input.name())
+    if !(input is .Text(_) | .RepeatText(_)) && !(action is "deleteCharBackward" | "deleteCharForward") {
+        c.close()
+        return
+    }
+    let token = c.token(e)
+    if token.recursive {
+        // Keep a visible selection usable until its refresh, but only while
+        // the user is still editing the same token.
+        if !(c.target is .Path(old) && old.recursive && c.start == token.start) {
+            c.menu = Menu.new([])
+            c.target = .Path(token)
+            c.start = token.start
+        }
+        c.search = .None
+        c.single = false
+        c.prefix = e.text[token.start..e.at].clone()
+        c.ready = std.sys.Clock.now() + 20_000_000
+    } else if (e.text[..e.at].trim_start().starts_with("/") && !e.text[..e.at].contains("\n")) ||
+            (c.forced && c.start == token.start && token.start < e.at) {
+        c.suggest(e, source)
+    } else { c.close() }
+}
+
+pub fn Completion.advance(mut c: Completion) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let scan = std.mem.take(mut c.search) ?? return false
+    let before = scan.found.len()
+    let pending = read_slice(mut scan)
+    let changed = before != scan.found.len()
+    if changed {
+        let previous: Option<Choice> = if c.menu.selected > 0 { c.menu.current() } else { .None }
+        let selected = if previous is .Some(choice) { choice.key.clone() } else { "" }
+        c.menu = Menu.new(ranked(mut scan), "", selected)
+    }
+    if pending { c.search = .Some(move scan) }
+    changed
+}
+
+priv fn Completion.open_menu(mut c: Completion, editor: Editor, start: u64, target: Target, move menu: Menu) {
+    c.start = start
+    c.prefix = editor.text[start..editor.at].clone()
+    c.menu = move menu
+    c.target = target
+}
+
+/// A skill competes by its bare name first. The full "skill:" name
+/// participates only when the bare name did not match.
+priv fn command_menu(items: Vec<Choice>, text: str) -> Menu {
+    let menu = Menu.new(items.clone())
+    if text.is_empty() { return menu }
+    let names: Vec<Choice> = []
+    for item in items {
+        let name = if item.key.starts_with("skill:") { item.key[6..].clone() } else { item.key.clone() }
+        names.push(Choice { key: "", title: name })
+    }
+    menu.visible = fuzzy_filter(names, text)
+    let matched: Set<u64> = Set.new()
+    for i in menu.visible { let _ = matched.insert(i) }
+    for i in move fuzzy_filter(items, text) {
+        if items[i].key.starts_with("skill:") && !matched.contains(i) { menu.visible.push(i) }
+    }
+    menu
+}
+
+/// Tab forces prefix matching on a bare word. A leading @ initiates recursive
+/// search, even in a command argument, and never becomes part of the prompt.
+pub fn Completion.suggest(mut c: Completion, e: Editor, source: Completions, tab: bool = false)
+    needs { std.sys.Clock, std.sys.Fs } {
+    let token = c.token(e)
+    let through = std.mem.take(mut c.through)
+    let force = tab || c.forced && c.start == token.start && token.start < e.at
+    c.close()
+    if e.at == 0 && !tab { return }
+    let line_start = if (try e.text[..e.at].rfind("\n")) is .Ok(pos) { pos + 1 } else { 0 }
+    let line = e.text[line_start..e.at].trim_start()
+    let offset = e.at - line.len()
+    if !token.recursive && line_start == 0 && line.starts_with("/") {
+        if (try line.find(" ")) is .Ok(space) {
+            if !force {
+                let name = line[1..space]
+                let choices = source.arguments.get(name) ?? return
+                let menu = Menu.new(move choices)
+                menu.filter(line[space + 1..])
+                if !menu.visible.is_empty() { c.open_menu(e, offset + space + 1, .Argument, move menu) }
+                return
+            }
+        } else {
+            let menu = command_menu(source.commands, line[1..])
+            if !menu.visible.is_empty() { c.open_menu(e, offset, .Command, move menu) }
+            return
+        }
+    }
+    let raw = e.text[token.name..e.at].clone()
+    if !token.recursive && !force { return }
+    let search = file_search(source.paths, raw, token)
+    c.forced = force
+    if token.recursive {
+        if !through.is_empty() && token.name == token.start + (if token.quoted { 1 } else { 0 }) {
+            c.retained = .Some(token.start)
+            c.through = through
+        }
+        c.open_menu(e, token.start, .Path(token), Menu.new([]))
+        c.search = .Some(move search)
+        let _ = c.advance()
+    } else {
+        let choices = direct_files(search)
+        if !choices.is_empty() { c.open_menu(e, token.start, .Path(token), Menu.new(move choices)) }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum CompletionResult { Handled, Submit, Pass }
+
+priv fn Completion.insert(mut c: Completion, mut e: Editor, tab: bool) -> CompletionResult {
+    let item = c.menu.current() ?? return .Handled
+    let start = c.start
+    let end = e.at
+    if start > end || !e.text.is_char_boundary(start) || e.text[start..end] != c.prefix {
+        c.close()
+        return .Handled
+    }
+    let target = c.target
+    c.close()
+    match target {
+        .Inactive => .Pass,
+        .Command => {
+            if e.text[start + 1..end].contains("/") {
+                e.replace(start, end, item.key)
+                return .Handled
+            }
+            e.replace(start, end, "/${item.key} ")
+            if tab { .Handled } else { .Submit }
+        },
+        .Argument => {
+            if !tab && item.key == e.text[start..end] { return .Submit }
+            e.replace(start, end, item.key)
+            .Handled
+        },
+        .Path(token) => {
+            let value = item.key.clone()
+            let directory = item.title.ends_with("/")
+            let quotes = value.ends_with("\"")
+            if token.quoted && quotes && end < e.text.len() && e.text.byte(end) == '"' { end += 1 }
+            if token.recursive {
+                if directory { c.retained = .Some(start) } else { value.push(" ") }
+            }
+            e.replace(start, end, value)
+            if directory && quotes { e.at -= 1 }
+            if directory && token.recursive { c.through = e.text[..e.at].clone() }
+            .Handled
+        },
+    }
+}
+
+pub fn Completion.handle(mut c: Completion, mut e: Editor, key: str, keys: Bindings, source: Completions,
+                         limit: u64) -> CompletionResult needs { std.sys.Fs, std.sys.Clock } {
+    let tab = keys.matches("tui.input.tab", key)
+    if c.menu.visible.is_empty() {
+        if !tab { return .Pass }
+        c.suggest(e, source, true)
+        if c.pending() { c.single = true }
+        else if c.menu.visible.len() == 1 && !(c.target is .Command) { return c.insert(mut e, true) }
+        return .Handled
+    }
+    if tab { return c.insert(mut e, true) }
+    match keys.action("tui.select", key) {
+        "cancel" => c.close(),
+        "up" => c.menu.step(-1),
+        "down" => c.menu.step(1),
+        "pageUp" => c.menu.step(-limit.to_i64()),
+        "pageDown" => c.menu.step(limit.to_i64()),
+        "confirm" => return c.insert(mut e, false),
+        _ if key == "shift+tab" => c.menu.step(-1),
+        _ => return .Pass,
+    }
+    .Handled
+}

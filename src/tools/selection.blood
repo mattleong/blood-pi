@@ -1,0 +1,143 @@
+namespace pi
+
+priv fn modifier(entry: str) -> bool { entry.starts_with("+") || entry.starts_with("-") }
+
+priv fn modified_tools(base: Vec<str>, changes: Vec<str>) -> Vec<str> {
+    let names = [entry.clone() for entry in changes if !modifier(entry)]
+    if names.is_empty() && !changes.is_empty() { names = base.clone() }
+    for change in changes {
+        if change.len() < 2 || !modifier(change) { continue }
+        let name = change[1..].clone()
+        if change.starts_with("+") && !names.contains(name) { names.push(move name) }
+        else if change.starts_with("-") { names = [item.clone() for item in names if item != name] }
+    }
+    names
+}
+
+pub fn ToolSelection.active(selection: ToolSelection, config: Config, extra: Vec<ai.Tool>) -> Vec<ai.Tool> fails { Problem } {
+    select_tools(selection, config, extra.clone(), .None)?
+}
+
+priv fn tool_matches(pattern: str, name: str) -> bool {
+    if !pattern.contains("*") { return pattern == name }
+    // A tool selector has exactly one wildcard. Brackets, braces, dots and
+    // question marks are literal, unlike path globs.
+    let p: u64 = 0
+    let i: u64 = 0
+    let star: Option<u64> = .None
+    let start: u64 = 0
+    while i < name.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            p += 1
+            star = .Some(p)
+            start = i
+        } else if p < pattern.len() && pattern.byte(p) == name.byte(i) {
+            p += 1
+            i += 1
+        } else {
+            p = star ?? return false
+            start += 1
+            i = start
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+/// Explicitly naming MCP narrows the retained catalog. An ordinary
+/// allowlist keeps indirect tools for CodeMode and tool_search.
+priv fn permits_mcp(selection: ToolSelection, name: str) -> bool {
+    if excluded_by(selection, name) { return false }
+    if selection.include is .Some(entries) {
+        if entries.is_empty() { return false }
+        if modifier(entries[0]) {
+            return !selection.disabled || modified_tools([], entries).contains(name)
+        }
+        let limited = false
+        for pattern in entries {
+            if tool_matches(pattern, name) { return true }
+            if pattern.starts_with("mcp__") { limited = true }
+        }
+        return !limited
+    }
+    !selection.disabled
+}
+
+priv fn excluded_by(selection: ToolSelection, name: str) -> bool {
+    for pattern in selection.exclude { if tool_matches(pattern, name) { return true } }
+    false
+}
+
+/// Native plugin registrations follow the explicit allowlist if one
+/// was supplied. Changes to the default set leave deferred tools dormant.
+priv fn plugin_selected(selection: ToolSelection, name: str, default: bool) -> bool {
+    if excluded_by(selection, name) { return false }
+    if selection.include is .Some(entries) {
+        if entries.is_empty() { return false }
+        if !modifier(entries[0]) { return entries.any({ pattern => tool_matches(pattern, name) }) }
+        if selection.disabled { return modified_tools([], entries).contains(name) }
+    }
+    default && !selection.disabled
+}
+
+/// Pi applies explicit names before the session registers its plugins. An
+/// initial tool follows the order of the patterns, a late one the order of
+/// registration. We consume the selected declarations only after this pass
+/// because removing from a Map can change its iteration order.
+priv fn expand_tools(patterns: Vec<str>, names: [str], registered: u64) -> Vec<str> {
+    let boundary = names.len() - std.num.min(names.len(), registered)
+    let ordered: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for pattern in patterns {
+        for i in 0..boundary {
+            let name = names[i]
+            if tool_matches(pattern, name) && seen.insert(name.clone()) { ordered.push(name.clone()) }
+        }
+    }
+    for i in boundary..names.len() {
+        let name = names[i]
+        if patterns.any({ pattern => tool_matches(pattern, name) }) { ordered.push(name.clone()) }
+    }
+    ordered
+}
+
+priv fn select_tools(selection: ToolSelection, config: Config, move extra: Vec<ai.Tool>, loadout: Option<Loadout>,
+                     registered: u64 = 0, searched: Vec<str> = []) -> Vec<ai.Tool> fails { Problem } {
+    let builtins = tools.declarations() ?? fail problem("Cannot load built-in tool definitions.")
+    let available: Map<str, ai.Tool> = Map.with_capacity(builtins.len() + extra.len())
+    for tool in move builtins {
+        let name = tool.name.clone()
+        available.insert(move name, move tool)
+    }
+    let chosen = if loadout is .Some(saved) { saved.names.clone() } else { defaults_for(config) }
+    if selection.disabled || selection.no_builtin { chosen.clear() }
+    let defaults = config.effective.default_tools.clone() ?? []
+    for tool in move extra {
+        let name = tool.name.clone()
+        // Re-registering a name replaces the schema at its new position.
+        let _ = available.shift_remove(name)
+        available.insert(name.clone(), move tool)
+        if selection.disabled { continue }
+        if loadout is .Some(saved) && saved.mentioned.contains(name) { continue }
+        if !defaults.is_empty() && defaults.contains("-$name") { continue }
+        chosen.push(move name)
+    }
+    if selection.include is .Some(entries) {
+        validate_tools(entries)?
+        if !entries.is_empty() && !modifier(entries[0]) {
+            chosen = expand_tools(entries, available.keys_view(), registered)
+        } else { chosen = modified_tools(chosen, entries) }
+    }
+    // Taking a declaration once also resolves overlapping defaults, flags
+    // and patterns without copying its (potentially large) JSON schema.
+    let result: Vec<ai.Tool> = []
+    for name in chosen {
+        if !excluded_by(selection, name) && available.remove(name) is .Some(tool) { result.push(move tool) }
+    }
+    if !searched.is_empty() && result.any({ tool => tool.name == "tool_search" }) {
+        for name in searched {
+            if available.remove(name) is .Some(tool) { result.push(move tool) }
+        }
+    }
+    result
+}

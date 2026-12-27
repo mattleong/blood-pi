@@ -1,0 +1,203 @@
+namespace pi
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Source { User, Project, Temporary, Package }
+
+@derive(Copy, Eq)
+pub enum ResourceKind { Skill, Prompt, Theme }
+
+pub struct Resource {
+    pub name: str,
+    pub description: str = "",
+    pub kind: ResourceKind,
+    pub source: Source,
+    pub path: str,
+    pub hidden: bool = false,
+    pub automatic: bool = false,
+    pub package_source: str = "",
+    pub base_dir: str = "",
+}
+
+pub struct Library {
+    pub entries: Vec<Resource> = [],
+    priv seen: Set<str> = Set.new(),
+    pub project_context: Vec<(str, str)> = [],
+    pub custom_prompt: str = "",
+    pub append: Vec<str> = [],
+    pub docs_root: str = "",
+    pub snippets: Map<str, str> = Map.new(),
+    pub guidelines: Map<str, Vec<str>> = Map.new(),
+    pub warnings: Vec<str> = [],
+    pub errors: Vec<str> = [],
+}
+
+pub fn Library.get(library: Library, kind: ResourceKind, name: str) -> Option<Resource> {
+    for entry in library.entries {
+        if entry.kind == kind && entry.name == name { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+pub fn Library.names(library: Library, kind: ResourceKind) -> Vec<str> {
+    [e.name.clone() for e in library.entries if e.kind == kind]
+}
+
+pub fn Library.expand(library: Library, text: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if !text.starts_with("/") { return text.clone() }
+    let split = text.find(" ") ?? text.len()
+    let name = text[1..split]
+    let args = text[split..].trim()
+    if name.starts_with("skill:") {
+        let skill = library.get(.Skill, name[6..]) ?? return text.clone()
+        let base = std.path.parent(skill.path) ?? "."
+        let content = markdown(read_text(skill.path)?)
+        let block = "<skill name=\"${skill.name}\" location=\"${skill.path}\">\nReferences are relative to $base.\n\n${content.body.trim()}\n</skill>"
+        if !args.is_empty() { block.push("\n\n$args") }
+        return block
+    }
+    let entry = library.get(.Prompt, name) ?? return text.clone()
+    if entry.path == "builtin:pi-subagents" { return substitute_args(agents.workflow(name), command_args(args)) }
+    let prompt = markdown(read_text(entry.path)?)
+    substitute_args(prompt.body, command_args(args))
+}
+
+priv fn resource_name(path: str) -> str {
+    let file = std.path.file_name(path) ?? path.clone()
+    if file == "SKILL.md" {
+        return std.path.file_name(std.path.parent(path) ?? "") ?? file
+    }
+    let end = file.rfind(".") ?? file.len()
+    file[..end].clone()
+}
+
+/// Resolve aliases before checking for a name collision. A second name
+/// for an already shadowed file must not expose it again.
+priv fn first_resource(mut library: Library, kind: ResourceKind, path: str) -> bool needs { std.sys.Fs } {
+    let canonical = std.sys.Fs.resolve(path) ?? path.clone()
+    library.seen.insert("${kind.plural()}:$canonical")
+}
+
+pub fn Library.record(mut library: Library, kind: ResourceKind, source: Source, path: str, automatic: bool = false, base: str = "")
+    needs { std.sys.Fs } {
+    if !first_resource(mut library, kind, path) { return }
+    let entry = Resource { kind, source, path: path.clone(), name: resource_name(path), automatic, base_dir: base.clone() }
+    if kind is .Skill | .Prompt {
+        let raw = read_text(path) ?? return
+        let doc = markdown(raw)
+        entry.description = doc.fields.get("description") ?? ""
+        if kind == .Skill {
+            let folder = std.path.parent(path) ?? ""
+            entry.name = doc.fields.get("name") ?? ""
+            if entry.name.is_empty() { entry.name = std.path.file_name(folder) ?? entry.name.clone() }
+            if entry.description.trim().is_empty() {
+                if path.ends_with("/SKILL.md") { library.warnings.push("Missing skill description: $path") }
+                return
+            }
+            entry.hidden = (doc.fields.get("disable-model-invocation") ?? "false") == "true"
+        } else if entry.description.is_empty() {
+            entry.description = prompt_description(doc.body)
+        }
+    }
+    if kind == .Theme {
+        let theme = read_object(path) ?? return
+        entry.name = wire.text(theme, "name", entry.name)
+    }
+    if entry.name.is_empty() { return }
+    if library.get(kind, entry.name) is .Some(old) {
+        if old.path == path { return }
+        library.warnings.push("Resource ${entry.name} already loaded from ${old.path}, skipping $path")
+        return
+    }
+    library.entries.push(move entry)
+}
+
+priv fn context_in(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for file in ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"] {
+        let path = std.path.join(dir, file)
+        if std.sys.Fs.exists(path) ?? false { return .Some(path) }
+    }
+    .None
+}
+
+priv fn linked_main_context(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in ancestors(cwd) {
+        let git = std.path.join(dir, ".git")
+        let stat = std.sys.Fs.stat(git) ?? continue
+        if stat.kind != .File || context_in(dir).is_none() { break }
+        let link = read_text(git) ?? break
+        if !link.starts_with("gitdir:") { break }
+        let worktree = absolute(dir, dir, link[7..].trim())
+        let common = read_text(std.path.join(worktree, "commondir")) ?? break
+        let main_git = absolute(worktree, worktree, common.trim())
+        let main = std.path.parent(main_git) ?? break
+        if !dir.starts_with("$main/") || !main_git.ends_with("/.git") { break }
+        return context_in(main)
+    }
+    .None
+}
+
+priv fn context_files(paths: Paths) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let directories = ancestors(paths.cwd)
+    directories.push(paths.agent.clone())
+    directories.reverse()
+    let seen: Set<str> = Set.new()
+    let shadowed = linked_main_context(paths.cwd) ?? ""
+    let files: Vec<(str, str)> = []
+    for dir in directories {
+        let path = context_in(dir) ?? continue
+        if path == shadowed { continue }
+        let real = std.sys.Fs.resolve(path) ?? path.clone()
+        if !seen.insert(move real) { continue }
+        let data = read_text(path) ?? continue
+        files.push((path, strip_bom(data)))
+    }
+    files
+}
+
+priv fn resolve_prompt(paths: Paths, text: str) -> str needs { std.sys.Fs } {
+    if text.is_empty() || text.contains("\n") { return text.clone() }
+    let path = paths.resolve(text)
+    if std.sys.Fs.exists(path) ?? false { return strip_bom(read_text(path) ?? text.clone()) }
+    text.clone()
+}
+
+priv fn system_prompt_file(config: Config, file: str) -> str needs { std.sys.Fs } {
+    if config.trusted {
+        let project = config.paths.project(file)
+        if std.sys.Fs.exists(project) ?? false { return strip_bom(read_text(project) ?? "") }
+    }
+    strip_bom(read_text(config.paths.global(file)) ?? "")
+}
+
+priv fn resource_root(root: str, kind: ResourceKind, name: str) -> str needs { std.sys.Fs } {
+    let folder = std.path.join(root, name)
+    if kind == .Prompt && !(std.sys.Fs.exists(folder) ?? true) { return std.path.join(root, "commands") }
+    folder
+}
+
+pub fn Library.load(config: Config, opts: Options) -> Library needs { PackageIO } {
+    let paths = config.paths
+    let r = opts.resources
+    let lib = Library {}
+    if !r.no_context { lib.project_context = context_files(paths) }
+    lib.custom_prompt = if opts.system_prompt is .Some(prompt) { resolve_prompt(paths, prompt) }
+        else { system_prompt_file(config, "SYSTEM.md") }
+    let addendum = system_prompt_file(config, "APPEND_SYSTEM.md")
+    if !addendum.is_empty() { lib.append.push(move addendum) }
+    for extra in opts.append { lib.append.push(resolve_prompt(paths, extra)) }
+    load_temporary(mut lib, config, opts)
+    let global = config.global
+    let project = config.project
+    load_roots(mut lib, config, .Prompt, "prompts", r.no_templates, global.prompts, project.prompts)
+    load_roots(mut lib, config, .Skill, "skills", r.no_skills, global.skills, project.skills)
+    load_roots(mut lib, config, .Theme, "themes", r.no_themes, global.themes, project.themes)
+    load_packages(mut lib, config, opts)
+    for item in r.templates { direct(mut lib, paths, .Prompt, "prompts", item) }
+    for item in r.skills { direct(mut lib, paths, .Skill, "skills", item) }
+    for item in r.themes { direct(mut lib, paths, .Theme, "themes", item) }
+    lib.seen = Set.new()
+    let executable = std.sys.Process.self_path() ?? ""
+    lib.docs_root = std.sys.Env.var_non_empty("BPI_PACKAGE_DIR") ?? std.sys.Env.var_non_empty("PI_PACKAGE_DIR") ?? std.path.parent(executable) ?? paths.cwd.clone()
+    lib
+}

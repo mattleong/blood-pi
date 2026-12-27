@@ -1,0 +1,86 @@
+namespace pi.tui
+
+/// A range in display cells. Never emit half a grapheme. A wide character
+/// split by an overlay is replaced by the corresponding number of blanks.
+priv fn cells(text: str, start: u64, end: u64) -> str {
+    if end <= start { return "" }
+    let left = fit(text, start)
+    let right = fit(text, end)
+    let offset = std.text.str_width_range(text, 0, left)
+    if offset == start { return text[left..right].clone() }
+    if left >= right { return "" }
+    let next = std.text.next_grapheme(text, left)
+    let space = std.text.repeat(" ", offset + std.text.str_width_range(text, left, next) - start)
+    "$space${text[next..right]}"
+}
+
+/// Rows are already sanitized. Preserve the rendering state at the beginning
+/// of the slice by replaying SGR sequences before the first retained cell.
+priv fn styled_cells(row: str, start: u64, end: u64, effect: str = "") -> str {
+    if end <= start { return "" }
+    let out = effect.clone()
+    let linked = false
+    let column: u64 = 0
+    let i: u64 = 0
+    while i < row.len() && column < end {
+        let from = i
+        if row.byte(i) == 27 && row[i..].starts_with("\x1b]8;;") {
+            // Unlike SGR, a hyperlink does not end at RESET. Replay it for
+            // retained cells and explicitly close it at the slice boundary.
+            let stop = std.text.find_from(row, "\x1b\\", i + 5) ?? break
+            linked = stop != i + 5
+            i = stop + 2
+            out.push(row[from..i])
+            continue
+        }
+        if row.byte(i) == 27 && i + 1 < row.len() && row.byte(i + 1) == '[' {
+            i += 2
+            while i < row.len() {
+                let c = row.byte(i)
+                i += 1
+                if c >= 64 && c <= 126 {
+                    if c == 'm' { out.push(row[from..i]); out.push(effect) }
+                    break
+                }
+            }
+            continue
+        }
+        i = std.text.next_grapheme(row, i)
+        let width = std.text.str_width_range(row, from, i)
+        let next = column + width
+        if column >= start && next <= end { out.push(row[from..i]) }
+        else if next > start { out.push(std.text.repeat(" ", std.num.min(next, end) - std.num.max(column, start))) }
+        column = next
+    }
+    if linked { out.push("\x1b]8;;\x1b\\") }
+    if column < end { out.push(std.text.repeat(" ", end - std.num.max(column, start))) }
+    out.push(RESET)
+    out
+}
+
+priv fn stamp(mut row: str, columns: u64, offset: u64, overlay: str) {
+    let end = offset + width(plain(overlay))
+    if offset >= columns || end > columns { return }
+    let left = styled_cells(row, 0, offset)
+    let right = styled_cells(row, end, columns)
+    row = "$left$overlay$RESET$right"
+}
+
+priv fn mark_range(mut line: str, row: u64, area: Range, columns: u64, effect: str) {
+    if row < area.start.row || row > area.end.row { return }
+    let start = if area.start.row == row { area.start.column } else { 0 }
+    let end = if area.end.row == row { std.num.min(columns, area.end.column) } else { columns }
+    if start >= end { return }
+    let left = styled_cells(line, 0, start)
+    let marked = styled_cells(line, start, end, effect)
+    let right = styled_cells(line, end, columns)
+    line = "$left$marked$right"
+}
+
+test "cell overlays preserve the colors outside the overlay and respect wide characters" {
+    let line = "\x1b[1m🍎hello\x1b[0m猫"
+    stamp(mut line, 9, 1, "-----")
+    assert plain(line) == " -----o猫"
+    assert line.ends_with("\x1b[1mo\x1b[0m猫\x1b[0m")
+    assert cells("🍋猫", 1, 4) == " 猫"
+}

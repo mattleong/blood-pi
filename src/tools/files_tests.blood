@@ -1,0 +1,141 @@
+namespace pi.tools
+
+priv fn working_in(dir: str) -> pi.Paths {
+    pi.Paths { cwd: dir.clone(), home: dir.clone(), agent: dir.clone() }
+}
+
+priv fn Output.plain(o: Output) -> str { pi.ai.text_content(o.content) }
+
+test "all bundled tool definitions decode" {
+    let tools = declarations()?
+    assert tools.len() == 8
+    for tool in tools { assert Builtin.parse(tool.name).is_some() }
+}
+
+test "read reports offsets including the trailing empty line" {
+    provide { std.sys.Host, pi.Progress.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("read")?
+        defer dir.close()?
+        let paths = working_in(dir.path())
+        let _ = write(paths, Write { path: "nested/file", content: "a\n\nb\n" })?
+        let args = Read { path: "nested/file" }
+        assert read(paths, args)?.plain() == "a\n\nb\n"
+        args.offset = .Some(2.0)
+        args.limit = .Some(1.0)
+        assert read(paths, args)?.plain() == "\n\n[2 more lines in file. Use offset=3 to continue.]"
+        args.offset = .Some(5.0)
+        assert (try read(paths, args)).is_err()
+        let long = std.text.repeat("з", 32_768)
+        let _ = write(paths, Write { path: "long", content: "$long\nok" })?
+        assert read(paths, Read { path: "long" })?.plain().starts_with("[Line 1 is 64.0KB")
+        assert read(paths, Read { path: "long", offset: .Some(2.0) })?.plain() == "ok"
+    }
+}
+
+test "batch edit matches once against the original and keeps mixed endings and BOM" {
+    provide { std.sys.Host, pi.Progress.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("edit")?
+        defer dir.close()?
+        let paths = working_in(dir.path())
+        let original = "﻿one\r\ntwo\nthree\r\n"
+        let _ = write(paths, Write { path: "file", content: original })?
+        let args = Edit.prepare(std.json.Value.parse(r#"{"path":"file","edits":{"oldText":"three","newText":"one"},"oldText":"one","newText":"three"}"#)?)?
+        let result = edit(paths, args)?
+        assert result.plain() == "Successfully replaced 2 block(s) in file."
+        assert pi.read_text(paths.resolve("file"))? == "﻿three\r\ntwo\none\r\n"
+        let details = result.details ?? .Null
+        assert pi.wire.count(details, "firstChangedLine") == 1
+        assert pi.wire.text(details, "patch").starts_with("--- file\n+++ file\n")
+        let invalid = Edit.prepare(std.json.Value.parse(r#"{"path":"file","edits":[{"oldText":"two","newText":"ok"},{"oldText":"missing","newText":"oops"}]}"#)?)?
+        assert (try edit(paths, invalid)).is_err()
+        assert pi.read_text(paths.resolve("file"))? == "﻿three\r\ntwo\none\r\n"
+    }
+}
+
+test "duplicate, empty, overlapping and no-op replacements are rejected" {
+    let args = Edit { path: "test", edits: [Replacement { old_text: "hello", new_text: "world" }] }
+    assert (try args.apply("hello hello")).is_err()
+    assert (try args.apply("hello")).is_ok()
+    args.edits.push(Replacement { old_text: "lo", new_text: "ll" })
+    assert (try args.apply("hello")).is_err()
+    args.edits = [Replacement { old_text: "x", new_text: "x" }]
+    assert (try args.apply("x")).is_err()
+    args.edits = [Replacement { old_text: "", new_text: "oops" }]
+    assert (try args.apply("x")).is_err()
+}
+
+test "grep streams deduplicated context and find uses anchored ignore-aware globs" {
+    provide { std.sys.Host, pi.Progress.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("search")?
+        defer dir.close()?
+        let paths = working_in(dir.path())
+        std.sys.Fs.make_dir_all(paths.resolve(".git"))?
+        let _ = write(paths, Write { path: ".gitignore", content: "skip/\n" })?
+        for name in ["src/X.TS", "skip/src/b.ts", "lib/src/a.ts"] {
+            let _ = write(paths, Write { path: name.clone(), content: "pre\nhi.\nmiddle\nHI.\nend\n" })?
+        }
+        assert find(paths, Find { pattern: "./src/*.ts" })?.plain() == "src/X.TS"
+        let found = find(paths, Find { pattern: "*.ts", limit: 2.0 })?
+        assert !found.plain().contains("skip/") && !found.plain().contains("limit reached")
+        let args = Grep { pattern: "hi.", glob: "*.TS", literal: true, ignore_case: true, context: 1.0 }
+        let result = grep(paths, args)?
+        assert result.plain() == "src/X.TS-1- pre\nsrc/X.TS:2: hi.\nsrc/X.TS-3- middle\nsrc/X.TS:4: HI.\nsrc/X.TS-5- end"
+        args.path = "src/X.TS"
+        args.limit = 1.0
+        assert grep(paths, args)?.plain().starts_with("X.TS-1- pre\nX.TS:2: hi.\nX.TS-3- middle\n\n[1 matches limit reached")
+        let list = ls(paths, List { path: "src" })?
+        assert list.plain() == "X.TS"
+        assert ls(paths, List {})?.plain().contains("skip/")
+    }
+}
+
+test "read keeps split scalars and counts relative and fractional slices" {
+    provide { std.sys.Host, pi.Progress.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("slices")?
+        defer dir.close()?
+        let paths = working_in(dir.path())
+        let first = std.text.repeat("a", 65_534)
+        let _ = write(paths, Write { path: "file", content: "$first\n😃 colors\nthird\nlast" })?
+        let range = Read { path: "file", offset: .Some(2.0) }
+        assert read(paths, range)?.plain() == "😃 colors\nthird\nlast"
+        range.limit = .Some(-2.0)
+        assert read(paths, range)?.plain() == "😃 colors\nthird\n\n[5 more lines in file. Use offset=0 to continue.]"
+        range.offset = .Some(2.5)
+        range.limit = .Some(1.5)
+        assert read(paths, range)?.plain() == "😃 colors\nthird\n\n[1 more lines in file. Use offset=4 to continue.]"
+        let found = grep(paths, Grep { path: "file", pattern: "colors" })?
+        assert found.plain() == "file:2: 😃 colors"
+    }
+}
+
+test "file name fallbacks do not shadow the literal name or redirect writes" {
+    provide { std.sys.Host, pi.Progress.Quiet } {
+        let dir = std.r#test.TempDir.with_prefix("spelling")?
+        defer dir.close()?
+        let paths = working_in(dir.path())
+        let _ = write(paths, Write { path: "it’s 8 am.txt", content: "narrow" })?
+        let _ = write(paths, Write { path: "it's 8 am.txt", content: "ordinary" })?
+        assert read(paths, Read { path: "it's 8 am.txt" })?.plain() == "ordinary"
+        assert read(paths, Read { path: "it’s 8 am.txt" })?.plain() == "narrow"
+        assert read(paths, Read { path: "it's 8 am.txt" })?.plain() == "ordinary"
+        let _ = write(paths, Write { path: "it’s 8 am.txt", content: "third" })?
+        assert read(paths, Read { path: "it’s 8 am.txt" })?.plain() == "third"
+        assert read(paths, Read { path: "it’s 8 am.txt" })?.plain() == "narrow"
+    }
+}
+
+priv layer Stopped: pi.Progress {
+    fn send(move _event: pi.Update) {}
+    fn cancelled() -> bool { true }
+}
+
+test "cancelled file operations stop before probing a path" {
+    provide { std.sys.Host, Stopped } {
+        let paths = working_in("/absent")
+        let a = read(paths, Read { path: "file" }) catch { e => Output.text(e.message.clone()) }
+        let b = find(paths, Find { pattern: "*" }) catch { e => Output.text(e.message.clone()) }
+        let c = grep(paths, Grep { pattern: "." }) catch { e => Output.text(e.message.clone()) }
+        let d = ls(paths, List {}) catch { e => Output.text(e.message.clone()) }
+        for result in [move a, move b, move c, move d] { assert result.plain() == "Operation aborted" }
+    }
+}

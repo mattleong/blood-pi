@@ -1,0 +1,213 @@
+namespace pi.tui
+
+priv fn proposal(text: str, label: str, path: str, settings: pi.previews.Settings, theme: Theme, cells: u64, limit: u64, mut rows: Vec<str>) {
+    let contents = plain(text)
+    let code = inferred_language(path, contents)
+    let room = if label.is_empty() { cells } else { inner_width(cells) }
+    let lines = source_rows(contents, code, theme, room, limit, false, 1, settings.syntax_highlighting)
+    if contents.is_empty() {
+        let value = if label.is_empty() { "Empty content" } else { "empty" }
+        lines = [theme.paint("muted", clip(value, room))]
+    }
+    section(mut rows, label, theme, cells, move lines)
+}
+
+priv fn changed_rows(e: pi.previews.Entry, text: str, path: str, settings: pi.previews.Settings, theme: Theme, cells: u64, expanded: bool, mut rows: Vec<str>) {
+    let write = e.renderer == .Write
+    if !expanded && !(if write { settings.write_content_preview } else { settings.edit_diff_preview }) { return }
+    let raw = expanded && e.state == .Ok && !text.is_empty() && !pi.previews.confirmation(text, write)
+    let applied = e.diff is .Some(diff) && e.state != .Error && !diff.is_empty()
+    let covered = applied && (!expanded || e.diff is .Some(diff) && pi.previews.covered(e, diff))
+    if write && e.state == .Ok && e.diff is .Some(diff) {
+        if expanded && settings.tool_call_collapsed_style != "compact" {
+            let fact = if diff.is_empty() { "No changes" } else { pi.previews.changes(diff) }
+            rows.push(theme.paint("success", clip("✓ $fact", cells)))
+        } else if !expanded && !diff.is_empty() {
+            let summary = pi.previews.Delta.read(diff)
+            rows.push(theme.paint("muted", clip("${summary.description()} · ${summary.label()}", cells)))
+        }
+    }
+    if !covered {
+        if write && e.args.get_view("content") is .Some(.Str(content)) {
+            let limit = if expanded { std.u64.MAX } else { settings.write_collapsed_lines }
+            proposal(content, if expanded { "Content" } else { "" }, path, settings, theme, cells, limit, mut rows)
+        } else if expanded && !write {
+            if (try pi.tools.Edit.prepare(e.args)) is .Ok(input) {
+                for edit in input.edits {
+                    proposal(edit.old_text, "Old text", path, settings, theme, cells, std.u64.MAX, mut rows)
+                    proposal(edit.new_text, "New text", path, settings, theme, cells, std.u64.MAX, mut rows)
+                }
+            } else if e.state == .Error { call_input(e, theme, cells, settings, mut rows) }
+        }
+    }
+    if applied && e.diff is .Some(diff) {
+        let label = if expanded && (raw || !covered) { "Diff" } else { "" }
+        let room = if label.is_empty() { cells } else { inner_width(cells) }
+        section(mut rows, label, theme, cells, diff_rows(diff, settings, theme, room, expanded, write))
+    } else if write && e.state == .Ok {
+        if !expanded && e.diff is .Some(diff) && diff.is_empty() { rows.push(theme.paint("muted", clip("no changes", cells))) }
+        if e.comparison is .Limit(reason) {
+            if expanded { display_output(reason, theme, cells, "Diff", mut rows) }
+            else { rows.push(theme.paint("muted", clip("diff skipped: $reason", cells))) }
+        }
+    }
+    if raw { display_output(text, theme, cells, "Raw result", mut rows) }
+}
+
+priv fn display_output(text: str, theme: Theme, cells: u64, label: str, mut rows: Vec<str>, collapsed: Option<str> = .None) {
+    if text.trim().is_empty() { return }
+    if collapsed is .Some(key) {
+        preview(text, 5, false, theme, cells, "toolOutput", expand_hint(key), mut rows)
+        return
+    }
+    let body: Vec<str> = []
+    let room = if label.is_empty() { cells } else { inner_width(cells) }
+    preview(text, std.u64.MAX, false, theme, room, "toolOutput", "", mut body)
+    section(mut rows, label, theme, cells, move body)
+}
+
+priv fn result_rows(e: pi.previews.Entry, policy: pi.previews.Policy, text: str, theme: Theme, cells: u64, expanded: bool, mut rows: Vec<str>, images: bool, notes: bool, expand_key: str) {
+    if e.invalid is .Some(invalid) {
+        if expanded { display_output(invalid.received, theme, cells, "Received arguments", mut rows) }
+        return
+    }
+    let settings = policy.settings
+    let args = e.args
+    let path = pi.wire.text(args, "path", pi.wire.text(args, "file_path"))
+    let ok = e.state != .Error
+    match e.renderer {
+        .Read if ok && (expanded || settings.read_content_preview) => {
+            if !expanded && text.is_empty() && e.state == .Ok && !images && !e.details.is_object() { rows.push(theme.paint("muted", clip("Empty file", cells))) }
+            let offset = pi.previews.read_start(args)
+            let limit = if expanded { std.u64.MAX } else { settings.read_collapsed_lines }
+            let lang = inferred_language(path, text)
+            rows.append_move(source_rows(text, lang, theme, cells, limit, settings.read_line_numbers, offset, settings.syntax_highlighting))
+        },
+        .Write | .Edit => changed_rows(e, text, path, settings, theme, cells, expanded, mut rows),
+        .Find | .List if ok => {
+            if expanded || e.renderer == .Find && settings.find_result_preview || e.renderer == .List && settings.ls_result_preview {
+                rows.append_move(path_list(text, settings, cells, theme, expanded))
+            }
+        },
+        .Grep if ok && (expanded || settings.grep_result_preview) => {
+            let label = if expanded && notes { "Matches" } else { "" }
+            let room = if label.is_empty() { cells } else { inner_width(cells) }
+            section(mut rows, label, theme, cells, grep_rows(text, settings, room, theme, expanded))
+        },
+        .Bash => {
+            let command = pi.wire.text(args, "command")
+            let request = line(pi.plugins.redact(command.trim())) != command
+            if expanded && request {
+                let source = source_rows(plain(command), "sh", theme, inner_width(cells), std.u64.MAX, false, 1, settings.syntax_highlighting)
+                section(mut rows, "Command", theme, cells, move source)
+            }
+            if expanded || settings.bash_result_preview {
+                let end = if e.exit is .Some(status) { std.num.min(status.output_bytes, text.len()) } else { text.len() }
+                let output = text[..std.text.floor_char_boundary(text, end)]
+                if !expanded && output.is_empty() && e.state == .Ok {
+                    rows.push(theme.paint("muted", clip("No output", cells)))
+                } else if !output.is_empty() {
+                    let labelled = expanded && (!ok || notes || request)
+                    let room = if labelled { inner_width(cells) } else { cells }
+                    let lines = output_rows(output, theme, room, if expanded { 0 } else { 8 }, !ok)
+                    section(mut rows, if labelled { "Output" } else { "" }, theme, cells, move lines)
+                }
+            }
+            return
+        },
+        .Program => {
+            script_body(policy, e, theme, cells, expanded, mut rows)
+            if expanded { display_output(text, theme, cells, "Output", mut rows) }
+        },
+        .Search | .Mcp | .Resources | .Templates | .Resource => {
+            remote_body(e, text, theme, cells, expanded, settings, mut rows)
+            return
+        },
+        .Agent if ok && e.name == "agent_worktree" && expanded && !text.is_empty() => {
+            if pi.wire.text(e.details, "operation") == "review" {
+                section(mut rows, "Diff", theme, cells, diff_rows(text, settings, theme, inner_width(cells), true))
+            } else if pi.wire.text(e.details, "operation") == "apply" { display_output(text, theme, cells, "", mut rows) }
+        },
+        .Session | .Question => return,
+        .Task => {
+            task_body(e, text, theme, cells, expanded, mut rows, expand_key)
+            return
+        },
+        .Image => {
+            image_body(e, text, theme, cells, expanded, mut rows)
+            return
+        },
+        _ => {},
+    }
+    if !ok && !text.is_empty() && expanded && e.renderer != .Program {
+        if e.renderer is .Read | .Edit | .Write | .Find | .Grep | .List {
+            display_output(pi.plugins.redact(text), theme, cells, "Error", mut rows)
+            return
+        }
+        let more = text.find("\n") ?? return
+        let rest = text[more + 1..].trim()
+        if !rest.is_empty() { display_output(pi.plugins.redact(rest), theme, cells, "Error", mut rows) }
+    }
+}
+
+priv fn image_body(e: pi.previews.Entry, text: str, theme: Theme, cells: u64, expanded: bool, mut rows: Vec<str>) {
+    if e.state == .Running {
+        if e.details is .Str(stage) && stage is "generating" | "validating" | "saving" {
+            rows.push(theme.paint("muted", clip(line(text), cells)))
+        }
+        return
+    }
+    if e.image is .Some(boxed) {
+        let info = boxed.view()
+        if info.record.status == "cancelled" && e.state != .Error { rows.push(theme.paint("muted", clip("⊘ Cancelled", cells))) }
+        if expanded {
+            display_output(info.record.revised_prompt, theme, cells, "Revised prompt", mut rows)
+            if info.raw { display_output(text, theme, cells, "Raw result", mut rows) }
+            return
+        }
+        let facts = Rich {}
+        facts.add(info.format, "muted")
+        if !info.record.image_model.is_empty() { facts.add(" · ${line(info.record.image_model)}", "muted") }
+        rows.append_move(facts.rows(theme, cells))
+        if !info.saved.is_empty() {
+            let name = line(info.saved)
+            if width(name) + 9 > cells { name = std.path.file_name(name) ?? name.clone() }
+            rows.push(theme.paint("muted", clip("Saved to $name", cells)))
+        }
+    } else if expanded {
+        let label = if e.state == .Error { "Error" } else { "Raw result" }
+        display_output(pi.plugins.redact(text), theme, cells, label, mut rows)
+    }
+}
+
+priv fn remote_body(e: pi.previews.Entry, text: str, theme: Theme, cells: u64, expanded: bool,
+                    settings: pi.previews.Settings, mut rows: Vec<str>) {
+    let ok = e.state != .Error
+    let search = e.renderer == .Search
+    if search && ok && e.state != .Running && settings.tool_call_collapsed_style != "compact" &&
+        e.loaded is .Some(n) {
+        let mark = if expanded { "•" } else { "▸" }
+        rows.push(theme.paint("muted", clip("$mark ${pi.previews.counted(n, "tool")} listed", cells)))
+    }
+    if expanded {
+        call_input(e, theme, cells, settings, mut rows)
+        if !e.saved.is_empty() && !text.contains(e.saved) {
+            display_output(pi.plugins.redact(e.saved), theme, cells, "Saved output", mut rows)
+        }
+        let label = if !ok { "Error" } else if e.state == .Running { "Progress" } else { "Output" }
+        if !search && ok && e.state != .Running && structured_rows(text, theme, inner_width(cells)) is .Some(body) {
+            section(mut rows, label, theme, cells, move body)
+        } else {
+            display_output(pi.plugins.redact(text), theme, cells, label, mut rows)
+        }
+    } else if ok && !search {
+        let safe = pi.plugins.redact(e.preview_output(text).trim())
+        if safe.is_empty() { return }
+        let lines = wrap_ranges(safe, cells)
+        for i in 0..std.num.min(lines.len(), 5) {
+            let shown = safe[lines[i].start..lines[i].end].clone()
+            rows.push(theme.paint("toolOutput", shown))
+        }
+        if lines.len() > 5 { rows.push(hidden_row(lines.len() - 5, "line", cells, theme)) }
+    }
+}

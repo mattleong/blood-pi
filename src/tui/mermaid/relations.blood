@@ -1,0 +1,168 @@
+namespace pi.mermaid
+
+priv fn state_id(mut g: Graph, raw: str, initial: bool) -> u64 {
+    let name = raw.trim()
+    if name == "[*]" { return g.node(if initial { "$$start" } else { "$$end" }, "●", .Round) }
+    let (key, tag) = divide(name, ":::")
+    let id = g.node(key)
+    if !tag.is_empty() { g.nodes[id].classes.push(tag) }
+    g.nodes[id].shape = .Round
+    id
+}
+
+priv fn state_chart(source: Vec<str>) -> Graph {
+    let g = Graph {}
+    let note = false
+    for i in 1..source.len() {
+        if g.capped { break }
+        let line = source[i].trim()
+        let (cmd, args) = words(line)
+        if note {
+            note = line != "end note"
+            continue
+        }
+        if g.directive(cmd, args, true) { continue }
+        if cmd == "note" { note = !line.contains(":"); continue }
+        if line == "}" { g.end_group(); continue }
+        if line == "--" { continue }
+        if cmd == "state" {
+            let (name, spec) = quoted(args)
+            let (op, next) = words(spec)
+            let key = if op == "as" { words(next).0 } else { name.clone() }
+            if spec.ends_with("{") { g.group(name); continue }
+            let shape: Shape = if op == "<<choice>>" { .Double } else { .Round }
+            let _ = g.node(key, name, shape)
+            continue
+        }
+        let (head, label) = divide(line.replace(":::", "@@@"), ":")
+        let (a, b) = divide(head.replace("@@@", ":::"), "-->")
+        if !a.is_empty() && !b.is_empty() {
+            let from = state_id(mut g, a, true)
+            let to = state_id(mut g, b, false)
+            g.connect(Edge { a: from, b: to, text: clean(label) })
+        } else if !a.is_empty() && !a.contains(" ") && !head.ends_with("-->") {
+            let id = state_id(mut g, a, true)
+            if !label.is_empty() { g.nodes[id].label = clean(label) }
+        } else { g.warnings.push(problem(line)) }
+    }
+    g
+}
+
+priv fn generic(text: str) -> str {
+    let fields = text.split("~")
+    if fields.len() < 3 { return text.clone() }
+    let result = fields[0].clone()
+    for i in 1..fields.len() {
+        result.push(if i % 2 == 1 { "<" } else { ">" })
+        result.push(fields[i])
+    }
+    result
+}
+
+priv fn member(mut node: Node, line: str, er: bool) {
+    let text = if er { clean(divide(line, "\"").0) } else { generic(clean(line)) }
+    if text.is_empty() { return }
+    if !er && text.starts_with("<<") && text.ends_with(">>") {
+        node.label = "«${text[2..text.len() - 2]}» ${node.label}"
+    } else if !er && text.contains("(") {
+        if node.methods.len() == 64 { node.methods.push("…") }
+        else if node.methods.len() < 64 { node.methods.push(text) }
+    } else if node.attributes.len() == 64 { node.attributes.push("…") }
+    else if node.attributes.len() < 64 { node.attributes.push(text) }
+}
+
+priv fn entity(mut g: Graph, raw: str) -> u64 {
+    let (key, alias) = divide(raw, "[")
+    let label = if alias.ends_with("]") { clean(alias[..alias.len() - 1]) } else { generic(key) }
+    if (try g.keys.get(key)) is .Ok(index) && alias.is_empty() { return index }
+    g.node(key, label)
+}
+
+priv fn cardinality(token: str) -> Option<str> {
+    match token {
+        "|o" | "o|" => .Some("0..1"), "||" => .Some("1"),
+        "}o" | "o{" => .Some("*"), "}|" | "|{" => .Some("1..*"), _ => .None,
+    }
+}
+
+priv fn relation(mut g: Graph, body: str, label: str, er: bool) -> Option<Edge> {
+    let edge = Edge { a: 0, b: 0, head: .None, text: clean(label) }
+    let left = ""
+    let right = ""
+    if er {
+        let (first, args) = quoted(body)
+        let (op, rest) = words(args)
+        if op.len() != 6 || !op.is_ascii() || first.is_empty() || rest.is_empty() { return .None }
+        if op[2..4] != "--" && op[2..4] != ".." { return .None }
+        edge.near = cardinality(op[..2])?
+        edge.far = cardinality(op[4..])?
+        edge.dashed = op[2..4] == ".."
+        left = first
+        right = clean(rest)
+    } else {
+        for op in ["<|--", "--|>", "<|..", "..|>", "*--", "--*", "o--", "--o", "<--", "-->", "<..", "..>", "--", ".."] {
+            if !body.contains(op) { continue }
+            let (first, last) = divide(body, op)
+            let (key, near) = quoted(first)
+            left = key
+            edge.near = unquote(near)
+            if last.starts_with("\"") {
+                let (far, key) = quoted(last)
+                right = key
+                edge.far = far
+            } else { right = last }
+            edge.dashed = op.contains("..")
+            if op.starts_with("<|") { edge.tail = .Triangle }
+            else if op.starts_with("<") { edge.tail = .Arrow }
+            else if op.starts_with("o") { edge.tail = .OpenDiamond }
+            else if op.starts_with("*") { edge.tail = .Diamond }
+            if op.ends_with("|>") { edge.head = .Triangle }
+            else if op.ends_with(">") { edge.head = .Arrow }
+            else if op.ends_with("o") { edge.head = .OpenDiamond }
+            else if op.ends_with("*") { edge.head = .Diamond }
+            break
+        }
+    }
+    if left.is_empty() || right.is_empty() { return .None }
+    edge.a = entity(mut g, left)
+    edge.b = entity(mut g, right)
+    .Some(edge)
+}
+
+priv fn schema(source: Vec<str>, er: bool) -> Graph {
+    let g = Graph {}
+    let selected: Option<u64> = .None
+    for i in 1..source.len() {
+        if g.capped { break }
+        let line = source[i].trim()
+        if selected is .Some(id) {
+            if line == "}" { selected = .None } else { member(mut g.nodes[id], line, er) }
+            continue
+        }
+        let (cmd, args) = words(line)
+        if g.directive(cmd, args, false) { continue }
+        if cmd == "namespace" { g.group(divide(args, "{").0); continue }
+        if line == "}" { g.end_group(); continue }
+        if cmd == "note" { continue }
+        if cmd == "class" || er && line.ends_with("{") && !line.contains("--") {
+            let (name, extra) = divide(if er { line } else { args }, "{")
+            let (key, tag) = divide(name, ":::")
+            let id = entity(mut g, key)
+            if !tag.is_empty() { g.nodes[id].classes.push(tag) }
+            if line.ends_with("{") { selected = .Some(id) }
+            else if extra.ends_with("}") { member(mut g.nodes[id], extra[..extra.len() - 1].clone(), er) }
+            continue
+        }
+        let (head, tail) = divide(line, ":")
+        if relation(mut g, head, tail, er) is .Some(edge) { g.connect(edge); continue }
+        if !er && !tail.is_empty() {
+            let id = entity(mut g, head)
+            member(mut g.nodes[id], tail, false)
+        } else if cmd.starts_with("<<") && cmd.ends_with(">>") && !args.is_empty() {
+            let id = entity(mut g, args)
+            member(mut g.nodes[id], cmd, false)
+        } else if er && args.is_empty() { let _ = entity(mut g, cmd) }
+        else { g.warnings.push(problem(line)) }
+    }
+    g
+}

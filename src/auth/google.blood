@@ -1,0 +1,99 @@
+namespace pi
+
+priv const ULTRA_SCOPE: str = "https://www.googleapis.com/auth/generative-language.peruserquota"
+
+priv fn google_client() -> OAuthClient needs { std.sys.Env } fails { Problem } {
+    // Google approves desktop clients per app. Never bundle another app's identity.
+    let id = std.sys.Env.var("BLOOD_PI_GOOGLE_CLIENT_ID") ?? ""
+    let secret = std.sys.Env.var("BLOOD_PI_GOOGLE_CLIENT_SECRET") ?? ""
+    if id.is_empty() || secret.is_empty() {
+        fail problem("Google AI Ultra requires an approved Desktop app client. Set BLOOD_PI_GOOGLE_CLIENT_ID and BLOOD_PI_GOOGLE_CLIENT_SECRET.")
+    }
+    OAuthClient {
+        provider: "google-ai-ultra", client_id: id, authorize: "https://accounts.google.com/o/oauth2/v2/auth",
+        token: "https://oauth2.googleapis.com/token", scopes: "openid email profile $ULTRA_SCOPE", path: "/oauth2callback",
+    }
+}
+
+priv fn google_post(client: OAuthClient, move params: Vec<(str, str)>, proof: str) -> http.Reply
+    needs { pi.http.Routing, std.sys.Env, std.sys.Process, std.sys.Clock } fails { Problem } {
+    params.push(("client_id", client.client_id.clone()))
+    let secret = std.sys.Env.var("BLOOD_PI_GOOGLE_CLIENT_SECRET") ?? fail problem("Missing Google desktop client secret.")
+    params.push(("client_secret", secret))
+    let request = form_request(client.token, move params)
+    request.header("DPoP", proof)
+    auth_http(move request)?
+}
+
+priv fn google_grant(client: OAuthClient, code: str, grant: Authorization)
+    -> std.json.Value needs { Runtime } fails { Problem } {
+    let key = dpop_key()?
+    let jti = std.enc.base64_str(std.crypto.sha256(code), .UrlNoPad)
+    let proof = sign_proof(key, client.token, jti, "", milliseconds() / 1000)?
+    let response = google_post(client, [
+        ("grant_type", "authorization_code"), ("code", code.clone()),
+        ("code_verifier", grant.verifier.clone()), ("redirect_uri", grant.redirect.clone()),
+    ], proof)?
+    let body = auth_payload(response)?
+    let scopes = std.text.split_whitespace(wire.text(body, "scope"))
+    if !scopes.contains(ULTRA_SCOPE) { fail problem("Google did not grant access to the Google AI Ultra plan.") }
+    let claims = jwt_claims(required_field(body, "id_token")?)?
+    let issuer = wire.text(claims, "iss")
+    if !(issuer is "https://accounts.google.com" | "accounts.google.com")
+        || wire.text(claims, "aud") != client.client_id || wire.text(claims, "nonce") != grant.nonce
+        || wire.count(claims, "exp") <= milliseconds() / 1000 - 60 {
+        fail problem("Invalid Google sign-in response.")
+    }
+    let token = oauth_record(required_field(body, "access_token")?, required_field(body, "refresh_token")?,
+        expiry(wire.count(body, "expires_in", 3599), 0)?)
+    wire.overlay(token, wire.object([("dpopKey", key)]))
+}
+
+priv fn server_time(header: str) -> Option<u64> {
+    let parts = std.text.split_whitespace(header)
+    if parts.len() != 6 || parts[5] != "GMT" { return .None }
+    let months: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let index = months.find_index { name => name == parts[2] } ?? return .None
+    let month = if index < 9 { "0${index + 1}" } else { "${index + 1}" }
+    let iso = "${parts[3]}-$month-${parts[1]}T${parts[4]}Z"
+    let timestamp = std.time.parse_rfc3339(iso) ?? return .None
+    if timestamp.ns < 0 { return .None }
+    .Some(timestamp.ns.to_u64() / 1000000000)
+}
+
+priv fn refresh_google(saved: std.json.Value) -> std.json.Value
+    needs { pi.http.Routing, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs } fails { Problem } {
+    let client = google_client()?
+    let key = wire.field(saved, "dpopKey")
+    let refresh = required_field(saved, "refresh")?
+    let nonce = wire.text(saved, "dpopNonce")
+    let clock: Option<u64> = .None
+    for _ in 0..3 {
+        let proof = sign_proof(key, client.token, random_token()?, nonce, clock ?? milliseconds() / 1000)?
+        let response = google_post(client, [("grant_type", "refresh_token"), ("refresh_token", refresh.clone())], proof)?
+        let body = std.json.Value.parse(response.body) ?? fail problem("Invalid response from Google.")
+        let fresh = response.head.header("dpop-nonce")
+        if response.head.success() {
+            let access = required_field(body, "access_token")?
+            let expires = expiry(wire.count(body, "expires_in", 3599), 0)?
+            return wire.overlay(saved, wire.object([
+                ("access", .Str(access)), ("expires", wire.number(expires)),
+                ("dpopNonce", .Str(if fresh.is_empty() { nonce } else { fresh })),
+            ]))
+        }
+        match wire.text(body, "error") {
+            "use_dpop_nonce" if !fresh.is_empty() && fresh != nonce => nonce = fresh,
+            "invalid_dpop_proof" if clock.is_none() => {
+                clock = server_time(response.head.header("date"))
+                if clock.is_none() { break }
+            },
+            _ => break,
+        }
+    }
+    fail problem("Google AI Ultra credentials could not be refreshed. Sign in again with /login google-ai-ultra.")
+}
+
+test "OAuth clock adjustment accepts an HTTP GMT date" {
+    assert server_time("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784111777)
+    assert server_time("not a date").is_none()
+}

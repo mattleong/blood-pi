@@ -1,0 +1,113 @@
+namespace pi.tui
+
+/// Use integer tenths of a point. A contiguous run at a word boundary beats
+/// scattered characters. Positions count UTF-16 units for Pi score parity.
+priv fn alignment(needle: str, text: str, start: u64) -> Option<(i64, u64)> {
+    let chars = needle.chars()
+    let wanted = chars.next() ?? return .Some((0, 0))
+    let offset: u64 = 0
+    let first: Option<u64> = .None
+    let index: i64 = 0
+    let last: i64 = -1
+    let consecutive: i64 = 0
+    let score: i64 = 0
+    let boundary = true
+    for c in text.chars() {
+        if offset >= start && c == wanted {
+            if first.is_none() { first = .Some(offset) }
+            if last == index - 1 {
+                consecutive += 1
+                score -= consecutive * 50
+            } else {
+                consecutive = 0
+                if last >= 0 { score += (index - last - 1) * 20 }
+            }
+            if boundary { score -= 100 }
+            score += index
+            last = index
+            wanted = chars.next() ?? return .Some((score, first ?? 0))
+        }
+        boundary = c is 45 | 95 | 46 | 47 | 58 || std.text.is_whitespace(std.text.Char(c))
+        index += if c > 65535 { 2 } else { 1 }
+        offset += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+    }
+    .None
+}
+
+priv fn run_length(needle: str) -> u64 {
+    let i: u64 = 0
+    if needle.is_empty() { return 0 }
+    if std.text.is_ascii_alpha(needle.byte(0)) {
+        while i < needle.len() && std.text.is_ascii_alpha(needle.byte(i)) { i += 1 }
+    } else {
+        while i < needle.len() && std.text.is_ascii_digit(needle.byte(i)) { i += 1 }
+    }
+    i
+}
+
+priv fn match_score(needle: str, text: str, prefix: u64) -> Option<i64> {
+    if needle.is_empty() { return .Some(0) }
+    if needle.len() > text.len() { return .None }
+    let (best, first) = alignment(needle, text, 0) ?? return .None
+    if needle == text { return .Some(best - 1000) }
+    let anchor = if prefix >= 2 { needle[..prefix].clone() } else { needle.clone() }
+    let pos = first
+    while pos < text.len() {
+        let next = std.text.next_grapheme(text, pos)
+        pos = text.find_from(anchor, next) ?? break
+        let (score, _) = alignment(needle, text, pos) ?? break
+        best = std.num.min(best, score)
+    }
+    .Some(best)
+}
+
+priv fn fuzzy_lower(needle: str, text: str) -> Option<i64> {
+    let first = run_length(needle)
+    let primary = match_score(needle, text, first)
+    if first == 0 || first == needle.len() { return primary }
+    let suffix = needle[first..]
+    if run_length(suffix) != suffix.len() { return primary }
+    let reversed = "${suffix}${needle[..first]}"
+    let swap = match_score(reversed, text, suffix.len()) ?? return primary
+    .Some(std.num.min(swap + 50, primary ?? std.i64.MAX))
+}
+
+priv fn fuzzy_score(needle: str, text: str) -> Option<i64> {
+    fuzzy_lower(std.text.lower(needle), std.text.lower(text))
+}
+
+priv fn fuzzy_filter(choices: Vec<Choice>, query: str) -> Vec<u64> {
+    let terms = std.text.split_whitespace(std.text.lower(query).replace("/", " "))
+    if terms.is_empty() { return [i for i in 0..choices.len()] }
+    let hits: Vec<(i64, u64)> = []
+    let prefer_default = "default".starts_with(std.text.lower(query.trim()))
+    for i in 0..choices.len() {
+        let item = choices[i]
+        let field = if item.model.is_some() { std.text.lower(item.tags) }
+            else if item.tags.is_empty() { std.text.lower(item.title) }
+            else { std.text.lower("${item.title} ${item.tags}") }
+        let score: i64 = 0
+        if item.model is .Some(m) {
+            if m.preferred && prefer_default { hits.push((std.i64.MIN, i)); continue }
+            // Half a word boundary per model rank, in tenths of a point.
+            score = std.num.min(m.rank, 1_000_000_000).to_i64() * 50
+        }
+        let matched = for term in terms {
+            let rank = fuzzy_lower(term, field) ?? break false
+            score += rank
+        } else { true }
+        if matched { hits.push((score, i)) }
+    }
+    hits.sort()
+    [i for (_, i) in hits]
+}
+
+test "fuzzy rank prefers word starts, exact names and swapped model numbers" {
+    assert fuzzy_score("foo", "foo") == .Some(-1397)
+    assert fuzzy_score("ab", "a.b") == .Some(-228)
+    assert fuzzy_score("ab", "x/ab") == .Some(-145)
+    assert fuzzy_score("claude4", "4-claude").is_some()
+    assert fuzzy_score("4claude", "claude4").is_some()
+    assert fuzzy_score("猫", "🍐猫") == .Some(2)
+    assert fuzzy_score("cat", "cau").is_none()
+}

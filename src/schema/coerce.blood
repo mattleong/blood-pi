@@ -1,0 +1,129 @@
+namespace pi.schema
+
+priv fn numeric(value: std.json.Value) -> Option<f64> {
+    if value.is_number() { return value.as_f64() }
+    if value is .Bool(b) { return .Some(if b { 1.0 } else { 0.0 }) }
+    if value.is_null() { return .Some(0.0) }
+    let text = std.text.lower((value.as_str() ?? return .None).trim())
+    if text is "" | "false" { return .Some(0.0) }
+    if text == "true" { return .Some(1.0) }
+    if text.ends_with("n") && text.len() > 1 { text = text[..text.len() - 1].clone() }
+    let n = std.num.parse_f64(text) ?? return .None
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+priv fn number(n: f64) -> std.json.Value {
+    if n == n.trunc() && n.abs() <= 9007199254740991.0 { return std.json.Value.from_i64(n.to_i64()) }
+    std.json.Value.from_f64(n)
+}
+
+priv fn scalar(input: std.json.Value, kind: str, primitive: bool = false) -> std.json.Value {
+    if accepts(kind, input) { return input.clone() }
+    match kind {
+        "string" if !input.is_array() && !input.is_object() => {
+            if primitive && input.is_null() { return .Str("") }
+            if input.as_f64() is .Some(n) { return .Str(number(n).encode()) }
+            .Str(input.encode())
+        },
+        "integer" | "number" => {
+            if primitive && input is .Str(s) && s.trim().is_empty() { return input.clone() }
+            let n = numeric(input) ?? return input.clone()
+            if primitive && kind == "integer" && n != n.trunc() { return input.clone() }
+            number(if kind == "integer" { n.trunc() } else { n })
+        },
+        "boolean" => {
+            if input.is_null() || input.as_f64() == .Some(0.0) { return .Bool(false) }
+            if input.as_f64() == .Some(1.0) { return .Bool(true) }
+            let s = input.as_str() ?? return input.clone()
+            if s == "true" || !primitive && (s == "1" || std.text.lower(s) == "true") { return .Bool(true) }
+            if s == "false" || !primitive && (s == "0" || std.text.lower(s) == "false") { return .Bool(false) }
+            input.clone()
+        },
+        "null" => {
+            if input == .Bool(false) || input.as_f64() == .Some(0.0) || input == .Str("") { return .Null }
+            if !primitive && input is .Str(s) && std.text.lower(s) is "0" | "null" | "undefined" { return .Null }
+            input.clone()
+        },
+        _ => input.clone(),
+    }
+}
+
+priv fn coerce_object(v: Validator, node: std.json.Value, input: std.json.Value, depth: u64, mut fuel: Budget)
+    -> std.json.Value {
+    if !input.is_object() { return input.clone() }
+    let empty = std.json.Value.Null
+    let props = node.get_view("properties") ?? empty
+    let patterns = node.get_view("patternProperties") ?? empty
+    let required = pi.wire.items(pi.wire.field(node, "required"))
+    let result = std.json.object()
+    for key in pi.wire.keys_view(input) ?? [] {
+        let value = pi.wire.field(input, key)
+        let matched = false
+        if props.get_view(key) is .Some(schema) {
+            matched = true
+            if value.is_null() && !required.contains(pi.wire.string(key))
+                && !valid(v, schema, value, depth + 1, mut fuel) { continue }
+            value = convert(v, schema, value, depth + 1, mut fuel)
+        }
+        for pattern in pi.wire.keys_view(patterns) ?? [] {
+            if !matches(pattern, key) { continue }
+            matched = true
+            value = convert(v, patterns.get_view(pattern) ?? continue, value, depth + 1, mut fuel)
+        }
+        if !matched && node.get_view("additionalProperties") is .Some(schema) && schema.is_object() {
+            value = convert(v, schema, value, depth + 1, mut fuel)
+        }
+        result.push(key, value)
+    }
+    result.finish()
+}
+
+priv fn convert(v: Validator, node: std.json.Value, input: std.json.Value, depth: u64, mut fuel: Budget) -> std.json.Value {
+    if !node.is_object() || !fuel.enter(depth) { return input.clone() }
+    if node.get_view("$$ref") is .Some(reference) {
+        let target = v.resolve(reference.as_str() ?? "") ?? return input.clone()
+        return convert(v, target, input, depth + 1, mut fuel)
+    }
+    let value = input.clone()
+    if node.get_view("const") is .Some(literal) {
+        let candidate = scalar(value, name_of(literal))
+        if equivalent(candidate, literal) { return candidate }
+    }
+    for item in pi.wire.list_view(node, "enum") ?? [] {
+        let candidate = scalar(value, name_of(item))
+        if equivalent(candidate, item) { return candidate }
+    }
+    for keyword in ["anyOf", "oneOf"] {
+        for branch in pi.wire.list_view(node, keyword) ?? [] {
+            let candidate = convert(v, branch, value, depth + 1, mut fuel)
+            if valid(v, branch, candidate, depth + 1, mut fuel) { value = move candidate; break }
+            if fuel.remaining == 0 { return value }
+        }
+    }
+    for branch in pi.wire.list_view(node, "allOf") ?? [] {
+        value = convert(v, branch, value, depth + 1, mut fuel)
+    }
+    let names = types(node)
+    let single = pi.wire.text(node, "type")
+    if names.len() > 1 {
+        if (names.find_index { name => accepts(name, value) }).is_none() {
+            for name in names {
+                let candidate = scalar(value, name, true)
+                if accepts(name, candidate) { value = move candidate; break }
+            }
+        }
+    } else if !single.is_empty() { value = scalar(value, single) }
+    if single == "array" && !value.is_array() { value = pi.wire.array([move value]) }
+    if value.is_array() {
+        let result: Vec<std.json.Value> = []
+        let i: u64 = 0
+        for item in move pi.wire.items(move value) {
+            if member(node, i) is .Some(schema) { result.push(convert(v, schema, item, depth + 1, mut fuel)) }
+            else { result.push(move item) }
+            i += 1
+        }
+        return pi.wire.array(move result)
+    }
+    if value.is_object() { return coerce_object(v, node, value, depth, mut fuel) }
+    value
+}

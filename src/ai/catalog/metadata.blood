@@ -1,0 +1,96 @@
+namespace pi
+
+priv struct Revision {
+    checked: u64 = 0,
+    modified: Option<u64> = .None,
+    validator: str = "",
+}
+
+priv fn recent_catalog(r: Revision, now: u64) -> bool {
+    r.modified.is_some() && (r.checked > now || now - r.checked < CATALOG_INTERVAL)
+}
+
+priv fn revisions(body: str) -> Map<str, Revision> {
+    let saved: Map<str, Revision> = Map.new()
+    let fields = std.json.Cursor.new(body)
+    loop {
+        let next = fields.next_field() ?? break
+        let .Some(field) = next else { break }
+        let id = field.key_str() ?? continue
+        let value = field.value
+        let validator = ""
+        if (try value.field("models")) is .Ok(list) {
+            let rows = list
+            if (try rows.next_elem()) is .Ok(.Some(_)) { validator = value.str_or("etag", "") ?? "" }
+        }
+        saved.insert(id.clone(), Revision {
+            checked: value.u64_or("checkedAt", 0) ?? 0,
+            modified: value.opt_u64("lastModified") ?? .None,
+            validator,
+        })
+    }
+    saved
+}
+
+priv enum Publication {
+    Checked,
+    Missing,
+    Update { models: Vec<ai.Model>, modified: Option<u64> = .None, etag: str = "", source: str = "", preferred: str = "" },
+}
+
+priv fn Publication.entry(publication: Publication, previous: std.json.Value, at: u64) -> std.json.Value {
+    let doc = std.json.object()
+    doc.push("checkedAt", wire.number(at))
+    match publication {
+        .Update { models, modified, etag, source, .. } => {
+            doc.push("models", wire.value(models))
+            if modified is .Some(ms) { doc.push("lastModified", wire.number(ms)) }
+            if !etag.is_empty() { doc.push("etag", wire.string(etag)) }
+            if !source.is_empty() { doc.push("source", wire.string(source)) }
+        },
+        .Checked | .Missing => {
+            let old = if previous.is_object() { previous.clone() } else { wire.object([("models", wire.array([]))]) }
+            if publication is .Missing {
+                doc.push("lastModified", wire.number(0))
+                return wire.overlay(wire.without(old, "etag"), doc.finish())
+            }
+            return wire.overlay(old, doc.finish())
+        },
+    }
+    doc.finish()
+}
+
+/// Re-read under the writer lock. Keep fields from unrelated providers, even
+/// if their format is newer than we understand. Never overwrite corrupt JSON.
+priv fn publish_catalog(auth: Auth, id: str, started: u64, publication: Publication)
+    needs { std.sys.Fs, std.sys.Clock, Progress } fails { Problem } {
+    let guard = wait_for_store(store_file(auth), 15000)?
+    defer unlock_store(move guard)
+    let path = guard.file
+    let current = wire.object([])
+    if std.sys.Fs.exists(path) catch { e => fail io_problem(e) } {
+        let data = read_text(path)?
+        let payload = if data.starts_with("\u{feff}") { data[3..].clone() } else { move data }
+        if !payload.is_empty() {
+            current = std.json.Value.parse(payload) ?? fail problem("$path: invalid JSON.")
+            if !current.is_object() { fail problem("$path: expected a JSON object.") }
+        }
+    }
+    let old = wire.field(current, id)
+    if wire.count(old, "checkedAt") > started { return }
+    let next = publication.entry(old, milliseconds())
+    let result = wire.overlay(current, wire.object([(id.clone(), move next)]))
+    if Progress.cancelled() { return }
+    private_atomic(path, result.encode()) catch { e => fail io_problem(e) }
+}
+
+test "HTTP dates and cache validators follow Pi's publication boundary" {
+    assert http.date_ms("Fri, 25 Dec 2026 18:31:49 GMT") == CATALOG_GENERATED_AT - 425
+    assert http.date_ms("Fri, 31 Nov 2026 18:31:49 GMT") == 0
+    let entries = revisions(r#"{"a":{"etag":"stale","models":[]},"b":{"models":[{}],"etag":"v1","checkedAt":100,"lastModified":0}}"#)
+    assert entries.get("a")?.validator.is_empty()
+    let rev = entries.get("b")?
+    assert rev.validator == "v1"
+    assert recent_catalog(rev, 100 + CATALOG_INTERVAL - 1)
+    assert !recent_catalog(rev, 100 + CATALOG_INTERVAL)
+}

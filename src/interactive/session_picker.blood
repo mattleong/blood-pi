@@ -1,0 +1,290 @@
+namespace pi
+
+priv struct SessionPicker {
+    all: bool = false,
+    named: bool = false,
+    paths: bool = false,
+    order: tui.SessionSort = .Threaded,
+    query: str = "",
+    cursor: str = "",
+    message: str = "",
+    rename: bool = true,
+    progress: str = "",
+    row: Option<u64> = .None,
+}
+
+priv fn session_age(now: i64, modified: i64) -> str {
+    let minutes = std.num.max(0, now - modified) / 60_000
+    if minutes < 1 { return "now" }
+    if minutes < 60 { return "${minutes}m" }
+    if minutes < 1440 { return "${minutes / 60}h" }
+    let days = minutes / 1440
+    if days < 7 { return "${days}d" }
+    if days < 30 { return "${days / 7}w" }
+    if days < 365 { return "${days / 30}mo" }
+    "${days / 365}y"
+}
+
+priv fn session_menu(p: SessionPicker, records: Vec<SessionSummary>, current: Option<str>) -> tui.Menu needs { std.sys.Clock } {
+    let now = milliseconds().to_i64()
+    let scope = if p.all { "All sessions" } else { "Resume session" }
+    let filter = if p.named { " · named" } else { "" }
+    let paths = if p.paths { " · paths" } else { "" }
+    let menu = tui.Menu.new([], "$scope · ${p.order.label()}$filter$paths${p.progress}")
+    menu.max_rows = 12
+    menu.order = p.order
+    menu.wrap = false
+    menu.hint = p.message.clone()
+    menu.instructions = [
+        ("tui.input.tab", "scope"), ("", "re:<pattern> regex"), ("", "\"phrase\" exact"),
+        ("app.session.toggleSort", "sort"), ("app.session.toggleNamedFilter", "named"),
+        ("app.session.togglePath", "paths"), ("app.session.delete", "delete"),
+    ]
+    if p.rename { menu.instructions.push(("app.session.rename", "rename")) }
+    menu.shortcuts = [
+        ("tui.input.tab", .Projects), ("app.session.toggleSort", .Sort), ("app.session.toggleNamedFilter", .Names),
+        ("app.session.togglePath", .Paths), ("app.session.delete", .Delete),
+        ("app.session.deleteNoninvasive", .Delete),
+    ]
+    if p.rename { menu.shortcuts.push(("app.session.rename", .Rename)) }
+    for row in move thread_order(records, p.order == .Threaded, p.all, p.named) {
+        let item = records[row.index]
+        let header = item.info.header
+        let title = if !item.name.is_empty() { item.name.clone() } else if !item.first.is_empty() { item.first.clone() } else { header.id.clone() }
+        let active = if current is .Some(id) && id == item.identity { "● " } else { "" }
+        let help = if p.paths { item.info.path.clone() } else { "${header.cwd} · ${header.id}" }
+        let age = session_age(now, item.activity)
+        let location = if p.paths { " ${item.info.path}" } else if p.all { " ${header.cwd}" } else { "" }
+        menu.choices.push(tui.Choice {
+            key: item.info.path.clone(), title: "$active$title", indent: row.prefix.clone(),
+            detail: "${item.count} · $age$location", help,
+        })
+        menu.sessions.push(tui.SessionFields {
+            name: std.text.lower(item.name), cwd: std.text.lower(header.cwd), id: std.text.lower(header.id),
+            messages: item.text.clone(), modified: item.activity,
+        })
+    }
+    menu.restore(p.query, p.cursor)
+    if p.row is .Some(row) && !menu.visible.is_empty() { menu.selected = std.num.min(row, menu.visible.len() - 1) }
+    menu
+}
+
+priv fn confirm_session_delete(info: SessionInfo) -> bool needs { Display } fails { Problem } {
+    let menu = tui.Menu.new([tui.Choice.item("delete", "Delete session", info.header.id)], "Delete session?")
+    menu.searchable = false
+    menu.instructions = [("tui.select.confirm", "to confirm"), ("tui.select.cancel", "to cancel")]
+    Display.choose(move menu)? is .Accept { key: "delete", .. }
+}
+
+priv fn remove_session(info: SessionInfo) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+    let path = info.path
+    let current = session_header(path) ?? fail problem("Session file is unavailable.")
+    if current.header.id != info.header.id || current.modified != info.modified {
+        fail problem("This session changed while the selector was open. Select it again.")
+    }
+    if std.sys.which("trash", .BinaryOnly) is .Some(bin) {
+        let cmd = std.sys.command(bin)
+        cmd.args = [path.clone()]
+        let _ = std.sys.Process.run_status(cmd) ?? fail problem("Cannot move session to trash.")
+        if !(std.sys.Fs.exists(path) ?? true) { return }
+    }
+    std.sys.Fs.remove(path) catch { e => fail io_problem(e) }
+}
+
+priv enum PickedSession {
+    Open { path: str },
+    RenameActive { name: str },
+    Cancel,
+}
+
+priv struct SessionIndex {
+    records: Vec<SessionSummary> = [],
+    requested: bool = false,
+    current_done: bool = false,
+    all_done: bool = false,
+    loaded: u64 = 0,
+    total: u64 = 0,
+}
+
+priv fn SessionIndex.add(mut index: SessionIndex, move batch: SessionBatch) {
+    index.loaded = batch.loaded
+    index.total = batch.total
+    if batch.loaded == batch.total {
+        if batch.all { index.all_done = true }
+        else { index.current_done = true }
+    }
+    index.records.append_move(move batch.rows)
+}
+
+priv fn SessionIndex.loading(index: SessionIndex, all: bool) -> str {
+    if index.current_done && (!all || index.all_done) { return "" }
+    if index.total == 0 || index.loaded == index.total { return " · Loading…" }
+    " · Loading ${index.loaded}/${index.total}"
+}
+
+priv fn after_delete(menu: tui.Menu) -> str {
+    if menu.visible.len() < 2 { return "" }
+    let row = if menu.selected + 1 < menu.visible.len() { menu.selected + 1 } else { menu.selected - 1 }
+    menu.choices[menu.visible[row]].key.clone()
+}
+
+priv fn browse_sessions(mut picker: SessionPicker, current: Option<str>, custom: bool, requests: std.sync.Channel<bool>,
+                        batches: std.sync.Channel<SessionBatch>) -> PickedSession needs { Runtime, Display } fails { Problem } {
+    let store = SessionIndex { all_done: custom }
+    if picker.all && !custom { let _ = requests.send(true); store.requested = true }
+    // Most small folders finish before the first frame.
+    if batches.recv_timeout(8_000_000) is .Ok(batch) { store.add(batch) }
+    kernel.Dispatcher.dialog(true)
+    defer kernel.Dispatcher.dialog(false)
+    loop {
+        store.records.sort_by_key { row => -row.activity }
+        picker.progress = store.loading(picker.all)
+        let menu = session_menu(picker, store.records, current)
+        picker.message = ""
+        picker.row = .None
+        let reload = false
+        let choice = loop {
+            let op = Display.step_menu(mut menu)?
+            if !(op is .Pending) { break op }
+            while batches.try_recv() is .Ok(batch) {
+                if !batch.all || picker.all { reload = true }
+                store.add(batch)
+            }
+            if reload { break tui.Decision.Pending }
+        }
+        if reload {
+            if picker.query != menu.query.text || menu.selected == 0 { picker.cursor = "" }
+            else if menu.current() is .Some(row) { picker.cursor = row.key.clone() }
+            picker.query = menu.query.text.clone()
+            continue
+        }
+        if choice is .Accept { key, .. } { return .Open(key.clone()) }
+        let .Run { op, key, query } = move choice else { return .Cancel }
+        picker.query = query
+        picker.cursor = key.clone()
+        match op {
+            .Projects => {
+                picker.all = !picker.all
+                if picker.all && !store.requested && !store.all_done {
+                    let _ = requests.send(true)
+                    store.requested = true
+                }
+            },
+            .Paths => picker.paths = !picker.paths,
+            .Names => { picker.named = !picker.named; picker.row = .Some(menu.selected) },
+            .Sort => { picker.order = picker.order.next(); picker.row = .Some(menu.selected) },
+            .Rename | .Delete => {
+                let i = store.records.find_index { row => row.info.path == key } ?? continue
+                let active = current is .Some(id) && id == store.records[i].identity
+                if op == .Delete {
+                    if active { picker.message = "Cannot delete the currently active session"; continue }
+                    if !confirm_session_delete(store.records[i].info)? { continue }
+                    remove_session(store.records[i].info) catch { e => { picker.message = e.message.clone(); continue } }
+                    picker.cursor = after_delete(menu)
+                    let _ = store.records.remove(i) ?? continue
+                } else {
+                    let name = Display.ask("Rename session", store.records[i].name, false)? ?? continue
+                    let next = name.trim()
+                    if next.is_empty() { continue }
+                    if active { return .RenameActive(next) }
+                    let session = Session.open(key)?
+                    if session.header.id != store.records[i].info.header.id { fail problem("Session changed while renaming.") }
+                    let _ = session.append(.SessionInfo(next.clone()))?
+                    store.records[i].name = next
+                    if session_header(key) is .Some(info) { store.records[i].info = info.clone() }
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn pick_session(mut picker: SessionPicker, config: Config, current: Option<str>) -> PickedSession
+    needs { Runtime, Display } fails { Problem } {
+    let identity: Option<str> = if current is .Some(file) { .Some(session_identity(file)) } else { .None }
+    let scan = SessionScan {
+        directory: config.sessions.clone(), other: config.paths.global("sessions"),
+        cwd: session_identity(config.paths.cwd), custom: config.custom_sessions,
+    }
+    let requests = std.sync.Channel.new<bool>(1)
+    defer requests.release()
+    let batches = std.sync.Channel.new<SessionBatch>(8)
+    defer batches.release()
+    let stop = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move stop)
+    let outcome: Result<PickedSession, Problem> = scope {
+        let worker = fork {
+            provide { Progress.Interruptible(stop.share()) } { scan_sessions(scan, requests, batches) }
+        }
+        let selected = try browse_sessions(mut picker, identity, config.custom_sessions, requests, batches)
+        stop.with { flag => flag.store(true, .Release) }
+        requests.close()
+        batches.close()
+        worker.join_ok()
+        selected
+    }
+    outcome?
+}
+
+priv fn resume_picker(mut a: Agent) needs { App } fails { Problem } {
+    let picker = SessionPicker {}
+    loop {
+        match pick_session(mut picker, a.config, a.session.file)? {
+            .Open(path) => { transition(mut a, .Resume(path.clone()))?; return },
+            .RenameActive(name) => { a.rename(name)?; Display.refresh(a, false)? },
+            .Cancel => return,
+        }
+    }
+}
+
+priv fn standalone_panel(config: Config, screen: Screen) -> Panel needs { tui.Console, std.sys.Env } fails { Problem } {
+    let caps = tui.Capabilities.detect()
+    let themes = standalone_themes(config)
+    let theme = themes.render(color_depth(config.effective))?
+    let keys = tui.Bindings.read(config.paths.global("keybindings.json"))
+    let tty = tui.Terminal.open(screen == .Fullscreen)?
+    Panel {
+        tty, full: screen == .Fullscreen, theme, themes, keys, caps, hardware: false, settings: config.effective.clone(),
+        editor: tui.Editor.new(), chat: tui.Chat.new(), source: tui.Completions { paths: config.paths.clone() },
+    }
+}
+
+@derive(Copy, Eq)
+priv enum SessionRecovery { Continue, Fork, Cancel }
+
+/// Ask before replacing a working directory. A fork gets a new header and
+/// session identity. Continue reuses the original file and asks next time.
+priv fn recover_session(mut s: Session, config: Config, persist: bool) -> SessionRecovery
+    needs { Display, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Problem } {
+    let dir = config.paths.cwd
+    let menu = tui.Menu.new([
+        tui.Choice { key: "continue", title: "Continue in current folder", detail: "Ask again next time", scope: dir.clone() },
+        tui.Choice { key: "fork", title: "Fork into current folder", detail: "Keep the original session", scope: dir.clone() },
+        tui.Choice { key: "cancel", title: "Cancel", scope: s.header.cwd.clone() },
+    ], "Session cwd does not exist: ${s.header.cwd}")
+    menu.searchable = false
+    match Display.choose(move menu)? {
+        .Accept { key: "continue", .. } => { s.current_directory = true; .Continue },
+        .Accept { key: "fork", .. } => { s = s.fork(config, s.leaf, persist)?; .Fork },
+        _ => .Cancel,
+    }
+}
+
+priv fn recover_at_startup(mut s: Session, config: Config, screen: Screen)
+    -> SessionRecovery needs { Interactive } fails { Problem } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail missing_directory(s, config.paths.cwd) }
+    let ui = std.sync.Mutex.new<Panel>(standalone_panel(config, screen)?)
+    provide { Display.Local(move ui) } { recover_session(mut s, config, true)? }
+}
+
+priv fn select_at_startup(config: Config, screen: Screen) -> Option<str> needs { Interactive } fails { Problem } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail problem("--resume requires an interactive terminal.") }
+    let ui = std.sync.Mutex.new<Panel>(standalone_panel(config, screen)?)
+    provide { Display.Local(move ui) } {
+        let picker = SessionPicker { rename: false }
+        match pick_session(mut picker, config, .None)? {
+            .Open(path) => .Some(path.clone()),
+            _ => .None,
+        }
+    }
+}

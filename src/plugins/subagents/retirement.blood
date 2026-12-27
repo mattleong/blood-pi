@@ -1,0 +1,56 @@
+namespace pi.agents
+
+@derive(Copy, Eq)
+pub enum Replacement { Session, Reload, Branch }
+
+@derive(std.Json)
+pub struct StoppedRun {
+    id: str,
+    name: str,
+    state: str,
+}
+
+pub struct Retirement {
+    pub done: bool = false,
+    pub total: u64 = 0,
+    runs: Vec<StoppedRun> = [],
+}
+
+/// Snapshot under the same lock that sends the first stop signal. A
+/// sealed reply belongs to the report handoff even if its file is still
+/// being written. Never claim the same run as a completed and stopped job.
+pub fn Table.retirement(t: Table, root: str) -> Retirement {
+    let result = Retirement {}
+    for run in t.runs {
+        let card = run.card
+        if card.who.root != root || card.state.finished() || run.sealed && card.state == .Running { continue }
+        result.total += 1
+        if result.runs.len() >= 20 { continue }
+        let label = if card.state == .WaitingForParent { "waiting for reply" } else { card.state.public_state().name() }
+        result.runs.push(StoppedRun { id: card.who.id.clone(), name: pi.tui.line(card.name), state: label })
+    }
+    result
+}
+
+pub fn subagent_count(total: u64, more: bool = false) -> str {
+    let qualifier = if more { " more" } else { "" }
+    let noun = if total == 1 { "subagent" } else { "subagents" }
+    "$total$qualifier $noun"
+}
+
+pub fn Retirement.notification(r: Retirement, cause: Replacement) -> pi.Prompt {
+    let reload = cause == .Reload
+    let action = if reload { "Reloading blood pi" } else { "Leaving this session" }
+    let text = "$action stopped ${subagent_count(r.total)}:\n"
+    for item in r.runs { text.push("\n- ${item.name} (${item.id}): ${item.state}") }
+    if r.total > r.runs.len() { text.push("\n- ${subagent_count(r.total - r.runs.len(), true)}") }
+    text.push("\n\nThey will not report. Partial work they left in the checkout remains; inspect it before relying on it or starting replacements.")
+    let details = std.json.object()
+    details.push("version", pi.wire.number(1))
+    details.push("kind", .Str("stopped"))
+    details.push("total", pi.wire.number(r.total))
+    details.push("cause", .Str(if reload { "reload" } else { "session" }))
+    if r.total == 1 { details.push("name", pi.wire.string(r.runs[0].name)) }
+    details.push("runs", pi.wire.value(r.runs))
+    pi.notification("pi-subagents-stopped", move text, .Some(details.finish()))
+}

@@ -1,0 +1,137 @@
+namespace pi
+
+/// Preserve entry indices alongside the projected messages. Edits and
+/// metadata contribute no text, but still matter when choosing a replay anchor.
+@derive(Copy)
+priv struct ProjectedRow {
+    source: u64,
+    start: u64,
+    end: u64,
+    tokens: u64 = 0,
+    candidate: bool = false,
+    opens_turn: bool = false,
+}
+
+priv struct SummaryPlan {
+    anchor: str,
+    start: u64,
+    history_end: u64,
+    cut: u64,
+    previous: str = "",
+    files: Artifacts = Artifacts {},
+}
+
+priv fn project_rows(session: Session, ctx: Context, restore: bool) -> Vec<ProjectedRow> {
+    let path = session.path()
+    if restore { path = [i for i in path if !openai.owned(session.entries[i].record)] }
+    if path.is_empty() || session.entries[path[path.len() - 1]].record is .Compaction { .. } { return [] }
+    let active = active_indices(session.entries, move path)
+    let offset: u64 = 0
+    let rows = Vec.with_capacity<ProjectedRow>(active.len())
+    for i in active {
+        let entry = session.entries[i]
+        let row = ProjectedRow { source: i, start: offset, end: offset }
+        while offset < ctx.origins.len() && ctx.origins[offset] == entry.id {
+            let msg = ctx.messages[offset]
+            offset += 1
+            if entry.record is .Compaction { .. } { continue }
+            row.tokens += msg.estimated_tokens()
+            if msg is .System { .. } | .ToolResult(_) { continue }
+            row.candidate = true
+            if !(msg is .Assistant(_)) { row.opens_turn = true }
+        }
+        row.end = offset
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn context_visible(record: Record) -> bool {
+    match record {
+        .Message(_) | .CustomMessage { .. } => true,
+        .BranchSummary { summary, .. } => !summary.is_empty(),
+        _ => false,
+    }
+}
+
+/// Only a closed recovery suffix (an omitted assistant attempt, its
+/// omitted results and metadata) can move the cut past the last live input.
+priv fn recovery_suffix(session: Session, rows: Vec<ProjectedRow>, from: u64) -> bool {
+    let omitted: Set<str> = Set.new()
+    let replaced: Vec<str> = []
+    let assistant = false
+    for i in from..rows.len() {
+        let row = rows[i]
+        let entry = session.entries[row.source]
+        if entry.record is .Compaction { .. } { return false }
+        if entry.record is .ContextEdit { target_id, replacement } {
+            if replacement.is_some() { replaced.push(target_id.clone()) }
+        } else if context_visible(entry.record) {
+            if row.end != row.start { return false }
+            let _ = omitted.insert(entry.id.clone())
+            if entry.record is .Message(.Assistant(_)) { assistant = true }
+        }
+    }
+    for id in replaced { if !omitted.contains(id) { return false } }
+    assistant
+}
+
+priv fn summary_plan(session: Session, ctx: Context, keep: u64, restore: bool) -> Option<SummaryPlan> {
+    let rows = project_rows(session, ctx, restore)
+    if rows.is_empty() { return .None }
+    let start: u64 = 0
+    let previous = ""
+    let files = Artifacts {}
+    if session.entries[rows[0].source].record is .Compaction { summary, details, from_hook, .. } {
+        start = 1
+        previous = summary.clone()
+        if from_hook != .Some(true) && details is .Some(data) {
+            files = std.json.decode<Artifacts>(data.encode()) ?? Artifacts {}
+        }
+    }
+    // An ordinary summary replacing an encrypted checkpoint must summarize
+    // the entire covered prefix. Only a live, self-contained tail can be
+    // replayed verbatim from disk, even with a large keep-recent budget.
+    let floor = start
+    if restore && ctx.checkpoint is .Some(index) {
+        while floor < rows.len() && rows[floor].source <= index { floor += 1 }
+    }
+    let candidate: Option<u64> = .None
+    let exceeded = false
+    let budget = keep
+    let i = rows.len()
+    while i > floor {
+        i -= 1
+        let row = rows[i]
+        if row.candidate { candidate = .Some(i) }
+        if row.tokens == 0 { continue }
+        if row.tokens >= budget { exceeded = true; break }
+        budget -= row.tokens
+    }
+    // The tail can end with one or more tool results. In that case keep
+    // the corresponding assistant call, even when it exceeds the budget.
+    while candidate.is_none() && i > floor {
+        i -= 1
+        if rows[i].candidate { candidate = .Some(i) }
+    }
+    let at = candidate ?? return .None
+    if exceeded && recovery_suffix(session, rows, at + 1) { at += 1 }
+    while at > floor && rows[at - 1].start == rows[at - 1].end { at -= 1 }
+    let cut = rows[at].start
+    let history_end = cut
+    if !rows[at].opens_turn {
+        let j = at
+        while j > start {
+            j -= 1
+            if rows[j].opens_turn { history_end = rows[j].start; break }
+        }
+    }
+    let first = rows[start].start
+    for j in first..cut {
+        if !(ctx.messages[j] is .System(_)) {
+            let anchor = session.entries[rows[at].source].id.clone()
+            return .Some(SummaryPlan { anchor, start: first, history_end, cut, previous, files })
+        }
+    }
+    .None
+}

@@ -1,0 +1,124 @@
+namespace pi.tui
+
+/// Only numeric colors and fixed decorations may cross the ANSI/HTML boundary.
+/// Escape every run, including text that follows an incomplete escape sequence.
+priv fn html_color(parts: Vec<str>) -> Option<Rgb> {
+    if parts.len() == 3 && parts[1] == "5" {
+        let code = std.num.parse_u8(parts[2]) ?? return .None
+        return .Some(indexed_rgb(code.to_u64()))
+    }
+    if parts.len() != 5 || parts[1] != "2" { return .None }
+    .Some(Rgb {
+        r: std.num.parse_u8(parts[2]) ?? return .None,
+        g: std.num.parse_u8(parts[3]) ?? return .None,
+        b: std.num.parse_u8(parts[4]) ?? return .None,
+    })
+}
+
+priv struct Ink {
+    priv fg: str = "",
+    priv bg: str = "",
+    priv emphasis: str = "",
+}
+
+priv fn Ink.select(mut ink: Ink, codes: str) {
+    let parts = codes.split(";")
+    if codes.starts_with("38;") || codes.starts_with("48;") {
+        let rgb = html_color(parts) ?? return
+        if parts[0] == "38" { ink.fg = "color:${css_color(rgb)};" }
+        else { ink.bg = "background:${css_color(rgb)};" }
+        return
+    }
+    for n in parts {
+        match n {
+            "0" | "" => ink = Ink {},
+            "39" => ink.fg = "",
+            "49" => ink.bg = "",
+            "1" => ink.emphasis = "font-weight:600;",
+            "3" => ink.emphasis = "font-style:italic;",
+            "4" => ink.emphasis = "text-decoration:underline;",
+            "9" => ink.emphasis = "text-decoration:line-through;",
+            "22" | "23" | "24" | "29" => ink.emphasis = "",
+            _ => {},
+        }
+    }
+}
+
+priv fn html_row(row: str) -> str {
+    let output = ""
+    let ink = Ink {}
+    let chunks = row.split("\x1b[")
+    for i in 0..chunks.len() {
+        let chunk = chunks[i]
+        let start: u64 = 0
+        if i > 0 && (try chunk.find("m")) is .Ok(end) && end <= 32 {
+            ink.select(chunk[..end])
+            start = end + 1
+        }
+        if start == chunk.len() { continue }
+        let text = pi.escape_html(plain(chunk[start..]))
+        let style = "${ink.fg}${ink.bg}${ink.emphasis}"
+        if style.is_empty() { output.push(text) }
+        else { output.push("<span style=\"$style\">$text</span>") }
+    }
+    output
+}
+
+priv fn html_rows(rows: Vec<str>, start: u64) -> str {
+    let output = ""
+    for i in start..rows.len() { output.push("<div>${html_row(rows[i])}</div>") }
+    output
+}
+
+priv fn html_pair(policy: pi.previews.Policy, theme: Theme, args: std.json.Value, result: pi.ai.ToolResult) -> Option<std.json.Value> {
+    let chat = replay_tool(policy, args, result)
+    let item = chat.items[0]
+    let .Some(card) = item.card else { return .None }
+    let .Some(native) = card.native else { return .None }
+    let entry = native.view()
+    let small = render_preview(policy, entry, card, item, theme, 100, false, chat.gallery, false)
+    let large = render_preview(policy, entry, card, item, theme, 100, true, chat.gallery, false)
+    if small.is_empty() { return .None }
+    let summary = html_row(small[0])
+    let collapsed = html_rows(small, 1)
+    let expanded = html_rows(large, 1)
+    if expanded.is_empty() { expanded = collapsed.clone() }
+    if !expanded.is_empty() && collapsed.is_empty() { collapsed = "<div>Show details</div>" }
+    .Some(pi.wire.object([
+        ("callHtml", .Str(summary)), ("resultHtmlCollapsed", .Str(collapsed)),
+        ("resultHtmlExpanded", .Str(expanded)),
+        ("nested", .Bool(!entry.tree.children.is_empty() && entry.tree.rejected == 0 && entry.tree.omitted == 0)),
+    ]))
+}
+
+/// Store presentations against result entries. Providers can reuse call IDs
+/// across turns, and multiple branches can complete one call differently.
+pub fn viewer_previews(session: pi.Session, policy: pi.previews.Policy, theme: Theme) -> std.json.Value {
+    let syntax = code_theme(theme, policy.settings.shiki_theme)
+    let turns: Vec<Option<u64>> = []
+    let pairs: Vec<(str, std.json.Value)> = []
+    for i in 0..session.entries.len() {
+        let node = session.entries[i]
+        let turn: Option<u64> = .None
+        if node.parent_id is .Some(parent) && (try session.index(parent)) is .Ok(j) && j < i { turn = turns[j] }
+        if node.record is .Message(.Assistant(_)) { turn = .Some(i) }
+        turns.push(turn)
+        let .Message(.ToolResult(r)) = node.record else { continue }
+        if r.tool_name is "bash" | "read" | "write" | "edit" | "ls" || policy.resolve(r.tool_name).is_none() { continue }
+        let previous = turn ?? continue
+        let .Message(.Assistant(a)) = session.entries[previous].record else { continue }
+        for block in a.content {
+            if block is .ToolCall { id, name, arguments, .. } && id == r.tool_call_id && name == r.tool_name {
+                if html_pair(policy, syntax, arguments, r) is .Some(html) { pairs.push((node.id.clone(), html)) }
+                break
+            }
+        }
+    }
+    pi.wire.object(move pairs)
+}
+
+test "preview HTML contains only normalized color declarations and escaped content" {
+    let row = html_row("\x1b[38;2;1;2;3m<hi>\x1b[39m & \x1b[48;5;999m\"")
+    assert row == "<span style=\"color:#010203;\">&lt;hi&gt;</span> &amp; &quot;"
+    assert !html_row("\x1b[38;2;3;2;1m</span><script>alert(1)</script>").contains("<script>")
+}

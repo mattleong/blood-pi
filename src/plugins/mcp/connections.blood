@@ -1,0 +1,144 @@
+namespace pi
+
+@derive(Copy, Eq)
+pub enum WaitFor { Available, Direct, All, Server }
+
+pub fn Agent.close_connections(mut a: Agent) needs { Runtime } {
+    if !a.mcp.shared {
+        for s in mut a.mcp.servers { s.retire() }
+    }
+    let previous = std.mem.replace(mut a.mcp, mcp.Pool {})
+    previous.release()
+}
+
+priv fn interested(s: mcp.Server, wait: WaitFor, loaded: Set<str>, target: str) -> bool {
+    if s.job == 0 || s.state != .Connecting || wait == .Available { return false }
+    if wait == .Server { return target == "mcp__${mcp.normalized(s.name)}" }
+    if wait == .All || s.config.has_exposure(.Direct) { return true }
+    let prefix = "mcp__${mcp.normalized(s.name)}__"
+    for name in loaded.items_view() {
+        if name.starts_with(prefix) || mcp.resource_tool(name) { return true }
+    }
+    false
+}
+
+/// Wait up to ten seconds for tools that need to be in the first request.
+/// Other servers arrive asynchronously, unless a tool needs their catalogs.
+pub fn Agent.connections(mut a: Agent, wait: WaitFor = .Available, target: str = "") needs { Runtime, Interaction } fails { Problem } {
+    if a.mcp.servers.is_empty() { return }
+    if wait == .Direct { retry_sign_ins(mut a) }
+    let mode = if wait == .Direct && a.mcp.waited { WaitFor.Available } else { wait }
+    if wait == .Direct { a.mcp.waited = true }
+    let deadline = std.sys.Clock.now() + if mode == .Direct { 10_000_000_000 } else { 60_000_000_000 }
+    let changed = false
+    loop {
+        let block = false
+        for i in 0..a.mcp.servers.len() {
+            let job = a.mcp.servers[i].job
+            if job == 0 { continue }
+            if a.mcp.servers[i].state == .Connected {
+                if mcp.Connections.since(job, a.mcp.servers[i].revision) is .Some(update) {
+                    update.config = a.mcp.servers[i].config.clone()
+                    update.last_warning = a.mcp.servers[i].last_warning.clone()
+                    update.expose()
+                    a.mcp.edit()
+                    a.mcp.servers[i] = move update
+                    changed = true
+                }
+                continue
+            }
+            if a.mcp.servers[i].state != .Connecting { continue }
+            let result = mcp.Connections.result(job) ?? {
+                a.mcp.servers[i].state = .Disconnected
+                a.mcp.servers[i].error = "The session retired this MCP connection."
+                changed = true
+                continue
+            }
+            if move result is .Some(server) {
+                a.mcp.edit()
+                a.mcp.servers[i] = move server
+                changed = true
+            } else if interested(a.mcp.servers[i], mode, a.mcp.loaded, target) { block = true }
+        }
+        if !block { break }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            if mode == .Direct {
+                Interaction.present(.Notify { message: "MCP servers are still connecting; their tools become available once connected." })?
+            }
+            break
+        }
+        if a.phase != .Idle {
+            a.poll()?
+            if a.aborted || a.shutting_down { break }
+            if a.tool_deadline != 0 && now >= a.tool_deadline { break }
+        }
+        mcp.Connections.wait(std.num.min(15, (deadline - now + 999999) / 1000000))
+    }
+    if changed { a.rebuild_tools()? }
+    if changed || wait == .Direct { report_servers(mut a)? }
+    if wait is .All | .Server && a.phase != .Idle {
+        if a.aborted || a.shutting_down { fail problem("Operation aborted") }
+        if a.tool_deadline != 0 && std.sys.Clock.now() >= a.tool_deadline { fail problem("Script timed out.") }
+    }
+}
+
+priv fn request_catalogs(mut a: Agent) needs { mcp.Connections } {
+    for s in mut a.mcp.servers {
+        if !s.dirty || s.state != .Connected { continue }
+        s.dirty = false
+        mcp.Connections.changed(s.job)
+    }
+}
+
+priv fn retry_sign_ins(mut a: Agent) needs { Runtime } {
+    if a.mcp.shared { return }
+    for server in mut a.mcp.servers {
+        if server.state != .NeedsAuth || !server.config.supports_oauth() { continue }
+        if server.rejected_grant == grant_revision(server) { continue }
+        server.connect(a.config.paths, a.registry.auth, true)
+        a.mcp.waited = false
+    }
+}
+
+priv fn demotions(pool: mcp.Pool, i: u64) -> Vec<str> {
+    pool.tools(i) { table =>
+        [t.name.clone() for t in table if t.exposure == .Codemode && pool.servers[i].config.expose(t.name) == .Direct]
+    }
+}
+
+priv fn report_servers(mut a: Agent) needs { Interaction } fails { Problem } {
+    if a.mcp.shared { return }
+    let lines: Vec<str> = []
+    let code = false
+    let search = false
+    for i in 0..a.mcp.servers.len() {
+        let s = a.mcp.servers[i]
+        if !s.config.enabled { continue }
+        code = code || s.config.has_exposure(.Codemode)
+        search = search || s.config.has_exposure(.Deferred)
+        let text = ""
+        if s.state == .NeedsAuth { text = "needs sign-in" }
+        else if s.state == .Failed { text = "failed: ${s.error.split("\n")[0]}" }
+        else if s.state == .Connected {
+            let demoted = demotions(a.mcp, i)
+            code = code || !demoted.is_empty()
+            if !demoted.is_empty() {
+                text = "${std.text.join(demoted, ", ")} only reachable from codemode (parameter names providers reject)"
+            }
+        }
+        if text == s.last_warning { continue }
+        if !text.is_empty() { lines.push("  ${s.name}: $text") }
+        a.mcp.servers[i].last_warning = text
+    }
+    if !a.mcp.reachability_warned && (code || search) && !enabled(a, "codemode") && !enabled(a, "tool_search") {
+        a.mcp.reachability_warned = true
+        let why = if code && !a.mcp.auto_code && a.config.plugins.has(.CodeMode) { " (autoEnableCodemode is false)" } else { "" }
+        let text = "MCP tools are only reachable from the codemode or tool_search tool, but neither is active$why; they cannot be called."
+        Interaction.present(.Notify { message: text, level: "warning" })?
+    }
+    if !lines.is_empty() {
+        let text = "MCP servers need attention:\n${std.text.join(lines, "\n")}\nRun /mcp to fix."
+        Interaction.present(.Notify { message: text, level: "warning" })?
+    }
+}

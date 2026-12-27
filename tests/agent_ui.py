@@ -1,0 +1,254 @@
+"""Live native Activity uses the same worker pool as RPC."""
+import json
+import re
+import threading
+import unittest
+
+import terminal
+from subagents import Tree, content, launch, start
+
+
+class Activity(Tree):
+    terminal = terminal.TerminalTests.terminal
+
+    def test_live_wait_tracks_child_without_opening_activity(self):
+        self.wait_children = True
+
+        def watch(_peer, request):
+            run = re.search(r"agent-[0-9a-z]{10}", content(request))[0]
+            return "agent_await", {"runIds": [run], "timeoutSeconds": 6}
+
+        self.scripts = [start(launch(name="Waiter")), watch]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("launch\r")
+            tty.wait("Waiter · running")
+            self.assertTrue(self.arrived.wait(2))
+            self.release.set()
+            tty.wait("Done ✓")
+            self.assertEqual(len(self.children), 1)
+
+    def test_selective_subagents_keep_conversation_and_reply_without_cosmic_ui(self):
+        self.scripts = [start(launch(name="Navigator"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which branch?"}), None]
+        with self.terminal("--no-session", "--approve", "--plugins", "subagents", rows=52) as tty:
+            tty.send("launch\r")
+            tty.wait("Which branch?")
+            tty.send("/subagents\r")
+            tty.wait("Question for parent")
+            tty.send("o")
+            tty.wait("Assigned task:")
+            tty.wait("reply to agent-")
+            tty.send("trunk\r")
+            tty.wait("completed")
+            self.assertIn("Parent reply: trunk", content(self.children[-1]))
+            tty.send("\x1b")
+            tty.wait("Activity")
+            tty.send("q")
+            tty.wait("Done ✓")
+            self.assertNotIn("▤".encode(), tty.log)
+
+    def test_reply_receipts_follow_the_selected_branch(self):
+        self.scripts = [start(launch(name="Scout"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which branch?"}), None]
+        sessions = self.dir / "sessions"
+        with self.terminal("--session-dir", str(sessions), "--approve", rows=68) as tty:
+            tty.send("investigate\r")
+            tty.wait("Scout asks: Which branch?")
+            tty.send("/subagents\r")
+            tty.wait("Activity")
+            tty.send("o")
+            tty.wait("reply to agent-")
+            tty.send("trunk\r")
+            tty.wait("completed")
+            tty.send("\x1b")
+            tty.wait("Activity")
+            tty.send("q")
+            tty.wait("agent question Scout · answered")
+            self.assertIn("Parent reply: trunk", content(self.children[-1]))
+        path, = sessions.glob("*.jsonl")
+        records = [json.loads(line) for line in path.read_text().splitlines()]
+        answer, = [row for row in records if row.get("customType") == "pi-subagents-question-answer"]
+        self.assertEqual(answer["type"], "custom")
+        self.assertEqual(set(answer["data"]), {"questionId"})
+        with self.terminal("--session", str(path), "--approve", rows=68) as tty:
+            tty.wait("agent question Scout · answered")
+            self.assertNotIn(b"Scout asks:", tty.log)
+        # Keep the answered branch in the log, moving the leaf to a sibling.
+        with path.open("a") as stream:
+            stream.write(json.dumps(dict(answer, id="bca45678", customType="unrelated", data={})) + "\n")
+        with self.terminal("--session", str(path), "--approve", rows=68) as tty:
+            tty.wait("agent question Scout")
+            self.assertNotIn(b"Scout asks:", tty.log)
+            self.assertNotIn(b"answered", tty.log)
+
+    def test_reload_stops_workers_without_a_second_turn(self):
+        self.scripts = [start(launch(name="Unfinished"))]
+        self.wait_children = True
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Ship?"})]
+        with self.terminal("--approve", rows=65) as tty:
+            tty.send("launch\r")
+            # Make the question its own parent turn. Otherwise the first
+            # "Done" can still be on screen while that request is in flight.
+            tty.wait("Done ✓")
+            self.assertEqual(len(self.roots), 2)
+            tty.start = len(tty.log)
+            self.release.set()
+            tty.wait("Unfinished asks: Ship?")
+            tty.until(lambda: len(self.roots) == 3, "question delivered to the parent")
+            self.assertIn("Question from agent-", content(self.roots[-1]))
+            tty.wait("Done ✓")
+            before = len(self.roots)
+            tty.send("/reload\r")
+            tty.wait("Reloaded skills")
+            tty.wait("subagents stopped Unfinished · on reload")
+            self.assertEqual(len(self.roots), before)
+            tty.send("what happened?\r")
+            tty.wait("Done ✓")
+            self.assertIn("Reloading blood pi stopped 1 subagent", content(self.roots[-1]))
+            self.assertEqual(len(self.roots), before + 1)
+
+    def test_live_question_view_and_draft(self):
+        self.scripts = [start(launch(name="Inspector"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which branch?"}), None]
+        with self.terminal("--no-session", "--approve", rows=52) as tty:
+            tty.send("investigate\r")
+            tty.wait("Which branch?")
+            tty.send("/subagents\r")
+            tty.wait("Activity")
+            tty.wait("Inspector")
+            tty.send("o")
+            tty.wait("reply to agent-")
+            tty.wait("Assigned task:")
+            tty.send("trunk")
+            tty.wait("trunk")
+            tty.send("\x1b")
+            tty.wait("Activity")
+            tty.send("o")
+            tty.wait("trunk")
+            tty.send("\r")
+            tty.wait("completed")
+            tty.wait("Done ✓")
+            self.assertIn("Parent reply: trunk", content(self.children[-1]))
+            tty.send("\x0f")
+            tty.wait("Reply")
+            tty.wait("trunk")
+            tty.send("\x1b")
+            tty.wait("Activity")
+            tty.send("e")
+            tty.wait("Rename")
+            tty.send("\x15Analyst\r")
+            tty.wait("Renamed agent-")
+            tty.wait("Analyst")
+            tty.send("q")
+            tty.wait("Done ✓")
+
+    def test_guidance_typed_before_completion_needs_review_to_resume(self):
+        self.scripts = [start(launch(name="Guide"))]
+        self.wait_children = True
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("inspect\r")
+            tty.wait("Guide")
+            self.assertTrue(self.arrived.wait(2))
+            tty.send("/subagents\r")
+            tty.wait("Activity")
+            tty.send("o")
+            tty.wait("message agent-")
+            tty.send("inspect one more file")
+            tty.wait("inspect one more file")
+            self.release.set()
+            tty.wait("resume agent-")
+            tty.send("\r")
+            tty.wait("Agent changed")
+            self.assertEqual(len(self.children), 1)
+            tty.send("\r")
+            tty.wait("resumed")
+            tty.wait("completed")
+            self.assertEqual(len(self.children), 2)
+            self.assertIn("inspect one more file", content(self.children[-1]))
+            tty.send("\x04")
+            tty.wait("Activity")
+            tty.send("q")
+            tty.wait("Done ✓")
+
+    def test_parent_keeps_consuming_while_conversation_is_open(self):
+        held = threading.Event()
+        def slow_parent(_response, _body):
+            held.set()
+            self.release.wait(8)
+            return "write", {"path": "advanced", "content": "foreground complete"}
+        after_tool = threading.Event()
+        def finished(_response, _body):
+            after_tool.set()
+        self.scripts = [start(launch(name="Scout")), slow_parent, finished]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Branch name?"}), None]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("run in parallel\r")
+            tty.wait("Scout")
+            tty.wait("waiting for reply")
+            self.assertTrue(held.wait(2))
+            self.assertTrue(self.arrived.wait(2))
+            tty.send("/subagents\r")
+            tty.wait("Activity")
+            tty.wait("Branch name?")
+            tty.send("o")
+            tty.wait("reply to agent-")
+            tty.send("pending")
+            tty.wait("pending")
+            self.release.set()
+            self.assertTrue(after_tool.wait(3))
+            self.assertEqual((self.cwd / "advanced").read_text(), "foreground complete")
+            tty.send(" reply\r")
+            tty.wait("completed")
+            self.assertIn("pending reply", content(self.children[-1]))
+            tty.send("\x04")
+            tty.wait("Activity")
+            tty.send("q")
+            tty.wait("Done ✓")
+
+    def test_completion_wakes_idle_editor_with_partial_input(self):
+        self.scripts = [start(launch(name="Background inspector")), None, None, ("read", {"path": "note.txt"})]
+        self.wait_children = True
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("Done ✓")
+            self.assertTrue(self.arrived.wait(4))
+            tty.send("keep this")
+            tty.wait("keep this")
+            self.release.set()
+            # This must work with no further input on stdin. A notification
+            # can arrive on the second poller token while stdin is empty.
+            tty.wait("report Background inspector")
+            tty.wait("Done ✓")
+            tty.send(" draft")
+            tty.wait("keep this draft")
+            tty.send("\r")
+            tty.wait("note.txt")
+            self.assertTrue(any("keep this draft" in content(req) for req in self.roots))
+
+    def test_interrupt_resume_and_stop(self):
+        self.scripts = [start(launch(name="Runner"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": q})
+                            for q in ["First question?", "Follow up?"]]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("First question?")
+            tty.send("/activity\r")
+            tty.wait("Activity")
+            tty.send("i")
+            tty.wait("Interrupt Runner?")
+            tty.send("y")
+            tty.wait("paused")
+            tty.send("u")
+            tty.wait("Resume Runner")
+            tty.send("try again\r")
+            tty.wait("Follow up?")
+            tty.send("x")
+            tty.wait("Stop Runner and its subagents?")
+            tty.send("y")
+            tty.wait("cancelled")
+            tty.send("q")
+            tty.wait("Done ✓")
+
+
+if __name__ == "__main__":
+    unittest.main()

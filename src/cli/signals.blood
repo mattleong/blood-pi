@@ -1,0 +1,74 @@
+namespace pi
+
+/// Noninteractive clients can be blocked on stdin for the lifetime of an
+/// RPC session. A watched signal wakes that same wait and lets the owner
+/// close the agent and join all workers before returning a process status.
+pub service Termination {
+    fn status() -> u8
+    fn readable(timeout_ms: i32) -> bool
+}
+
+pub layer Termination.None: Termination needs { std.sys.Poll } {
+    fn status() -> u8 { 0 }
+    fn readable(timeout_ms: i32) -> bool { input_ready(timeout_ms) }
+}
+
+priv fn release_status(move code: std.sync.Mutex<u8>) { let _ = std.sync.Mutex.into_inner(move code) }
+
+priv fn release_signals(move signals: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    std.sys.Signals.close(move signals) ?? ()
+}
+
+priv layer Termination.Process(move signals: std.sys.SignalWatcher): Termination needs { std.sys.Signals, std.sys.Poll } {
+    defer release_signals(move signals)
+    let code: std.sync.Mutex<u8> = std.sync.Mutex.new<u8>(0)
+    defer release_status(move code)
+    fn status() -> u8 {
+        code.with { mut value =>
+            if value != 0 { return value }
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(signal) {
+                value = (128 + signal.number()).to_u8()
+            }
+            value
+        }
+    }
+    fn readable(timeout_ms: i32) -> bool {
+        let descriptor = std.sys.Signals.poll_fd(signals)
+        let timeout = if descriptor.is_none() && timeout_ms < 0 { 100 } else { timeout_ms }
+        input_ready(timeout, descriptor)
+    }
+}
+
+priv fn interrupt(mut agent: Agent) -> bool needs { Termination } {
+    if Termination.status() == 0 { return false }
+    agent.aborted = true
+    agent.shutting_down = true
+    true
+}
+
+priv layer Interaction.Output(json: bool): Interaction needs { std.sys.Stdio, Termination } {
+    fn tool_updates() -> bool { json }
+    fn replay_events() -> bool { json }
+    fn emit(event: Event) fails { Problem } {
+        if json { output("${std.json.encode(event)}\n")? }
+    }
+    fn poll(mut agent: Agent) { let _ = interrupt(mut agent) }
+    fn present(action: ui.Action) { if action is .Notify { message, .. } { std.sys.Stdio.eprintln(message) } }
+}
+
+priv fn noninteractive(mut agent: Agent, move prompts: Vec<Prompt>, mut timing: StartupTimings) -> u8 needs { Runtime, std.sys.Signals } fails { Problem } {
+    let signals = std.sys.Signals.open([.Term, .Hup, .Int, .Quit]) catch { e => fail io_problem(e) }
+    provide { Termination.Process(move signals) } {
+        let result = supervised() {
+            if agent.options.mode == .Rpc {
+                provide { Inbox.Lines, Interaction.Rpc } { try run_rpc(mut agent, mut timing) }
+            } else {
+                let json = agent.options.mode == .Json
+                provide { Interaction.Output(json) } { try run_print(mut agent, move prompts, mut timing) }
+            }
+        }
+        let status = Termination.status()
+        if status != 0 { return status }
+        result?
+    }
+}

@@ -1,0 +1,154 @@
+namespace pi.codemode
+
+/// Build one discovery reply, sharing namespace headings and named type
+/// declarations across all requested names and searches.
+priv struct Answer {
+    blocks: Vec<str> = [],
+    headers: Set<str> = Set.new(),
+    types: Types = Types {},
+}
+
+priv fn Answer.header(mut answer: Answer, space: Namespace, empty: bool) -> str {
+    if !answer.headers.insert(space.name.clone()) { return "" }
+    let title = "// ${space.name}"
+    if space.pending && empty {
+        title.push(" (connecting: its tools are not listed yet; a call to one by name waits for it)")
+    }
+    let text = std.text.join(std.text.split_whitespace(space.instructions), " ")
+    if text.is_empty() { return title }
+    if pi.kernel.units(text) > 400 { return "$title (instructions: describeNamespace(\"${space.name}\"))" }
+    "$title\n// ${escaped(text)}"
+}
+
+priv fn Answer.describe(mut answer: Answer, c: Catalog, item: pi.ai.Tool, coverage: Coverage) -> str {
+    let head = if c.namespace_for(item.name) is .Some(space) { answer.header(space, false) } else { "" }
+    let text = answer.types.signature(item, coverage)
+    if head.is_empty() { text } else { "$head\n$text" }
+}
+
+priv fn Answer.fit(mut answer: Answer, c: Catalog, space: Namespace, detail: Coverage) -> bool {
+    let group = c.within(space.name)
+    let head = answer.header(space, group.is_empty())
+    let rows: Vec<str> = []
+    if !head.is_empty() { rows.push(head.clone()) }
+    let trial = answer.types.clone()
+    let size = pi.kernel.units(head)
+    for entry in group {
+        let line = trial.signature(entry.tool, detail)
+        if !rows.is_empty() { size += 1 }
+        size += pi.kernel.units(line)
+        if size > 6000 {
+            if !head.is_empty() { let _ = answer.headers.remove(space.name) }
+            return false
+        }
+        rows.push(move line)
+    }
+    answer.types = move trial
+    answer.blocks.push(std.text.join(rows, "\n"))
+    true
+}
+
+priv fn Answer.list_space(mut answer: Answer, c: Catalog, ns: Namespace) {
+    if answer.fit(c, ns, .Full) || answer.fit(c, ns, .Summary) { return }
+    let group = c.within(ns.name)
+    let lines: Vec<str> = []
+    let title = answer.header(ns, group.is_empty())
+    if !title.is_empty() { lines.push(move title) }
+    let prefix = "${ns.name}__"
+    let names: Vec<str> = []
+    let examples: Vec<str> = []
+    let local = true
+    for entry in group {
+        let name = entry.tool.name.clone()
+        if name.starts_with(prefix) { name = name[prefix.len()..].clone() } else { local = false }
+        if examples.len() < 2 { examples.push(std.json.encode(name)) }
+        names.push(move name)
+    }
+    let call = if local { ", called as tools.${identifier(prefix)}<name>(args)" } else { "" }
+    lines.push("// ${names.len()} tools$call. Signatures, several names at once: api(${std.text.join(examples, ", ")}); search: api({ query: \"what you want to do\", namespace: \"${ns.name}\" }).")
+    lines.push(std.text.join(names, ", "))
+    answer.blocks.push(std.text.join(lines, "\n"))
+}
+
+priv fn Answer.search(mut answer: Answer, c: Catalog, query: str, scope: Option<str>, limit: u64) {
+    let within = ""
+    let where_text = ""
+    if scope is .Some(name) {
+        let ns = c.space(name) ?? { answer.blocks.push("// no namespace named \"$name\""); return }
+        if answer.fit(c, ns, .Full) { return }
+        within = ns.name.clone()
+        where_text = " in $name"
+    }
+    let found = pi.mcp.rank(c.within(within), query, limit)
+    if found.is_empty() { answer.blocks.push("// nothing matches \"$query\"$where_text") }
+    else {
+        let rows: Vec<str> = ["// best matches for \"$query\"$where_text"]
+        for i in 0..found.len() {
+            if i < 2 { rows.push(answer.describe(c, found[i], .Hit)) }
+            else { rows.push(short_call(found[i])) }
+        }
+        if found.len() > 2 { rows.push("// full signatures: api(\"<name>\")") }
+        answer.blocks.push(std.text.join(rows, "\n"))
+    }
+    let pending: Vec<str> = []
+    for space in c.spaces {
+        if !space.pending || !within.is_empty() && within != space.name { continue }
+        if c.within(space.name).is_empty() { pending.push(space.name.clone()) }
+    }
+    if !pending.is_empty() {
+        answer.blocks.push("// not searched, still connecting: ${std.text.join(pending, ", ")}; look again in a later script, or call a tool by name")
+    }
+}
+
+priv fn Catalog.named(c: Catalog, name: str) -> Vec<u64> {
+    let wanted = loose(name)
+    let full: Vec<u64> = []
+    let prefixed: Vec<u64> = []
+    let suffixes: Vec<u64> = []
+    for i in 0..c.tools.len() {
+        let key = c.tools[i].tool.name
+        let id = loose(key)
+        if id == wanted { full.push(i); continue }
+        if c.namespace_for(key) is .Some(ns) && wanted == "${loose(ns.name)}__$id" { prefixed.push(i) }
+        if suffixes.len() < 5 && id.ends_with("__$wanted") { suffixes.push(i) }
+    }
+    if !full.is_empty() { full } else if !prefixed.is_empty() { prefixed } else { suffixes }
+}
+
+priv fn Answer.add(mut answer: Answer, c: Catalog, arg: std.json.Value) {
+    if arg.is_object() {
+        let query = pi.wire.text(arg, "query").trim()
+        let ns = pi.wire.field(arg, "namespace").as_str()
+        let count = pi.wire.field(arg, "limit").as_f64() ?? 0.0
+        let limit = if count > 0.0 { std.f64.ceil(if count > 1000000.0 { 1000000.0 } else { count }).to_u64() } else { 6 }
+        if !query.is_empty() { answer.search(c, query, ns, limit) }
+        else if ns is .Some(name) {
+            if c.space(name) is .Some(space) { answer.list_space(c, space) }
+            else { answer.blocks.push("// no namespace named \"$name\"") }
+        } else { answer.blocks.push("// api() takes tool and namespace names, { query, namespace?, limit? } and { namespace }") }
+        return
+    }
+    let name = arg.as_str() ?? arg.encode()
+    if c.space(name) is .Some(space) { answer.list_space(c, space); return }
+    let matches = c.named(name)
+    if matches.is_empty() {
+        answer.blocks.push("// no namespace or tool named \"$name\"; searching instead")
+        answer.search(c, name, .None, 6)
+        return
+    }
+    let output: Vec<str> = []
+    for i in matches { output.push(answer.describe(c, c.tools[i].tool, .Full)) }
+    answer.blocks.push(std.text.join(output, "\n"))
+}
+
+pub fn Catalog.api(c: Catalog, args: Vec<std.json.Value>) -> str {
+    let answer = Answer {}
+    for arg in args {
+        if arg.is_array() {
+            for value in pi.wire.items(arg.clone()) { answer.add(c, value) }
+        } else { answer.add(c, arg) }
+    }
+    let text = answer.types.lines()
+    text.append_move(move answer.blocks)
+    std.text.join(text, "\n\n")
+}

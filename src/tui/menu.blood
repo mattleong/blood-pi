@@ -1,0 +1,336 @@
+namespace pi.tui
+
+pub struct Choice {
+    pub key: str,
+    pub title: str,
+    pub detail: str = "",
+    pub indent: str = "",
+    pub help: str = "",
+    pub tags: str = "",
+    pub scope: str = "",
+    pub checked: Option<bool> = .None,
+    pub model: Option<ModelRank> = .None,
+}
+
+pub fn Choice.item(key: str, title: str, detail: str = "") -> Choice {
+    Choice { key: key.clone(), title: title.clone(), detail: detail.clone() }
+}
+
+@derive(Copy, Eq)
+pub enum MenuOp {
+    Projects, Paths, Sort, Names, Rename, Delete,
+    Search, Copy, Label, Timestamps, Fold, Unfold, Default, NoTools, User, Labeled, All, Next, Previous,
+    EnableAll, Clear, Save, Provider, Earlier, Later,
+}
+
+pub enum Decision {
+    Pending,
+    Accept { key: str, query: str = "" },
+    Run { op: MenuOp, key: str, query: str },
+    Cancel,
+    Shortcut { name: str },
+}
+
+pub struct Menu {
+    pub dirty: bool = true,
+    pub model_picker: bool = false,
+    pub clear_query: bool = false,
+    pub status: str = "",
+    pub title: str = "",
+    pub hint: str = "",
+    pub instructions: Vec<(str, str)> = [],
+    pub choices: Vec<Choice> = [],
+    pub visible: Vec<u64> = [],
+    pub selected: u64 = 0,
+    pub max_rows: u64 = 10,
+    pub query: Editor,
+    pub searchable: bool = true,
+    pub vi: bool = false,
+    pub search_active: bool = false,
+    pub settings: bool = false,
+    pub tabs: bool = false,
+    pub tree: bool = false,
+    pub shortcuts: Vec<(str, MenuOp)> = [],
+    pub sessions: Vec<SessionFields> = [],
+    pub order: SessionSort = .Recent,
+    pub wrap: bool = true,
+    pub sample: Option<std.Box<Sample>> = .None,
+}
+
+pub fn Menu.new(move choices: Vec<Choice>, title: str = "", initial: str = "") -> Menu {
+    let visible = [i for i in 0..choices.len()]
+    let selected = if initial.is_empty() { 0 } else { choices.find_index { item => item.key == initial } ?? 0 }
+    Menu { choices, visible, selected, title: title.clone(), query: Editor.new() }
+}
+
+pub fn Menu.filter(mut menu: Menu, pattern: str) {
+    let previous = menu.selected
+    menu.selected = 0
+    menu.visible = if !menu.sessions.is_empty() { filter_sessions(menu.sessions, pattern, menu.order) }
+        else if menu.tree { tree_filter(menu.choices, pattern) }
+        else { fuzzy_filter(menu.choices, pattern) }
+    if menu.model_picker && pattern.is_empty() && !menu.visible.is_empty() {
+        menu.selected = std.num.min(previous, menu.visible.len() - 1)
+    }
+}
+
+pub fn Menu.restore(mut menu: Menu, query: str, key: str) {
+    menu.query.reset(query)
+    menu.filter(query)
+    if !key.is_empty() { menu.selected = menu.visible.find_index { i => menu.choices[i].key == key } ?? 0 }
+}
+
+pub fn Menu.current(menu: Menu) -> Option<Choice> {
+    let i = menu.visible.get(menu.selected) ?? return .None
+    .Some(menu.choices[i].clone())
+}
+
+pub fn Menu.step(mut menu: Menu, delta: i64) {
+    let n = menu.visible.len()
+    if n == 0 { return }
+    if menu.wrap && delta == -1 { menu.selected = (menu.selected + n - 1) % n }
+    else if menu.wrap && delta == 1 { menu.selected = (menu.selected + 1) % n }
+    else { menu.selected = std.num.clamp(menu.selected.to_i64() + delta, 0, n.to_i64() - 1).to_u64() }
+}
+
+pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -> Decision needs { pi.tui.Dictionary } {
+    let name = input.name()
+    let action = keys.action("tui.select", name)
+    if input is .Mouse(event) {
+        if event.button == .Up { menu.step(-1) }
+        if event.button == .Down { menu.step(1) }
+        return .Pending
+    }
+    if menu.clear_query && keys.matches("app.clear", name) && !menu.query.text.is_empty() {
+        menu.query.reset("")
+        menu.filter("")
+        return .Pending
+    }
+    if menu.vi && menu.search_active && action == "cancel" {
+        menu.search_active = false
+        menu.query.reset("")
+        menu.filter("")
+        return .Pending
+    }
+    if menu.vi && !menu.search_active {
+        if name == "j" { menu.step(1); return .Pending }
+        if name == "k" { menu.step(-1); return .Pending }
+        if name == "q" { return .Cancel }
+        if name == "/" && menu.searchable { menu.search_active = true; return .Pending }
+    }
+    if !menu.shortcuts.is_empty() {
+        let key = if (input is .Text(text) | .RepeatText(text)) && text.len() == 1 && text.byte(0) >= 'A' && text.byte(0) <= 'Z' {
+            "shift+${std.text.lower(text)}"
+        } else { name.clone() }
+        for (binding, op) in menu.shortcuts {
+            if !keys.matches(binding, key) { continue }
+            if binding == "app.session.deleteNoninvasive" && !menu.query.text.is_empty() { break }
+            let selected = if menu.current() is .Some(item) { item.key.clone() } else { "" }
+            return .Run { op, key: selected, query: menu.query.text.clone() }
+        }
+    }
+    if menu.tree {
+        if action == "cancel" && !menu.query.text.is_empty() {
+            let key = if menu.current() is .Some(row) { row.key.clone() } else { "" }
+            menu.query.reset("")
+            return .Run { op: .Search, key, query: "" }
+        }
+        if keys.matches("tui.editor.cursorLeft", name) { menu.step(-menu.max_rows.to_i64()); return .Pending }
+        if keys.matches("tui.editor.cursorRight", name) { menu.step(menu.max_rows.to_i64()); return .Pending }
+    }
+    if keys.matches("tui.input.tab", name) && menu.tabs { return .Shortcut("tab") }
+    if name == "eof" || action == "cancel" { return .Cancel }
+    if action == "confirm" || menu.settings && name == "space" {
+        let choice = menu.current() ?? return .Pending
+        return .Accept { key: choice.key, query: menu.query.text.clone() }
+    }
+    match action {
+        "up" => menu.step(-1),
+        "down" => menu.step(1),
+        "pageUp" => menu.step(-menu.max_rows.to_i64()),
+        "pageDown" => menu.step(menu.max_rows.to_i64()),
+        _ if name == "tab" => menu.step(1),
+        _ if name == "shift+tab" => menu.step(-1),
+        _ => {
+            if menu.vi && menu.searchable { menu.search_active = true }
+            let before = menu.query.text.clone()
+            if menu.searchable && menu.query.handle(input, keys, columns) {
+                if menu.query.text == before { return .Pending }
+                let pattern = menu.query.text.clone()
+                if menu.tree {
+                    let key = if menu.current() is .Some(row) { row.key.clone() } else { "" }
+                    return .Run { op: .Search, key, query: move pattern }
+                }
+                menu.filter(pattern)
+            }
+        },
+    }
+    .Pending
+}
+
+pub fn Menu.start(menu: Menu, max: u64) -> u64 {
+    let count = menu.visible.len()
+    if max >= count { return 0 }
+    std.num.min(count - max, std.num.max(menu.selected, max / 2) - max / 2)
+}
+
+pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64) -> Vec<str> {
+    if width < 4 || max == 0 { return [] }
+    let lines: Vec<str> = []
+    let start = menu.start(max)
+    let end = std.num.min(start + max, menu.visible.len())
+    let title_width: u64 = if menu.settings { 32 } else { 0 }
+    for i in start..end {
+        let item = menu.choices[menu.visible[i]]
+        let indent = if menu.query.text.trim().is_empty() { std.text.str_width(item.indent) } else { 0 }
+        title_width = std.num.max(title_width, std.text.str_width(item.title) + indent)
+    }
+    title_width = std.num.min(title_width, width / 2)
+    for i in start..end {
+        let choice = menu.choices[menu.visible[i]]
+        let marker = if choice.checked == .Some(true) { "✓ " } else if choice.checked.is_some() { "  " } else { "" }
+        let lead = if menu.query.text.trim().is_empty() { choice.indent.clone() } else { "" }
+        let title = "$marker$lead${line(choice.title)}"
+        let row = if i == menu.selected { "→ " } else { "  " }
+        let role = if i == menu.selected { "accent" } else { "text" }
+        if choice.detail.is_empty() || width < title_width + 6 {
+            row.push(clip(title, width - 2))
+            lines.push(theme.paint(role, row))
+        } else {
+            row.push(pad(title, title_width))
+            let detail = clip(line(choice.detail), width - title_width - 4)
+            lines.push("${theme.paint(role, row)}  ${theme.paint("muted", detail)}")
+        }
+    }
+    if menu.visible.is_empty() {
+        let message = if menu.model_picker { "  No matching models" } else { "  No matches" }
+        lines.push(theme.paint("muted", clip(message, width)))
+    }
+    if menu.visible.len() > max {
+        lines.push(theme.paint("muted", clip("  (${menu.selected + 1}/${menu.visible.len()})", width)))
+    }
+    lines
+}
+
+/// Scroll the search field around the insertion point. Treat double-width
+/// glyphs and combining sequences as a single caret cell.
+priv fn query_line(editor: Editor, cells: u64) -> str {
+    if cells == 0 { return "" }
+    let prompt = if cells > 3 { "> " } else { "" }
+    let room = cells - prompt.len()
+    let right = if editor.at < editor.text.len() { std.text.next_grapheme(editor.text, editor.at) } else { editor.at }
+    let caret = if right > editor.at { line(editor.text[editor.at..right]) } else { " " }
+    if width(caret) > room || caret.is_empty() { caret = " " }
+    let start = editor.at
+    let n = width(caret)
+    while start > 0 {
+        let i = std.text.prev_grapheme(editor.text, start)
+        n += width(line(editor.text[i..start]))
+        if n > room { break }
+        start = i
+    }
+    let before = line(editor.text[start..editor.at])
+    let after = clip(line(editor.text[right..]), room - width(before) - width(caret), "")
+    "$prompt$before$REVERSE$caret$RESET$after"
+}
+
+priv fn hints(menu: Menu, cells: u64) -> Vec<str> {
+    if menu.hint.is_empty() || cells < 3 { return [] }
+    if !menu.tree && menu.instructions.is_empty() { return [clip("  ${line(menu.hint)}", cells)] }
+    let rows: Vec<str> = []
+    let row = ""
+    for command in line(menu.hint).split(" · ") {
+        let joined = if row.is_empty() { command.clone() } else { "$row · $command" }
+        if width(joined) > cells && !row.is_empty() { rows.push(move row); row = command.clone() }
+        else { row = joined }
+    }
+    if !row.is_empty() { rows.push(move row) }
+    [clip(r, cells) for r in rows]
+}
+
+/// Keep the end of a path visible on small screens. A decision to trust
+/// a folder can apply to more than the project currently being viewed.
+priv fn scope_rows(menu: Menu, size: Size) -> Vec<str> {
+    let .Some(choice) = menu.current() else { return [] }
+    if choice.scope.is_empty() || size.columns == 0 { return [] }
+    let text = line(choice.scope)
+    let spans = wrap_ranges(text, size.columns, false, .Cells)
+    let room = std.num.max(1, std.num.max(14, size.rows) - 13)
+    let rows: Vec<str> = []
+    let start = spans.len() - std.num.min(spans.len(), room)
+    for i in start..spans.len() {
+        let span = spans[i]
+        let row = text[span.start..span.end].clone()
+        if start > 0 && i == start { row = clip("…$row", size.columns).clone() }
+        rows.push(move row)
+    }
+    rows
+}
+
+pub fn Menu.rows(menu: Menu, theme: Theme, size: Size) -> Vec<str> {
+    let width = size.columns
+    let rule = theme.paint("border", std.text.repeat("─", width))
+    let rows: Vec<str> = [rule.clone()]
+    if !menu.title.is_empty() { rows.push(""); rows.push(theme.paint("muted", clip(line(menu.title), width))) }
+    for text in scope_rows(menu, size) { rows.push(theme.paint("accent", text)) }
+    if menu.searchable && (!menu.vi || menu.search_active || !menu.query.text.is_empty()) {
+        rows.push("")
+        rows.push(query_line(menu.query, width))
+    }
+    rows.push("")
+    let preview = menu.sample.is_some() && size.rows >= 18
+    if !menu.status.is_empty() { rows.push(theme.paint("accent", clip(line(menu.status), width))) }
+    let help = hints(menu, width)
+    let reserved = rows.len() + (if preview { 14 } else { 8 }) + help.len()
+    let count = std.num.min(menu.max_rows, std.num.max(size.rows, reserved + 1) - reserved)
+    rows.append_move(menu.items(theme, width, count))
+    if menu.current() is .Some(choice) && !choice.help.is_empty() {
+        rows.push("")
+        rows.push(theme.paint("muted", clip("  ${line(choice.help)}", width)))
+    }
+    if preview && menu.sample is .Some(sample) && menu.current() is .Some(choice) {
+        rows.push("")
+        rows.append_move(sample.view().rows(choice.key, theme, width))
+    }
+    if !help.is_empty() && rows.len() + help.len() + 1 < size.rows {
+        rows.push("")
+        for text in help { rows.push(theme.paint("dim", text)) }
+    }
+    rows.push(rule)
+    rows
+}
+
+test "menu filters matches and keeps selection within a visible window" {
+    let menu = Menu.new([Choice.item("1", "a"), Choice.item("2", "b"), Choice.item("3", "blue")])
+    menu.filter("b")
+    menu.step(-1)
+    assert menu.current() is .Some(choice) && choice.key == "3"
+    assert menu.start(1) == 1
+    menu.filter("missing")
+    assert menu.current().is_none()
+}
+
+/// Filtering must preserve the order of siblings and their descendants.
+priv fn tree_filter(choices: Vec<Choice>, pattern: str) -> Vec<u64> {
+    let tokens = std.text.split_whitespace(std.text.lower(pattern))
+    if tokens.is_empty() { return [i for i in 0..choices.len()] }
+    let hits: Vec<u64> = []
+    for i in 0..choices.len() {
+        let row = choices[i]
+        let data = std.text.lower("${row.title} ${row.tags}")
+        if (tokens.find_index { term => !data.contains(term) }).is_none() { hits.push(i) }
+    }
+    hits
+}
+
+test "menu search keeps the caret visible within narrow terminals" {
+    let edit = Editor.new()
+    edit.reset("0123456789界xyz")
+    edit.at = 10
+    for n in 0..20 {
+        let row = query_line(edit, n)
+        assert width(plain(row)) <= n
+        if n > 0 { assert row.contains(REVERSE) }
+        if n >= 4 { assert row.contains("${REVERSE}界") }
+    }
+}

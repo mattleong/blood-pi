@@ -1,0 +1,128 @@
+namespace pi
+
+priv fn candidate_label(c: agents.Candidate) -> str {
+    let level = if c.effort is .Some(e) { e.name() } else { "default" }
+    let speed = match c.speed { .Priority => " · fast", .Ultrafast => " · ultrafast", .Normal => "" }
+    "${c.model}:$level$speed · ${c.context.name()} · ${c.access.name()}"
+}
+
+priv fn select_candidate_model(a: Agent, initial: str) -> Option<str> needs { Display } fails { Problem } {
+    let choices: Vec<tui.Choice> = [tui.Choice.item("parent", "Parent model", "Follow the caller")]
+    for model in a.registry.models {
+        if model.kind != .Chat || !a.registry.available.contains(model.provider) { continue }
+        choices.push(tui.Choice.item(model.key(), model.key(), model.name))
+    }
+    choices.push(tui.Choice.item("custom", "Other provider/model…"))
+    let selected = pick_option("Route to model", move choices, initial)? ?? return .None
+    if selected != "custom" { return .Some(selected) }
+    let key = Display.ask("Provider/model", "", false)? ?? return .None
+    if !agents.valid_selector(key) { fail problem("Expected provider/model.") }
+    .Some(key)
+}
+
+priv fn edit_candidate(a: Agent, profile: agents.Profile, move c: agents.Candidate)
+    -> Option<agents.Candidate> needs { Display } fails { Problem } {
+    let selected = ""
+    let hint = "Esc cancels these edits"
+    loop {
+        let effort = if c.effort is .Some(e) { e.name() } else { "default" }
+        let speed = match c.speed { .Normal => "normal", .Priority => "fast", .Ultrafast => "ultrafast" }
+        let items: Vec<tui.Choice> = [
+            tui.Choice.item("model", "Model", c.model), tui.Choice.item("effort", "Effort", effort),
+            tui.Choice.item("context", "Context", c.context.name()), tui.Choice.item("access", "Write intent", c.access.name()),
+            tui.Choice.item("speed", "OpenAI tier", speed), tui.Choice.item("save", "Use this candidate"),
+        ]
+        let key = pick_option("${profile.name()} · candidate", move items, selected, hint)? ?? return .None
+        hint = "Esc cancels these edits"
+        selected = key.clone()
+        match key {
+            "model" => {
+                let selector = select_candidate_model(a, c.model)? ?? continue
+                if selector == c.model { continue }
+                let caps = agents.capabilities(a, selector)
+                let notice = c.change_model(move selector, caps)
+                if !notice.is_empty() { hint = notice }
+            },
+            "effort" => {
+                let levels: Vec<str> = ["default"]
+                if agents.capabilities(a, c.model) is .Some(caps) {
+                    for level in caps.efforts { levels.push(level.name()) }
+                }
+                c.effort = ai.Thinking.parse(pick_text("Thinking effort", levels, effort)? ?? continue)
+            },
+            "context" => {
+                let choice = pick_text("Context", ["auto", "fresh", "fork"], c.context.name())? ?? continue
+                c.context = match choice { "fresh" => .Fresh, "fork" => .Fork, _ => .Auto }
+            },
+            "access" => {
+                let choice = pick_text("Write intent", ["read-only", "writer"], c.access.name())? ?? continue
+                c.access = if choice == "writer" { .Writer } else { .ReadOnly }
+            },
+            "speed" => {
+                let choices: Vec<str> = if agents.capabilities(a, c.model) is .Some(caps) { caps.speeds() } else { ["normal"] }
+                let text = if !choices.contains(speed) { "$speed unavailable · Esc keeps the current setting" }
+                    else { "OpenAI tier" }
+                let choice = pick_text(text, choices, speed)? ?? continue
+                c.speed = match choice { "fast" => .Priority, "ultrafast" => .Ultrafast, _ => .Normal }
+            },
+            _ => return .Some(move c),
+        }
+    }
+}
+
+priv enum RouteEdit { Apply(agents.Route), Reset, Undo }
+
+priv fn edit_profile(mut a: Agent, profile: agents.Profile) needs { App } fails { Problem } {
+    let p = a.native.agents.policy ?? fail problem("Check pi-subagents.json.")
+    let route = p.resolve(profile)
+    let original = agents.latest(a.session)
+    let edit = route_form(a, profile, route, "", false)? ?? return
+    let value: Option<std.json.Value> = match edit {
+        .Apply(next) => .Some(next.value()), .Reset => .None, .Undo => return,
+    }
+    if agents.latest(a.session) != original { fail problem("The current session changed. Open the profile again.") }
+    let data = agents.updated(original, "profiles", profile.name(), value)
+    update_agents(mut a, move data)?
+}
+
+priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, target: str, undo: bool)
+    -> Option<RouteEdit> needs { Display } fails { Problem } {
+    let label = if target.is_empty() { route.source.clone() } else { target.clone() }
+    let draft: Vec<agents.Candidate> = if route.route is .Candidates(choices) { choices.clone() } else { [] }
+    let selected = ""
+    loop {
+        let items: Vec<tui.Choice> = []
+        for i in 0..draft.len() {
+            let type = if i == 0 { "Primary" } else { "Fallback $i" }
+            items.push(tui.Choice.item("$i", type, candidate_label(draft[i])))
+        }
+        if draft.len() < 32 { items.push(tui.Choice.item("add", if draft.is_empty() { "Add a model" } else { "Add fallback" })) }
+        let verb = if target.is_empty() { "Apply to this session" } else { "Save to $target" }
+        if !draft.is_empty() { items.push(tui.Choice.item("save", verb)) }
+        items.push(tui.Choice.item("disable", "Disable this profile"))
+        let reset = if target.is_empty() { "Clear this session's override" } else { "Inherit from the lower scope" }
+        items.push(tui.Choice.item("reset", reset))
+        if undo { items.push(tui.Choice.item("undo", "Undo edits from this visit")) }
+        let key = pick_option("${profile.name()} · $label", move items, selected, "Enter edit · Esc cancel")? ?? return .None
+        selected = key.clone()
+        if key == "save" { return .Some(.Apply(.Candidates(move draft))) }
+        if key == "disable" { return .Some(.Apply(.Disabled)) }
+        if key == "reset" { return .Some(.Reset) }
+        if key == "undo" { return .Some(.Undo) }
+        if key == "add" {
+            if edit_candidate(a, profile, agents.Candidate.builtin(profile))? is .Some(item) { draft.push(item.clone()) }
+            continue
+        }
+        let i = std.num.parse_u64(key) ?? continue
+        if i >= draft.len() { continue }
+        let options: Vec<str> = ["Edit", "Remove"]
+        if i > 0 { options.push("Move earlier") }
+        if i + 1 < draft.len() { options.push("Move later") }
+        match pick_text("Candidate ${i + 1}", options)? ?? continue {
+            "Edit" => draft[i] = edit_candidate(a, profile, draft[i].clone())? ?? continue,
+            "Move earlier" => draft.swap(i, i - 1),
+            "Move later" => draft.swap(i, i + 1),
+            _ => { let _ = draft.remove(i) ?? continue },
+        }
+    }
+}

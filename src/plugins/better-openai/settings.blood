@@ -1,0 +1,135 @@
+namespace pi.openai
+
+pub const FILE: str = "extensions/pi-better-openai.json"
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ImageConfig {
+    pub enabled: bool = true,
+    pub default_model: str = "gpt-6.1-sol",
+    pub default_save: str = "project",
+    pub output_format: str = "png",
+    pub timeout_ms: u64 = 180000,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct UsageConfig {
+    pub refresh_interval_ms: u64 = 60000,
+    pub show_only_on_subscription_models: bool = true,
+    pub show_reset_times: bool = true,
+}
+
+pub struct Settings {
+    pub desired: Tier = .Normal,
+    pub persist: bool = true,
+    pub compact: bool = false,
+    pub usage: UsageConfig = UsageConfig {},
+    pub image: ImageConfig = ImageConfig {},
+}
+
+priv fn duration(doc: std.json.Value, key: str, fallback: u64, low: u64, high: u64) -> u64 {
+    let n = pi.wire.field(doc, key).as_f64() ?? return fallback
+    if n < low.to_f64() { return low }
+    if n > high.to_f64() { return high }
+    n.to_u64()
+}
+
+pub fn Settings.apply(mut s: Settings, doc: std.json.Value) {
+    if !doc.is_object() { return }
+    s.persist = pi.wire.flag(doc, "persistState", s.persist)
+    if Tier.parse(pi.wire.field(doc, "desiredActive")) is .Some(value) { s.desired = value }
+    s.compact = pi.wire.flag(pi.wire.field(doc, "compaction"), "enabled", s.compact)
+    let usage = pi.wire.field(doc, "usage")
+    s.usage.refresh_interval_ms = duration(usage, "refreshIntervalMs", s.usage.refresh_interval_ms, 15000, 600000)
+    s.usage.show_only_on_subscription_models = pi.wire.flag(usage, "showOnlyOnSubscriptionModels", s.usage.show_only_on_subscription_models)
+    s.usage.show_reset_times = pi.wire.flag(usage, "showResetTimes", s.usage.show_reset_times)
+    let image = pi.wire.field(doc, "image")
+    s.image.enabled = pi.wire.flag(image, "enabled", s.image.enabled)
+    let model = pi.wire.text(image, "defaultModel").trim()
+    if !model.is_empty() && model.len() <= 256 && pi.tui.line(model) == model { s.image.default_model = model }
+    let output = pi.wire.text(image, "outputFormat")
+    if output is "png" | "jpeg" | "webp" { s.image.output_format = output }
+    let save = pi.wire.text(image, "defaultSave")
+    if save is "none" | "project" | "global" | "custom" { s.image.default_save = save }
+    s.image.timeout_ms = duration(image, "timeoutMs", s.image.timeout_ms, 30000, 300000)
+}
+
+pub fn Settings.load(cfg: pi.Config) -> Settings needs { std.sys.Fs, std.sys.Stdio } {
+    let s = Settings {}
+    s.apply(pi.optional_object(cfg.paths.global(FILE)))
+    if cfg.trusted { s.apply(pi.optional_object(cfg.paths.project(FILE))) }
+    s
+}
+
+pub fn Settings.document(s: Settings, tier: Tier) -> std.json.Value {
+    pi.wire.object([
+        ("fast", pi.wire.object([("enabled", .Str(tier.setting()))])),
+        ("persistState", .Bool(s.persist)), ("compaction", pi.wire.object([("enabled", .Bool(s.compact))])),
+        ("image", pi.wire.value(s.image)), ("usage", pi.wire.value(s.usage)),
+    ])
+}
+
+pub fn get(doc: std.json.Value, key: str) -> std.json.Value {
+    let i = key.find(".") ?? key.len()
+    if i < key.len() { pi.wire.field(pi.wire.field(doc, key[..i]), key[i + 1..]) }
+    else { pi.wire.field(doc, key) }
+}
+
+priv fn changed(doc: std.json.Value, key: str, value: Option<std.json.Value>) -> std.json.Value {
+    let i = key.find(".") ?? key.len()
+    if i < key.len() {
+        let name = key[..i]
+        let child = changed(pi.wire.field(doc, name), key[i + 1..], value)
+        return pi.wire.overlay(doc, pi.wire.object([(name.clone(), child)]))
+    }
+    if value is .Some(v) { return pi.wire.overlay(doc, pi.wire.object([(key.clone(), v.clone())])) }
+    pi.wire.without(doc, key)
+}
+
+pub fn location(cfg: pi.Config) -> str needs { std.sys.Fs } {
+    if cfg.trusted {
+        let path = cfg.paths.project(FILE)
+        if std.sys.Fs.exists(path) ?? false { return path }
+    }
+    cfg.paths.global(FILE)
+}
+
+/// Re-evaluate persistence after acquiring the same writer lock used for
+/// settings. A second session can switch it off while this one is waiting.
+pub fn save(cfg: pi.Config, key: str, value: Option<std.json.Value>) -> Settings
+    needs { std.sys.Fs, std.sys.Stdio } fails { pi.Problem } {
+    let path = location(cfg)
+    let automatic = key == "desiredActive"
+    if automatic {
+        let current = Settings.load(cfg)
+        if !current.persist || value == .Some(current.desired.value()) { return current }
+    }
+    try {
+        pi.ensure_parent(path)?
+        std.sys.Fs.with_lock("$path.blood-lock", .Exclusive) {
+            let raw = pi.read_object(path)?
+            if !automatic || Settings.load(cfg).persist {
+                let next = changed(raw, key, value)
+                let text = std.json.format_pretty(next.encode()) ?? fail pi.problem("Unable to encode $path")
+                std.sys.Fs.write_atomic(path, "$text\n")?
+            }
+        }?
+    } catch {
+        std.sys.IoError { kind, path: file } => fail pi.problem("$file: ${kind.message()}"),
+        _ => ?,
+    }
+    Settings.load(cfg)
+}
+
+test "OpenAI settings preserve siblings and reject invalid overrides individually" {
+    let s = Settings {}
+    let base = std.json.Value.parse(r#"{"usage":{"showResetTimes":false,"refreshIntervalMs":2},"image":{"defaultSave":"none","unknown":1}}"#) ?? .Null
+    s.apply(base)
+    s.apply(std.json.Value.parse(r#"{"usage":{"showResetTimes":"yes"},"image":{"defaultSave":"bad","timeoutMs":999999}}"#) ?? .Null)
+    assert !s.usage.show_reset_times && s.usage.refresh_interval_ms == 15000
+    assert s.image.default_save == "none" && s.image.timeout_ms == 300000
+    let patched = changed(base, "image.enabled", .Some(.Bool(false)))
+    assert get(patched, "image.unknown").as_u64() == .Some(1)
+    assert get(patched, "image.enabled").as_bool() == .Some(false)
+}

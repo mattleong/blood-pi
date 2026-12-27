@@ -1,0 +1,45 @@
+namespace pi.workspace
+
+/// One descriptor per session with proposals. A separate process can test
+/// the lease without relying on PID reuse or the lifetime of an RPC host.
+priv struct SessionLease {
+    root: str,
+    token: str,
+    path: str,
+    file: std.os.Fd,
+}
+
+priv fn take_owner(base: str, root: str) -> SessionLease
+    needs { std.sys.Fs, std.sys.Random } fails { pi.agents.Failure } {
+    private_dir(base)?
+    let token = uuid()?
+    let path = "$base/.owner-$token"
+    let file = pi.private_file(path) catch { e => fail io(e) }
+    errdefer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.lock(file, .ExclusiveNonBlocking) catch { e => fail io(e) }
+    SessionLease { root: root.clone(), token, path, file }
+}
+
+priv fn close_owner(move lease: SessionLease) needs { std.sys.Fs } {
+    let SessionLease { path, file, .. } = move lease
+    defer std.sys.Fs.close_quiet(move file)
+    let st = std.sys.Fs.stat_fd(file) ?? return
+    let current = std.sys.Fs.lstat(path) ?? return
+    if st.file_id() == current.file_id() { std.sys.Fs.remove(path) ?? () }
+}
+
+priv fn drop_owners(move owners: std.sync.Mutex<Vec<SessionLease>>) needs { std.sys.Fs } {
+    for lease in move std.sync.Mutex.into_inner(move owners) { close_owner(move lease) }
+}
+
+pub fn Space.owner_active(s: Space) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let token = s.record.owner_lease
+    if token.is_empty() { return (try std.sys.Process.kill(s.record.pid, 0)).is_ok() }
+    let base = std.path.parent(s.dir) ?? return true
+    let file = std.sys.Fs.open("$base/.owner-$token", .ReadNonBlockNoFollow) catch {
+        err => return err.kind != .NotFound,
+    }
+    defer std.sys.Fs.close_quiet(move file)
+    let info = std.sys.Fs.stat_fd(file) ?? return true
+    info.kind != .File || (try std.sys.Fs.lock(file, .SharedNonBlocking)).is_err()
+}

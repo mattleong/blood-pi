@@ -1,0 +1,187 @@
+namespace pi.activity
+
+priv fn example(id: str, kind: Kind, state: State, parent: str = "") -> Item {
+    Item { kind, title: id.clone(), id: id.clone(), state, owner: "main", revision: 1, parent: parent.clone() }
+}
+
+priv fn manager(items: Vec<Item>, focus: Option<Kind> = .None) -> Manager {
+    let m = Manager { selection: Selection {} }
+    m.update(items.clone(), focus, true)
+    m
+}
+
+priv fn Manager.press(mut m: Manager, items: Vec<Item>, key: str) needs { pi.tui.Dictionary } {
+    let input = if key.len() == 1 { pi.tui.Input.Text(key.clone()) } else { pi.tui.Input.Key(key.clone()) }
+    let _ = m.key(input, pi.tui.Bindings.load(), 57)
+    m.update(items.clone())
+}
+
+test "opening a section favors its own nested input, then restores a zoomed branch" {
+    provide { pi.tui.SystemDictionary } {
+        let items: Vec<Item> = [example("approval", .Question, .User), example("write", .Agent, .Running),
+            example("build", .Task, .Running), example("region", .Question, .User, "build")]
+        let m = manager(items, .Some(.Task))
+        assert m.selection.id == "region"
+        m.press(items, "h")
+        assert m.selection.id == "build"
+        m.press(items, "z")
+        assert m.tree.rows.len() == 2 && m.tree.rows[1].depth == 1
+        m.press(items, "h")
+        assert m.tree.rows.len() == 1 && m.tree.rows[0].folded
+        m.press(items, "w")
+        // From ordinary work, w starts with the first urgent question.
+        assert m.selection.focus == "" && m.selection.id == "approval"
+        m.press(items, "w")
+        assert m.selection.id == "region"
+        m.press(items, "z")
+        assert m.tree.rows.len() == 1
+        m.press(items, "z")
+        assert m.tree.rows.len() == 7
+    }
+}
+
+test "destructive confirmations track the assignment but survive streaming output" {
+    provide { pi.tui.SystemDictionary } {
+        let row = example("Scout", .Agent, .Running)
+        row.actions.push(.{ key: "x", label: "Stop", confirm: "Stop Scout?" })
+        let items: Vec<Item> = [row]
+        let m = manager(items)
+        m.press(items, "x")
+        assert m.pending.is_some()
+        items[0].revision += 1
+        m.update(items.clone())
+        assert m.pending.is_some()
+        items[0].assignment += 1
+        m.update(items.clone())
+        assert m.pending.is_none() && !m.message.is_empty()
+        m.press(items, "x")
+        items[0].actions[0].label = "Force stop"
+        m.update(items.clone())
+        assert m.pending.is_none()
+    }
+}
+
+test "filters restore the previous selection and open completed matches with their owners" {
+    provide { pi.tui.SystemDictionary } {
+        let items: Vec<Item> = [example("Audit", .Agent, .Done), example("xray", .Task, .Failed, "Audit"),
+            example("Review", .Agent, .Running)]
+        let m = manager(items)
+        assert m.selection.id == "Review"
+        assert m.tree.rows.len() == 3 && m.tree.rows[2].folded
+        m.press(items, "/")
+        m.press(items, "z")
+        assert m.tree.rows.is_empty()
+        m.press(items, "escape")
+        assert m.selection.id == "Review"
+        m.press(items, "/")
+        m.press(items, "x")
+        assert m.selection.id == "xray" && m.tree.rows.len() == 3
+        m.press(items, "enter")
+        m.press(items, "escape")
+        assert m.selection.id == "xray" && m.tree.rows.len() == 4
+    }
+}
+
+test "an unfollowed inspection freezes while reading but shows a settled result at the top" {
+    provide { pi.tui.SystemDictionary } {
+        let items: Vec<Item> = [example("Compile", .Task, .Running)]
+        let m = manager(items)
+        m.install("Compile", 1, Detail.note("Starting"))
+        m.press(items, "enter")
+        m.press(items, "f")
+        items[0].revision += 1
+        assert m.details && !m.following
+        assert !m.needs_detail(items[0])
+        items[0].state = .Done
+        assert m.needs_detail(items[0])
+        m.offset = 8
+        assert !m.needs_detail(items[0])
+        m.press(items, "r")
+        assert m.needs_detail(items[0])
+    }
+}
+
+test "activity keeps titles, second-line routes and the selected detail within the screen" {
+    provide { pi.tui.SystemDictionary } {
+        let rows: Vec<Item> = []
+        for name in ["billing", "shipping"] {
+            let row = example(name, .Agent, .Running)
+            row.title = "Review checkout regressions in $name"
+            row.profile = "reviewer"
+            row.model = "long-provider/production-$name"
+            row.extra = "medium ⚡"
+            row.route = "${row.profile} → ${row.model}:${row.extra}"
+            rows.push(move row)
+        }
+        let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+        let m = manager(rows)
+        let phone = pi.tui.Size { columns: 57, rows: 20 }
+        assert arrangement(phone) == .Single
+        assert arrangement(.{ columns: 57, rows: 46 }) == .Stacked
+        assert arrangement(.{ columns: 100, rows: 20 }) == .Columns
+        let list = pi.tui.plain(std.text.join(m.frame(theme, phone, 0).rows, "\n"))
+        for name in ["billing", "shipping"] {
+            assert list.contains("Review checkout regressions in $name")
+            assert list.contains("long-provider/production-$name")
+        }
+        m.press(rows, "j")
+        m.press(rows, "enter")
+        let detail = pi.tui.plain(std.text.join(m.frame(theme, phone, 0).rows, "\n"))
+        assert detail.contains("long-provider/production-shipping")
+        rows[0].title = "更新 🩸 確認"
+        m.press(rows, "escape")
+        for cols in [1u64, 3, 11, 12, 13, 18, 32, 57, 60, 71, 80, 99, 100, 117, 180] {
+            for height in [1u64, 5, 6, 7, 11, 16, 24, 29, 30, 46, 56] {
+                let frame = m.frame(theme, .{ columns: cols, rows: height }, 1234)
+                assert frame.rows.len() <= height
+                for line in frame.rows { assert pi.tui.width(pi.tui.plain(line)) <= cols }
+            }
+        }
+    }
+}
+
+test "Activity shows recent work, expands it in context, and rolls up at most six direct children" {
+    provide { pi.tui.SystemDictionary } {
+        let items: Vec<Item> = [example("Lead", .Agent, .Running)]
+        for i in 0..8 {
+            items.push(example("child-$i", .Agent, if i < 3 { .Running } else { .Pending }, "Lead"))
+        }
+        let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+        let m = manager(items)
+        let d = Detail {}
+        d.section("Question for parent", "Which branch?")
+        d.section("Recent activity", "✓ read · ui.blood", 1024, .Plain, "✓ read · ui.blood\n  let label = title")
+        d.field("Directory", "/test/only")
+        m.install("Lead", 1, move d)
+        let before = pi.tui.plain(std.text.join(detail_rows(m, theme, 72, 0), "\n"))
+        assert before.contains("child-5") && !before.contains("child-6") && before.contains("… 2 more")
+        assert before.contains("ui.blood") && !before.contains("let label")
+        assert before.contains("Which branch?") && !before.contains("/test/only")
+        m.press(items, "enter")
+        m.press(items, "t")
+        let after = pi.tui.plain(std.text.join(detail_rows(m, theme, 72, 0), "\n"))
+        assert after.contains("let label = title") && after.contains("Which branch?") && after.contains("/test/only")
+        m.press(items, "escape")
+        m.press(items, "t")
+        assert before == pi.tui.plain(std.text.join(detail_rows(m, theme, 72, 0), "\n"))
+    }
+}
+
+test "running output opens at the tail and settled work at the beginning on wide and stacked screens" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+        for size in [pi.tui.Size { columns: 120, rows: 16 }, pi.tui.Size { columns: 57, rows: 46 }] {
+            for state in [State.Running, State.Pending, State.Done, State.Failed] {
+                let rows: Vec<Item> = [example("build", .Task, state)]
+                let m = manager(rows)
+                m.install("build", 1, Detail.note(std.text.join(["line $i" for i in 0..60], "\n")))
+                for key in ["", "enter", "escape"] {
+                    if !key.is_empty() { m.press(rows, key) }
+                    let screen = pi.tui.plain(std.text.join(m.frame(theme, size, 0).rows, "\n"))
+                    assert screen.contains("line 59") == (state == .Running)
+                    assert screen.contains("line 0") == (state != .Running)
+                }
+            }
+        }
+    }
+}

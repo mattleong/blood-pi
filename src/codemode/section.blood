@@ -1,0 +1,108 @@
+namespace pi.codemode
+
+priv struct Entry {
+    name: str,
+    text: str,
+    visible: bool,
+}
+
+priv struct Group {
+    head: str = "",
+    summary: str = "",
+    entries: Vec<Entry> = [],
+    order: Vec<(u64, u64)> = [],
+    next: u64 = 0,
+}
+
+priv fn Group.add(mut group: Group, tool: pi.ai.Tool, inline: bool, budget: u64) {
+    let id = identifier(tool.name)
+    let text = ""
+    if inline || budget > 0 {
+        text = "### `$id`"
+        if id != tool.name { text.push(" (`${tool.name}`)") }
+        text.push("\n${description(tool).trim()}")
+    }
+    let cost = (pi.kernel.units(text) + 3) / 4
+    if !inline && cost <= budget && !text.is_empty() { group.order.push((cost, group.entries.len())) }
+    group.entries.push(Entry { name: id, text, visible: inline })
+}
+
+/// Spend the budget round-robin, shortest remaining declaration in each
+/// namespace first. Declarations are displayed in original catalog order.
+priv fn choose(mut groups: Vec<Group>, budget: u64) {
+    let left = budget
+    for group in mut groups {
+        group.order.sort_by { a, b =>
+            if a.0 == b.0 { if a.1 == b.1 { .Equal } else if a.1 < b.1 { .Less } else { .Greater } }
+            else if a.0 < b.0 { .Less } else { .Greater }
+        }
+    }
+    while left > 0 {
+        let before = left
+        for g in mut groups {
+            if g.next >= g.order.len() { continue }
+            let (cost, i) = g.order[g.next]
+            if cost > left { continue }
+            g.entries[i].visible = true
+            left -= cost
+            g.next += 1
+        }
+        if before == left { break }
+    }
+}
+
+priv fn declarations(group: Group, mut lines: Vec<str>) {
+    for item in group.entries {
+        if item.visible { lines.push("\n${item.text}\n") }
+    }
+}
+
+pub fn Catalog.section(c: Catalog, budget: u64, only: bool, mut listed: Set<str>) -> str {
+    let spaces = c.spaces.clone()
+    spaces.sort_by { a, b => if a.name == b.name { .Equal } else if a.name < b.name { .Less } else { .Greater } }
+    let groups: Vec<Group> = [Group {}]
+    let by_name: Map<str, u64> = Map.new()
+    for space in spaces {
+        by_name.insert(space.name.clone(), groups.len())
+        if space.pending { let _ = listed.insert(space.name.clone()) }
+        groups.push(Group { head: space.name.clone(), summary: space.description.clone() })
+    }
+    for item in c.tools {
+        let inline = item.exposure == .Direct
+        if inline && !only { continue }
+        let index = 0u64
+        if c.namespace_for(item.tool.name) is .Some(ns) {
+            index = by_name.get(ns.name) ?? 0
+            let _ = listed.insert(ns.name.clone())
+        }
+        if item.exposure != .Deferred { groups[index].add(item.tool, inline, budget) }
+    }
+    choose(mut groups, budget)
+    let lines: Vec<str> = []
+    declarations(groups[0], mut lines)
+    let unlisted = [item.name.clone() for item in groups[0].entries if !item.visible]
+    if !unlisted.is_empty() { lines.push("Tools scripts can call: ${std.text.join(unlisted, ", ")}") }
+    if !listed.is_empty() {
+        lines.push("Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:")
+    }
+    let used: u64 = 0
+    for i in 1..groups.len() {
+        if !listed.contains(groups[i].head) { continue }
+        if spaces[i-1].pending && groups[i].entries.is_empty() {
+            groups[i].head.push(" (connecting: its tools are not listed yet; a call to one by name waits for it)")
+        }
+        used += 3 + pi.kernel.units(groups[i].head)
+    }
+    let share = (4096 - std.num.min(4096, used)) / std.num.max(1, listed.len())
+    let limit = if share > 2 { share - 2 } else { 0 }
+    for i in 1..groups.len() {
+        if !listed.contains(spaces[i-1].name) { continue }
+        let whole = std.text.join(std.text.split_whitespace(groups[i].summary), " ")
+        let summary = pi.kernel.clipped(whole, limit)
+        let head = "- ${groups[i].head}"
+        if !summary.is_empty() { head.push(": $summary") }
+        lines.push(move head)
+        declarations(groups[i], mut lines)
+    }
+    std.text.join(lines, "\n")
+}

@@ -1,0 +1,74 @@
+namespace pi
+
+/// A numeric string is also accepted by Pi's timeout parser. Zero disables
+/// both idle and handshake deadlines, including when written as "disabled".
+priv fn timeout_value(value: std.json.Value) -> Option<u64> {
+    let n = if value is .Str(text) {
+        let trimmed = text.trim()
+        if std.text.lower(trimmed) == "disabled" { return .Some(0) }
+        if trimmed.is_empty() { return .None }
+        std.num.parse_f64(trimmed) ?? return .None
+    } else { value.as_f64() ?? return .None }
+    if !n.is_finite() || n < 0.0 || n > 9007199254740991.0 { return .None }
+    .Some(n.trunc().to_u64())
+}
+
+priv fn normalize_timeouts(move raw: std.json.Value, mut errors: Map<str, str>) -> std.json.Value {
+    for key in ["httpIdleTimeoutMs", "websocketConnectTimeoutMs"] {
+        let value = raw.get(key) ?? continue
+        let _ = errors.remove(key)
+        if timeout_value(value) is .Some(n) {
+            if value.as_u64() != .Some(n) { raw = wire.overlay(raw, wire.object([(key.clone(), wire.number(n))])) }
+        } else {
+            let shown = value.as_str() ?? value.encode()
+            errors.insert(key.clone(), "Invalid $key setting: $shown")
+            raw = wire.without(raw, key)
+        }
+    }
+    raw
+}
+
+priv fn normalize(mut s: Settings, paths: Paths) {
+    if s.shell_path.starts_with("~/") || s.shell_path == "~" { s.shell_path = paths.resolve(s.shell_path) }
+    if s.markdown.mermaid != "final" && s.markdown.mermaid != "off" { s.markdown.mermaid = "streaming" }
+    if s.cache_warming != "off" && s.cache_warming != "streaming" { s.cache_warming = "idle" }
+    if s.fullscreen_exit_output != "resume-hint" { s.fullscreen_exit_output = "transcript" }
+    if s.fullscreen_scrollbar != "always" && s.fullscreen_scrollbar != "hidden" { s.fullscreen_scrollbar = "auto" }
+    s.editor_padding_x = std.num.min(s.editor_padding_x, 3)
+    s.output_pad = std.num.min(s.output_pad, 1)
+    s.autocomplete_max_visible = std.num.clamp(s.autocomplete_max_visible, 3, 20)
+    s.fullscreen_wheel_scroll_lines = if s.fullscreen_wheel_scroll_lines.as_f64() is .Some(n) {
+        wire.number(std.num.clamp(n, 1.0, 100.0).trunc().to_u64())
+    } else { .Str("auto") }
+}
+
+/// Keep each scope independently so a half-written file during /reload
+/// cannot erase overrides from that scope or prevent a valid scope changing.
+pub struct SettingsFiles {
+    priv user: str = "",
+    priv local: str = "",
+}
+
+priv fn read_settings(path: str, previous: str, mut snapshot: str, mut warnings: Vec<str>) -> std.json.Value
+    needs { std.sys.Fs } {
+    let raw = read_object(path) catch {
+        err => {
+            warnings.push(err.message.clone())
+            snapshot = previous.clone()
+            return std.json.Value.parse(previous) ?? wire.object([])
+        }
+    }
+    let layer = migrate_settings(move raw)
+    if layer is .Object { keys, .. } && keys.len() > 0 { snapshot = layer.encode() }
+    layer
+}
+
+pub fn Config.validate(cfg: Config) fails { Problem } {
+    for key in ["httpIdleTimeoutMs", "websocketConnectTimeoutMs"] {
+        if cfg.errors.get_view(key) is .Some(error) { fail problem(error.to_owned()) }
+    }
+}
+
+pub fn Config.reread(cfg: Config, options: Options) -> Config needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    load_settings(cfg.paths.clone(), options, cfg.files)
+}

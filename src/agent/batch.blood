@@ -1,0 +1,195 @@
+namespace pi
+
+/// Validation runs in call order. The owner alone mutates the session, so a
+/// slow operation can finish last without reordering the transcript.
+priv struct Invocation {
+    id: str,
+    name: str,
+    args: std.json.Value,
+    input: std.json.Value = .Null,
+    outcome: Option<tools.Outcome> = .None,
+    duration_ms: Option<u64> = .None,
+    sequence: u64 = 0,
+    row: u64 = 0,
+}
+
+priv struct Batch {
+    calls: Vec<Invocation> = [],
+    rows: Vec<codemode.Call> = [],
+    parent_args: std.json.Value = .Null,
+    models: Vec<ModelJob> = [],
+    replies: Vec<codemode.Reply> = [],
+    usage: Option<ai.Usage> = .None,
+    images: u64 = 0,
+}
+
+priv fn batch_arguments(batch: Batch, id: str, fallback: std.json.Value) -> std.json.Value {
+    for call in batch.calls { if call.id == id { return call.args.clone() } }
+    fallback.clone()
+}
+
+priv fn batch_notify(batch: Batch, mut a: Agent) needs { Runtime, Interaction } fails { Problem } {
+    if a.tool_parent.is_empty() { return }
+    let partial = tools.Output {
+        content: [], details: .Some(codemode.call_details(batch.rows)),
+    }
+    a.publish(.ToolExecutionUpdate {
+        tool_call_id: a.tool_parent.clone(), tool_name: "codemode",
+        args: batch.parent_args.clone(), partial_result: partial,
+    })?
+}
+
+priv fn batch_start(mut batch: Batch, mut a: Agent, move call: Invocation) needs { Runtime, Interaction } fails { Problem } {
+    a.publish(.ToolExecutionStart {
+        tool_call_id: call.id.clone(), tool_name: call.name.clone(), args: call.args.clone(),
+        parent_tool_call_id: a.tool_parent.clone(),
+    })?
+    if !a.tool_parent.is_empty() {
+        call.row = batch.rows.len()
+        batch.rows.push(codemode.Call { id: "${a.tool_parent}/?", name: call.name.clone(), args: call.args.encode() })
+        batch_notify(batch, mut a)?
+    }
+    match try prepare_tool(a, call.name, call.args) {
+        .Ok(input) => { call.input = input.clone(); batch.calls.push(move call) },
+        .Err(error) => {
+            let index = batch.calls.len()
+            batch.calls.push(move call)
+            batch_finish(mut batch, mut a, index, tools.Outcome.error(error.message), .None)?
+        },
+    }
+}
+
+priv fn batch_finish(mut batch: Batch, mut a: Agent, index: u64, move outcome: tools.Outcome, elapsed: Option<u64>)
+    needs { Runtime, Interaction } fails { Problem } {
+    let call = batch.calls[index]
+    let duration_ms: Option<u64> = .None
+    if elapsed is .Some(ns) {
+        duration_ms = .Some((ns + 500000) / 1000000)
+        if call.name == "read" && !outcome.is_error && a.selected is .Some(model) &&
+            !a.registry.models[model].images() && (outcome.output.content.any { block => block is .Image { .. } }) {
+            let flag = wire.object([("imageUnsupportedByModel", wire.string(a.registry.models[model].id))])
+            outcome.output.details = .Some(wire.overlay(std.mem.take(mut outcome.output.details) ?? .Null, flag))
+        }
+    }
+    if call.name != "read" && a.selected is .Some(i) {
+        tools.prepare_tool_images(mut outcome.output.content, a.config.effective.images, a.registry.models[i])
+    }
+    if std.mem.take(mut outcome.overwrite) is .Some(diff) { Interaction.overwrite(call.id, move diff) }
+    a.publish(.ToolExecutionEnd {
+        tool_call_id: call.id.clone(), tool_name: call.name.clone(), result: outcome.output.clone(),
+        is_error: outcome.is_error, duration_ms, parent_tool_call_id: a.tool_parent.clone(),
+    })?
+    if !a.tool_parent.is_empty() {
+        let row = call.row
+        // The guest may still consume structuredContent on a failed call.
+        // Report the actual tool outcome independently to the UI and history.
+        if outcome.is_error {
+            batch.rows[row].status = if a.aborted || a.shutting_down { "cancelled" } else { "error" }
+            let text = ai.text_content(outcome.output.content)
+            if text.is_empty() { text = "Tool \"${call.name}\" failed" }
+            batch.rows[row].error = plugins.redact(codemode.preview(text, 500))
+        } else { batch.rows[row].status = "ok" }
+        batch.rows[row].id = call.id.clone()
+        if elapsed is .Some(ns) { batch.rows[row].duration_ms = .Some(ns.to_f64() / 1000000.0) }
+        batch_notify(batch, mut a)?
+    }
+    batch.calls[index].duration_ms = duration_ms
+    batch.calls[index].outcome = .Some(move outcome)
+}
+
+priv fn Batch.local(mut batch: Batch, mut a: Agent, local: Vec<u64>)
+    needs { Runtime, Interaction } fails { Problem } {
+    for i in local {
+        if a.aborted || a.shutting_down {
+            batch_finish(mut batch, mut a, i, tools.Outcome.error("Operation aborted"), .None)?
+            continue
+        }
+        let started = std.sys.Clock.now()
+        let call = batch.calls[i]
+        let result = invoke_tool(mut a, call.id, call.name, call.input) catch { e => tools.Outcome.error(e.message) }
+        batch_finish(mut batch, mut a, i, move result, .Some(std.sys.Clock.now() - started))?
+    }
+}
+
+priv fn batch_execute(mut batch: Batch, mut a: Agent) needs { Runtime, Interaction } fails { Problem } {
+    let local: Vec<u64> = []
+    let groups: Vec<Group> = []
+    let env: Option<Vec<str>> = .None
+    for i in 0..batch.calls.len() {
+        let call = batch.calls[i]
+        if call.outcome.is_some() { continue }
+        if tools.Builtin.parse(call.name) is .Some(tool) {
+            if tool == .Bash && env.is_none() { env = .Some(shell_environment(a)) }
+            let preview: previews.WritePolicy = if tool == .Write && a.tool_parent.is_empty() && a.config.plugins.has(.CodePreviews) {
+                Interaction.preview_writes()
+            } else { .Off }
+            let job = Job { index: i, id: call.id.clone(), input: call.input.clone(), tool, preview }
+            if tool == .Read && a.selected is .Some(model) {
+                job.limits = tools.image_limits(a.registry.models[model])
+            }
+            schedule(mut groups, a.config.paths, move job)
+        } else { local.push(i) }
+    }
+    if groups.is_empty() && batch.models.is_empty() { batch.local(mut a, local)?; return }
+    let events = std.sync.Channel.new<Update>(64)
+    defer events.release()
+    let stop = std.sync.Shared.new_atomic<bool>(a.aborted || a.shutting_down)
+    defer std.sync.Shared.release_atomic(move stop)
+    let cfg = a.config.clone()
+    let models = std.mem.take(mut batch.models)
+    scope {
+        let task = fork {
+            provide { Progress.Pipe(events.sink(), stop.share()) } {
+                run_combined(groups, cfg, env, models)
+            }
+        }
+        let dispatched = try batch.local(mut a, local)
+        if !dispatched.is_ok() { stop.with { flag => flag.store(true, .Release) } }
+        let received = try drain(mut a, events, stop, .Null, mut batch)
+        task.join_ok()
+        dispatched?
+        received?
+    }
+}
+
+priv fn Batch.save(mut batch: Batch, mut a: Agent, mut emitted: Vec<ai.Message>, mut results: Vec<ai.Message>)
+    needs { Runtime, Interaction } fails { Problem } {
+    batch_execute(mut batch, mut a)?
+    for call in move std.mem.take(mut batch.calls) {
+        let result = call.outcome ?? fail problem("Missing result for tool ${call.name}.")
+        let tools.Outcome { output, is_error, nested_calls } = move result
+        let tools.Output { content, details, usage, .. } = move output
+        let message = ai.Message.ToolResult(ai.ToolResult {
+            tool_call_id: call.id.clone(), tool_name: call.name.clone(), content, details, usage,
+            nested_calls, duration_ms: call.duration_ms, is_error, timestamp: milliseconds(),
+        })
+        if Interaction.replay_events() { results.push(message.clone()) }
+        save_message(mut a, mut emitted, move message)?
+    }
+}
+
+priv fn execute_batch(mut a: Agent, blocks: Vec<ai.Block>, mut emitted: Vec<ai.Message>)
+    -> Vec<ai.Message> needs { Runtime, Interaction } fails { Problem } {
+    let batch = Batch {}
+    let results: Vec<ai.Message> = []
+    for block in blocks {
+        let .ToolCall { id, name, arguments, .. } = block else { continue }
+        batch_start(mut batch, mut a, Invocation { id: id.clone(), name: name.clone(), args: arguments.clone() })?
+    }
+    batch.save(mut a, mut emitted, mut results)?
+    results
+}
+
+
+priv fn run_combined(groups: Vec<Group>, cfg: Config, env: Option<Vec<str>>, models: Vec<ModelJob>)
+    needs { pi.http.Routing, std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, Progress } {
+    if models.is_empty() { run_groups(groups, cfg, env) }
+    else if groups.is_empty() { run_model_jobs(models) }
+    else {
+        scope {
+            let parallel = fork { run_model_jobs(models) }
+            run_groups(groups, cfg, env)
+            parallel.join_ok()
+        }
+    }
+}

@@ -1,0 +1,106 @@
+namespace pi
+
+priv bundle CatalogIO = { KeyCommands, http.Routing, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, Progress }
+
+priv fn request_catalog(provider: str, validator: str) -> http.Reply
+    needs { pi.http.Routing, std.sys.Process, std.sys.Clock, Progress } fails { Problem } {
+    // Only identifiers in the compiled catalog reach this endpoint. The Pi
+    // server selects a compatible catalog using the version in User-Agent.
+    let request = http.Request {
+        url: "https://pi.dev/api/models/providers/$provider?types=chat%2Cimage%2Cclassifier",
+        timeout_ms: 4000,
+    }
+    request.header("Accept", "application/json")
+    request.header("User-Agent", ai.user_agent(true))
+    if !validator.is_empty() { request.header("If-None-Match", validator) }
+    for attempt in 0..3 {
+        if Progress.cancelled() { break }
+        match try http.fetch(request) {
+            .Ok(reply) => {
+                if attempt == 2 || !(reply.head.status is 408 | 425 | 429 | 500 | 502 | 503 | 504) { return reply }
+            },
+            .Err(e) => { if attempt == 2 { fail e } },
+        }
+    }
+    fail problem("Model catalog refresh was aborted.")
+}
+
+priv fn parse_catalog(provider: str, move body: std.json.Value) -> Vec<ai.Model> fails { Problem } {
+    let entries: Vec<std.json.Value> = []
+    if body.is_array() { entries = wire.items(move body) }
+    else if body.get_view("models") is .Some(rows) && rows.is_array() {
+        entries = wire.items(rows.to_owned())
+    } else if move body is .Object { values, .. } { entries = Vec { items: values } }
+    else { fail problem("Invalid model catalog for provider $provider.") }
+    let models: Vec<ai.Model> = []
+    for entry in entries {
+        if wire.text(entry, "id").is_empty() { continue }
+        if !(wire.text(entry, "type", "chat") is "chat" | "image" | "classifier") { continue }
+        let model = wire.overlay(entry, wire.object([("provider", wire.string(provider))]))
+        let parsed = std.json.decode<ai.Model>(model.encode()) ?? continue
+        models.push(move parsed)
+    }
+    models
+}
+
+priv fn public_catalog(auth: Auth, provider: str, revision: Revision, started: u64) -> Publication
+    needs { CatalogIO } fails { Problem } {
+    let reply = request_catalog(provider, revision.validator)?
+    if reply.head.status == 304 && !revision.validator.is_empty() { return .Checked }
+    if reply.head.status is 404 | 501 { return .Missing }
+    if !reply.head.success() {
+        if !Progress.cancelled() { publish_catalog(auth, provider, started, .Checked)? }
+        fail problem("Model catalog request failed for $provider: ${reply.head.status}")
+    }
+    let modified = http.date_ms(reply.head.header("last-modified"))
+    let models = parse_catalog(provider, reply.json()?)?
+    .Update { models, modified: .Some(modified), etag: reply.head.header("etag") }
+}
+
+priv fn router_catalog(auth: Auth, secret: str) -> Publication needs { CatalogIO } fails { Problem } {
+    let reply = request_catalog("openrouter", "")?
+    let remote: Vec<ai.Model> = []
+    if !(reply.head.status is 404 | 501) {
+        let data = reply.json()?
+        if http.date_ms(reply.head.header("last-modified")) > CATALOG_GENERATED_AT {
+            remote = parse_catalog("openrouter", move data)?
+            migrate_router(mut remote)
+        }
+    }
+    let models = personal_models(auth, secret, move remote)?
+    .Update { models }
+}
+
+priv fn radius_models(config: std.json.Value, provider: str = "radius") -> Vec<ai.Model> fails { Problem } {
+    let base = wire.text(config, "baseUrl")
+    let url = std.url.parse(base) ?? fail problem("Invalid Radius base URL.")
+    if !(url.scheme is "http" | "https") || url.host.is_empty() || !url.userinfo.is_empty() ||
+        !wire.field(config, "models").is_array() { fail problem("Invalid Radius config.") }
+    let models: Vec<ai.Model> = []
+    for (key, api, kind) in [("models", "pi-messages", "chat"), ("decision", "pi-decision", "classifier"), ("images", "pi-image", "image")] {
+        for item in wire.items(wire.field(config, key)) {
+            if wire.text(item, "id").is_empty() || wire.text(item, "name").is_empty() ||
+                !wire.field(item, "input").is_array() || !wire.field(item, "cost").is_object() { continue }
+            if kind != "image" && wire.field(item, "contextWindow").as_u64().is_none() { continue }
+            if kind == "chat" && (wire.field(item, "maxTokens").as_u64().is_none() ||
+                wire.field(item, "reasoning").as_bool().is_none()) { continue }
+            let data = wire.overlay(item, wire.object([
+                ("provider", wire.string(provider)), ("api", wire.string(api)), ("type", wire.string(kind)), ("baseUrl", wire.string(base)),
+            ]))
+            let model = std.json.decode<ai.Model>(data.encode()) ?? continue
+            if kind == "image" && !model.output.contains("image") { continue }
+            models.push(move model)
+        }
+    }
+    models
+}
+
+priv fn gateway_catalog(id: str, origin: str, key: str) -> Publication needs { CatalogIO } fails { Problem } {
+    let request = http.Request { url: "$origin/v1/config", timeout_ms: 15000 }
+    request.header("Accept", "application/json")
+    if !key.is_empty() { request.header("Authorization", "Bearer $key") }
+    let response = http.fetch(request)?
+    let config = response.json()?
+    let models = radius_models(config, id)?
+    .Update { models, source: origin.clone(), preferred: wire.text(config, "defaultModel") }
+}

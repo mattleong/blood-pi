@@ -1,0 +1,130 @@
+namespace pi
+
+/// Local to one supervising session. Child sessions inherit the effective
+/// policy and a restricted tool filter. They never inherit the parent's
+/// worktree lease, open viewers, editor drafts, or activity snapshot.
+priv struct AgentFamily {
+    affinity: Option<agents.Affinity> = .None,
+    policy: Option<agents.Policy> = .None,
+    base_policy: Option<agents.Policy> = .None,
+    filter: agents.Filter = agents.Filter {},
+    workspace: Option<workspace.Binding> = .None,
+    worktrees: bool = false,
+    sweep: u64 = 0,
+    watching: bool = false,
+    drafts: Map<str, agents.Draft> = Map.new(),
+    started: bool = false,
+    snapshot: Option<ActiveSnapshot> = .None,
+}
+
+priv fn start_agents(mut a: Agent) needs { std.sys.Fs, std.sys.Stdio } {
+    if !a.config.plugins.has(.Subagents) { a.native.agents.policy = .None; return }
+    let p = agents.Policy.load(a.config, a.options.profile_set)
+    let edits = agents.latest(a.session)
+    a.native.agents.base_policy = if edits.is_object() { .Some(p.clone()) } else { .None }
+    p.apply_session(edits)
+    for issue in p.issues { std.sys.Stdio.eprintln("Subagents: $issue") }
+    a.native.agents.worktrees = std.sys.Fs.exists(a.config.paths.global(workspace.ROOT)) ?? false
+    a.native.agents.snapshot = .None
+    a.native.agents.drafts.clear()
+    a.native.caller = agents.Caller { root: a.session.header.id.clone() }
+    if !p.valid { a.native.agents.policy = .None; return }
+    if !a.options.resources.no_templates { agents.workflows(mut a.library) }
+    agents.hints(mut a.library, p, false)
+    a.native.agents.policy = .Some(move p)
+}
+
+priv fn agent_tools(a: Agent, mut tools: Vec<ai.Tool>) {
+    let .Some(policy) = a.native.agents.policy else { return }
+    let workspace_tool = !a.native.caller.child() && (a.native.agents.worktrees || plugin_selected(a.options.tools, "agent_worktree", false))
+    for tool in move agents.declarations() {
+        if workspace_tool && tool.name == "agent_read" { tools.push(workspace.tool()) }
+        if tool.name == "agent_start" { tools.push(agents.start_schema(tool, policy, false)) }
+        else { tools.push(move tool) }
+    }
+    if a.mcp.loaded.contains("agent_profiles") && !a.native.caller.child() { tools.push(agents.profile_tool()) }
+}
+
+priv fn agent_script(a: Agent, name: str) -> bool {
+    if !name.starts_with("agent_") { return true }
+    if a.native.caller.child() { return name == "agent_read" }
+    name is "agent_start" | "agent_await" | "agent_lifecycle" | "agent_read" | "agent_profiles"
+}
+
+priv fn agent_action(mut a: Agent, call: str, name: str, args: std.json.Value)
+    -> tools.Outcome needs { Runtime, Interaction } fails { agents.Failure } {
+    let .Some(policy) = a.native.agents.policy else { fail agents.failure("disabled", "Subagents are disabled.") }
+    if !a.tool_parent.is_empty() && !agent_script(a, name) {
+        fail agents.failure("model_only", "This operation must be issued directly by the model.")
+    }
+    match name {
+        "agent_worktree" => {
+            let snapshot = policy.clone()
+            workspace_action(mut a, snapshot, args)?
+        },
+        "agent_start" => {
+            let snapshot = policy.clone()
+            agent_start(mut a, snapshot, call, args)?
+        },
+        "agent_send" => {
+            let limits = policy.limits
+            agents.send(mut a, args, limits)?
+        },
+        "agent_await" => agents.await_runs(mut a, call, args)?,
+        "agent_lifecycle" => agents.lifecycle(mut a, args)?,
+        "agent_contact_parent" => {
+            let result = agents.contact(mut a, args)?
+            if wire.text(args, "kind") == "warning" {
+                record_child_warning(a, wire.text(args, "message")) catch {
+                    _ => std.sys.Stdio.eprintln("A subagent warning could not be saved."),
+                }
+            }
+            result
+        },
+        "agent_read" => agents.read(a, args)?,
+        "agent_profiles" => agents.describe(a, policy, args)?,
+        _ => fail agents.failure("not_found", "Unknown agent operation $name."),
+    }
+}
+
+priv fn scan_worktrees(mut a: Agent) needs { Runtime } {
+    if !a.native.agents.worktrees || a.native.caller.child() { return }
+    let policy = a.native.agents.policy ?? return
+    let ticket = workspace.Writers.enqueue(workspace.Sweep {
+        paths: a.config.paths.clone(), hooks: policy.hooks.clone(), env: std.sys.Env.snapshot(),
+    })
+    a.native.agents.sweep = ticket
+    kernel.Dispatcher.schedule(.Worktree(ticket))
+}
+
+priv fn receive_sweep(mut a: Agent) needs { workspace.Writers, Interaction } fails { Problem } {
+    let message = workspace.Writers.receive(a.native.agents.sweep) ?? return
+    a.native.agents.sweep = 0
+    if !message.is_empty() && a.options.mode is .Interactive | .Rpc {
+        Interaction.present(.Notify { message, level: "info" })?
+    }
+}
+
+priv fn stop_agents(mut a: Agent, cause: agents.Replacement = .Session) -> u64 needs { Runtime } {
+    if a.native.caller.child() { return 0 }
+    if a.native.agents.sweep != 0 { workspace.Writers.cancel(a.native.agents.sweep); a.native.agents.sweep = 0 }
+    let root = a.native.caller.root.clone()
+    if root.is_empty() { return 0 }
+    if !a.native.agents.started {
+        workspace.Writers.retire(root) catch { err => std.sys.Stdio.eprintln(err.message) }
+        return 0
+    }
+    let summary = agents.Supervisor.retire(root, true)
+    if !summary.done {
+        while !agents.Supervisor.retire(root, false).done { agents.Supervisor.wait(10000000) }
+    }
+    if a.session.header.id == root {
+        save_final_notices(mut a, summary, cause) catch { err => std.sys.Stdio.eprintln(err.message) }
+    }
+    workspace.Writers.retire(root) catch { err => std.sys.Stdio.eprintln(err.message) }
+    agents.Supervisor.forget(root)
+    let _ = std.mem.trim_heap()
+    a.native.agents.started = false
+    a.native.agents.watching = false
+    summary.total
+}

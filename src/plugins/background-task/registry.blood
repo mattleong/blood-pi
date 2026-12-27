@@ -1,0 +1,291 @@
+namespace pi.background
+
+priv struct Table {
+    next: u64 = 0,
+    groups: Vec<Group> = [],
+}
+
+priv fn Table.group(table: Table, owner: str) -> Option<u64> {
+    table.groups.find_index { group => group.owner == owner }
+}
+
+priv fn Table.locate(table: Table, ticket: u64) -> Option<(u64, u64)> {
+    for i in 0..table.groups.len() {
+        if (table.groups[i].tasks.find_index { task => task.ticket == ticket }) is .Some(j) { return .Some((i, j)) }
+    }
+    .None
+}
+
+priv fn Table.add(mut table: Table, owner: str, settings: Settings, move launch: Launch, now: u64) -> u64 fails { Failure } {
+    if !settings.enabled { fail failure(.Disabled, "Background tasks are disabled.") }
+    let index = table.group(owner) ?? table.groups.len()
+    if index == table.groups.len() { table.groups.push(Group { owner: owner.clone(), settings: settings.clone() }) }
+    if table.groups[index].active() >= settings.max_running {
+        fail failure(.Capacity { limit: settings.max_running }, "Background task capacity reached (${settings.max_running}).")
+    }
+    table.next += 1
+    if launch.rejection is .Some(err) {
+        let task = Task { ticket: table.next, info: launch.snapshot.clone(), command: .None, notify: .None }
+        task.finish(Completion { state: .Failed, error: err.message.clone() }, now)
+        table.groups[index].tasks.push(move task)
+        let _ = table.groups[index].expire(settings.max_retained)
+        fail err.clone()
+    }
+    table.groups[index].tasks.push(Task {
+        readers: 1,
+        info: launch.snapshot, notify: launch.notify, command: .Some(launch.command), ticket: table.next,
+    })
+    table.next
+}
+
+pub struct Process {
+    pub command: std.sys.Command,
+    pub timeout: Option<f64>,
+    pub grace_ms: u64,
+}
+
+pub shareable service Tasks {
+    fn start(owner: str, settings: Settings, move launch: Launch) -> u64 fails { Failure }
+    fn configure(owner: str, settings: Settings)
+    fn items(owner: str, parent: str) -> Vec<pi.activity.Item>
+    fn detail(owner: str, id: str) -> pi.activity.Detail
+    fn list(owner: str, filter: str, observe: bool) -> Vec<Snapshot>
+    fn claim(owner: str, id: str) -> u64 fails { Failure }
+    fn release(ticket: u64)
+    fn read(ticket: u64, request: Request, timeout: bool, mut scan: Scan) -> Option<Reading> fails { Failure }
+    fn stop(owner: str, id: str, force: bool, source: StopSource) -> bool fails { Failure }
+    fn active(owner: str) -> u64
+    fn grace_ms(owner: str) -> u64
+    fn empty() -> bool
+    fn clear(owner: str) -> u64
+    fn notices(owner: str) -> Vec<Reading>
+    fn drop(owner: str)
+    fn wait(ns: u64)
+    fn take(ticket: u64) -> Option<Process>
+    fn started(ticket: u64, pid: u32, wake: std.sys.Waker)
+    fn append(ticket: u64, text: str, stderr: bool)
+    fn control(ticket: u64) -> Control
+    fn stopping(ticket: u64)
+    fn finish(ticket: u64, move status: Completion)
+}
+
+priv fn release_table(move table: std.sync.Mutex<Table>) { let _ = std.sync.Mutex.into_inner(move table) }
+priv fn release_wakeup(move wakeup: std.sync.Channel<bool>) { wakeup.release() }
+
+priv fn release_handles(move handles: std.sync.Mutex<Vec<(u64, std.sys.Waker)>>) {
+    let all = std.sync.Mutex.into_inner(move handles)
+    all.drain_with { move item =>
+        let (_, signal) = move item
+        signal.release()
+    }
+}
+
+/// Never hold the table lock across a spawn, pipe read, wait or signal.
+/// Each worker owns a single linear child handle until it reaps that child.
+pub layer Tasks.Local: Tasks needs { pi.kernel.Dispatcher, std.sys.Clock } {
+    let table: std.sync.Mutex<Table> = std.sync.Mutex.new<Table>(Table {})
+    let changed: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1)
+    let handles: std.sync.Mutex<Vec<(u64, std.sys.Waker)>> = std.sync.Mutex.new<Vec<(u64, std.sys.Waker)>>([])
+    defer release_handles(move handles)
+    defer release_table(move table)
+    defer release_wakeup(move changed)
+
+    fn start(owner: str, settings: Settings, move launch: Launch) -> u64 fails { Failure } {
+        let now = pi.milliseconds()
+        let ticket = table.with { mut t => t.add(owner, settings, move launch, now)? }
+        pi.kernel.Dispatcher.schedule(.Background(ticket))
+        ticket
+    }
+    fn empty() -> bool { table.with { mut t => t.groups.is_empty() } }
+    fn items(owner: str, parent: str) -> Vec<pi.activity.Item> {
+        table.with { mut t =>
+            let out: Vec<pi.activity.Item> = []
+            let index = t.group(owner) ?? return out
+            for task in mut t.groups[index].tasks { if !task.retired { out.push(task.item(owner, parent)) } }
+            out
+        }
+    }
+    fn detail(owner: str, id: str) -> pi.activity.Detail {
+        table.with { mut t =>
+            let i = t.group(owner) ?? return pi.activity.Detail.new()
+            let j = t.groups[i].lookup(id) ?? return pi.activity.Detail.new()
+            t.groups[i].tasks[j].detail()
+        }
+    }
+    fn configure(owner: str, settings: Settings) {
+        table.with { mut t =>
+            if t.group(owner) is .Some(i) { t.groups[i].configure(settings) }
+        }
+    }
+    fn list(owner: str, filter: str, observe: bool) -> Vec<Snapshot> {
+        table.with { mut t =>
+            let out: Vec<Snapshot> = []
+            let index = t.group(owner) ?? return out
+            for task in mut t.groups[index].tasks {
+                if task.retired { continue }
+                let done = task.info.state.finished()
+                if filter == "active" && done || filter == "completed" && !done { continue }
+                out.push(task.info.clone())
+                if done && observe { task.notify = .None }
+            }
+            if observe {
+                out.sort_by { a, b =>
+                    if a.state.finished() != b.state.finished() {
+                        if a.state.finished() { .Greater } else { .Less }
+                    } else if a.started_at > b.started_at { .Less }
+                    else if a.started_at < b.started_at { .Greater }
+                    else { .Equal }
+                }
+            }
+            out
+        }
+    }
+    fn claim(owner: str, id: str) -> u64 fails { Failure } {
+        table.with { mut t =>
+            let i = t.group(owner) ?? fail not_found(id)
+            let j = t.groups[i].lookup(id)?
+            t.groups[i].tasks[j].readers += 1
+            t.groups[i].tasks[j].ticket
+        }
+    }
+    fn release(ticket: u64) {
+        table.with { mut t =>
+            let (i, j) = t.locate(ticket) ?? return
+            t.groups[i].tasks[j].readers -= 1
+            if t.groups[i].tasks[j].retired { t.groups[i].reap() }
+        }
+    }
+    fn read(ticket: u64, request: Request, timeout: bool, mut scan: Scan) -> Option<Reading> fails { Failure } {
+        table.with { mut t =>
+            let (i, j) = t.locate(ticket) ?? fail not_found(request.id)
+            t.groups[i].tasks[j].read(request, timeout, mut scan)?
+        }
+    }
+    fn stop(owner: str, id: str, force: bool, source: StopSource) -> bool fails { Failure } {
+        let ticket = table.with { mut t =>
+            let i = t.group(owner) ?? fail not_found(id)
+            let j = t.groups[i].lookup(id)?
+            if source != .User { t.groups[i].tasks[j].notify = .None }
+            if t.groups[i].tasks[j].info.state.finished() { return 0u64 }
+            if source == .Shutdown && !force && t.groups[i].tasks[j].info.state == .Stopping { return 0u64 }
+            let escalate = force || t.groups[i].tasks[j].info.state == .Stopping
+            t.groups[i].tasks[j].control = if escalate { .Force } else { .Stop }
+            t.groups[i].tasks[j].info.state = .Stopping
+            t.groups[i].tasks[j].ticket
+        }
+        if ticket == 0 { return true }
+        // If a stop races startup, the worker also checks control directly
+        // after installing its handle, before it can enter the first wait.
+        handles.with { mut items =>
+            for pair in items { if pair.0 == ticket { pair.1.wake(); break } }
+        }
+        false
+    }
+    fn grace_ms(owner: str) -> u64 {
+        table.with { mut t => if t.group(owner) is .Some(i) { t.groups[i].settings.stop_grace_ms } else { 0 } }
+    }
+    fn active(owner: str) -> u64 {
+        table.with { mut t => if t.group(owner) is .Some(i) { t.groups[i].active() } else { 0 } }
+    }
+    fn clear(owner: str) -> u64 {
+        table.with { mut t => if t.group(owner) is .Some(i) { t.groups[i].expire(0) } else { 0 } }
+    }
+    fn notices(owner: str) -> Vec<Reading> {
+        table.with { mut t =>
+            let out: Vec<Reading> = []
+            let i = t.group(owner) ?? return out
+            for task in mut t.groups[i].tasks {
+                if task.readers == 0 && task.info.state.finished() && task.notify.is_some() {
+                    task.notify = .None
+                    out.push(Reading { snapshot: task.info.clone(), retained: !task.retired, page: .Some(task.log.safe_page(20, 4096)) })
+                }
+            }
+            t.groups[i].reap()
+            out
+        }
+    }
+    fn drop(owner: str) {
+        table.with { mut t =>
+            if t.group(owner) is .Some(i) { let _ = t.groups.swap_remove(i) ?? return }
+        }
+    }
+    fn wait(ns: u64) { let _ = changed.recv_timeout(ns) }
+    fn take(ticket: u64) -> Option<Process> {
+        table.with { mut t =>
+            let (i, j) = t.locate(ticket) ?? return .None
+            let command = std.mem.replace(mut t.groups[i].tasks[j].command, .None) ?? return .None
+            .Some(Process {
+                command, timeout: t.groups[i].tasks[j].info.timeout_seconds, grace_ms: t.groups[i].settings.stop_grace_ms,
+            })
+        }
+    }
+    fn started(ticket: u64, pid: u32, wake: std.sys.Waker) {
+        handles.with { mut items => items.push((ticket, wake.share())) }
+        table.with { mut t =>
+            let (i, j) = t.locate(ticket) ?? return
+            t.groups[i].tasks[j].info.pid = .Some(pid)
+            if t.groups[i].tasks[j].control == .Run { t.groups[i].tasks[j].info.state = .Running }
+        }
+        let _ = changed.try_send(true)
+    }
+    fn append(ticket: u64, text: str, stderr: bool) {
+        if text.is_empty() { return }
+        let now = std.sys.Clock.now()
+        table.with { mut t =>
+            let (i, j) = t.locate(ticket) ?? return
+            t.groups[i].append(j, text, stderr, now)
+        }
+        let _ = changed.try_send(true)
+    }
+    fn stopping(ticket: u64) {
+        table.with { mut t =>
+            let (i, j) = t.locate(ticket) ?? return
+            t.groups[i].tasks[j].info.state = .Stopping
+        }
+    }
+    fn control(ticket: u64) -> Control {
+        table.with { mut t =>
+            let (i, j) = t.locate(ticket) ?? return Control.Force
+            t.groups[i].tasks[j].control
+        }
+    }
+    fn finish(ticket: u64, move status: Completion) {
+        defer pi.kernel.Dispatcher.notify()
+        handles.with { mut items =>
+            let i = items.find_index { entry => entry.0 == ticket } ?? return
+            let (_, signal) = items.swap_remove(i) ?? return
+            signal.release()
+        }
+        let now = pi.milliseconds()
+        if status.state == .Failed {
+            // The worker has drained both pipes. Read a bounded tail under
+            // the lock, then interpret it without blocking other owners.
+            let tail = table.with { mut t =>
+                let (i, j) = t.locate(ticket) ?? return ""
+                t.groups[i].tasks[j].log.safe_page(200, 51200).output
+            }
+            if !tail.is_empty() { status.cause = pi.plugins.output_failure(tail) }
+        }
+        table.with { mut t =>
+            let (i, j) = t.locate(ticket) ?? return
+            t.groups[i].tasks[j].finish(move status, now)
+            let keep = t.groups[i].settings.max_retained
+            let _ = t.groups[i].expire(keep)
+        }
+        let _ = changed.try_send(true)
+    }
+}
+
+pub fn shutdown(owner: str) needs { Tasks, std.sys.Clock } {
+    // Every group gets its signal before we start waiting. Shutdown does
+    // not renew or shorten a grace period already owned by another stop.
+    for force in [false, true] {
+        let active = Tasks.list(owner, "active", false)
+        if active.is_empty() { break }
+        for task in active { let _ = Tasks.stop(owner, task.id, force, .Shutdown) ?? false }
+        let start = std.sys.Clock.now()
+        let wait_ns = if force { 2000000000u64 } else { (Tasks.grace_ms(owner) + 250) * 1000000 }
+        while Tasks.active(owner) > 0 && std.sys.Clock.now() - start < wait_ns { Tasks.wait(10000000) }
+    }
+    Tasks.drop(owner)
+}

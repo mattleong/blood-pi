@@ -1,0 +1,104 @@
+namespace pi.tui
+
+@derive(Copy, Eq)
+pub enum ColorReport {
+    Foreground { color: Rgb },
+    Background { color: Rgb },
+    Palette { index: u64, color: Rgb },
+    Scheme { light: bool },
+}
+
+pub struct TerminalColors {
+    pub foreground: Option<Rgb> = .None,
+    pub background: Option<Rgb> = .None,
+    pub scheme: Option<bool> = .None,
+    priv entries: Map<u64, Rgb> = Map.new(),
+}
+
+pub fn TerminalColors.light(colors: TerminalColors, fallback: bool) -> bool {
+    if colors.background is .Some(bg) { return light_background(bg, colors.foreground) }
+    colors.scheme ?? fallback
+}
+
+priv fn swatches(colors: TerminalColors) -> Vec<Swatch> {
+    if colors.entries.len() != 16 { return [] }
+    let palette = Vec.with_capacity<Swatch>(16)
+    for i in 0..16 { palette.push(swatch(colors.entries.get(i) ?? return [])) }
+    palette
+}
+
+priv fn report_color(mut colors: TerminalColors, reply: ColorReport) -> bool {
+    match reply {
+        .Background(rgb) => {
+            if colors.background == .Some(rgb) { return false }
+            colors.background = .Some(rgb)
+        },
+        .Foreground(rgb) => {
+            if colors.foreground == .Some(rgb) { return false }
+            colors.foreground = .Some(rgb)
+        },
+        .Palette { index, color } => {
+            if index >= 16 { return false }
+            if colors.entries.get_view(index) is .Some(current) && current == color { return false }
+            colors.entries.insert(index, color)
+            return colors.entries.len() == 16
+        },
+        .Scheme(light) => { colors = TerminalColors { scheme: .Some(light) } },
+    }
+    true
+}
+
+/// Terminal theme hint used only before a real background or scheme arrives.
+/// rxvt may include a third field. Index 8 is bright black.
+pub fn light_hint(value: str) -> bool {
+    let fields = value.split(";")
+    if fields.is_empty() { return false }
+    let text = fields[fields.len() - 1].trim()
+    if text.is_empty() || text.len() > 2 { return false }
+    let n = std.num.parse_u64(text) ?? return false
+    n == 7 || (n >= 9 && n <= 15)
+}
+
+priv fn osc_channel(value: str) -> Option<u8> {
+    if value.is_empty() || value.len() > 8 { return .None }
+    let n = std.num.parse_u64_radix(value, 16) ?? return .None
+    let scale: u64 = 1
+    for _ in 0..value.len() { scale *= 16 }
+    let max = scale - 1
+    .Some(((n * 255 + max / 2) / max).to_u8())
+}
+
+priv fn osc_color(raw: str) -> Option<Rgb> {
+    let text = std.text.lower(raw.trim())
+    if text.starts_with("#") {
+        if text.len() == 7 { return parse_rgb(text) }
+        if text.len() != 13 || !text.is_ascii() { return .None }
+        return .Some(Rgb {
+            r: osc_channel(text[1..5])?, g: osc_channel(text[5..9])?, b: osc_channel(text[9..])?,
+        })
+    }
+    let offset: u64 = if text.starts_with("rgb:") { 4 } else if text.starts_with("rgba:") { 5 } else { 0 }
+    let channels = text[offset..].clone().split("/")
+    if channels.len() < 3 { return .None }
+    .Some(Rgb { r: osc_channel(channels[0])?, g: osc_channel(channels[1])?, b: osc_channel(channels[2])? })
+}
+
+priv fn osc_report(payload: str) -> Option<ColorReport> {
+    if payload.starts_with("10;") { return .Some(.Foreground(osc_color(payload[3..])?)) }
+    if payload.starts_with("11;") { return .Some(.Background(osc_color(payload[3..])?)) }
+    if payload.starts_with("4;") {
+        let pair = std.text.split_once(payload[2..], ";") ?? return .None
+        if pair.before.len() > 3 { return .None }
+        let index = std.num.parse_u64(pair.before) ?? return .None
+        if index > 15 { return .None }
+        return .Some(.Palette { index, color: osc_color(pair.after)? })
+    }
+    .None
+}
+
+priv fn color_query() -> str {
+    let query = "\x1b]10;?\x07\x1b]11;?\x07"
+    for i in 0..16 { query.push("\x1b]4;$i;?\x07") }
+    query.push("\x1b[c")
+    query
+}

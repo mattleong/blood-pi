@@ -1,0 +1,149 @@
+namespace pi
+
+/// Delegate signing and key generation to the platform OpenSSL provider. Only
+/// the unsigned JWT is a temporary file. The private key travels over stdin.
+priv fn sign_sha256(key: [u8], format: str, input: str) -> std.bytes.Bytes
+    needs { std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let path = scratch_path(std.sys.Env.var("TMPDIR") ?? "/tmp", "blood-pi-oauth", ".jwt")?
+    write_private(path, input) catch { e => fail io_problem(e) }
+    defer std.sys.Fs.remove(path) ?? ()
+    let cmd = std.sys.command("/usr/bin/openssl")
+    cmd.args = ["dgst", "-sha256", "-sign", "/dev/stdin", "-keyform", format.clone(), path.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail io_problem(e) }
+    let data = std.bytes.Bytes.new()
+    {
+        errdefer child.abort()
+        child.write_all(key) catch { e => fail io_problem(e) }
+        child.close_stdin()
+        while data.len() < 8192 {
+            let n = child.read_stdout_within(mut data, 5000000000) catch { e => fail io_problem(e) }
+            if n == 0 { break }
+        }
+    }
+    let status = child.close_exit() catch { e => fail io_problem(e) }
+    if status != .Code(0) || data.len() == 0 { fail problem("OpenSSL could not sign the authorization request.") }
+    data
+}
+
+/// macOS LibreSSL can omit leading zero octets of the private value in
+/// SEC1. Google expects a fixed-width P-256 JWK. Validate the named-curve
+/// encoding and the public point independently of the private field width.
+priv const P256_POINT_HEADER: str = "a00a06082a8648ce3d030107a14403420004"
+
+priv fn google_ec_key(data: [u8]) -> std.json.Value fails { Problem } {
+    let err = problem("Unexpected P-256 key encoding from OpenSSL.")
+    if data.len() < 7 || data[0] != 48 || data[1].to_u64() + 2 != data.len() ||
+        std.enc.hex_str(data[2..6]) != "02010104" { fail err }
+    let width = data[6].to_u64()
+    let end = 7 + width
+    let point = end + 18
+    if width < 1 || width > 32 || data.len() != point + 64 || std.enc.hex_str(data[end..point]) != P256_POINT_HEADER { fail err }
+    let value = std.bytes.Bytes.new()
+    for _ in width..32 { value.push_byte(0) }
+    value.push_bytes(data[7..end])
+    wire.object([
+        ("kty", .Str("EC")), ("crv", .Str("P-256")),
+        ("d", .Str(std.enc.base64_str(value.view_of(), .UrlNoPad))),
+        ("x", .Str(std.enc.base64_str(data[point..point + 32], .UrlNoPad))),
+        ("y", .Str(std.enc.base64_str(data[point + 32..], .UrlNoPad))),
+    ])
+}
+
+priv fn dpop_key() -> std.json.Value needs { std.sys.Process } fails { Problem } {
+    let cmd = std.sys.command("/usr/bin/openssl")
+    cmd.args = ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-outform", "DER"]
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 1024) catch { e => fail io_problem(e) }
+    if out.status != .Code(0) { fail problem("Could not generate a P-256 key for Google sign-in.") }
+    google_ec_key(out.stdout.view_of())?
+}
+
+priv fn dpop_der(jwk: std.json.Value) -> std.bytes.Bytes fails { Problem } {
+    let data = std.bytes.Bytes.new()
+    data.push_hex_decoded("30770201010420") ?? fail problem("Invalid SEC1 header.")
+    for name in ["d", "x", "y"] {
+        if name == "x" {
+            data.push_hex_decoded(P256_POINT_HEADER) ?? fail problem("Invalid prime256v1 identifier.")
+        }
+        let bytes = std.enc.base64_decode_vec(required_field(jwk, name)?, .UrlNoPad) ?? fail problem("Malformed P-256 key.")
+        if bytes.len() != 32 { fail problem("Unexpected P-256 value width.") }
+        data.push_bytes(bytes)
+    }
+    data
+}
+
+priv fn jose_signature(der: [u8]) -> str fails { Problem } {
+    let err = "Unexpected ES256 signature encoding."
+    if der.len() < 8 || der[0] != 48 || der[1].to_u64() + 2 != der.len() { fail problem(err) }
+    let signature = std.bytes.Bytes.new()
+    let i: u64 = 2
+    for _ in 0..2 {
+        if i + 2 > der.len() || der[i] != 2 { fail problem(err) }
+        let len = der[i + 1].to_u64()
+        i += 2
+        let end = i + len
+        if len == 0 || end > der.len() || len > 33 { fail problem(err) }
+        if der[i] == 0 { i += 1 }
+        if end - i > 32 { fail problem(err) }
+        for _ in end - i..32 { signature.push_byte(0) }
+        signature.push_bytes(der[i..end])
+        i = end
+    }
+    if i != der.len() { fail problem(err) }
+    std.enc.base64_str(signature.view_of(), .UrlNoPad)
+}
+
+priv fn jwt_input(header: std.json.Value, payload: std.json.Value) -> str {
+    let h = std.enc.base64_str(header.encode(), .UrlNoPad)
+    let p = std.enc.base64_str(payload.encode(), .UrlNoPad)
+    "$h.$p"
+}
+
+priv fn sign_proof(key: std.json.Value, url: str, jti: str, nonce: str, at: u64) -> str
+    needs { std.sys.Env, std.sys.Random, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let public_key = wire.object([
+        ("kty", .Str("EC")), ("crv", .Str("P-256")), ("x", wire.field(key, "x")), ("y", wire.field(key, "y")),
+    ])
+    let header = wire.object([("typ", .Str("dpop+jwt")), ("alg", .Str("ES256")), ("jwk", public_key)])
+    let payload = std.json.object()
+    payload.push("htm", .Str("POST"))
+    payload.push("htu", wire.string(url))
+    payload.push("jti", wire.string(jti))
+    payload.push("iat", wire.number(at))
+    if !nonce.is_empty() { payload.push("nonce", wire.string(nonce)) }
+    let message = jwt_input(header, payload.finish())
+    let der = dpop_der(key)?
+    let signed = sign_sha256(der.view_of(), "DER", message)?
+    let signature = jose_signature(signed.view_of())?
+    "$message.$signature"
+}
+
+test "Google proof exposes only the public key and uses JOSE signature encoding" {
+    provide { std.sys.Host } {
+        let key = dpop_key()?
+        let proof = sign_proof(key, "https://example.com/token", "jti", "abc", 1000)?
+        let pieces = proof.split(".")
+        assert pieces.len() == 3
+        let header = std.enc.base64_decode_vec(pieces[0], .UrlNoPad)?
+        let json = std.json.Value.parse(std.text.from_utf8(header)?)?
+        assert wire.field(json, "jwk").get_view("d").is_none()
+        assert wire.text(jwt_claims(proof)?, "nonce") == "abc"
+        assert std.enc.base64_decode_vec(pieces[2], .UrlNoPad)?.len() == 64
+    }
+}
+
+test "a short LibreSSL SEC1 octet string becomes a full-width JWK with its public fields intact" {
+    let compact = std.bytes.Bytes.new()
+    compact.push_hex_decoded("3076020101041f")?
+    compact.push_hex_decoded("11".repeat(31))?
+    compact.push_hex_decoded(P256_POINT_HEADER)?
+    compact.push_hex_decoded("22".repeat(32))?
+    compact.push_hex_decoded("33".repeat(32))?
+    let value = google_ec_key(compact.view_of())?
+    let canonical = dpop_der(value)?
+    let expected = "3077020101042000${"11".repeat(31)}$P256_POINT_HEADER${"22".repeat(32)}${"33".repeat(32)}"
+    assert std.enc.hex_str(canonical.view_of()) == expected
+    assert (try google_ec_key(compact.view_of()[..119])) is .Err(_)
+    compact.push_byte(0)
+    assert (try google_ec_key(compact.view_of())) is .Err(_)
+}

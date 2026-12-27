@@ -1,0 +1,158 @@
+namespace pi
+
+pub bundle PackageIO = { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random }
+
+priv fn package_command(tool: str, directory: str, move args: Vec<str>, timeout: u64 = 180_000_000_000) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let binary = std.sys.which(tool, .BinaryOnly) ?? fail problem("$tool is required to install this package.")
+    let cmd = std.sys.command(binary)
+    cmd.cwd = directory.clone()
+    cmd.args = move args
+    cmd.timeout_ns = timeout
+    let out = std.sys.Process.run_status(cmd) catch { e => fail io_problem(e) }
+    if out.status != .Code(0) { fail problem("$tool: ${out.stderr.trim()}") }
+    out.stdout.trim()
+}
+
+priv fn git_command(dir: str, move args: Vec<str>) -> str
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let git: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never"]
+    git.append_move(move args)
+    package_command("git", dir, move git)?
+}
+
+priv fn git_clean(dir: str) -> bool needs { PackageIO } fails { Problem } {
+    let changes = git_command(dir, ["status", "--porcelain", "--untracked-files=all"])?
+    changes.is_empty()
+}
+
+priv fn checkout(dir: str, revision: str) needs { PackageIO } fails { Problem } {
+    let target = "refs/remotes/origin/HEAD"
+    if !revision.is_empty() {
+        target = revision.clone()
+        if (try git_command(dir, ["show-ref", "--verify", "--quiet", "refs/remotes/origin/$revision"])).is_ok() {
+            target = "refs/remotes/origin/$revision"
+        }
+    }
+    let _ = git_command(dir, ["checkout", "--detach", target])?
+}
+
+priv fn pinned_head(dir: str, revision: str) -> bool needs { PackageIO } {
+    if revision.len() < 7 || revision.len() > 64 { return false }
+    for c in revision.chars() {
+        if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F' { continue }
+        return false
+    }
+    let head = git_command(dir, ["rev-parse", "HEAD"]) ?? return false
+    std.text.lower(head).starts_with(std.text.lower(revision))
+}
+
+priv fn install_git(dir: str, url: str, revision: str, update: bool)
+    needs { PackageIO } fails { Problem } {
+    if std.sys.Fs.exists(dir) ?? false {
+        if !update { return }
+        let remote = git_command(dir, ["config", "--get", "remote.origin.url"])?
+        if remote != url { fail problem("Git remote mismatch at $dir.") }
+        if !git_clean(dir)? { fail problem("Package has local changes at $dir. Resolve them before updating.") }
+        let _ = git_command(dir, ["fetch", "--tags", "origin"])?
+        checkout(dir, revision)?
+        return
+    }
+    let parent = std.path.parent(dir) ?? fail problem("Invalid package directory.")
+    std.sys.Fs.make_dir_all(parent) catch { e => fail io_problem(e) }
+    let staging = scratch_path(parent, ".blood-pi-install", "")?
+    errdefer { std.sys.Fs.remove_tree(staging) ?? () }
+    let _ = git_command(parent, ["clone", "--", url.clone(), staging.clone()])?
+    checkout(staging, revision)?
+    std.sys.Fs.write_atomic("$staging/.git/blood-pi-managed", url) catch { e => fail io_problem(e) }
+    std.sys.Fs.rename(staging, dir) catch { e => fail io_problem(e) }
+}
+
+/// Npm is an optional package transport. Resolve its executable only when
+/// an npm source actually needs installation, removal or a version check.
+priv fn npm_invocation(command: Vec<str>, move args: Vec<str>) -> (str, Vec<str>) fails { Problem } {
+    if command.is_empty() { return ("npm", move args) }
+    if command[0].trim().is_empty() { fail problem("Invalid npmCommand. Its first argument must name an executable.") }
+    let all = [command[i].clone() for i in 1..command.len()]
+    all.append_move(move args)
+    (command[0].clone(), move all)
+}
+
+priv fn npm_package(base: str, action: str, specs: Vec<str>, command: Vec<str>) needs { PackageIO } fails { Problem } {
+    let root = std.path.join(base, "npm")
+    std.sys.Fs.make_dir_all(root) catch { e => fail io_problem(e) }
+    // npm is only a distribution transport. Never run package lifecycle scripts.
+    let flags: Vec<str> = [
+        action.clone(), "--prefix", root.clone(), "--no-audit", "--no-fund", "--ignore-scripts",
+        "--legacy-peer-deps", "--save-exact", "--",
+    ]
+    for spec in specs { flags.push(spec.clone()) }
+    let (tool, args) = npm_invocation(command, move flags)?
+    let _ = package_command(tool, root, move args)?
+}
+
+@derive(Copy, Eq)
+pub enum Fetch { Cached, Refresh, Temporary, Offline }
+
+pub fn PackageSource.install(source: PackageSource, base: str, policy: Fetch = .Cached, npm: Vec<str> = [])
+    -> str needs { PackageIO } fails { Problem } {
+    let dir = source.path(base)
+    let exists = std.sys.Fs.exists(dir) ?? false
+    if source is .Local(_) {
+        if !exists { fail problem("Path does not exist: $dir") }
+        if (std.sys.Fs.stat(dir) catch { e => fail io_problem(e) }).kind == .File {
+            fail problem("A resource package must be a directory: $dir")
+        }
+        return dir
+    }
+    if exists && policy != .Refresh {
+        match source {
+            .Npm { name, version } => {
+                if cached_npm(dir, version) && (policy != .Temporary || !npm_outdated(dir, name, version, npm, false)) {
+                    return dir
+                }
+            },
+            .Git { revision, .. } => {
+                if policy != .Temporary || pinned_head(dir, revision) { return dir }
+            },
+            .Local(_) => return dir,
+        }
+    }
+    if policy == .Offline { fail problem("Package ${source.identity()} is unavailable offline.") }
+    let lock = std.path.join(base, ".blood-pi-packages.lock")
+    ensure_parent(lock) catch { e => fail io_problem(e) }
+    try {
+        std.sys.Fs.with_lock(lock, .Exclusive) {
+            match source {
+                .Git { url, revision, .. } => install_git(dir, url, revision, policy is .Refresh | .Temporary)?,
+                .Npm { name, version } => {
+                    npm_package(base, "install", [npm_install_spec(name, version)], npm)?
+                },
+                .Local(_) => {},
+            }
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail problem("$path: ${kind.message()}"),
+        _ => ?,
+    }
+    if !(std.sys.Fs.exists(dir) ?? false) { fail problem("Package not found after installation: $dir") }
+    dir
+}
+
+pub fn PackageSource.uninstall(source: PackageSource, base: str, npm: Vec<str> = []) needs { PackageIO } fails { Problem } {
+    let dir = source.path(base)
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    match source {
+        .Local(_) => {},
+        .Git { url, .. } => {
+            // Do not remove a pre-existing user checkout or a dirty working tree.
+            let marker = read_text("$dir/.git/blood-pi-managed") ?? return
+            if marker != url || !git_clean(dir)? { return }
+            let actual = std.sys.Fs.resolve(dir) catch { e => fail io_problem(e) }
+            let root = std.sys.Fs.resolve(base) catch { e => fail io_problem(e) }
+            if actual != source.path(root) { fail problem("Refusing to remove a linked package directory.") }
+            std.sys.Fs.remove_tree(dir) catch { e => fail io_problem(e) }
+        },
+        .Npm { name, .. } => npm_package(base, "uninstall", [name.clone()], npm)?,
+    }
+}

@@ -1,0 +1,115 @@
+namespace pi
+
+/// Discovery data follows Pi's on-disk format. Endpoints and client metadata
+/// are kept with the token, so a rotated token returns to its original issuer.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct McpDiscovery {
+    pub authorization_server_url: str,
+    @std.Json(omit_empty) pub authorization_server_metadata: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub resource_metadata: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub resource_metadata_url: str = "",
+}
+
+pub fn McpDiscovery.metadata(d: McpDiscovery) -> std.json.Value {
+    d.authorization_server_metadata.clone() ?? wire.object([])
+}
+
+pub fn McpDiscovery.endpoint(d: McpDiscovery, field: str, fallback: str) -> str fails { Problem } {
+    let issuer = std.url.parse(d.authorization_server_url) ?? fail problem("Invalid MCP authorization server URL.")
+    let value = wire.text(d.metadata(), field, "${issuer.origin()}/$fallback")
+    if !mcp.trusted_url(value) { fail problem("Insecure MCP $field.") }
+    value
+}
+
+priv fn mcp_resource(resource: std.json.Value, server: std.url.Url) -> str fails { Problem } {
+    let value = required_field(resource, "resource")?
+    let target = std.url.parse(value) ?? fail problem("Invalid protected resource URL.")
+    let prefix = if target.path.ends_with("/") { target.path.clone() } else { "${target.path}/" }
+    if !mcp.trusted_url(value) || server.origin() != target.origin() || !"${server.path}/".starts_with(prefix) {
+        fail problem("Protected resource does not match the MCP server.")
+    }
+    value
+}
+
+priv fn mcp_metadata(url: str, optional: bool) -> Option<std.json.Value>
+    needs { pi.http.Routing, std.sys.Clock, std.sys.Process } fails { Problem } {
+    if !mcp.trusted_url(url) { fail problem("Insecure MCP authorization metadata URL.") }
+    let req = http.Request { url: url.clone() }
+    req.header("MCP-Protocol-Version", mcp.LATEST)
+    let reply = auth_http(move req)?
+    if optional && reply.head.status is 400 | 404 | 405 { return .None }
+    let meta = auth_payload(reply)?
+    if !meta.is_object() { fail problem("Invalid MCP authorization metadata.") }
+    .Some(move meta)
+}
+
+priv fn challenge_parameter(challenge: str, name: str) -> str {
+    let start = std.text.lower(challenge).find("$name=") ?? return ""
+    let suffix = challenge[start + name.len() + 1..].trim()
+    if suffix.starts_with("\"") {
+        let end = suffix.find_from("\"", 1) ?? return ""
+        return suffix[1..end].clone()
+    }
+    suffix.split(",")[0].trim()
+}
+
+priv fn metadata_suffix(url: std.url.Url) -> str {
+    if url.path == "/" { "" } else { url.path.clone() }
+}
+
+priv fn discover_mcp(server: std.url.Url, options: std.json.Value, challenge: str)
+    -> McpDiscovery needs { pi.http.Routing, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let explicit = wire.text(options, "authServerMetadataUrl")
+    if !explicit.is_empty() {
+        let meta = mcp_metadata(explicit, false)? ?? fail problem("No authorization metadata.")
+        let issuer = required_field(meta, "issuer")?
+        if !mcp.trusted_url(issuer) { fail problem("Invalid MCP issuer.") }
+        return McpDiscovery { authorization_server_url: issuer, authorization_server_metadata: .Some(meta) }
+    }
+
+    let base = "${server.origin()}/.well-known/oauth-protected-resource"
+    let url = challenge_parameter(challenge, "resource_metadata")
+    if url.is_empty() { url = "$base${metadata_suffix(server)}" }
+    let resource = mcp_metadata(url, true)?
+    if resource.is_none() && url != base {
+        url = base
+        resource = mcp_metadata(url, true)?
+    }
+    let issuer = "${server.origin()}/"
+    if resource is .Some(doc) {
+        let _ = mcp_resource(doc, server)?
+        let advertised = wire.items(wire.field(doc, "authorization_servers"))
+        if !advertised.is_empty() { issuer = advertised[0].as_str() ?? fail problem("Invalid issuer URL.") }
+    }
+    let parsed = std.url.parse(issuer) ?? fail problem("Invalid issuer URL.")
+    if !mcp.trusted_url(issuer) || parsed.query.is_some() { fail problem("Invalid issuer URL.") }
+    let suffix = metadata_suffix(parsed)
+    let origin = parsed.origin()
+    let candidates: Vec<str> = [
+        "$origin/.well-known/oauth-authorization-server$suffix",
+        "$origin/.well-known/openid-configuration$suffix",
+    ]
+    if !suffix.is_empty() { candidates.push("$origin$suffix/.well-known/openid-configuration") }
+    let discovery = McpDiscovery {
+        authorization_server_url: issuer.clone(), resource_metadata: resource,
+        resource_metadata_url: challenge_parameter(challenge, "resource_metadata"),
+    }
+    for candidate in candidates {
+        let .Some(doc) = mcp_metadata(candidate, true)? else { continue }
+        let announced = std.url.parse(required_field(doc, "issuer")?) ?? fail problem("Invalid MCP issuer.")
+        if announced.href() != parsed.href() { fail problem("The MCP authorization metadata issuer does not match the expected issuer.") }
+        discovery.authorization_server_metadata = .Some(move doc)
+        break
+    }
+    discovery
+}
+
+test "protected resource discovery binds the token to server origin and path components" {
+    let server = std.url.parse("https://example.test/project/mcp")?
+    let doc = wire.object([("resource", .Str("https://example.test/project"))])
+    assert mcp_resource(doc, server)? == "https://example.test/project"
+    assert !(try mcp_resource(doc, std.url.parse("https://example.test/projects")?)).is_ok()
+    assert !(try mcp_resource(doc, std.url.parse("https://host.test/project")?)).is_ok()
+    assert challenge_parameter("Bearer scope=\"foo read\", error=\"need_auth\"", "scope") == "foo read"
+}

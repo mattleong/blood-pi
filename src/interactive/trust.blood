@@ -1,0 +1,64 @@
+namespace pi
+
+priv fn trust_menu(paths: Paths, once: bool) -> tui.Menu needs { std.sys.Fs, std.sys.Stdio } {
+    let path = paths.cwd
+    let choices: Vec<tui.Choice> = [
+        tui.Choice.item("allow", "Trust", "Load project settings, resources and MCP servers"),
+    ]
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() && parent != path {
+        choices.push(tui.Choice {
+            key: "parent", title: "Trust parent folder", detail: "Also trust its other subfolders", scope: parent.clone(),
+        })
+    }
+    if once { choices.push(tui.Choice.item("allow-once", "Trust (this session only)")) }
+    choices.push(tui.Choice.item("deny", "Do not trust", "Use global resources only"))
+    if once { choices.push(tui.Choice.item("deny-once", "Do not trust (this session only)")) }
+    for i in 0..choices.len() {
+        if choices[i].scope.is_empty() { choices[i].scope = path.clone() }
+    }
+    let menu = tui.Menu.new(move choices, "Trust project folder?")
+    menu.searchable = false
+    menu.instructions = [("tui.select.cancel", "to continue without trusting")]
+    if !once {
+        menu.instructions = [("", "No saved decision"), ("tui.select.cancel", "to cancel")]
+        if saved_trust(paths) is .Some(saved) {
+            let (dir, allowed) = saved
+            let status = if allowed { "trusted" } else { "untrusted" }
+            menu.hint = "Saved: $status · $dir"
+        }
+    }
+    menu
+}
+
+priv fn trust_choice(decision: tui.Decision) -> TrustChoice {
+    let .Accept { key, .. } = decision else { return .Once(false) }
+    match key {
+        "allow" => .Directory(true),
+        "parent" => .Parent,
+        "deny" => .Directory(false),
+        _ => .Once(key == "allow-once"),
+    }
+}
+
+pub layer ProjectTrust.Startup: ProjectTrust needs { tui.Console, std.sys.Env } {
+    fn choose(config: Config, screen: Screen) -> TrustChoice fails { Problem } {
+        let panel = standalone_panel(config, screen)?
+        defer panel.tty.close()
+        trust_choice(panel.choose(trust_menu(config.paths, true))?)
+    }
+}
+
+pub layer ProjectTrust.Dialog: ProjectTrust needs { Display, std.sys.Fs, std.sys.Stdio } {
+    fn choose(config: Config, _screen: Screen) -> TrustChoice fails { Problem } {
+        trust_choice(Display.choose(trust_menu(config.paths, true))?)
+    }
+}
+
+priv fn trust_project(a: Agent) needs { App } fails { Problem } {
+    let choice = trust_choice(Display.choose(trust_menu(a.config.paths, false))?)
+    if choice is .Once(_) { return }
+    save_trust(a.config.paths, choice)?
+    let status = if choice == .Directory(false) { "untrusted" } else { "trusted" }
+    notice("Saved trust decision: $status. Restart bpi to apply the change.")?
+}

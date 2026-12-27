@@ -1,0 +1,120 @@
+namespace pi
+
+priv fn save_preview(cfg: Config, key: str, raw: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let value: Option<std.json.Value> = .None
+    let field = key.clone()
+    if key == "tools" {
+        if raw != "inherit" { value = .Some(wire.value(previews.tools(raw)?)) }
+    } else {
+        let setting = previews.find(key)?
+        value = previews.parse(setting, raw)?
+        if key.starts_with("tool:") {
+            let tools = previews.Preferences.load(cfg).settings.tools
+            let id = key[5..].clone()
+            let enabled = if value is .Some(v) { v.as_bool() ?? false } else { previews.Preferences.defaults(cfg).settings.tools.contains(id) }
+            tools = [name.clone() for name in tools if name != id]
+            if enabled { tools.push(id) }
+            field = "tools"
+            value = .Some(wire.value(tools))
+        }
+    }
+    change_field(cfg.paths.global(previews.FILE), field, value)?
+    "Saved $key · $raw"
+}
+
+priv fn choose_preview(cfg: Config, field: plugins.Field, prefs: previews.Settings) -> bool needs { Display, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let selected = previews.read_value(prefs, field)
+    let options = [tui.Choice.item(key, key) for key in field.values]
+    if field.format is .Quantity { .. } { options.push(tui.Choice.item("custom", "Custom…")) }
+    let fallback = previews.Preferences.defaults(cfg).settings
+    options.push(tui.Choice.item("inherit", "Inherit", previews.read_value(fallback, field)))
+    let menu = tui.Menu.new(move options, field.label, selected)
+    menu.vi = true
+    menu.max_rows = 8
+    menu.hint = field.help.clone()
+    if field.key is "shikiTheme" | "pathIcons" | "toolCallBackground" | "toolCallCollapsedStyle" | "toolCallTiming" |
+        "syntaxHighlighting" | "diffIntensity" | "wordEmphasis" | "readLineNumbers" {
+        menu.sample = .Some(std.Box.new(tui.Sample.Tool { current: prefs.clone(), fallback, key: field.key.clone() }))
+    }
+    let .Accept { key, .. } = Display.choose(move menu)? else { return false }
+    let raw = if key == "custom" { Display.ask(field.label, selected, false)? ?? return false } else { key.clone() }
+    let _ = save_preview(cfg, field.key, raw)?
+    true
+}
+
+priv fn preview_menu(cfg: Config) -> bool needs { Display, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let changed = false
+    let group = ""
+    let selected = ""
+    let query = ""
+    loop {
+        let current = previews.Preferences.load(cfg).settings
+        let options: Vec<tui.Choice> = []
+        for (name, fields) in previews.groups() {
+            if group.is_empty() {
+                options.push(tui.Choice.item(name, name, std.text.join(fields, ", ")))
+            } else if name == group || group == "All settings" {
+                for id in fields {
+                    let field = previews.find(id)?
+                    let detail = previews.read_value(current, field)
+                    options.push(tui.Choice { title: field.label.clone(), key: id.clone(), tags: "$name $id", detail, help: field.help.clone() })
+                }
+            }
+        }
+        if group.is_empty() { options.push(tui.Choice.item("All settings", "All settings", "Search every group")) }
+        let title = if group.is_empty() { "Code Previews settings" } else { "Code Previews · $group" }
+        let menu = tui.Menu.new(move options, title)
+        menu.restore(query, selected)
+        menu.vi = true
+        menu.settings = true
+        menu.hint = "↑↓ move · enter choose · / filter · esc back"
+        let .Accept { key, query: filter, .. } = Display.choose(move menu)? else {
+            if group.is_empty() { break }
+            selected = group
+            group = ""
+            query = ""
+            continue
+        }
+        if group.is_empty() { group = key; selected = ""; query = ""; continue }
+        selected = key
+        query = filter
+        let did = choose_preview(cfg, previews.find(selected)?, current) catch {
+            err => { notice(err.message, "warning")?; false },
+        }
+        changed = changed || did
+    }
+    changed
+}
+
+priv fn preview_command(a: Agent, args: str) needs { App } fails { Problem } {
+    let (verb, values) = split_word(args)
+    if verb is "health" | "doctor" { notice(previews.health(a))?; return }
+    let edit = if verb == "settings" { values } else { args.clone() }
+    if edit.is_empty() {
+        if preview_menu(a.config)? { Display.refresh(a, true)? }
+        return
+    }
+    if edit is "help" | "status" {
+        notice(previews.Preferences.load(a.config).settings.describe(edit == "help"))?
+        return
+    }
+    let (key, value) = split_word(edit)
+    let message = save_preview(a.config, key, value)?
+    Display.refresh(a, true)?
+    notice(message)?
+}
+
+priv fn preview_text(a: Agent, args: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let (verb, edit) = split_word(args)
+    if verb is "health" | "doctor" { return previews.health(a) }
+    let text = if verb == "settings" { edit } else { args.clone() }
+    if text.is_empty() || text is "help" | "status" { return previews.Preferences.load(a.config).settings.describe(text == "help") }
+    let (key, value) = split_word(text)
+    save_preview(a.config, key, value)?
+}
+
+priv fn publish_renderers(a: Agent) needs { Interaction } {
+    if a.options.mode == .Interactive && !a.mcp.servers.is_empty() && a.config.plugins.has(.CodePreviews) && !a.native.caller.child() {
+        Interaction.registrations(a.mcp)
+    }
+}

@@ -1,0 +1,172 @@
+namespace pi
+
+priv fn input_width(p: Panel, size: tui.Size) -> u64 {
+    let padding = std.num.min(3, std.num.min(p.settings.editor_padding_x, size.columns / 4))
+    std.num.max(2, size.columns) - std.num.max(1, padding * 2)
+}
+
+priv fn bottom_rows(mut p: Panel, width: u64) -> Vec<str> {
+    if p.cosmic && p.style.enabled {
+        if p.footer_width != width {
+            p.rendered = p.footer.custom.render(p.style, p.repo.probe.repo, p.theme, width, p.caps.links)
+            p.footer_width = width
+        }
+        let lines = p.rendered.rows.clone()
+        if p.style.visible("extensions") {
+            for key in p.status.keys_view() {
+                if (try p.status.get(key)) is .Ok(value) && !value.is_empty() {
+                    lines.push(p.theme.paint("muted", tui.clip(value, width)))
+                }
+            }
+        }
+        return lines
+    }
+    let rows: Vec<str> = []
+    let f = p.footer
+    let model = tui.clip(f.model, width, "...")
+    let remaining = width - tui.width(model)
+    let usage = if remaining > 1 { tui.clip(f.usage, remaining - 1, "...") } else { "" }
+    let spaces = std.text.repeat(" ", remaining - tui.width(usage))
+    rows.push(p.theme.paint("dim", tui.clip(f.path, width, "...")))
+    rows.push(p.theme.paint("dim", "$usage$spaces$model"))
+    let values: Vec<str> = []
+    if !p.quota_meter.status.is_empty() { values.push(p.quota_meter.status.clone()) }
+    for key in p.status.keys_view() {
+        let value = p.status.get(key) ?? continue
+        if !value.is_empty() { values.push(move value) }
+    }
+    if !values.is_empty() { rows.push(p.theme.paint("muted", tui.clip(std.text.join(values, " "), width))) }
+    rows
+}
+
+priv fn widgets(p: Panel, above: bool, columns: u64, mut rows: Vec<str>) {
+    for key in p.widgets.keys_view() {
+        let w = p.widgets.get(key) ?? continue
+        if w.above != above { continue }
+        for row in w.rows { rows.push(p.theme.paint("muted", tui.clip(row, columns))) }
+    }
+}
+
+priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs { std.sys.Clock } {
+    let width = size.columns
+    let rows: Vec<str> = []
+    if p.cosmic && (!p.activity.live.is_empty() || !p.activity.failures.is_empty()) {
+        rows.append_move(p.activity_rows.render(p.activity, p.theme, size, milliseconds()))
+    }
+    for queued in p.queued { rows.push(p.theme.paint("warning", tui.clip(" ${tui.line(queued)}", width))) }
+    if !p.busy.is_empty() {
+        let ticks = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        let icon = ticks[(now / 85_000_000) % ticks.len()]
+        let duration = (now - std.num.min(p.started, now)) / 1_000_000_000
+        let interrupt = if p.chat.interrupt_key.is_empty() { "" } else { " • ${p.chat.interrupt_key} to interrupt" }
+        let message = if p.cosmic && p.busy == "Working…" { " $icon ${p.working.label(now)}" }
+            else { " $icon ${tui.line(p.busy)} (${duration}s$interrupt)" }
+        rows.push(p.theme.paint("accent", tui.clip(message, width)))
+    }
+    if !p.attached.is_empty() { rows.push(p.theme.paint("accent", tui.clip(" [${p.attached.len()} images]", width))) }
+    widgets(p, true, width, mut rows)
+    let border = p.theme.border(p.footer.thinking, p.editor.text.starts_with("!"))
+    let cells = input_width(p, size)
+    let pad = (width - cells) / 2
+    let gap = std.text.repeat(" ", pad)
+    let window = p.editor.prompt(cells, size.rows, p.hardware)
+    rows.push("$border${tui.prompt_border(width, window.above, true)}${tui.RESET}")
+    let editor = window.frame
+    let cursor = tui.Cursor { x: pad + editor.cursor.x, y: rows.len() + editor.cursor.y, hardware: p.hardware }
+    for row in editor.rows { rows.push("$gap$row") }
+    rows.push("$border${tui.prompt_border(width, window.below, false)}${tui.RESET}")
+    widgets(p, false, width, mut rows)
+    if !p.completion.menu.visible.is_empty() {
+        let menu = p.completion.menu
+        let limit = std.num.min(std.num.clamp(p.settings.autocomplete_max_visible, 3, 20), size.rows / 3)
+        rows.append_move(menu.items(p.theme, width, limit))
+    }
+    tui.Frame { rows, cursor }
+}
+
+priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame) -> tui.Frame {
+    let bottom = bottom_rows(mut p, size.columns)
+    let reserved = bottom.len() + block.rows.len()
+    let space = std.num.max(size.rows, reserved) - reserved
+    p.chat.layout(p.theme, size.columns, if p.full { space } else { 0 })
+    let header = title_rows(mut p, size)
+    let offset = header.len()
+    let rows = if p.full {
+        p.viewport.render(mut p.chat, move header, p.theme, .{ columns: size.columns, rows: space }, p.settings.fullscreen_scrollbar)
+    } else {
+        for row in p.chat.rows { header.push(row.clone()) }
+        move header
+    }
+    let cursor = block.cursor
+    cursor.y += rows.len()
+    rows.append_move(move block.rows)
+    rows.append_move(move bottom)
+    if p.full && rows.len() > size.rows {
+        let first = std.num.min(cursor.y, rows.len() - size.rows)
+        rows = rows.slice(first, first + size.rows)
+        cursor.y -= first
+    }
+    cursor.x = std.num.min(size.columns - 1, cursor.x)
+    let start = if p.full { p.viewport.top } else { 0 }
+    let visible = if p.full { space } else { rows.len() }
+    let frame = tui.Frame { rows, cursor, pictures: p.chat.gallery.visible(start, visible, offset) }
+    if p.full { p.viewport.overlay(p.theme, mut frame) }
+    frame
+}
+
+pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails { Problem } {
+    let now = std.sys.Clock.now()
+    p.tty.progress(p.settings.terminal.show_terminal_progress && !p.busy.is_empty(), now)
+    if p.presenting_form || p.presenting_activity || p.tree.is_some() { return }
+    let (size, cells) = p.tty.geometry()
+    if p.activity_rows.due != std.u64.MAX || !p.activity.failures.is_empty() {
+        let stamp = milliseconds()
+        if p.activity.expire(stamp) {
+            p.activity_rows = activity.WidgetRows.new()
+            p.dirty = true
+        } else if stamp >= p.activity_rows.due { p.dirty = true }
+    }
+    if p.viewport.tick(now) { p.dirty = true }
+    let reflow = p.chat.update_cells(cells)
+    if !force && !reflow && size == p.size {
+        let elapsed = now - p.painted
+        if p.dirty && elapsed < 16_000_000 { return }
+        if !p.dirty && (p.busy.is_empty() || elapsed < 85_000_000) { return }
+    }
+    p.chat.tick(now)
+    let block = editor_block(mut p, size, now)
+    let frame = compose(mut p, size, move block)
+    p.tty.draw(move frame, size, p.chat.gallery)?
+    if p.measure {
+        let elapsed = std.sys.Clock.now() - now
+        p.timings.push(FrameTiming { ns: elapsed, keys: p.editor.text.len(), streaming: !p.busy.is_empty() })
+    }
+    p.size = size
+    p.painted = now
+    p.dirty = false
+}
+
+pub fn Panel.modal(mut p: Panel, move block: tui.Frame) needs { tui.Console } fails { Problem } {
+    let size = p.tty.size()
+    let frame = compose(mut p, size, move block)
+    p.tty.draw(move frame, size, p.chat.gallery)?
+    p.size = size
+    p.dirty = true
+}
+
+pub fn Panel.read(mut p: Panel, wait: u64) -> Option<tui.Input> needs { tui.Console } fails { Problem } {
+    if p.index >= p.pending.len() {
+        p.pending = p.tty.read(wait)?
+        if p.tty.colors_changed() && p.themes.adaptive() {
+            let next = p.themes.render(p.theme.depth, p.tty.colors)?
+            if next.warning != p.theme.warning && !next.warning.is_empty() { p.chat.note(next.warning, "warning") }
+            apply_theme(mut p, move next)
+        }
+        p.index = 0
+    }
+    if p.pending.is_empty() { return .None }
+    let key = std.mem.replace(mut p.pending[p.index], .Ignored)
+    p.index += 1
+    if key is .Key("eof") { p.exiting = true }
+    .Some(key)
+}

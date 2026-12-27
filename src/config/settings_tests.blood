@@ -1,0 +1,91 @@
+namespace pi
+
+test "untrusted project cannot grant itself permission but can select a session directory" {
+    provide { std.sys.MemFs, std.sys.Env.Snapshot, std.sys.Stdio.Null } {
+        let paths = Paths { cwd: "/work/proj", home: "/me", agent: "/me/agent" }
+        std.sys.Fs.make_dir_all("/work/proj/.blood-pi")?
+        std.sys.Fs.make_dir_all("/me/agent")?
+        std.sys.write_text(paths.global("settings.json"), r#"{"retry":{"maxRetries":9},"defaultModel":"global"}"#)?
+        std.sys.write_text(paths.project("settings.json"), r#"{"defaultProjectTrust":"always","sessionDir":"logs","defaultModel":"bad","retry":{"enabled":false}}"#)?
+        let cfg = Config.load(paths.clone(), Options {})
+        assert cfg.ask_trust && !cfg.trusted
+        assert cfg.effective.default_model == "global"
+        assert cfg.sessions == "/work/proj/logs"
+        std.sys.write_text(paths.global("trust.json"), r#"{"/work":true}"#)?
+        let allowed = Config.load(paths.clone(), Options {})
+        assert allowed.trusted && !allowed.effective.retry.enabled
+        assert allowed.effective.retry.max_retries == 9
+        assert allowed.effective.default_project_trust == "ask"
+        let rejected = Config.load(paths.clone(), Options { trust: .Some(false) })
+        assert !rejected.trusted && rejected.effective.retry.enabled
+        assert rejected.sessions == "/work/proj/logs"
+        let explicit = Config.load(move paths, Options { trust: .Some(false), session_dir: "alternate" })
+        assert explicit.sessions == "/work/proj/alternate"
+    }
+}
+
+test "file paths preserve Unicode, home expansion and escaped URL names" {
+    assert absolute("/work", "/home", "file:///work/hello%20world") == "/work/hello world"
+    assert absolute("/work", "/home", "~/δ.txt") == "/home/δ.txt"
+    assert absolute("/work", "/home", "test/../a") == "/work/a"
+}
+
+test "scope-aware reload, deletion and optional timeout spellings" {
+    provide { std.sys.MemFs, std.sys.Env.Snapshot, std.sys.Stdio.Null } {
+        let paths = Paths { cwd: "/work", home: "/me", agent: "/me/agent" }
+        std.sys.Fs.make_dir_all("/work/.blood-pi")?
+        std.sys.Fs.make_dir_all("/me/agent")?
+        let user = paths.global("settings.json")
+        let local = paths.project("settings.json")
+        let opts = Options { trust: .Some(true) }
+        let base = Config.load(paths, opts)
+        assert base.effective.http_idle_timeout_ms == 300_000 && base.effective.websocket_connect_timeout_ms == 15_000
+        std.sys.write_text(user, r#"{
+            "theme":"dark", "httpIdleTimeoutMs":"12.9", "websocketConnectTimeoutMs":" disabled ",
+            "shellPath":"~/bin/zsh", "defaultTools":["read","bash","+codemode"], "retry":{"maxRetries":4}
+        }"#)?
+        std.sys.write_text(local, r#"{
+            "theme":"light", "httpIdleTimeoutMs":"DISABLED", "retry":{"enabled":false},
+            "defaultTools":["-bash","-codemode","+grep"]
+        }"#)?
+        let a = base.reread(opts)
+        a.validate()?
+        assert a.global.shell_path == "/me/bin/zsh" && a.global.http_idle_timeout_ms == 12
+        assert a.effective.http_idle_timeout_ms == 0 && a.effective.websocket_connect_timeout_ms == 0
+        assert a.effective.default_tools == .Some(["read", "bash", "+codemode", "-bash", "-codemode", "+grep"])
+        std.sys.write_text(local, "{")?
+        std.sys.write_text(user, r#"{"theme":"system","retry":{"maxRetries":5},"websocketConnectTimeoutMs":2000}"#)?
+        let b = a.reread(opts)
+        assert b.settings_warnings.len() == 1 && b.effective.theme == "light"
+        assert b.effective.retry.max_retries == 5 && !b.effective.retry.enabled
+        assert b.effective.http_idle_timeout_ms == 0 && b.effective.websocket_connect_timeout_ms == 2000
+        std.sys.write_text(user, "[")?
+        std.sys.Fs.remove(local)?
+        let c = b.reread(opts)
+        assert c.settings_warnings.len() == 1 && c.effective.theme == "system"
+        assert c.effective.retry.max_retries == 5 && c.effective.retry.enabled
+        assert c.effective.http_idle_timeout_ms == 300_000
+        std.sys.write_text(user, r#"{"httpIdleTimeoutMs":-20,"websocketConnectTimeoutMs":""}"#)?
+        let d = c.reread(opts)
+        assert (try d.validate()).is_err()
+        std.sys.write_text(local, r#"{"httpIdleTimeoutMs":0,"websocketConnectTimeoutMs":22.5}"#)?
+        let repaired = d.reread(opts)
+        repaired.validate()?
+        assert repaired.effective.websocket_connect_timeout_ms == 22
+        let ignored = repaired.reread(Options { trust: .Some(false) })
+        assert (try ignored.validate()).is_err()
+    }
+}
+
+test "settings use safe presentation bounds for values outside the UI controls" {
+    let s = std.json.decode<Settings>(r#"{
+        "outputPad":2,"editorPaddingX":40,"autocompleteMaxVisible":1,
+        "fullscreenWheelScrollLines":120.3,"fullscreenExitOutput":"off",
+        "fullscreenScrollbar":"bad","markdown":{"mermaid":"never"}
+    }"#)?
+    normalize(mut s, Paths { home: "/me", cwd: "/work", agent: "/agent" })
+    assert s.output_pad == 1 && s.editor_padding_x == 3 && s.autocomplete_max_visible == 3
+    assert s.fullscreen_wheel_scroll_lines.as_u64() == .Some(100)
+    assert s.markdown.mermaid == "streaming" && s.fullscreen_scrollbar == "auto"
+    assert s.fullscreen_exit_output == "transcript"
+}

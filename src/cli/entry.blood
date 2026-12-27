@@ -1,0 +1,66 @@
+namespace pi
+
+pub const APP_NAME: str = "blood pi"
+pub const VERSION: str = "0.0.1"
+
+/// Compatibility level for the upstream catalog and release endpoints.
+/// This is independent of the local release shown by bpi --version.
+pub const PI_VERSION: str = "1.12.0"
+
+pub fn offline_environment() -> bool needs { std.sys.Env } {
+    std.text.lower(std.sys.Env.var("PI_OFFLINE") ?? "") is "1" | "true" | "yes"
+}
+
+priv fn output(text: str) needs { std.sys.Stdio } fails { Problem } {
+    std.sys.Stdio.write_out_no_sigpipe(text) catch { e => fail io_problem(e) }
+}
+
+pub fn cli(move token: str, entered: Option<u64> = .None) -> u8 needs { Interactive } fails { Problem } {
+    let timing = startup_timings()
+    if timing.started.is_some() && entered.is_some() {
+        timing.started = entered
+        mark_startup(mut timing, "installServices")
+    }
+    let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let argv = std.os.args()
+    if argv.len() == 3 && argv[0] == "--rex-view" {
+        if !tty { fail problem("Rex panes require a terminal.") }
+        return rex.view(argv[1], argv[2])?
+    }
+    let args = parse_args(argv, tty)?
+    for message in args.warnings { std.sys.Stdio.eprintln(message) }
+    let paths = startup_paths(args.options.agent_dir)?
+    if args.action is .Start {
+        mark_startup(mut timing, "parseArgs")
+        return start(move paths, move args, move token, move timing)?
+    }
+    match args.action {
+        .Manage { command, args: rest } => {
+            let global = optional_object(paths.global("settings.json"))
+            http.Routing.configure(http.Routes.read(wire.text(global, "httpProxy")))
+            if command == "mcp" { return supervised() { mcp_command(paths, rest)? } }
+            if command == "auth" { return auth_command(paths, rest)? }
+            return package_command_line(paths, command, rest)?
+        },
+        .Help => help()?,
+        .Version => output("$VERSION\n")?,
+        .Export(source) => {
+            let session = Session.open(paths.resolve(source))?
+            let destination = args.messages.get(0) ?? ""
+            let config = Config.load(move paths, args.options)
+            let choice = standalone_themes(config, args.options).preferred()
+            let path = session.export_html(destination, ViewerOptions { name: choice.name, theme: choice.data, previews: previews.Policy.from_config(config) })?
+            output("Exported to: $path\n")?
+        },
+        .ListPlugins => {
+            output(Config.load(move paths, args.options).plugins.list())?
+        },
+        .ListModels(search) => {
+            let config = Config.load(paths.clone(), args.options)
+            let registry = Registry.load(paths, config.plugins.has(.Llama))?
+            output(registry.table(search))?
+        },
+        _ => fail problem("Select a command with --help."),
+    }
+    0
+}

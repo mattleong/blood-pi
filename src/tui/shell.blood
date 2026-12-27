@@ -1,0 +1,178 @@
+namespace pi.tui
+
+@derive(Copy, Eq)
+pub enum ShellMode { Foreground, Concurrent }
+
+@derive(Copy, Eq)
+priv enum ShellState { Recorded, Queued, Running { mode: ShellMode } }
+
+/// Keep command output at the end of the scrollable transcript while a
+/// model turn is open. A new assistant delta can replace provisional
+/// messages without discarding, duplicating or prematurely committing it.
+priv struct ShellQueue {
+    items: Vec<Bubble> = [],
+    start: Option<u64> = .None,
+    mode: Option<ShellMode> = .None,
+}
+
+priv fn hide_shells(mut chat: Chat) {
+    if chat.shells.start is .Some(row) {
+        chat.rows.truncate(row)
+        chat.shells.start = .None
+        chat.revision += 1
+    }
+}
+
+pub fn Chat.begin_shell(mut chat: Chat, command: str, exclude: bool = false, mode: ShellMode = .Foreground) {
+    hide_shells(mut chat)
+    chat.shells.items.push(Bubble { kind: .Shell, heading: "$$ $command", dim: exclude })
+    chat.shells.mode = .Some(mode)
+}
+
+pub fn Chat.wait_shell(mut chat: Chat) {
+    if chat.shells.mode != .Some(.Concurrent) { return }
+    hide_shells(mut chat)
+    chat.shells.mode = .Some(.Foreground)
+}
+
+priv fn shell_delta(mut chat: Chat, delta: str) {
+    if chat.shells.mode.is_none() { return }
+    hide_shells(mut chat)
+    let i = chat.shells.items.len() - 1
+    chat.shells.items[i].body.push(delta)
+    if chat.shells.items[i].body.len() > 131_072 {
+        chat.shells.items[i].body = pi.kernel.tail(chat.shells.items[i].body, 2000, 65_536)
+    }
+}
+
+pub fn Chat.finish_shell(mut chat: Chat, shell: pi.ai.Shell, pending: bool = false) {
+    hide_shells(mut chat)
+    if chat.shells.mode.is_some() {
+        let _ = chat.shells.items.pop() ?? return
+        chat.shells.mode = .None
+    }
+    let notes: Vec<str> = []
+    if shell.cancelled { notes.push("Command cancelled") }
+    else if shell.exit_code is .Some(code) && code != 0 { notes.push("Command exited with code $code") }
+    if shell.truncated {
+        if !shell.full_output_error.is_empty() { notes.push("Output truncated. Could not save full output. ${line(shell.full_output_error)}") }
+        else if !shell.full_output_path.is_empty() { notes.push("Output truncated. Full output in ${line(shell.full_output_path)}") }
+        else { notes.push("Output truncated.") }
+    }
+    let exclude = shell.exclude_from_context == .Some(true)
+    if exclude { notes.push("Excluded from context") }
+    let item = Bubble {
+        kind: .Shell, heading: "$$ ${shell.command}", body: shell.output.clone(),
+        detail: std.text.join(notes, "\n"), dim: exclude,
+    }
+    if pending { chat.shells.items.push(move item) } else { chat.items.push(move item) }
+}
+
+pub fn Chat.settle_shells(mut chat: Chat) {
+    if chat.shells.mode.is_some() || chat.shells.items.is_empty() { return }
+    hide_shells(mut chat)
+    chat.items.append_move(std.mem.take(mut chat.shells.items))
+}
+
+priv fn shell_lines(mut rows: Vec<str>, text: str, gap: str, cells: u64, theme: Theme, role: str) {
+    for span in wrap_ranges(text, cells) {
+        rows.push("$gap${theme.paint(role, text[span.start..span.end].clone())}")
+    }
+}
+
+/// Limit visual lines at render time. Logical output is retained for
+/// expansion, terminal resizes, search and later transcript replay.
+priv fn shell_rows(mut rows: Vec<str>, item: Bubble, theme: Theme, columns: u64, gap: str, expanded: bool,
+    expand: str, interrupt: str, state: ShellState) {
+    let cells = std.num.max(1, columns - gap.len() * 2)
+    let rule = theme.paint(if item.dim { "dim" } else { "bashMode" }, std.text.repeat("─", columns))
+    rows.push("")
+    rows.push(rule.clone())
+    let prefix = if state == .Queued { "Shell finished · " } else { "" }
+    shell_lines(mut rows, "$prefix${line(item.heading)}", gap, cells, theme, if item.dim { "dim" } else { "toolTitle" })
+    let cleaned = plain(item.body).trim_end()
+    if !cleaned.is_empty() {
+        rows.push("")
+        let spans = wrap_ranges(cleaned, cells)
+        let hidden = std.num.max(20, spans.len()) - 20
+        let first = if expanded { 0 } else { hidden }
+        let role = if item.dim { "dim" } else { "toolOutput" }
+        for i in first..spans.len() {
+            let range = spans[i]
+            rows.push("$gap${theme.paint(role, cleaned[range.start..range.end].clone())}")
+        }
+        if hidden > 0 {
+            let hint = if expand.is_empty() { "" } else if expanded { "($expand to collapse)" } else { " ($expand to expand)" }
+            let label = if expanded { hint } else { "… $hidden earlier lines$hint" }
+            if !label.is_empty() { shell_lines(mut rows, label, gap, cells, theme, "muted") }
+        }
+    }
+    if state is .Running(mode) {
+        let hint = if interrupt.is_empty() { "" } else if mode == .Concurrent { " ($interrupt interrupts model first)" } else { " ($interrupt to cancel)" }
+        shell_lines(mut rows, "Running…$hint", gap, cells, theme, "muted")
+    }
+    if !item.detail.is_empty() { shell_lines(mut rows, item.detail, gap, cells, theme, "warning") }
+    rows.push(move rule)
+}
+
+priv fn pending_rows(mut chat: Chat, theme: Theme, columns: u64, gap: str) {
+    if chat.shells.items.is_empty() || chat.shells.start.is_some() { return }
+    chat.shells.start = .Some(chat.rows.len())
+    for i in 0..chat.shells.items.len() {
+        let state: ShellState = if chat.shells.mode is .Some(mode) && i + 1 == chat.shells.items.len() {
+            .Running(mode)
+        } else { .Queued }
+        shell_rows(mut chat.rows, chat.shells.items[i], theme, columns, gap, chat.expanded, chat.expand_key, chat.interrupt_key, state)
+    }
+    chat.revision += 1
+}
+
+test "shell tails respect the current visual width and preserve earlier text for expansion" {
+    let chat = Chat.new()
+    let theme = Theme.load("dark", .None, false)?
+    let output = "begin${std.text.repeat("界", 450)}end"
+    chat.expand_key = "ctrl+g"
+    chat.finish_shell(pi.ai.Shell { command: "inspect", output: output.clone(), timestamp: 0 })
+    chat.layout(theme, 120)
+    assert std.text.join(chat.rows, "").contains("begin")
+    chat.layout(theme, 38)
+    let narrow = plain(std.text.join(chat.rows, ""))
+    assert !narrow.contains("begin") && narrow.contains("end")
+    assert narrow.contains("ctrl+g to expand")
+    for row in chat.rows { assert width(plain(row)) <= 38 }
+    chat.toggle_all()
+    chat.layout(theme, 38)
+    let full = plain(std.text.join(chat.rows, ""))
+    assert full.contains("begin") && full.contains("ctrl+g to collapse")
+    chat.layout(theme, 120)
+    assert !plain(std.text.join(chat.rows, "")).contains("collapse")
+}
+
+test "a side command survives stream edits and moves into scrollback exactly once" {
+    let chat = Chat.new()
+    let theme = Theme.load("dark", .None, false)?
+    chat.preview("streaming")
+    chat.begin_shell("check", true, .Concurrent)
+    chat.event(.BashExecutionUpdate { delta: "a result" })
+    chat.layout(theme, 100)
+    let initial = plain(std.text.join(chat.rows, ""))
+    assert initial.contains("streaming") && initial.contains("a result")
+    assert initial.contains("interrupts model first")
+    chat.preview("replaced")
+    chat.wait_shell()
+    chat.layout(theme, 100)
+    let pending = plain(std.text.join(chat.rows, ""))
+    assert !pending.contains("streaming") && pending.contains("escape to cancel")
+    assert pending.contains("replaced") && pending.contains("a result")
+    chat.finish_shell(pi.ai.Shell {
+        command: "check", output: "a result", cancelled: true, exclude_from_context: .Some(true), timestamp: 0,
+    }, true)
+    chat.layout(theme, 100)
+    chat.layout(theme, 100)
+    chat.settle_shells()
+    chat.settle_shells()
+    chat.layout(theme, 100)
+    let final = plain(std.text.join(chat.rows, ""))
+    assert final.contains("Command cancelled") && final.contains("Excluded from context")
+    assert !final.contains("Shell finished") && final.split("a result").len() == 2
+}

@@ -1,0 +1,75 @@
+namespace pi.openai
+
+pub const CHECKPOINT: str = "pi-better-openai.compaction.v1"
+pub const SUMMARY: str = "OpenAI created a native encrypted context checkpoint. The original blood pi session history remains available for tree navigation."
+
+pub fn owned(r: pi.Record) -> bool {
+    r is .Compaction { details: .Some(data), .. } && pi.wire.text(data, "type") == CHECKPOINT
+}
+
+pub fn eligible_model(m: pi.ai.Model) -> bool { m.provider == "openai" && m.api == "openai-responses" }
+
+priv fn valid_output(items: Vec<std.json.Value>) -> bool {
+    let checkpoint = false
+    for item in items {
+        if !item.is_object() { return false }
+        if pi.wire.text(item, "type") == "compaction" { checkpoint = true }
+    }
+    checkpoint
+}
+
+priv fn output_for(record: pi.Record, model: pi.ai.Model) -> Option<Vec<std.json.Value>> {
+    let .Compaction { details: .Some(d), .. } = record else { return .None }
+    let cp = d.get_view("checkpoint") ?? return .None
+    if pi.wire.count(cp, "version") != 1 || pi.wire.text(cp, "provider") != model.provider ||
+        pi.wire.text(cp, "api") != model.api || pi.wire.text(cp, "model") != model.id ||
+        pi.wire.field(cp, "createdAt").as_u64().is_none() || !(cp.get_view("omittedEntryIds") is .Some(.List { .. })) {
+        return .None
+    }
+    for id in move pi.wire.items(pi.wire.field(cp, "omittedEntryIds")) {
+        if !(id is .Str(_)) { return .None }
+    }
+    let output = pi.wire.items(pi.wire.field(cp, "output"))
+    if valid_output(output) { .Some(output) } else { .None }
+}
+
+priv fn covered_entries(session: pi.Session, checkpoint: u64) -> Option<Set<str>> {
+    let seen: Set<str> = Set.new()
+    let covered: Set<str> = Set.new()
+    let parent: Option<str> = .None
+    let before = true
+    for at in session.path() {
+        let entry = session.entries[at]
+        if entry.parent_id != parent || !seen.insert(entry.id.clone()) { return .None }
+        parent = .Some(entry.id.clone())
+        if before { let _ = covered.insert(entry.id.clone()) }
+        else if entry.record is .ContextEdit { target_id, .. } && covered.contains(target_id) { return .None }
+        if at == checkpoint { before = false }
+    }
+    if before { .None } else { .Some(covered) }
+}
+
+/// Rebuild the original conversation on every model change or context edit.
+/// The native anchor itself is a display record, never a synthetic user turn.
+pub fn project(a: pi.Agent, model: pi.ai.Model, full: pi.Context, at: Option<u64>, key: pi.Credential) -> pi.ai.Transcript {
+    let t = pi.ai.Transcript.resolve(full.messages, a.model_tools(), a.session.header.id, a.thinking)
+    t.service_tier = a.native.openai.speed.effective(model).name()
+    if !eligible_model(model) || a.native.openai.settings.is_none() { return t }
+    let index = at ?? return t
+    let output = output_for(a.session.entries[index].record, model) ?? return t
+    let covered = covered_entries(a.session, index) ?? return t
+    let prior: Vec<pi.ai.Message> = []
+    for i in 0..full.messages.len() {
+        if !covered.contains(full.origins[i]) { break }
+        prior.push(full.messages[i].clone())
+    }
+    let restored = pi.ai.Transcript.resolve(prior, t.tools, t.session_id, t.level)
+    a.project_context(mut restored)
+    let prefix = pi.ai.compact_input(model, restored, key) ?? return t
+    t.response_prefix = .Some(pi.ai.ResponsePrefix { covered: prefix, output })
+    t
+}
+
+pub fn compatible(s: pi.Session, index: u64, model: pi.ai.Model) -> bool {
+    output_for(s.entries[index].record, model).is_some()
+}

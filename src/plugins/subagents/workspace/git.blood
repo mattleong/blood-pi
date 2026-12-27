@@ -1,0 +1,132 @@
+namespace pi.workspace
+
+pub const MAX_PATCH: u64 = 50331648
+
+pub struct Git {
+    pub binary: str,
+    pub root: str,
+    pub env: Vec<str>,
+    pub scratch: str = "",
+}
+
+priv fn environment() -> Vec<str> needs { std.sys.Env } {
+    let items: Vec<str> = []
+    for (key, value) in std.sys.Env.vars() {
+        if key.starts_with("GIT_") || key == "PWD" || key == "OLDPWD" || key == "OSC7577_TOKEN" { continue }
+        items.push("$key=$value")
+    }
+    items
+}
+
+pub fn Git.at(dir: str) -> Git needs { std.sys.Env, std.sys.Fs } fails { pi.agents.Failure } {
+    let binary = if std.sys.Fs.exists("/usr/bin/git") ?? false { "/usr/bin/git" }
+        else { std.sys.which("git", .BinaryOnly) ?? fail error("workspace_git", "Git 2.31 or later is required.") }
+    let env = environment()
+    for var in ["AUTHOR", "COMMITTER"] {
+        env.push("GIT_${var}_NAME=blood pi workspace")
+        env.push("GIT_${var}_EMAIL=pi@localhost")
+    }
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_LITERAL_PATHSPECS=1")
+    Git { binary, root: dir.clone(), env }
+}
+
+priv fn Git.command(g: Git, move args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(g.binary)
+    cmd.args = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.splitIndex=false",
+        "-c", "core.untrackedCache=false", "-c", "protocol.ext.allow=never", "-c", "diff.submodule=short",
+        "-c", "advice.detachedHead=false", "-c", "commit.gpgSign=false", "--no-pager"]
+    cmd.args.append_move(move args)
+    cmd.cwd = g.root.clone()
+    let env = g.env.clone()
+    if !g.scratch.is_empty() { env.push("GIT_INDEX_FILE=${g.scratch}") }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = 120000000000
+    cmd
+}
+
+pub fn Git.status(g: Git, move args: Vec<str>, limit: u64 = MAX_PATCH) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { pi.agents.Failure } {
+    let result = std.sys.run_bytes(g.command(move args), limit) catch { e => fail io(e) }
+    if result.truncated { fail error("workspace_size_limit", "Git output exceeds $limit bytes.") }
+    if result.timed_out { fail error("workspace_timeout", "Git timed out.") }
+    result
+}
+
+pub fn Git.bytes(g: Git, move args: Vec<str>, code: str = "workspace_git") -> Vec<u8>
+    needs { std.sys.Process } fails { pi.agents.Failure } {
+    let result = g.status(move args)?
+    if result.status != .Code(0) {
+        let message = pi.plugins.redact(pi.tui.line(std.text.from_utf8_lossy(result.stderr.view_of())))
+        fail error(code, "Git failed: ${pi.background.limit(message, 1024)}")
+    }
+    result.stdout
+}
+
+pub fn Git.run(g: Git, move args: Vec<str>, code: str = "workspace_git") -> str
+    needs { std.sys.Process } fails { pi.agents.Failure } {
+    let raw = g.bytes(move args, code)?
+    std.text.from_utf8(raw) ?? fail error("workspace_path", "Git returned a non-UTF-8 name. Resolve it before using a worktree.")
+}
+
+pub fn oid(id: str) -> bool { (id.len() == 40 || id.len() == 64) && std.enc.is_lower_hex(id) }
+
+pub fn Git.oid(g: Git, move args: Vec<str>) -> str needs { std.sys.Process } fails { pi.agents.Failure } {
+    let hash = g.run(move args)?.trim()
+    if !oid(hash) { fail error("workspace_git", "Invalid Git object name.") }
+    hash
+}
+
+pub fn Git.fields(g: Git, move args: Vec<str>) -> Vec<str> needs { std.sys.Process } fails { pi.agents.Failure } {
+    let data = g.run(move args)?
+    [path.clone() for path in data.split("\0") if !path.is_empty()]
+}
+
+pub fn Git.repository(cwd: str) -> Git needs { IO } fails { pi.agents.Failure } {
+    let g = Git.at(cwd)?
+    let path = g.run(["rev-parse", "--show-toplevel"], "workspace_repository_required")?
+    if !path.ends_with("\n") || path.len() < 2 { fail error("workspace_repository_required", "Open a Git checkout first.") }
+    g.root = std.sys.Fs.resolve(path[..path.len() - 1].clone()) catch { e => fail io(e) }
+    let sparse = g.status(["config", "--bool", "core.sparseCheckout"])?
+    if sparse.status == .Code(0) && std.text.from_utf8_lossy(sparse.stdout.view_of()).trim() == "true" {
+        fail error("workspace_sparse", "Sparse checkouts are unsupported.")
+    }
+    let _ = g.oid(["rev-parse", "--verify", "HEAD"])?
+    g
+}
+
+pub fn Git.update(g: Git, paths: Vec<str>, move prefix: Vec<str>) needs { std.sys.Process } fails { pi.agents.Failure } {
+    let size: u64 = 0
+    let args = prefix.clone()
+    args.push("--")
+    for path in paths {
+        args.push(path.clone())
+        size += path.len() + 1
+        if size >= 32768 || args.len() > 256 {
+            let _ = g.run(std.mem.take(mut args))?
+            args = prefix.clone()
+            args.push("--")
+            size = 0
+        }
+    }
+    if size > 0 { let _ = g.run(move args)? }
+}
+
+@derive(Copy)
+pub enum Reference { Baseline, Revision, Prepared, RebaseWorker, RebaseBase }
+
+pub fn Git.commit(g: Git, tree: str, parent: str, id: str, kind: Reference) -> str needs { IO } fails { pi.agents.Failure } {
+    let name = match kind {
+        .Baseline => "baseline", .Revision => "revision", .Prepared => "prepared",
+        .RebaseWorker => "rebase-worker", .RebaseBase => "rebase-base",
+    }
+    let nonce = uuid()?
+    let commit = g.oid(["commit-tree", "--no-gpg-sign", "-p", parent.clone(), "-m", "bpi workspace $id $name $nonce", tree.clone()])?
+    let _ = g.run(["update-ref", "refs/pi/workspaces/$id/$name", commit.clone()])?
+    commit
+}
+
+pub fn Git.checkout(g: Git, dir: str, commit: str) needs { IO } fails { pi.agents.Failure } {
+    let _ = g.run(["worktree", "add", "--detach", "--lock", "--quiet", dir.clone(), commit.clone()])?
+}

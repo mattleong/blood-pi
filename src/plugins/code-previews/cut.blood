@@ -1,0 +1,73 @@
+namespace pi.previews
+
+pub enum Footer { Unknown, Saved, Failed(str) }
+
+/// Ranges refer to the plain text of the result, never a file on disk.
+/// The full, original result is still available in the expanded view.
+pub struct Omission {
+    pub start: u64,
+    pub end: u64,
+    pub footer: Footer = .Unknown,
+}
+
+pub fn Omission.inspect(body: str) -> Option<Omission> {
+    if !body.starts_with("Warning: truncated output (original token count: ") { return .None }
+    let start = (body.find("\n\n") ?? return .None) + 2
+    if start > 240 || !matches(r#"^Warning: truncated output \(original token count: [0-9]+\)\nTotal output lines: [0-9]+$"#, body[..start - 2]) {
+        return .None
+    }
+    let cut = Omission { start, end: body.len() }
+    if body.ends_with("]") {
+        let marker = "\n\n[Could not save the full output: "
+        if continuation(body) is .Some((at, footer)) && at >= start && footer.starts_with("Full output: ") {
+            cut.end = at
+            cut.footer = .Saved
+        } else if (try body.rfind(marker)) is .Ok(at) && at >= start {
+            cut.end = at
+            cut.footer = .Failed(body[at + marker.len()..body.len() - 1].clone())
+        }
+    }
+    .Some(move cut)
+}
+
+pub fn Entry.hidden_output(e: Entry) -> bool {
+    e.text_only && !e.saved.is_empty() && e.shortened is .Some(cut) && cut.footer is .Saved
+}
+
+pub fn Entry.preview_output(e: Entry, raw: str) -> str from {} {
+    if e.hidden_output() { return "" }
+    if e.text_only && e.shortened is .Some(cut) && !(cut.footer is .Unknown) && cut.end <= raw.len() &&
+        raw.is_char_boundary(cut.start) && raw.is_char_boundary(cut.end) { return raw[cut.start..cut.end].clone() }
+    raw.clone()
+}
+
+priv fn cut_issues(mut s: Summary, e: Entry, file: str) {
+    let script = e.renderer == .Program
+    let subject = if script { "Script output" } else { "Output" }
+    let note = "$subject is truncated"
+    if e.shortened is .Some(cut) && cut.footer is .Failed(reason) {
+        s.issue(.Warning, note)
+        s.issue(.Warning, if script { "Full script output couldn't be saved" } else { "Full output couldn't be saved" }, reason)
+    } else if !file.trim().is_empty() && pi.kernel.units(file) <= 4096 {
+        s.issue(.Info, note, "Full output saved to $file")
+    } else if e.shortened.is_some() { s.issue(.Warning, note) }
+}
+
+test "truncation evidence is scoped to the original MCP or script receipt" {
+    let text = "Warning: truncated output (original token count: 9500)\nTotal output lines: 91\n\nrecord\n\n[Full output: sample.txt]"
+    let data = std.json.Value.parse(r#"{"server":"local","tool":"list","fullOutputPath":"sample.txt"}"#)?
+    let e = Entry { name: "mcp__local__list", renderer: .Mcp, args: pi.wire.object([]) }
+    e.result(Settings {}, .Ok, text, .Some(data.clone()))
+    assert e.hidden_output() && e.preview_output(text).is_empty()
+    assert e.summary(text).state == .Info && e.summary(text).facts.is_empty()
+    let failed = text.replace("Full output: sample.txt", "Could not save the full output: Disk full")
+    e.result(Settings {}, .Ok, failed, .Some(data))
+    assert e.preview_output(failed) == "record"
+    let s = e.summary(failed)
+    assert s.state == .Warning && s.issues.len() == 2 && s.issues[1].detail == "Disk full"
+    e.result(Settings {}, .Ok, text, .Some(std.json.Value.parse(r#"{"server":"local","tool":"other","fullOutputPath":"sample.txt"}"#)?))
+    assert !e.hidden_output() && e.preview_output(text) == text
+    assert e.summary(text, Context { file: "sample.txt" }).issues.is_empty()
+    assert Omission.inspect("my file\n$text").is_none()
+    assert Omission.inspect("Warning: truncated output (original token count: few)\nTotal output lines: 91\n\ntext").is_none()
+}

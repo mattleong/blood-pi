@@ -1,0 +1,363 @@
+"""Native plugin composition and user-facing terminal integration."""
+import json
+import os
+import time
+import unittest
+import terminal
+from native import Native
+
+
+class Plugins(Native):
+    terminal = terminal.TerminalTests.terminal
+
+    def list_tools(self, *options):
+        self.cli("--no-session", "-p", *options, "hi")
+        return [d["function"]["name"] for d in self.requests[-1][2].get("tools", [])]
+
+    def test_explicit_tool_order_and_deferred_declarations(self):
+        names = "agent_send,background_task,agent_start,write,codemode,read,agent_await,grep,openai_image"
+        self.assertEqual(self.list_tools("--tools", names),
+                         ["write", "codemode", "read", "grep", "background_task", "openai_image",
+                          "agent_start", "agent_await", "agent_send"])
+        tools = self.list_tools("--tools", "+agent_profiles,+agent_worktree,+codemode")
+        self.assertNotIn("agent_worktree", tools)
+        self.assertNotIn("agent_profiles", tools)
+        self.assertIn("codemode", tools)
+        names = self.list_tools("--tools", "agent_*,read,codemode")
+        self.assertEqual(names, ["read", "codemode", "agent_start", "agent_await",
+                                 "agent_lifecycle", "agent_worktree", "agent_read", "agent_send"])
+
+    def test_default_classic_and_selective_activation(self):
+        listing = self.cli("--list-plugins").stdout
+        self.assertIn("cosmic", listing)
+        self.assertIn("off  directory-models", listing)
+        self.assertIn("on   cosmic-ui", listing)
+        self.assertIn("background_task", self.list_tools())
+        builtins = ["read", "bash", "edit", "write"]
+        for flags in (["--preset", "classic"], ["--minimal"], ["--no-extensions"]):
+            self.assertEqual(self.list_tools(*flags), builtins)
+        self.assertEqual(self.list_tools("--plugins", "pi-background-task"), builtins + ["background_task"])
+        self.assertEqual(self.list_tools("--no-tools"), [])
+        self.assertEqual(self.list_tools("--tools", "background_task"), ["background_task"])
+        for flags in (["--tools", "-background_task"], ["--exclude-tools", "background*"], ["--no-plugin", "background-task"]):
+            self.assertNotIn("background_task", self.list_tools(*flags))
+        self.assertIn("Unknown built-in", self.cli("--plugin", "./local.blood", ok=False).stderr)
+        self.settings({"bpi": {"preset": "minimal", "plugins": {"background-task": True}}})
+        self.assertEqual(self.list_tools(), builtins + ["background_task"])
+
+    def test_disabled_plugins_do_not_read_settings_or_contribute_commands(self):
+        path = self.configure("background-task", {})
+        path.write_text("bad JSON")
+        result = self.cli("--minimal", "--no-session", "-p", "hi")
+        self.assertNotIn(path.name, result.stderr)
+        with self.rpc("--minimal") as rpc:
+            self.assertEqual(rpc.call("get_commands")["commands"], [])
+        with self.rpc("--plugins", "background-task,cosmic-ui") as rpc:
+            names = [c["name"] for c in rpc.call("get_commands")["commands"]]
+            self.assertEqual(names, ["tasks", "activity", "cosmic-ui"])
+
+    def test_each_plugin_exposes_only_its_own_rpc_commands(self):
+        names = {
+            "ask-user": ["ask-user"], "background-task": ["tasks"], "better-openai": ["openai"],
+            "code-previews": ["code-previews"], "cosmic-ui": ["activity", "cosmic-ui"],
+            "directory-models": ["directory-models"], "intercom": ["intercom"],
+            "subagents": ["subagents"], "llama": ["llama"], "mcp": ["mcp"], "codemode": [],
+        }
+        for owner, expected in names.items():
+            source = {"llama": "llama.cpp", "mcp": "mcp"}.get(owner, "pi-" + owner)
+            with self.subTest(owner=owner), self.rpc("--plugins", owner, "--no-session") as rpc:
+                commands = rpc.call("get_commands")["commands"]
+                workflows = ["parallel-review", "review-loop", "gather-context"] if owner == "subagents" else []
+                self.assertEqual([c["name"] for c in commands], expected + workflows)
+                self.assertEqual([c["source"] for c in commands],
+                                 ["extension"] * len(expected) + ["prompt"] * len(workflows))
+                for command in commands:
+                    self.assertEqual(command["sourceInfo"]["path"], "builtin:" + source)
+        self.assertEqual(self.requests, [])
+
+    def test_tasks_have_an_on_demand_view_with_the_classic_footer(self):
+        self.scripts = [("background_task", {"action": "start", "name": "Tracker",
+            "command": "echo ready; sleep 30"})]
+        with self.terminal("--no-session", "--approve", "--preset", "classic", "--plugin", "background-task") as tty:
+            tty.send("run\r")
+            tty.wait("Done ✓")
+            tty.send("/tasks\r")
+            tty.wait("Preview")
+            tty.wait("Tracker")
+            tty.wait("ready")
+            tty.send("xy")
+            tty.wait("cancelled")
+            tty.send("q")
+            tty.wait("Done ✓")
+            self.assertNotIn("▤".encode(), tty.log)
+
+    def test_first_editor_frame_knows_the_active_workflows_and_command_options(self):
+        with self.terminal("--no-session", "--no-approve", "--plugins", "subagents") as tty:
+            tty.send("/parall")
+            tty.wait("parallel-review")
+            tty.send("\t")
+            tty.wait("/parallel-review")
+            tty.send("\x15")
+            tty.send("/subagents pro")
+            tty.wait("profiles")
+            tty.send("\t")
+            tty.wait("/subagents profiles")
+            tty.send("\x15")
+        self.assertFalse(self.requests)
+
+    def test_settings_units_and_project_trust(self):
+        path = self.configure("background-task", {"preserve": 1})
+        local = self.configure("background-task", {"enabled": False}, True)
+        with self.rpc("--no-approve") as rpc:
+            for text, level in (("project enabled on", "warning"), ("maxRunning 999", "warning"),
+                                ("stopGraceMs 1500ms", "info"), ("maxWaitSeconds 1m 30s", "info"),
+                                ("logBufferBytesPerTask 1.5MiB", "info")):
+                rpc.events.clear()
+                rpc.call("prompt", message=f"/tasks settings {text}")
+                notice, = [e for e in rpc.events if e.get("method") == "notify"]
+                self.assertEqual(notice["notifyType"], level)
+            self.assertEqual(json.loads(local.read_text()), {"enabled": False})
+            self.assertEqual(json.loads(path.read_text()), {"preserve": 1, "stopGraceMs": 1500,
+                             "maxWaitSeconds": 90, "logBufferBytesPerTask": 1572864})
+        with self.rpc("--approve") as rpc:
+            event = self.prompt(rpc, "background_task", {"action": "start", "command": "echo hi"})
+            self.assertEqual(event["result"]["details"]["failure"]["code"], "disabled")
+            self.settled(rpc)
+            rpc.call("prompt", message="/tasks settings project enabled inherit")
+            self.assertEqual(json.loads(local.read_text()), {})
+
+    def test_activity_preview_on_resize_stop_and_clear(self):
+        self.scripts = [("background_task", {"action": "start", "name": "Worker",
+            "command": "echo READY; echo API_KEY=private_value; sleep 30"})]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("Done ✓")
+            tty.send("/tasks\r")
+            tty.wait("Activity")
+            tty.wait("Worker")
+            tty.wait("[REDACTED]")
+            self.assertNotIn(b"private_value", tty.log[tty.start:])
+            tty.resize(180, 56)
+            tty.wait("│")
+            tty.wait("READY")
+            tty.resize(57, 46)
+            tty.wait("Preview")
+            tty.wait("Worker")
+            tty.send("/missing\r")
+            tty.wait("No matches")
+            tty.send("\x1b")
+            tty.wait("Worker")
+            tty.send("t")
+            tty.wait("Technical")
+            tty.send("x")
+            tty.wait("process group?")
+            tty.send("n")
+            tty.wait("q Close")
+            tty.send("xy")
+            tty.wait("cancelled")
+            tty.send("c")
+            tty.wait("Clear finished")
+            tty.send("y")
+            tty.wait("No session activity")
+            tty.send("q")
+            tty.wait("Done ✓")
+
+    def test_activity_user_stop_keeps_the_exit_notice(self):
+        self.scripts = [("background_task", {"action": "start", "name": "Recorder", "notify": "exit",
+                                             "command": "sleep 30"})]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("Done ✓")
+            tty.send("/tasks\r")
+            tty.wait("Recorder")
+            tty.send("x")
+            tty.wait("process group?")
+            tty.send("y")
+            tty.wait("cancelled")
+            tty.send("q")
+            tty.wait("Done ✓")
+            end = time.monotonic() + 3
+            while len(self.requests) < 3 and time.monotonic() < end:
+                time.sleep(.01)
+            self.assertEqual(len(self.requests), 3)
+            notice = self.requests[-1][2]["messages"][-1]["content"][0]["text"]
+            self.assertIn('type="pi-background-task-finished"', notice)
+            self.assertIn("was stopped by the user", notice)
+
+    def test_replay_uses_redacted_task_card(self):
+        raw = "API_KEY=synthetic_display_secret"
+        result, = self.invoke("background_task", {"action": "start", "name": "Check env", "command": "echo " + raw})
+        self.assertNotIn(raw, str(result["result"]))
+        saved, = self.agent.rglob("*.jsonl")
+        with self.terminal("--session", str(saved), "--approve") as tty:
+            tty.wait("Check env")
+            tty.wait("[REDACTED]")
+            self.assertNotIn(raw.encode(), tty.log)
+            tty.send("\x0f")
+            tty.resize(101, 35)
+            tty.wait("Check env")
+            tty.wait("[REDACTED]")
+            self.assertNotIn(raw.encode(), tty.log)
+
+    def test_footer_search_preview_and_revert(self):
+        with self.terminal("--approve", "--no-session") as tty:
+            tty.resize(57, 46)
+            tty.send("/cosmic-ui settings\r")
+            tty.wait("compact · 57 columns")
+            tty.send("j\r")
+            tty.wait("comfortable")
+            tty.resize(180, 56)
+            tty.wait("comfortable · 180 columns")
+            tty.send("jj")
+            tty.wait("compact · 180 columns")
+            tty.send("\x1b")
+            tty.wait("comfortable · 180 columns")
+            self.assertFalse((self.agent / "extensions/pi-cosmic-ui.json").exists())
+            tty.send("/git changes\r")
+            tty.wait("Git changes")
+            tty.wait("Pull request")
+            tty.send("\r")
+            tty.wait("off")
+            settings = json.loads((self.agent / "extensions/pi-cosmic-ui.json").read_text())
+            self.assertEqual(settings["footer"]["hidden"], ["git"])
+            tty.send("q")
+            tty.wait("────")
+
+    def test_footer_project_inheritance_and_filter_return(self):
+        global_file = self.configure("cosmic-ui", {"footer": {"hidden": ["git", 9, "branch"]}})
+        local = self.configure("cosmic-ui", {"footer": {"density": "auto", "other": 13}, "untouched": True}, True)
+        original = global_file.read_bytes()
+        with self.terminal("--approve", "--no-session", columns=57, rows=46) as tty:
+            tty.send("/cosmic-ui settings\r")
+            tty.wait("Off: Branch · Git changes")
+            tty.send("/visible:git\r")
+            tty.wait("Workspace")
+            tty.wait("→ Git changes")
+            tty.send("\x1b")
+            tty.wait("Filter  /visible:git")
+            tty.wait("Enter Reveal")
+            tty.send("\r")
+            tty.wait("Workspace")
+            tty.wait("→ Git changes")
+            self.assertNotIn("hidden", json.loads(local.read_text())["footer"])
+            tty.send("\r")
+            tty.until(lambda: json.loads(local.read_text())["footer"].get("hidden") == ["branch"], "project visibility")
+            tty.send("q")
+            tty.wait("────")
+            tty.send("/cosmic-ui settings visible:branch on\r")
+            tty.wait("Saved Branch")
+        self.assertEqual(global_file.read_bytes(), original)
+        self.assertEqual(json.loads(local.read_text()),
+                         {"footer": {"density": "auto", "other": 13, "hidden": []}, "untouched": True})
+
+    def test_footer_choice_filter_and_malformed_config(self):
+        doc = self.configure("cosmic-ui", {})
+        doc.write_text("{broken")
+        with self.terminal("--approve", "--no-session", rows=34) as tty:
+            tty.send("/cosmic-ui settings\r")
+            tty.wait("Footer density")
+            tty.send("j\r/compact")
+            tty.wait("Filter  /compact")
+            tty.wait("Footer preview")
+            tty.send("\r")
+            tty.wait("Could not save Footer density")
+            tty.wait("comfortable")
+            tty.send("q")
+            tty.wait("────")
+        self.assertEqual(doc.read_text(), "{broken")
+
+    def test_git_probe_is_async_and_suppressed_when_hidden(self):
+        fake = self.dir / "bin"
+        fake.mkdir()
+        (self.cwd / ".git").mkdir()
+        (self.cwd / ".git/HEAD").write_text("ref: refs/heads/example\n")
+        commands = self.cwd / "commands"
+        git = fake / "git"
+        git.write_text("""#!/bin/sh
+echo "git $*" >>commands
+case " $* " in
+    *' status '*) printf '## example...origin/example [ahead 2]\\n?? marker\\nM  tally\\n' ;;
+    *' diff '*) printf '42\\t4\\ttally\\n' ;;
+    *' branch '*) echo example ;;
+esac
+""")
+        git.chmod(0o700)
+        gh = fake / "gh"
+        gh.write_text("""#!/bin/sh
+echo "gh $*" >>commands
+printf '%s\\n' '{"number":42,"url":"https://example.org/demo/42"}'
+""")
+        gh.chmod(0o700)
+        self.env.update(PATH=str(fake) + ":" + self.env["PATH"], TERM_PROGRAM="Rex")
+        # Only the local stubs above can run as git and gh.
+        self.env.pop("PI_OFFLINE")
+        self.env["PI_SKIP_VERSION_CHECK"] = "1"
+        self.settings({"checkForUpdates": False})
+        with self.terminal("--approve", "--no-session") as tty:
+            tty.resize(180, 56)
+            tty.wait("PR #42")
+            tty.wait("⇡2")
+            tty.wait("+42 −4")
+            tty.wait("https://example.org/demo/42")
+        self.assertIn("gh pr view", commands.read_text())
+        commands.unlink()
+        self.configure("cosmic-ui", {"footer": {"hidden": ["pullRequest", "git", "branch"]}})
+        with self.terminal("--approve", "--no-session") as tty:
+            tty.wait("used")
+            time.sleep(.22)
+        self.assertFalse(commands.exists())
+
+    def test_reload_reaps_the_process_group_if_background_tasks_are_disabled(self):
+        ids = self.cwd / "pids"
+        self.scripts = [("background_task", {"action": "start", "name": "Watch",
+            "command": "sleep 30 & echo $$ $! >pids; wait"})]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("Done ✓")
+            tty.until(lambda: ids.exists() and len(ids.read_text().split()) == 2, "watch process IDs")
+            pids = [int(s) for s in ids.read_text().split()]
+            for pid in pids:
+                self.assertGreater(pid, 1)
+                os.kill(pid, 0)
+            self.settings({"bpi": {"plugins": {"background-task": False}}})
+            tty.send("/reload\r")
+            tty.wait("Reloaded")
+            for pid in pids:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+            tty.send("/activity\r")
+            tty.wait("No session activity.")
+            tty.send("q")
+            tty.wait("Done ✓")
+
+    def test_settings_menu_and_running_tasks_survive_reload(self):
+        self.scripts = [("background_task", {"action": "start", "name": "Keep running",
+            "command": "echo logline; sleep 20"})]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("Done ✓")
+            tty.send("/tasks settings\r")
+            tty.wait("Background tasks settings")
+            tty.send("\r")
+            tty.wait("Running at once")
+            tty.send("j\r")
+            tty.wait("Custom")
+            tty.send("j\r")
+            tty.wait("Output per task")
+            path = self.agent / "extensions" / "pi-background-task.json"
+            self.assertEqual(json.loads(path.read_text())["maxRunning"], 4)
+            tty.send("\x1b")
+            tty.wait("Every project")
+            tty.send("\x1b")
+            tty.wait("Done ✓")
+            tty.send("/reload\r")
+            tty.wait("Reloaded")
+            tty.send("/activity\r")
+            tty.wait("Keep running")
+            tty.wait("logline")
+            tty.send("q")
+            tty.wait("Done ✓")
+
+
+if __name__ == "__main__":
+    unittest.main()

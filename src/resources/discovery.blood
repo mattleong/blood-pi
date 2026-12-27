@@ -1,0 +1,102 @@
+namespace pi
+
+@derive(Copy, Eq)
+priv enum Discovery { Configured, Automatic, Agents, Direct, Package }
+
+priv struct Scan {
+    priv root: str,
+    priv base: str = "",
+    priv kind: ResourceKind,
+    priv scope: Source,
+    priv mode: Discovery,
+    priv visited: Set<str> = Set.new(),
+    priv ignore: walk.Ignore = walk.Ignore.empty(),
+}
+
+priv fn resource_type(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let entry = std.sys.Fs.stat(path) ?? return .None
+    if entry.kind != .Symlink { return .Some(entry.kind) }
+    let resolved = std.sys.Fs.resolve(path) ?? return .None
+    .Some((std.sys.Fs.stat(resolved) ?? return .None).kind)
+}
+
+priv fn Scan.register(scan: Scan, mut library: Library, path: str, filter: Filters) needs { std.sys.Fs } {
+    if !scan.base.is_empty() && !allows_resource(filter, path, scan.base) { return }
+    let auto = scan.mode is .Automatic | .Agents
+    let base = if auto || scan.mode == .Direct { scan.base.clone() } else { "" }
+    library.record(scan.kind, scan.scope, path, auto, base)
+}
+
+/// Each resource root starts its own ignore stack. A repository-wide rule
+/// that hides .blood-pi itself must not hide its contents once explicitly loaded.
+priv fn Scan.visit(mut scan: Scan, mut library: Library, dir: str, prefix: str, filter: Filters)
+    needs { std.sys.Fs } {
+    let physical = std.sys.Fs.resolve(dir) ?? return
+    if !scan.visited.insert(move physical) { return }
+    let entries = std.sys.Fs.list(dir) ?? return
+    let mark = scan.ignore.mark()
+    defer scan.ignore.rewind(mark)
+    for name in [".gitignore", ".ignore", ".fdignore"] {
+        if !(entries.any { item => item.name == name }) { continue }
+        let contents = read_text(std.path.join(dir, name)) ?? continue
+        scan.ignore.add(prefix, contents)
+    }
+    if scan.kind == .Skill && (entries.any { entry => entry.name == "SKILL.md" }) {
+        let path = std.path.join(dir, "SKILL.md")
+        let relative = if prefix.is_empty() { "SKILL.md" } else { "$prefix/SKILL.md" }
+        if !scan.ignore.ignored(relative, .File) && resource_type(path) == .Some(.File) {
+            scan.register(mut library, path, filter)
+            return
+        }
+    }
+    entries.sort_by_key { entry => entry.name.clone() }
+    for item in entries {
+        if item.name.starts_with(".") || item.name == "node_modules" { continue }
+        let path = std.path.join(dir, item.name)
+        let relative = if prefix.is_empty() { item.name.clone() } else { "$prefix/${item.name}" }
+        let kind = if item.kind == .Symlink { resource_type(path) ?? continue } else { item.kind }
+        if kind == .Dir {
+            let recursive = scan.kind == .Skill || scan.mode is .Configured | .Package
+            if recursive && !scan.ignore.ignored(relative, .Dir) { scan.visit(mut library, path, relative, filter) }
+            continue
+        }
+        if kind != .File || scan.ignore.ignored(relative, .File) { continue }
+        let include = match scan.kind {
+            .Skill => item.name.ends_with(".md") && (prefix.is_empty() != (scan.mode == .Agents)),
+            .Prompt => item.name.ends_with(".md"),
+            .Theme => item.name.ends_with(".json"),
+        }
+        if include { scan.register(mut library, path, filter) }
+    }
+}
+
+priv fn scan_root(mut library: Library, move scan: Scan, filter: Filters) needs { std.sys.Fs } {
+    let kind = resource_type(scan.root) ?? return
+    if kind == .File {
+        if scan.kind == .Theme && !scan.root.ends_with(".json") { return }
+        if scan.kind != .Theme && !scan.root.ends_with(".md") { return }
+        scan.register(mut library, scan.root, filter)
+    } else if kind == .Dir {
+        let root = scan.root.clone()
+        scan.visit(mut library, root, "", filter)
+    }
+}
+
+priv fn discover(mut library: Library, kind: ResourceKind, source: Source, root: str) needs { std.sys.Fs } {
+    scan_root(mut library, Scan { root: root.clone(), kind, scope: source, mode: .Package }, Filters {})
+}
+
+priv fn prompt_description(body: str) -> str {
+    for line in body.split("\n") {
+        if line.trim().is_empty() { continue }
+        let units: u64 = 0
+        let result = ""
+        for c in line.chars() {
+            units += if c > 0xffff { 2 } else { 1 }
+            if units > 60 { result.push("..."); break }
+            result.push_char(c)
+        }
+        return result
+    }
+    ""
+}

@@ -1,0 +1,103 @@
+namespace pi.ai
+
+priv fn omit_images(blocks: Vec<Block>, note: str) -> Vec<Block> {
+    let result: Vec<Block> = []
+    let previous = false
+    for block in blocks {
+        if block is .Image { .. } {
+            if !previous { result.push(Block.text(note.clone())) }
+            previous = true
+        } else {
+            let same = block is .Text { text, .. } && text == note
+            if !same || !previous { result.push(block.clone()) }
+            previous = same
+        }
+    }
+    result
+}
+
+priv fn same_model(m: Model, a: Assistant) -> bool {
+    m.provider == a.provider && m.api == a.api && m.id == a.model
+}
+
+/// Reasoning and signatures are scoped to their originating model. Changing
+/// providers must preserve call/result pairs while leaving session data intact.
+priv fn replay(t: Transcript, m: Model) -> Option<Transcript> {
+    let images = m.images()
+    let needed = false
+    for message in t.messages {
+        match message {
+            .Assistant(a) if !same_model(m, a) => needed = true,
+            .User { content, .. } if !images => {
+                for b in content { if b is .Image { .. } { needed = true; break } }
+            },
+            .ToolResult(r) if !images => {
+                for b in r.content { if b is .Image { .. } { needed = true; break } }
+            },
+            _ => {},
+        }
+        if needed { break }
+    }
+    if !needed { return .None }
+    let ids: Map<str, str> = Map.new()
+    let used: Set<str> = Set.new()
+    let result = t.clone()
+    let messages: Vec<Message> = []
+    for item in move result.messages {
+        match move item {
+            .User { content, timestamp } if !images => {
+                let text = omit_images(content, "(image omitted: model does not support images)")
+                messages.push(.User { content: text, timestamp })
+            },
+            .Assistant(a) if !same_model(m, a) => {
+                let blocks: Vec<Block> = []
+                for b in a.content {
+                    match b {
+                        .Thinking { .. } => {},
+                        .Text { text, .. } => blocks.push(Block.text(text.clone())),
+                        .ToolCall { id, name, arguments, scope, .. } => {
+                            let label = ids.get(id) ?? foreign_id(m, a, id, mut used)
+                            ids.insert(id.clone(), label.clone())
+                            blocks.push(.ToolCall { id: label, name: name.clone(), arguments: arguments.clone(), scope: scope.clone() })
+                        },
+                        .Image { .. } => blocks.push(b.clone()),
+                    }
+                }
+                a.content = move blocks
+                messages.push(.Assistant(move a))
+            },
+            .ToolResult(r) => {
+                if ids.lookup(r.tool_call_id) is .Some(id) { r.tool_call_id = id.clone() }
+                if !images { r.content = omit_images(r.content, "(tool image omitted: model does not support images)") }
+                messages.push(.ToolResult(move r))
+            },
+            other => messages.push(move other),
+        }
+    }
+    result.messages = move messages
+    .Some(move result)
+}
+
+/// Apply the live setting to an owned provider projection. A later turn can
+/// re-enable images without losing anything from the durable session.
+pub fn Transcript.block_images(mut t: Transcript) {
+    let note = "Image reading is disabled."
+    let messages = std.mem.take(mut t.messages)
+    for message in move messages {
+        match move message {
+            .User { content, timestamp } => {
+                if (content.any { part => part is .Image { .. } }) {
+                    content = omit_images(content, note)
+                }
+                t.messages.push(.User { content, timestamp })
+            },
+            .ToolResult(result) => {
+                if (result.content.any { part => part is .Image { .. } }) {
+                    result.content = omit_images(result.content, note)
+                }
+                t.messages.push(.ToolResult(move result))
+            },
+            other => t.messages.push(move other),
+        }
+    }
+}

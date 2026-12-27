@@ -1,0 +1,202 @@
+namespace pi.tui
+
+/// The code point at `at` starts an escape or a C0, DEL or C1 control.
+/// Truncated control strings consume the rest of the input. A byte of a
+/// multibyte scalar must never masquerade as a terminator.
+priv fn control_limit(s: str, at: u64) -> u64 {
+    let i = at + std.text.scalar_len(s.byte(at))
+    let first = std.text.scalar_at(s, at)
+    let state: u8 = match first {
+        27 => 1,
+        155 => 2,
+        144 | 152 | 157 | 158 | 159 => 3,
+        _ => return i,
+    }
+    while i < s.len() {
+        let c = std.text.scalar_at(s, i)
+        i += std.text.scalar_len(s.byte(i))
+        if state == 1 {
+            state = match c { 91 => 2, 93 | 80 | 88 | 94 | 95 => 3, _ => return i }
+        } else if state == 2 {
+            if c >= 64 && c <= 126 { return i }
+        } else if state == 3 {
+            if c == 7 || c == 156 { return i }
+            if c == 27 { state = 4 }
+        } else {
+            if c == 92 { return i }
+            state = 3
+        }
+    }
+    i
+}
+
+/// Sanitize terminal-bound, untrusted text before applying any styling.
+/// Copy complete spans between controls, preserving UTF-8 byte for byte.
+pub fn strip_controls(s: str, expand_tabs: bool = false) -> str {
+    let clean = std.text.Builder.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        // UTF-8 encodes U+0080–U+009F as C2 80–9F. Other bytes >= 128
+        // belong to printable scalars and cannot start a control sequence.
+        if b >= 32 && b != 127 && !(b == 194 && s.byte(i + 1) < 160) ||
+           b == 10 || b == 9 && !expand_tabs {
+            i += 1
+            continue
+        }
+        if start != i { clean.push_str_range(s, start, i - start) }
+        if b == 9 { clean.push_str("   ") }
+        i = control_limit(s, i)
+        start = i
+    }
+    if start < s.len() { clean.push_str_range(s, start, s.len() - start) }
+    clean.finish()
+}
+
+/// The terminal's three-space tab convention is for painted rows only.
+pub fn plain(s: str) -> str { strip_controls(s, true) }
+
+pub fn line(s: str) -> str { plain(s).replace("\n", " ") }
+
+/// Use project-relative paths first and abbreviate the user's home on
+/// component boundaries. Never send controls in file names to the terminal.
+pub fn display_path(path: str, home: str, cwd: str = "") -> str {
+    let clean = line(path)
+    if !cwd.is_empty() {
+        if clean == cwd { return "." }
+        let base = if cwd == "/" { "/" } else { "$cwd/" }
+        if clean.starts_with(base) { return clean[base.len()..].clone() }
+    }
+    if home.is_empty() { return clean }
+    if clean == home { return "~" }
+    if clean.starts_with("$home/") { return "~${clean[home.len()..]}" }
+    clean
+}
+
+pub fn width(s: str) -> u64 { std.text.str_width(s) }
+
+/// Find a byte offset without clipping a grapheme cluster or half of a wide glyph.
+pub fn fit(s: str, cells: u64) -> u64 {
+    let i: u64 = 0
+    let used: u64 = 0
+    while i < s.len() {
+        let end = std.text.next_grapheme(s, i)
+        used += std.text.str_width_range(s, i, end)
+        if used > cells { break }
+        i = end
+    }
+    i
+}
+
+pub fn clip(s: str, cells: u64, ellipsis: str = "…") -> str from {} {
+    if cells == 0 { return "" }
+    if width(s) <= cells { return s.clone() }
+    let suffix = if width(ellipsis) > cells { "" } else { ellipsis.clone() }
+    let end = fit(s, cells - width(suffix))
+    "${s[..end]}$suffix"
+}
+
+pub fn pad(s: str, cells: u64) -> str {
+    let w = width(s)
+    if w >= cells { return clip(s, cells) }
+    "$s${std.text.repeat(" ", cells - w)}"
+}
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, Eq)
+pub enum Wrapping { Words, Cells }
+
+pub fn wrap_ranges(text: str, cells: u64, cursor: bool = false, mode: Wrapping = .Words) -> Vec<Span> {
+    let max = std.num.max(1, cells)
+    let lines: Vec<Span> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    let w: u64 = 0
+    let word: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\n' {
+            lines.push(Span { start, end: i })
+            i += 1
+            start = i
+            w = 0
+            word = 0
+            continue
+        }
+        let next = std.text.next_grapheme(text, i)
+        let size = std.text.str_width_range(text, i, next)
+        if w + size > max && i != start {
+            let end = if word > start && word < i && text.byte(i) != ' ' { word } else { i }
+            lines.push(Span { start, end })
+            start = end
+            w = std.text.str_width_range(text, start, i)
+            word = 0
+            if w + size > max { continue }
+        }
+        if mode == .Words && text.byte(i) == ' ' { word = next }
+        i = next
+        w += size
+    }
+    lines.push(Span { start, end: i })
+    if cursor && w >= max { lines.push(Span { start: i, end: i }) }
+    lines
+}
+
+/// Clip prose at a whole word or name segment when doing so keeps at
+/// least three fifths of the available width. Work in grapheme cells.
+pub fn end_elide(text: str, cells: u64) -> str from {} {
+    if cells == 0 { return "" }
+    if width(text) <= cells { return text.clone() }
+    let end = fit(text, cells - 1)
+    let word: u64 = 0
+    let segment: u64 = 0
+    for i in 0..end + 1 {
+        let c = text.byte(i)
+        if c == ' ' || c == '\t' { word = i; segment = 0 }
+        else if c == '-' || c == '_' || c == '.' { segment = i }
+    }
+    for cut in [word, segment, end] {
+        if cut == 0 { continue }
+        let head = text[..cut].trim_end()
+        while !head.is_empty() {
+            let last = head.byte(head.len() - 1)
+            let size: u64 = if head.ends_with("…") || head.ends_with("–") || head.ends_with("—") { 3 }
+                else if last == ',' || last == ';' || last == ':' || last == '.' || last == '_' || last == '-' { 1 }
+                else { break }
+            head = head[..head.len() - size].trim_end()
+        }
+        if !head.is_empty() && (cut == end || width(head) * 5 >= (cells - 1) * 3) { return "$head…" }
+    }
+    "${text[..end]}…"
+}
+
+test "prose elision preserves words, name segments and wide graphemes" {
+    assert end_elide("billing-and-invoicing-impl", 24) == "billing-and-invoicing…"
+    assert end_elide("write simple tests", 15) == "write simple…"
+    assert end_elide("可口可乐", 4) == "可…"
+    assert end_elide("ABC", 0) == ""
+    assert end_elide("ABC", 1) == "…"
+}
+
+test "safe spans keep multibyte text while dropping complete or truncated controls" {
+    assert plain("one\x00two\x7fthree") == "onetwothree"
+    assert plain("x\x1b[31m猫\x1b[0m\tβ") == "x猫   β"
+    assert strip_controls("a\nb\tc") == "a\nb\tc"
+    assert plain("x\x1b]2;secret\x1b\\ok") == "xok"
+    assert plain("x\x1bPdiscard 💻\x1b\\ok") == "xok"
+    assert plain("x\x1b_ignored\x1b\x07still hidden") == "x"
+    assert plain("x\x1b[12") == "x"
+    assert plain("\x1b猫ok") == "ok"
+    let csi = ""
+    let osc = ""
+    let st = ""
+    std.text.push_scalar(mut csi, 155)
+    std.text.push_scalar(mut osc, 157)
+    std.text.push_scalar(mut st, 156)
+    assert plain("é${csi}36mX${osc}title${st}©") == "éX©"
+}

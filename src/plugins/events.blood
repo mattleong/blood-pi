@@ -1,0 +1,46 @@
+namespace pi
+
+/// Synchronous hooks run on the owning session. Only a live subscription
+/// can call a shared service. Neither the event nor the conversation is
+/// serialized for a native listener.
+priv fn supervising(state: NativeState) -> bool {
+    state.agents.started && !state.caller.child()
+}
+
+/// Acknowledge async answers after their journal entry has been accepted.
+/// Parent and peer readers observe the same assistant turn, including a
+/// tool-only reply. An empty abort preserves the previous reply.
+priv fn message_saved(mut state: NativeState, message: ai.Message) needs { intercom.Hub, agents.Supervisor } {
+    if message is .Custom { custom_type, details: .Some(data), .. } && custom_type == ask.RESULT {
+        if !state.questions.entries.is_empty() { state.questions.ack(wire.text(data, "deliveryId")) }
+        return
+    }
+    let parent = supervising(state)
+    if !parent && state.intercom == 0 { return }
+    let latest = LatestReply.observe(message) ?? return
+    if parent {
+        if state.intercom != 0 { intercom.Hub.set_last(state.intercom, intercom.Last.from_reply(latest.clone())) }
+        agents.Supervisor.update_parent(state.caller.root, .Reply(move latest))
+    } else { intercom.Hub.set_last(state.intercom, intercom.Last.from_reply(move latest)) }
+}
+
+@derive(Copy)
+priv enum TurnSignal { Resume, Started, Settled { interrupted: bool } }
+
+priv fn signal_turn(state: NativeState, signal: TurnSignal) needs { intercom.Hub, agents.Supervisor } {
+    if state.intercom != 0 {
+        match signal {
+            .Resume => intercom.Hub.resume(state.intercom),
+            .Started => intercom.Hub.running(state.intercom, true, false),
+            .Settled(interrupted) => intercom.Hub.running(state.intercom, false, interrupted),
+        }
+    }
+    if supervising(state) {
+        let change: agents.Change = match signal {
+            .Resume => .Resume,
+            .Started => .Turn { busy: true, interrupted: false },
+            .Settled(interrupted) => .Turn { busy: false, interrupted },
+        }
+        agents.Supervisor.update_parent(state.caller.root, move change)
+    }
+}

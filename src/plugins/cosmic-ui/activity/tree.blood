@@ -1,0 +1,220 @@
+namespace pi.activity
+
+@derive(Eq)
+pub struct Row {
+    pub id: str,
+    pub parent: str = "",
+    pub section: Kind,
+    pub source: Option<u64> = .None,
+    pub depth: u64 = 0,
+    pub trail: Vec<bool> = [],
+    pub history: bool = false,
+    pub continues: bool = false,
+    pub branch: bool = false,
+    pub folded: bool = false,
+    pub counts: Counts = Counts {},
+}
+
+pub struct Tree {
+    pub items: Vec<Item> = [],
+    pub children: Vec<Vec<u64>> = [],
+    pub index: Map<str, u64> = Map.new(),
+    pub rows: Vec<Row> = [],
+    pub counts: Counts = Counts {},
+    pub matches: u64 = 0,
+    priv active: Set<u64> = Set.new(),
+    priv visible: Set<u64> = Set.new(),
+}
+
+pub fn Tree.build(move items: Vec<Item>, filter: str) -> Tree {
+    let tree = Tree { items }
+    for i in 0..tree.items.len() {
+        tree.index.insert(tree.items[i].id.clone(), i)
+        tree.children.push([])
+    }
+    // Preserve every owner of unfinished or awaited work. A missing
+    // owner (or a cycle) makes the surviving items independent roots.
+    let detached: Vec<u64> = []
+    for i in 0..tree.items.len() {
+        if tree.items[i].parent.is_empty() { continue }
+        let path: Vec<u64> = []
+        let at = i
+        while !tree.items[at].parent.is_empty() {
+            if path.contains(at) { detached.push(i); break }
+            path.push(at)
+            at = tree.index.get(tree.items[at].parent) ?? break
+        }
+    }
+    for i in detached { tree.items[i].parent = "" }
+    for i in 0..tree.items.len() {
+        let item = tree.items[i]
+        if item.state.live() || item.awaited {
+            let cursor = i
+            while tree.active.insert(cursor) { cursor = tree.index.get(tree.items[cursor].parent) ?? break }
+        }
+        if tree.index.get_view(item.parent) is .Some(parent) && parent != i { tree.children[parent].push(i) }
+        if !item.matches(filter) { continue }
+        tree.matches += 1
+        let at = i
+        while tree.visible.insert(at) {
+            tree.counts.observe(tree.items[at])
+            at = tree.index.get(tree.items[at].parent) ?? break
+        }
+    }
+    tree
+}
+
+pub fn Tree.retained(tree: Tree, index: u64) -> bool { tree.active.contains(index) }
+
+pub fn Tree.checklist(mut tree: Tree) {
+    tree.visible = tree.active.clone()
+    tree.flatten(Set.new())
+}
+
+pub fn Tree.reveal(tree: Tree, id: str, mut folded: Set<str>) {
+    let index = tree.index.get(id) ?? return
+    for _ in 0..tree.items.len() {
+        let item = tree.items[index]
+        if item.parent.is_empty() { let _ = folded.remove(item.kind.section()); break }
+        let _ = folded.remove(item.parent)
+        index = tree.index.get(item.parent) ?? break
+    }
+}
+
+/// Choose from fully expanded rows. A user question owned by a task is
+/// part of Tasks, even though its own kind is Question.
+pub fn Tree.first(tree: Tree, kind: Option<Kind>, saved: str) -> str {
+    let first = ""
+    let fallback = ""
+    for row in tree.rows {
+        let index = row.source ?? continue
+        let item = tree.items[index]
+        if kind.is_none() || kind == .Some(row.section) {
+            if item.state == .User { return row.id.clone() }
+            if first.is_empty() && (kind.is_none() || kind == .Some(item.kind)) { first = row.id.clone() }
+        }
+        if fallback.is_empty() && kind == .Some(item.kind) { fallback = row.id.clone() }
+    }
+    if kind.is_none() && !saved.is_empty() { return saved.clone() }
+    if first.is_empty() { fallback } else { first }
+}
+
+pub fn Tree.open_path(tree: Tree, id: str, mut selection: Selection) {
+    let _ = selection.folded.remove(id)
+    tree.reveal(id, mut selection.folded)
+    let n = tree.index.get(id) ?? return
+    for _ in 0..tree.items.len() {
+        let item = tree.items[n]
+        let _ = selection.history.insert(item.id.clone())
+        if item.parent.is_empty() { break }
+        n = tree.index.get(item.parent) ?? break
+    }
+}
+
+/// Focus changes which rows are shown. The underlying ownership, hidden
+/// siblings and collapse choices survive until the user leaves the view.
+pub fn Tree.isolate(mut tree: Tree, target: str) {
+    if target.is_empty() { return }
+    let start = tree.rows.find_index { row => row.id == target } ?? { tree.rows.clear(); return }
+    let first = tree.rows[start]
+    let depth = first.depth
+    let section = first.source.is_none()
+    let end = start + 1
+    while end < tree.rows.len() {
+        let row = tree.rows[end]
+        if row.source.is_none() || !section && row.depth <= depth { break }
+        end += 1
+    }
+    tree.rows = tree.rows.slice(start, end)
+    tree.rows[0].parent = ""
+    if section { return }
+    for row in mut tree.rows {
+        row.depth -= depth
+        row.trail = row.trail.slice(depth, row.trail.len())
+    }
+}
+
+/// Walk the visible tree in preorder. The manager supplies independent
+/// folds for filtered results to preserve the user's original view.
+pub fn Tree.flatten(mut tree: Tree, folded: Set<str>, fold_history: bool = false, expanded: Set<str> = Set.new()) {
+    tree.rows.clear()
+    for kind in [Kind.Question, Kind.Agent, Kind.Task] {
+        let label = kind.section()
+        let collapsed = folded.contains(label)
+        let stack: Vec<(u64, Vec<bool>, bool)> = []
+        for active in [false, true] {
+            let n = tree.items.len()
+            while n > 0 {
+                n -= 1
+                let item = tree.items[n]
+                if item.kind != kind || !tree.visible.contains(n) || tree.index.contains(item.parent) { continue }
+                if tree.active.contains(n) == active { stack.push((n, [], collapsed)) }
+            }
+        }
+        if stack.is_empty() { continue }
+        let heading = tree.rows.len()
+        tree.rows.push(Row { id: label.clone(), section: kind, branch: true, folded: collapsed })
+        let owners: Vec<u64> = []
+        while !stack.is_empty() {
+            let (index, trail, hidden) = stack.pop() ?? break
+            let depth = trail.len()
+            let item = tree.items[index]
+            let children = tree.children[index]
+            let history = !tree.active.contains(index)
+            let close = folded.contains(item.id) || fold_history && history && !expanded.contains(item.id)
+            let continues = if trail.is_empty() { !stack.is_empty() } else { trail[trail.len() - 1] }
+            let branch = false
+            for active in [false, true] {
+                let end = children.len()
+                while end > 0 {
+                    end -= 1
+                    let child = children[end]
+                    if !tree.visible.contains(child) || tree.active.contains(child) != active { continue }
+                    let guide = trail.clone()
+                    guide.push(branch)
+                    stack.push((child, move guide, hidden || close))
+                    branch = true
+                }
+            }
+            tree.rows[heading].counts.observe(item)
+            if owners.len() > depth { owners.truncate(depth) }
+            for owner in owners { tree.rows[owner].counts.observe(item) }
+            if hidden { continue }
+            owners.push(tree.rows.len())
+            let parent = if depth == 0 { label.clone() } else { item.parent.clone() }
+            tree.rows.push(Row { id: item.id.clone(), parent, section: kind, source: .Some(index), depth, trail, continues, branch, history, folded: close && branch })
+        }
+    }
+}
+
+pub fn Tree.target(tree: Tree, row: Row, key: str) -> Option<Target> {
+    if row.source is .Some(i) {
+        let item = tree.items[i]
+        for action in item.actions {
+            if action.key == key { return .Some(Target { owner: item.owner.clone(), id: item.id.clone(), kind: item.kind, assignment: item.assignment, action: action.clone() }) }
+        }
+    }
+    for item in tree.items {
+        if item.kind != row.section || !item.parent.is_empty() { continue }
+        for action in item.actions {
+            if action.section && action.key == key { return .Some(Target { owner: item.owner.clone(), id: item.id.clone(), kind: item.kind, assignment: item.assignment, action: action.clone() }) }
+        }
+    }
+    .None
+}
+
+test "nested activity retains its owner under filters and selected sections reveal work" {
+    let tree = Tree.build([
+        Item { id: "agent", owner: "root", kind: .Agent, title: "Audit", state: .Running, revision: 1 },
+        Item { id: "task", owner: "agent", parent: "agent", kind: .Task, title: "Tests", state: .Failed, revision: 1 },
+        Item { id: "other", owner: "root", kind: .Task, title: "Build", state: .Running, revision: 1 },
+    ], "failed")
+    let folded: Set<str> = Set.new()
+    let _ = folded.insert("agent")
+    tree.flatten(folded)
+    assert tree.rows.len() == 2 && tree.counts.failed == 1
+    tree.flatten(Set.new())
+    assert tree.rows.len() == 3 && tree.rows[2].parent == "agent" && tree.matches == 1
+    tree.reveal(tree.first(.Some(.Task), ""), mut folded)
+    assert folded.is_empty()
+}

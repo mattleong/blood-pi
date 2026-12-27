@@ -1,0 +1,125 @@
+namespace pi.openai
+
+pub struct Generated {
+    pub id: str = "",
+    pub data: str = "",
+    pub revised: str = "",
+}
+
+priv struct ImageStream {
+    result: Generated = Generated {},
+    failed: bool = false,
+    received: u64 = 0,
+}
+
+pub fn Account.diagnostic(a: Account, message: str) -> str {
+    let safe = message.replace(a.token, "[REDACTED]").replace(a.id, "[REDACTED]")
+    pi.tui.clip(pi.tui.line(pi.plugins.redact(safe)), 320)
+}
+
+priv fn generation_failed(reason: str) -> pi.Problem {
+    pi.problem("Image generation failed: $reason")
+}
+
+priv fn malformed() -> pi.Problem { generation_failed("OpenAI sent a malformed event.") }
+
+priv fn text_fields(doc: std.json.Value, keys: Vec<str>) fails { pi.Problem } {
+    for name in keys {
+        if doc.get_view(name) is .Some(value) && !(value is .Null | .Str(_)) { fail malformed() }
+    }
+}
+
+priv fn ImageStream.item(mut stream: ImageStream, item: std.json.Value) -> bool fails { pi.Problem } {
+    let .Some(.Str(kind)) = item.get_view("type") else { fail malformed() }
+    if kind != "image_generation_call" { return true }
+    text_fields(item, ["id", "status", "revised_prompt", "result", "b64_json"])?
+    let status = pi.wire.text(item, "status", "completed")
+    // A failed item may be followed by a response.failed with an explanation.
+    if status == "failed" { stream.failed = true; return true }
+    if status != "completed" { return true }
+    let data = pi.wire.text(item, "result").trim()
+    if data.is_empty() { data = pi.wire.text(item, "b64_json").trim() }
+    if data.starts_with("data:") {
+        let i = data.find(";base64,") ?? fail malformed()
+        if i <= 5 || data[..i].contains(";") || data[..i].contains(",") { fail malformed() }
+        data = data[i + 8..].trim()
+    }
+    if data.is_empty() { return true }
+    stream.result = Generated { id: pi.wire.text(item, "id"), data, revised: pi.wire.text(item, "revised_prompt") }
+    false
+}
+
+priv fn provider_failure(account: Account, value: std.json.Value) -> pi.Problem fails { pi.Problem } {
+    if !(value.is_object() || value is .Null) { fail malformed() }
+    text_fields(value, ["message"])?
+    let reason = pi.wire.text(value, "message").trim()
+    generation_failed(if reason.is_empty() { "OpenAI gave no reason." } else { account.diagnostic(reason) })
+}
+
+priv fn ImageStream.event(mut stream: ImageStream, account: Account, data: str) -> bool fails { pi.Problem } {
+    let payload = data.trim()
+    if payload == "[DONE]" { return false }
+    if payload.is_empty() { return true }
+    let doc = std.json.Value.parse(payload) ?? fail generation_failed("OpenAI sent malformed JSON.")
+    let .Some(kind) = doc.get_view("type") else {
+        if doc.get_view("partial_image_b64").is_none() && doc.get_view("b64_json").is_none() { fail malformed() }
+        text_fields(doc, ["partial_image_b64", "b64_json"])?
+        return true
+    }
+    let .Str(name) = kind else { fail malformed() }
+    match name {
+        "image_generation_call" => stream.item(doc)?,
+        "response.output_item.done" => stream.item(doc.get_view("item") ?? fail malformed())?,
+        "response.failed" => {
+            let response = doc.get_view("response") ?? fail malformed()
+            if !response.is_object() { fail malformed() }
+            fail provider_failure(account, pi.wire.field(response, "error"))?
+        },
+        "error" => {
+            if doc.get_view("message").is_none() && doc.get_view("error") is .Some(error) {
+                fail provider_failure(account, error)?
+            }
+            fail provider_failure(account, doc)?
+        },
+        _ => true,
+    }
+}
+
+/// Only expose the documented error fields. Raw HTML, trace dumps and
+/// response headers can contain credentials and private request data.
+priv fn rejection(account: Account, reply: pi.http.Reply) -> pi.Problem {
+    let status = reply.head.status
+    let unknown = generation_failed("OpenAI returned HTTP $status.")
+    let body = std.json.Value.parse(reply.body) ?? return unknown
+    for key in ["error", "detail", "message"] {
+        let value = body.get_view(key) ?? continue
+        let message = value.as_str() ?? pi.wire.text(value, "message")
+        let reason = account.diagnostic(message).trim()
+        if reason.is_empty() { continue }
+        if reason.ends_with(".") { reason = reason[..reason.len() - 1].clone() }
+        return generation_failed("$reason (HTTP $status).")
+    }
+    unknown
+}
+
+pub fn generate_image(req: pi.http.Request, account: Account) -> Generated
+    needs { pi.http.Routing, std.sys.Process, std.sys.Clock, std.sys.Random, pi.Progress } fails { pi.Problem } {
+    let events = pi.http.Events.new()
+    events.max_size = 80 * 1024 * 1024
+    let stream = ImageStream {}
+    let reply = pi.http.stream(req) { _head, bytes =>
+        stream.received += bytes.len()
+        if stream.received > 100 * 1024 * 1024 { fail pi.problem("OpenAI's image response was too large.") }
+        events.feed(bytes) { _event, data => stream.event(account, data)? }?
+    }?
+    if !reply.head.success() { fail rejection(account, reply) }
+    if stream.result.data.is_empty() {
+        let _ = events.end { _event, data => stream.event(account, data)? }?
+    }
+    if stream.result.data.is_empty() {
+        if stream.failed { fail generation_failed("OpenAI gave no reason.") }
+        fail generation_failed("OpenAI returned no completed image.")
+    }
+    if stream.result.id.is_empty() { let uuid = pi.uuid()?; stream.result.id = "ig_${uuid[..8]}" }
+    stream.result
+}

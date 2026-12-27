@@ -1,0 +1,278 @@
+namespace pi.previews
+
+pub struct Intent {
+    pub label: str = "",
+    pub exclusive: bool = false,
+}
+
+@derive(Copy, Eq)
+priv enum Token { Word, Symbol, String, Template }
+
+priv struct Part {
+    token: Token,
+    text: str,
+    end: u64 = 0,
+}
+
+priv fn word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '$' || c >= 128 }
+
+priv fn at(parts: Vec<Part>, i: u64, literal: str) -> bool {
+    i < parts.len() && !(parts[i].token is .String | .Template) && parts[i].text == literal
+}
+
+priv fn literal(code: str, mut i: u64) -> Option<str> {
+    let quote = code.byte(i)
+    let start = i + 1
+    i = start
+    let escaped = false
+    while i < code.len() && code.byte(i) != quote {
+        if code.byte(i) is '\n' | '\r' { return .None }
+        if code.byte(i) == '\\' { escaped = true; i += 1 }
+        i += 1
+    }
+    if i >= code.len() { return .None }
+    i += 1
+    if !escaped { return .Some(code[start..i - 1].clone()) }
+    let json = if quote == '"' { code[start - 1..i].clone() } else {
+        let value = code[start..i - 1].clone().replace("\\'", "'").replace("\"", "\\\"")
+        "\"$value\""
+    }
+    .Some(std.json.decode<str>(json) ?? return .None)
+}
+
+/// This pass reads inert JavaScript source only. Match delimiters once
+/// so argument lists and inactive function bodies can be skipped safely.
+/// Unrecognized literals, malformed syntax and excessive depth decline.
+priv fn tokens(code: str) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let stack: Vec<u64> = []
+    let i: u64 = 0
+    let template = false
+    while i < code.len() {
+        if parts.len() >= 4096 || stack.len() > 128 { return [] }
+        let c = code.byte(i)
+        if template {
+            if c == '\\' { i += 2; continue }
+            if c == '`' { template = false; i += 1; continue }
+            if c == '$' && i + 1 < code.len() && code.byte(i + 1) == '{' {
+                template = false
+                stack.push(parts.len())
+                parts.push(Part { token: .Symbol, text: "interpolation" })
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if c <= ' ' { i += 1; continue }
+        if code[i..].starts_with("//") {
+            i += code[i..].find("\n") ?? (code.len() - i)
+            continue
+        }
+        if code[i..].starts_with("/*") {
+            let offset = code[i + 2..].find("*/") ?? return []
+            i += offset + 4
+            continue
+        }
+        if c == '/' || c == '\\' { return [] }
+        if c is '\'' | '"' {
+            let value = literal(code, mut i) ?? return []
+            parts.push(Part { token: .String, text: value })
+            continue
+        }
+        let start = i
+        i += 1
+        if word(c) {
+            while i < code.len() && word(code.byte(i)) { i += 1 }
+            parts.push(Part { token: .Word, text: code[start..i].clone() })
+        } else if c == '`' {
+            template = true
+            parts.push(Part { token: .Template, text: "" })
+        } else {
+            if c is '(' | '[' | '{' { stack.push(parts.len()) }
+            if c is ')' | ']' | '}' {
+                let open = stack.pop() ?? return []
+                template = at(parts, open, "interpolation")
+                let expect: u8 = if at(parts, open, "(") { ')' } else if at(parts, open, "[") { ']' } else { '}' }
+                if c != expect { return [] }
+                parts[open].end = parts.len()
+            }
+            parts.push(Part { token: .Symbol, text: code[start..i].clone() })
+        }
+    }
+    if template || !stack.is_empty() { return [] }
+    parts
+}
+
+priv fn helper(name: str) -> bool { name is "searchTools" | "describeNamespace" | "describeTool" | "api" }
+
+priv fn spread(parts: Vec<Part>, i: u64) -> bool {
+    at(parts, i, ".") && at(parts, i + 1, ".") && at(parts, i + 2, ".")
+}
+
+priv fn is_mcp(text: str, namespace_only: bool) -> bool {
+    let name = std.text.lower(text.trim()).replace(".", "__").replace("/", "__").replace("-", "_")
+    if !namespace_only && pi.mcp.resource_tool(name) { return true }
+    name.starts_with("mcp__") && name.len() > 5
+}
+
+priv fn entries(parts: Vec<Part>, open: u64) -> Vec<(u64, u64)> {
+    let result: Vec<(u64, u64)> = []
+    let i = open + 1
+    let close = parts[open].end
+    while i < close {
+        let start = i
+        while i < close && !at(parts, i, ",") { i = std.num.max(i, parts[i].end) + 1 }
+        result.push((start, i))
+        i += 1
+    }
+    result
+}
+
+priv fn namespace_arg(parts: Vec<Part>, left: u64, right: u64) -> bool {
+    if !at(parts, left, "{") || parts[left].end + 1 != right { return false }
+    let found = false
+    for (i, j) in move entries(parts, left) {
+        if spread(parts, i) || at(parts, i, "[") || i == j || j > i + 1 && !at(parts, i + 1, ":") { return false }
+        if parts[i].text != "namespace" { continue }
+        if found || i + 3 != j || parts[i + 2].token != .String { return false }
+        if !is_mcp(parts[i + 2].text, true) { return false }
+        found = true
+    }
+    found
+}
+
+priv fn hint(parts: Vec<Part>, i: u64) -> Option<bool> {
+    let name = parts[i].text
+    let args = entries(parts, i + 1)
+    let mcp = false
+    for n in 0..args.len() {
+        let (left, right) = args[n]
+        if left == right || spread(parts, left) { return .None }
+        if name == "searchTools" {
+            if n == 1 && namespace_arg(parts, left, right) { mcp = true }
+        } else if name == "api" {
+            if at(parts, left, "[") && parts[left].end + 1 == right {
+                for (a, b) in move entries(parts, left) {
+                    if spread(parts, a) { return .None }
+                    if a + 1 == b && parts[a].token == .String && is_mcp(parts[a].text, false) ||
+                        namespace_arg(parts, a, b) { mcp = true }
+                }
+            } else if namespace_arg(parts, left, right) { mcp = true }
+            else if left + 1 == right && parts[left].token == .String && is_mcp(parts[left].text, false) { mcp = true }
+        } else if n == 0 && left + 1 == right && parts[left].token == .String {
+            mcp = is_mcp(parts[left].text, name == "describeNamespace")
+        }
+    }
+    .Some(mcp)
+}
+
+priv fn builtin_wrapper(parts: Vec<Part>, i: u64, shadow: Set<str>) -> bool {
+    if at(parts, i, "text") && (i == 0 || !at(parts, i - 1, ".")) { return !shadow.contains("text") }
+    if i < 2 || !at(parts, i - 1, ".") || i > 2 && at(parts, i - 3, ".") { return false }
+    let base = parts[i - 2].text
+    if shadow.contains(base) { return false }
+    let method = parts[i].text
+    if base == "Promise" { return method is "all" | "allSettled" }
+    base == "console" && method is "log" | "info" | "warn" | "error" | "debug"
+}
+
+priv fn declarations(parts: Vec<Part>) -> Option<Set<str>> {
+    let shadow: Set<str> = Set.new()
+    for i in 0..parts.len() {
+        if parts[i].token != .Word { continue }
+        let name = parts[i].text
+        if name == "globalThis" && at(parts, i + 1, "[") {
+            let end = parts[i + 1].end
+            if at(parts, end + 1, "=") || i > 0 && at(parts, i - 1, "delete") {
+                if end != i + 3 || parts[i + 2].token != .String { return .None }
+                shadow.insert(parts[i + 2].text.clone())
+            }
+        }
+        if name is "console" | "Promise" {
+            if !at(parts, i + 1, ".") || at(parts, i + 3, "=") || i > 0 && at(parts, i - 1, "delete") { shadow.insert(name.clone()) }
+        }
+        if !helper(name) && name != "text" { continue }
+        if !at(parts, i + 1, "(") || i > 0 && parts[i - 1].text is "function" | "new" | "*" | "get" | "set" ||
+            at(parts, parts[i + 1].end + 1, "{") { shadow.insert(name.clone()) }
+    }
+    .Some(move shadow)
+}
+
+priv fn inactive_end(parts: Vec<Part>, start: u64) -> u64 {
+    let i = start
+    if at(parts, start, "function") {
+        while i < parts.len() && !at(parts, i, "{") { i = std.num.max(i, parts[i].end) + 1 }
+        if i == parts.len() { return i }
+        return parts[i].end + 1
+    }
+    i += 2
+    if at(parts, i, "{") { return parts[i].end + 1 }
+    while i < parts.len() && !(parts[i].token == .Symbol && parts[i].text is ";" | "," | ")" | "}" | "]") {
+        i = std.num.max(i, parts[i].end) + 1
+    }
+    i
+}
+
+priv fn intent(code: str) -> Intent {
+    let none = Intent {}
+    if !code.contains("api") && !code.contains("searchTools") && !code.contains("describe") { return none }
+    if code.len() > 131072 || pi.kernel.units(code) > 32768 { return none }
+    let parts = tokens(code)
+    let shadow = declarations(parts) ?? return none
+    let result = Intent { exclusive: true }
+    let i: u64 = 0
+    while i < parts.len() {
+        if at(parts, i, "function") || at(parts, i, "=") && at(parts, i + 1, ">") {
+            i = inactive_end(parts, i)
+            continue
+        }
+        if spread(parts, i) || at(parts, i, "class") || at(parts, i, "new") { result.exclusive = false }
+        let index = i
+        i += 1
+        if parts[index].token != .Word { continue }
+        let name = parts[index].text
+        if i < parts.len() && parts[i].token == .Template && name != "return" { result.exclusive = false }
+        if !at(parts, i, "(") { continue }
+        let direct = index == 0 || !at(parts, index - 1, ".")
+        if direct && name is "Function" | "eval" | "with" { return none }
+        if direct && helper(name) && !shadow.contains(name) {
+            let target = hint(parts, index) ?? return none
+            if target { result.label = "MCP discovery" }
+            else if result.label.is_empty() { result.label = "tool discovery" }
+        } else if !builtin_wrapper(parts, index, shadow) && !(name is "if" | "for" | "while" | "switch" | "catch" | "return" | "await") {
+            result.exclusive = false
+        }
+    }
+    if result.label.is_empty() { none } else { result }
+}
+
+test "static discovery distinguishes namespace, loose name, mixed calls and a query that mentions MCP" {
+    for code in [
+        "await describeTool('MCP__lab__one')", "api(); searchTools('query', {namespace: 'mcp__notes'})",
+        "describeTool('read_mcp_resource')", "text(await describeTool(\"\\u006dcp__docs__lookup\"))",
+        "text(`Schema: $${await describeNamespace('mcp__notes')}`)", "api(['github','mcp.docs/lookup'])",
+        "api('github', {query:'query'},'mcp__docs')", "return Promise.all([api('MCP__DOCS'), api()])",
+    ] {
+        assert intent(code).label == "MCP discovery"
+        assert intent(code).exclusive
+    }
+    for code in ["searchTools('mcp__foo')", "api(); describeTool('mcp__' + tool)", "api([['mcp__nested']])"] {
+        assert intent(code).label == "tool discovery" && intent(code).exclusive
+    }
+    for extra in ["tools.read({path:'foo'})", "tagged`content`", "const text = f; text()", "new A()", "Promise.all=custom; Promise.all([])"] {
+        let found = intent("await api('mcp__notes'); $extra")
+        assert !found.label.is_empty() && !found.exclusive
+    }
+}
+
+test "inert code, helper replacement and dynamic access cannot claim discovery" {
+    for code in [
+        "let api = f; api('mcp__one')", "x.api('mcp__one'); // searchTools()\n 'api()'", "function api() {} api()",
+        "const f = () => api()", "function never() { api() }", "globalThis[key] = value; api()",
+        "globalThis.api = f; api()", "api(...args)", "api(['github', ...names, 'mcp__docs'])", "eval(src); api()",
+        "new Function(source)(); api()", "const { searchTools } = x; searchTools('abc')",
+        "delete globalThis.describeTool; describeTool('mcp__lab')", "for (api of values) api()", "/* api() */",
+        "api('mcp__docs'", "api('x'); function f(api) {}",
+    ] { assert intent(code).label.is_empty() }
+}

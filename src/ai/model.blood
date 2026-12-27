@@ -1,0 +1,192 @@
+namespace pi.ai
+
+@derive(Copy, Eq, Ord, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Thinking { Off, Minimal, Low, Medium, High, XHigh, Max }
+
+pub fn Thinking.name(level: Thinking) -> str {
+    match level {
+        .Off => "off",
+        .Minimal => "minimal",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+        .XHigh => "xhigh",
+        .Max => "max",
+    }
+}
+
+pub fn Thinking.all() -> Vec<Thinking> {
+    [.Off, .Minimal, .Low, .Medium, .High, .XHigh, .Max]
+}
+
+pub fn Thinking.parse(name: str) -> Option<Thinking> {
+    for level in Thinking.all() {
+        if name == level.name() { return .Some(level) }
+    }
+    .None
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Rates {
+    pub input: f64 = 0.0,
+    pub output: f64 = 0.0,
+    pub cache_read: f64 = 0.0,
+    pub cache_write: f64 = 0.0,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Tier {
+    pub input_tokens_above: u64,
+    @std.Json(flatten) pub rates: Rates,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Prices {
+    @std.Json(flatten) pub base: Rates,
+    @std.Json(omit_empty) pub tiers: Vec<Tier>,
+    @std.Json(omit_empty) pub image_output: Option<f64>,
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Cost {
+    @std.Json(flatten) pub amounts: Rates,
+    pub total: f64 = 0.0,
+    @std.Json(omit_empty) pub total_from_provider: Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Usage {
+    pub input: u64 = 0,
+    pub output: u64 = 0,
+    pub cache_read: u64 = 0,
+    pub cache_write: u64 = 0,
+    @std.Json(rename: "cacheWrite1h", omit_empty) pub long_writes: Option<u64> = .None,
+    @std.Json(omit_empty) pub image_output: Option<u64> = .None,
+    @std.Json(omit_empty) pub reasoning: Option<u64> = .None,
+    pub total_tokens: u64 = 0,
+    pub cost: Cost = Cost { amounts: Rates {} },
+}
+
+pub fn Usage.price(mut usage: Usage, prices: Prices) {
+    let tokens = usage.input + usage.cache_read + usage.cache_write
+    usage.total_tokens = tokens + usage.output
+    if usage.cost.total_from_provider ?? false { return }
+    let rates = prices.base
+    let threshold = Option.None<u64>
+    for tier in prices.tiers {
+        let above = tier.input_tokens_above
+        if tokens > above && (threshold.is_none() || above > (threshold ?? 0)) {
+            rates = tier.rates
+            threshold = .Some(above)
+        }
+    }
+    let long = std.num.min(usage.cache_write, usage.long_writes ?? 0)
+    let images = if prices.image_output.is_some() {
+        std.num.min(usage.output, usage.image_output ?? usage.output)
+    } else { 0 }
+    let amounts = Rates {
+        input: (rates.input / 1_000_000.0) * usage.input.to_f64(),
+        output: (rates.output * (usage.output - images).to_f64() + (prices.image_output ?? 0.0) * images.to_f64()) / 1_000_000.0,
+        cache_read: (rates.cache_read / 1_000_000.0) * usage.cache_read.to_f64(),
+        cache_write: (rates.cache_write * (usage.cache_write - long).to_f64() + rates.input * 2.0 * long.to_f64()) / 1_000_000.0,
+    }
+    let total = amounts.input + amounts.output + amounts.cache_read + amounts.cache_write
+    usage.cost = Cost { amounts, total, total_from_provider: .Some(false) }
+}
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ModelKind { Chat, Classifier, Image }
+
+/// The wire protocol belongs to the model. A provider can serve multiple protocols.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Model {
+    pub id: str,
+    pub name: str = "",
+    pub provider: str,
+    pub api: str,
+    pub base_url: str,
+    @std.Json(rename: "type") pub kind: ModelKind = .Chat,
+    pub reasoning: bool = false,
+    pub input: Vec<str> = ["text"],
+    pub context_window: u64 = 128000,
+    pub max_tokens: u64 = 16384,
+    pub cost: Prices = Prices { base: Rates {}, tiers: [], image_output: .None },
+    @std.Json(omit_empty) pub thinking_level_map: Map<str, Option<str>> = Map.new(),
+    @std.Json(omit_empty) pub headers: Map<str, str> = Map.new(),
+    @std.Json(omit_empty) pub compat: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub input_limits: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub prompt_cache: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub sampling_params: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub sampling_params_by_thinking_level: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub output: Vec<str> = [],
+    @std.Json(omit_empty) pub rank: Option<u64> = .None,
+    @std.Json(omit_empty) pub label: str = "",
+}
+
+pub fn Model.key(m: Model) -> str { "${m.provider}/${m.id}" }
+
+pub fn Model.supports(m: Model, level: Thinking) -> bool {
+    if !m.reasoning { return level == .Off }
+    match m.thinking_level_map.lookup(level.name()) {
+        .Some(mapped) => mapped.is_some(),
+        .None => level <= .High,
+    }
+}
+
+pub fn Model.levels(m: Model) -> Vec<Thinking> {
+    [level for level in Thinking.all() if m.supports(level)]
+}
+
+pub fn Model.clamp(m: Model, requested: Thinking) -> Thinking {
+    let previous = Thinking.Off
+    for level in m.levels() {
+        if level >= requested { return level }
+        previous = level
+    }
+    previous
+}
+
+pub fn Model.effort(m: Model, level: Thinking) -> str {
+    let name = m.clamp(level).name()
+    (m.thinking_level_map.get(name) ?? .None) ?? name.clone()
+}
+
+pub fn Model.compatible(m: Model, key: str, fallback: bool = false) -> bool {
+    if m.compat is .Some(options) { return pi.wire.flag(options, key, fallback) }
+    fallback
+}
+
+priv struct ProviderGroup {
+    name: str,
+    data: str,
+}
+
+/// The pinned order also determines model selection order. Visit the small
+/// directory of provider names before touching any model payloads.
+pub fn provider_groups(include: |str| -> bool) -> Vec<Model> fails { std.json.Bad } {
+    let models: Vec<Model> = []
+    for provider in BUNDLED_CATALOG {
+        if !include(provider.name) { continue }
+        let group = std.json.decode<Vec<Model>>(provider.data)?
+        models.append_move(move group)
+    }
+    models
+}
+
+pub fn bundled() -> Vec<Model> fails { std.json.Bad } {
+    provider_groups { _ => true }?
+}
+
+pub fn Model.describe(model: Model) -> std.json.Value {
+    let data = pi.wire.value(model)
+    if model.kind == .Chat { return pi.wire.without(data, "type") }
+    pi.wire.without(pi.wire.without(data, "reasoning"), "maxTokens")
+}

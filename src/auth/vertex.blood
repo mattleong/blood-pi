@@ -1,0 +1,128 @@
+namespace pi
+
+priv const GOOGLE_TOKEN_URL: str = "https://oauth2.googleapis.com/token"
+priv const VERTEX_SCOPE: str = "https://www.googleapis.com/auth/cloud-platform"
+
+priv struct VertexConfig {
+    priv project: str,
+    priv location: str,
+    priv path: str,
+}
+
+priv struct VertexAccess {
+    priv secret: str,
+    priv expires: u64,
+    priv source: str,
+    priv quota_project: str = "",
+}
+
+priv fn vertex_config(env: Map<str, str>) -> VertexConfig needs { std.sys.Env } {
+    let project = cloud_option(env, "GOOGLE_CLOUD_PROJECT")
+    if project.is_empty() { project = cloud_option(env, "GCLOUD_PROJECT") }
+    let location = cloud_option(env, "GOOGLE_CLOUD_LOCATION")
+    let path = cloud_option(env, "GOOGLE_APPLICATION_CREDENTIALS")
+    let home = std.sys.Env.var("HOME") ?? "."
+    if path.is_empty() { path = "$home/.config/gcloud/application_default_credentials.json" }
+    else if path.starts_with("~/") { path = "$home/${path[2..]}" }
+    VertexConfig { project, location, path }
+}
+
+priv fn vertex_available(env: Map<str, str>) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let config = vertex_config(env)
+    !config.project.is_empty() && !config.location.is_empty() && (std.sys.Fs.exists(config.path) ?? false)
+}
+
+priv fn service_assertion(document: std.json.Value) -> str
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { Problem } {
+    let email = required_field(document, "client_email")?
+    let private_key = required_field(document, "private_key")?
+    let now = milliseconds() / 1000
+    let header = std.json.object()
+    header.push("alg", .Str("RS256"))
+    header.push("typ", .Str("JWT"))
+    if document.get_view("private_key_id") is .Some(key) { header.push("kid", key) }
+    let claims = wire.object([
+        ("aud", wire.string(GOOGLE_TOKEN_URL)), ("iss", .Str(email)), ("scope", wire.string(VERTEX_SCOPE)),
+        ("iat", wire.number(now)), ("exp", wire.number(now + 3600)),
+    ])
+    let input = jwt_input(header.finish(), claims)
+    let signature = sign_sha256(private_key, "PEM", input)?
+    "$input.${std.enc.base64_str(signature.view_of(), .UrlNoPad)}"
+}
+
+priv fn adc_request(doc: std.json.Value) -> http.Request
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { Problem } {
+    let params: Vec<(str, str)> = match wire.text(doc, "type") {
+        "service_account" => [
+            ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"), ("assertion", service_assertion(doc)?),
+        ],
+        "authorized_user" => [
+            ("grant_type", "refresh_token"), ("client_id", required_field(doc, "client_id")?),
+            ("client_secret", required_field(doc, "client_secret")?), ("refresh_token", required_field(doc, "refresh_token")?),
+        ],
+        _ => fail problem("Unsupported Google Application Default Credentials type."),
+    }
+    // A credentials file may name a token endpoint. Send these two Google
+    // grant types only to Google's documented token service.
+    form_request(GOOGLE_TOKEN_URL, move params)
+}
+
+/// Let the Google Cloud SDK perform workload federation and impersonation.
+/// Never persist the result of a token exchange in the agent directory.
+priv fn federated_access(path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    let exe = std.sys.which("gcloud", .BinaryOnly) ?? fail problem("Federated Vertex AI credentials require the Google Cloud CLI.")
+    let cmd = std.sys.command(exe)
+    cmd.args = ["auth", "application-default", "print-access-token", "--quiet"]
+    let env = ["$k=$v" for (k, v) in std.sys.Env.vars() if k != "GOOGLE_APPLICATION_CREDENTIALS"]
+    env.push("GOOGLE_APPLICATION_CREDENTIALS=$path")
+    cmd.env = .Some(env)
+    cmd.timeout_ns = 30_000_000_000
+    let result = std.sys.Process.run(cmd) ?? fail problem("The Google Cloud CLI could not resolve Application Default Credentials.")
+    let token = result.stdout.trim()
+    if token.is_empty() || token.contains("\n") { fail problem("The Google Cloud CLI returned an invalid access token.") }
+    token
+}
+
+priv fn vertex_access(config: VertexConfig, cache: Option<VertexAccess>) -> VertexAccess
+    needs { pi.http.Routing, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { Problem } {
+    let data = read_text(config.path) ?? fail problem("Cannot read Google Application Default Credentials.")
+    let source = std.enc.base64_str(std.crypto.sha256(data), .UrlNoPad)
+    if cache is .Some(access) && access.source == source && access.expires > milliseconds() { return access.clone() }
+    let doc = std.json.Value.parse(data) ?? fail problem("Invalid Google Application Default Credentials file.")
+    let quota_project = wire.text(doc, "quota_project_id")
+    if wire.text(doc, "type") is "external_account" | "external_account_authorized_user" | "impersonated_service_account" {
+        let secret = federated_access(config.path)?
+        return VertexAccess { secret, source, quota_project, expires: expiry(300, 30_000)? }
+    }
+    let response = auth_payload(auth_http(adc_request(doc)?)?)?
+    let secret = required_field(response, "access_token")?
+    let expires = expiry(wire.count(response, "expires_in", 3600), 300_000)?
+    VertexAccess { secret, expires, source, quota_project }
+}
+
+priv fn vertex_credential(mut auth: Auth, mut key: Credential)
+    needs { pi.http.Routing, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random } fails { Problem } {
+    if !key.secret.is_empty() && key.secret != "gcp-vertex-credentials" &&
+        !(key.secret.starts_with("<") && key.secret.ends_with(">")) { return }
+    let config = vertex_config(key.extras)
+    if !tenant_segment(config.project) { fail problem("Vertex AI requires a project ID. Set GOOGLE_CLOUD_PROJECT or GCLOUD_PROJECT.") }
+    if !tenant_segment(config.location) { fail problem("Vertex AI requires a location. Set GOOGLE_CLOUD_LOCATION.") }
+    let access = vertex_access(config, auth.vertex)?
+    key.secret = access.secret.clone()
+    key.bearer = true
+    key.route = .Vertex { project: config.project, location: config.location }
+    if !access.quota_project.is_empty() { key.headers.insert("x-goog-user-project", access.quota_project.clone()) }
+    auth.vertex = .Some(move access)
+}
+
+test "authorized user ADC requests use a fixed endpoint and form-encoded credentials" {
+    provide { std.sys.Host } {
+        let doc = wire.object([
+            ("type", .Str("authorized_user")), ("client_id", .Str("demo")), ("client_secret", .Str("+&=")),
+            ("refresh_token", .Str("one two")), ("token_uri", .Str("https://example.test/ignored")),
+        ])
+        let req = adc_request(doc)?
+        assert req.url == GOOGLE_TOKEN_URL && req.method == "POST"
+        assert req.body.contains("client_secret=%2B%26%3D") && req.body.contains("refresh_token=one+two")
+    }
+}

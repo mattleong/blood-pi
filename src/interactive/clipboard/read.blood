@@ -1,0 +1,95 @@
+namespace pi.clipboard
+
+@derive(Copy, Eq)
+pub enum Format { Finder, Image, Text }
+
+pub struct Query {
+    kind: Format,
+    command: std.sys.Command,
+}
+
+priv fn add(mut queries: Vec<Query>, format: Format, program: str, move args: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.which(program, .BinaryOnly) ?? return
+    let cmd = std.sys.command(path)
+    cmd.args = move args
+    cmd.cwd = "/"
+    queries.push(Query { kind: format, command: move cmd })
+}
+
+pub fn sources(text_only: bool) -> Vec<Query> needs { std.sys.Env, std.sys.Fs } {
+    let plan: Vec<Query> = []
+    if std.os.macos() {
+        if !text_only {
+            add(mut plan, .Finder, "osascript", ["-e", APPKIT.clone()])
+            if plan.is_empty() { add(mut plan, .Image, "pngpaste", ["-"]) }
+        }
+        add(mut plan, .Text, "pbpaste", [])
+        return plan
+    }
+    let wayland = std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some()
+    let x = std.sys.Env.var_non_empty("DISPLAY").is_some()
+    if !text_only {
+        for mime in ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"] {
+            if wayland { add(mut plan, .Image, "wl-paste", ["--type", mime.clone()]) }
+            if x { add(mut plan, .Image, "xclip", ["-selection", "clipboard", "-t", mime.clone(), "-o"]) }
+        }
+    }
+    if std.sys.Env.var_non_empty("TERMUX_VERSION").is_some() {
+        add(mut plan, .Text, "termux-clipboard-get", [])
+    }
+    if wayland { add(mut plan, .Text, "wl-paste", ["--no-newline", "--type", "text"]) }
+    if x {
+        add(mut plan, .Text, "xclip", ["-selection", "clipboard", "-out"])
+        add(mut plan, .Text, "xsel", ["--clipboard", "--output"])
+    }
+    plan
+}
+
+priv fn picture(move bytes: Vec<u8>) -> Content fails { pi.Problem } {
+    let mime = pi.tools.image_mime(bytes.view_of()) ?? fail pi.problem("Invalid clipboard image")
+    let extension = if mime == "image/jpeg" { "jpg" } else { mime[6..].clone() }
+    .Image { bytes: move bytes, extension }
+}
+
+priv fn finder(raw: str) -> Content fails { pi.Problem } {
+    let data = raw.trim()
+    if data.starts_with("image:") {
+        let bytes = std.enc.base64_decode_vec(data[6..], .Standard) ?? fail pi.problem("Invalid clipboard image")
+        return picture(move bytes)?
+    }
+    let paths = std.json.decode<Vec<str>>(data) ?? fail pi.problem("Could not read clipboard file URLs")
+    if paths.is_empty() { return .Empty }
+    .Files(move paths)
+}
+
+pub fn read(move plan: Vec<Query>) -> Content needs { std.sys.Process, std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    let started = std.sys.Clock.now()
+    for query in move plan {
+        let limit: u64 = if query.kind == .Finder { 90_000_000 } else { 67_108_864 }
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= 5_000_000_000 { fail pi.problem("Clipboard request timed out") }
+        let result = pi.capture_limited(query.command, 5_000_000_000 - elapsed, limit)?
+        let .Some(raw) = move result else {
+            if query.kind == .Finder { fail pi.problem("Native clipboard file read failed") }
+            continue
+        }
+        if raw.is_empty() { continue }
+        match query.kind {
+            .Finder => {
+                let response = finder(std.text.from_utf8_slice(raw.view_of()) ?? fail pi.problem("Invalid clipboard response"))?
+                if !(response is .Empty) { return response }
+            },
+            .Image => return picture(raw.into_vec())?,
+            .Text => return .Text(raw.into_str_lossy()),
+        }
+    }
+    .Empty
+}
+
+test "an empty Finder selection falls through and an invalid response never falls through" {
+    assert finder("[]\n")? is .Empty
+    assert finder(r#"["/tmp/α", "/tmp/β"]"#)? is .Files(list) && list.len() == 2
+    assert (try finder("missing value")) is .Err(_)
+    assert (try finder("image:AA==")) is .Err(_)
+}

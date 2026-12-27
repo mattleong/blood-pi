@@ -1,0 +1,44 @@
+namespace pi
+
+/// The file-backed credential store caches !commands for the process
+/// lifetime. Provider configuration and headers deliberately bypass it.
+/// Do not retain a credential beyond the enclosing host's lifetime.
+pub shareable service KeyCommands {
+    fn resolve(move source: str) -> Option<str> from {}
+    fn forget(source: str)
+}
+
+priv struct KeyCache {
+    results: Map<str, Option<str>> = Map.new(),
+}
+
+priv fn release_keys(move keys: std.sync.Mutex<KeyCache>) { let _ = std.sync.Mutex.into_inner(move keys) }
+
+pub layer KeyCommands.Local: KeyCommands needs { std.sys.Process } {
+    let keys: std.sync.Mutex<KeyCache> = std.sync.Mutex.new<KeyCache>(KeyCache {})
+    defer release_keys(move keys)
+    fn resolve(move source: str) -> Option<str> {
+        keys.with { mut cache =>
+            if (try cache.results.get(source)) is .Ok(found) { return found }
+            let value = command_value(source)
+            cache.results.insert(move source, value.clone())
+            value
+        }
+    }
+    fn forget(source: str) {
+        keys.with { mut cache => let _ = cache.results.remove(source) }
+    }
+}
+
+priv fn command_value(source: str) -> Option<str> needs { std.sys.Process } {
+    if !source.starts_with("!") || source.len() == 1 { return .None }
+    let command = std.sys.command("/bin/sh")
+    command.args = ["-c", source[1..].clone()]
+    command.timeout_ns = 10_000_000_000
+    command.stderr = .Null
+    let result = std.sys.run_bytes(command, 1_048_576) ?? return .None
+    if result.status != .Code(0) || result.truncated || result.timed_out { return .None }
+    let value = std.text.from_utf8_lossy(result.stdout.view_of()).trim()
+    if value.is_empty() { return .None }
+    .Some(value)
+}

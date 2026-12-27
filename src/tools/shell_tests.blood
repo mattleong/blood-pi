@@ -1,0 +1,82 @@
+namespace pi
+
+test "shell combines output, distinguishes nonzero exits, and preserves a programmatic result" {
+    provide { std.sys.Host, Progress.Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("bash")?
+        defer temp.close()?
+        let cfg = memory_config()
+        cfg.paths.cwd = temp.path()
+        let run = tools.bash(cfg, tools.Bash { command: "printf 'out'; printf 'err' >&2; exit 7" }, "test")?
+        assert run.result.is_error
+        assert run.message.exit_code == .Some(7)
+        assert run.message.output == "outerr"
+        assert ai.text_content(run.result.output.content) == "outerr\n\nCommand exited with code 7"
+        let value = run.result.output.structured_content ?? .Null
+        assert wire.text(value, "output") == "outerr" && wire.count(value, "exit_code") == 7
+        assert !wire.flag(value, "truncated")
+    }
+}
+
+test "truncated commands spill once and keep a UTF-8-safe suffix" {
+    provide { std.sys.Host, Progress.Quiet } {
+        let temp = std.r#test.TempDir.with_prefix("bash")?
+        defer temp.close()?
+        let cfg = memory_config()
+        cfg.paths.cwd = temp.path()
+        let run = tools.bash(cfg, tools.Bash { command: "printf '%060000d\\nend\\n' 0" })?
+        assert run.message.truncated
+        assert run.message.output == "end"
+        let path = run.message.full_output_path
+        let data = read_text(path)?
+        std.sys.Fs.remove(path)?
+        assert data.len() == 60005 && data.ends_with("\nend\n")
+        let value = run.result.output.structured_content ?? .Null
+        assert wire.text(value, "output") == data
+        let capture = tools.Capture.new()
+        let long = std.text.repeat("✓", 30_000)
+        capture.push(long)
+        let tail = capture.snapshot()
+        assert tail.last_line_partial && tail.output_bytes == 51_198 && tail.content.ends_with("✓")
+    }
+}
+
+test "shell timeouts kill the command group including inherited stdout" {
+    provide { std.sys.Host, Progress.Quiet } {
+        let cfg = memory_config()
+        cfg.paths.cwd = "/"
+        let start = std.sys.Clock.now()
+        let script = "(for _ in {1..45}; do printf x; sleep 0.02; done) & sleep 0.2; printf ready; exit 3"
+        let run = tools.bash(cfg, tools.Bash { command: script, timeout: .Some(0.5) })?
+        assert std.sys.Clock.now() - start < 2_000_000_000
+        assert run.result.is_error
+        let text = ai.text_content(run.result.output.content)
+        assert text.contains("Command timed out after 0.5 seconds. The shell exited with code 3 after 0.")
+        assert text.ends_with("kept writing output until the timeout.")
+        assert run.result.output.structured_content.is_none()
+    }
+}
+
+test "shell returns after an idle inherited pipe but collects trailing output" {
+    provide { std.sys.Host, Progress.Quiet } {
+        let cfg = memory_config()
+        cfg.paths.cwd = "/"
+        let cmd = "(sleep 0.035; printf last; sleep 0.8) & printf first"
+        let run = tools.bash(cfg, tools.Bash { command: cmd, timeout: .Some(0.55) })?
+        assert !run.result.is_error
+        assert run.message.output == "firstlast"
+        assert run.message.exit_code == .Some(0)
+    }
+}
+
+test "direct shell timeout and signal exits have different statuses" {
+    provide { std.sys.Host, Progress.Quiet } {
+        let cfg = memory_config()
+        cfg.paths.cwd = "/"
+        let timeout = tools.bash(cfg, tools.Bash { command: "printf hello; sleep 1", timeout: .Some(0.12) })?
+        assert ai.text_content(timeout.result.output.content) == "hello\n\nCommand timed out after 0.12 seconds"
+        let signal = tools.bash(cfg, tools.Bash { command: "kill -TERM $$$$" })?
+        assert signal.result.is_error
+        assert signal.message.exit_code == .Some(143)
+        assert ai.text_content(signal.result.output.content).ends_with("Command exited with code 143")
+    }
+}

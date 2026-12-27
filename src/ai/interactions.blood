@@ -1,0 +1,126 @@
+namespace pi.ai
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum StepContent {
+    Text { text: str },
+    Image { mime_type: str, data: str },
+}
+
+@derive(std.Json)
+@std.Json(tag: "type", rename_all: "snake_case")
+priv enum Step {
+    UserInput { content: Vec<StepContent> },
+    ModelOutput { content: Vec<StepContent> },
+    Thought { @std.Json(omit_empty) signature: str = "", @std.Json(omit_empty) summary: Vec<StepContent> = [] },
+    FunctionCall { id: str, name: str, arguments: std.json.Value },
+    FunctionResult { call_id: str, name: str, result: std.json.Value, @std.Json(omit_empty) is_error: Option<bool> = .None },
+}
+
+priv fn step_input(blocks: Vec<Block>) -> Vec<StepContent> {
+    let chunks: Vec<StepContent> = []
+    for block in blocks {
+        match block {
+            .Text { text, .. } => chunks.push(.Text { text: text.clone() }),
+            .Image { data, mime_type } => chunks.push(.Image { data: data.clone(), mime_type: mime_type.clone() }),
+            _ => {},
+        }
+    }
+    chunks
+}
+
+priv fn step_output(mut steps: Vec<Step>, a: Assistant) {
+    let signed = false
+    let parts: Vec<StepContent> = []
+    for block in a.content {
+        if block is .Text { text, .. } {
+            if !text.is_empty() { parts.push(.Text { text: text.clone() }) }
+            continue
+        }
+        if !parts.is_empty() { steps.push(.ModelOutput { content: std.mem.take(mut parts) }) }
+        match block {
+            .Thinking { thinking, thinking_signature, .. } => {
+                let summary: Vec<StepContent> = []
+                if !thinking.trim().is_empty() { summary.push(.Text { text: thinking.clone() }) }
+                if !thinking_signature.is_empty() { signed = true }
+                steps.push(.Thought { signature: thinking_signature.clone(), summary })
+            },
+            .ToolCall { id, name, arguments, .. } => {
+                if !signed {
+                    steps.push(.Thought { signature: "skip_thought_signature_validator" })
+                    signed = true
+                }
+                steps.push(.FunctionCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() })
+            },
+            _ => {},
+        }
+    }
+    if !parts.is_empty() { steps.push(.ModelOutput { content: parts }) }
+}
+
+priv fn step_result(r: ToolResult) -> Step {
+    let text = text_content(r.content)
+    let parts: Vec<StepContent> = []
+    if !text.is_empty() { parts.push(.Text { text: text.clone() }) }
+    let images = false
+    for block in r.content {
+        if block is .Image { mime_type, data } {
+            images = true
+            parts.push(.Image { mime_type: mime_type.clone(), data: data.clone() })
+        }
+    }
+    let result = if images { pi.wire.value(parts) } else { pi.wire.string(text) }
+    .FunctionResult { call_id: r.tool_call_id.clone(), name: r.tool_name.clone(), result, is_error: if r.is_error { .Some(true) } else { .None } }
+}
+
+priv fn interaction_steps(t: Transcript) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    for msg in t.messages {
+        match msg {
+            .User { content, .. } if !content.is_empty() => steps.push(.UserInput { content: step_input(content) }),
+            .Assistant(a) => step_output(mut steps, a),
+            .ToolResult(r) => steps.push(step_result(r)),
+            _ => {},
+        }
+    }
+    steps
+}
+
+@derive(std.Json)
+priv struct InteractionRequest {
+    model: str,
+    store: bool = false,
+    stream: bool = true,
+    @std.Json(omit_empty) system_instruction: str,
+    @std.Json(omit_empty) tools: Vec<std.json.Value>,
+    generation_config: GenerationConfig,
+    input: Vec<Step>,
+}
+
+@derive(std.Json)
+priv struct GenerationConfig {
+    max_output_tokens: u64,
+    @std.Json(omit_empty) thinking_level: str = "",
+    @std.Json(omit_empty) thinking_summaries: str = "",
+}
+
+pub fn interactions_request(m: Model, t: Transcript, key: pi.Credential) -> pi.http.Request fails { pi.Problem } {
+    if key.secret.is_empty() && !key.headers.contains("authorization") {
+        fail pi.problem("No credentials for provider: ${m.provider}")
+    }
+    let generation_config = GenerationConfig { max_output_tokens: t.token_limit(m) }
+    let level = m.clamp(t.level)
+    if level != .Off {
+        let effort = std.text.lower(m.effort(level))
+        if !(effort is "minimal" | "low" | "medium" | "high" | "xhigh") {
+            fail pi.problem("Unsupported Google thinking level mapping for ${m.key()}: ${level.name()} -> $effort")
+        }
+        generation_config.thinking_level = move effort
+        generation_config.thinking_summaries = "auto"
+    }
+    let request = InteractionRequest {
+        model: m.id.clone(), system_instruction: t.system.clone(), generation_config,
+        tools: [function_definition(tool, false, true) for tool in t.tools], input: interaction_steps(t),
+    }
+    m.request(m.endpoint("/interactions:createPerUserQuota"), pi.wire.value(request), key, t)
+}

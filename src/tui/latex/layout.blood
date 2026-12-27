@@ -1,0 +1,183 @@
+namespace pi.tui.latex
+
+priv fn width(text: str) -> u64 {
+    if text.contains(PAD) { return std.text.str_width(text.replace(PAD, " ")) }
+    std.text.str_width(text)
+}
+
+priv fn widest(lines: Vec<str>) -> u64 {
+    let result: u64 = 0
+    for line in lines { result = std.num.max(result, width(line)) }
+    result
+}
+
+priv fn pad(text: str, cells: u64, center: bool = false) -> str {
+    let space = cells - std.num.min(width(text), cells)
+    let before: u64 = if center { space / 2 } else { 0 }
+    "${std.text.repeat(" ", before)}$text${std.text.repeat(" ", space - before)}"
+}
+
+priv fn store(mut parser: Parser, move block: Layout) -> str fails { Unsupported } {
+    let id = parser.boxes.len()
+    parser.area += block.width * block.lines.len()
+    if id >= (BOX_LIMIT - BOX).to_u64() || parser.area > MAX_CELLS { fail Unsupported {} }
+    parser.boxes.push(move block)
+    let tag = ""
+    std.text.push_scalar(mut tag, BOX + id.to_u32())
+    tag
+}
+
+priv fn plain(move text: str) -> Layout {
+    let cells = width(text)
+    Layout { lines: [move text], width: cells }
+}
+
+priv fn offset(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let last = std.text.decode_char(text, std.text.char_start_before(text, text.len())).c
+    if last >= BOX && last < BOX_LIMIT { return .Some((last - BOX).to_u64()) }
+    .None
+}
+
+priv fn punctuation(mut parser: Parser, text: str) -> bool {
+    let index = offset(text) ?? return false
+    if index >= parser.boxes.len() || !parser.boxes[index].matrix { return false }
+    let end = parser.boxes[index].lines.len() - 1
+    parser.boxes[index].lines[end].push(".")
+    parser.boxes[index].width = widest(parser.boxes[index].lines)
+    true
+}
+
+priv fn compose(boxes: Vec<Layout>) -> Layout fails { Unsupported } {
+    let baseline: u64 = 0
+    let below: u64 = 0
+    let cells: u64 = 0
+    for box in boxes {
+        baseline = std.num.max(baseline, box.baseline)
+        below = std.num.max(below, box.lines.len() - box.baseline - 1)
+        cells += box.width
+    }
+    let height = baseline + below + 1
+    if cells * height > MAX_CELLS { fail Unsupported {} }
+    let rows: Vec<str> = []
+    for r in 0..height {
+        let line = ""
+        for box in boxes {
+            let origin = baseline - box.baseline
+            if r < origin || r - origin >= box.lines.len() { line.push(std.text.repeat(" ", box.width)) }
+            else { line.push(pad(box.lines[r - origin], box.width)) }
+        }
+        rows.push(line.trim_end())
+    }
+    Layout { lines: rows, width: cells, baseline }
+}
+
+priv fn place(parser: Parser, line: str) -> Layout fails { Unsupported } {
+    let boxes: Vec<Layout> = []
+    let start: u64 = 0
+    let matrix = false
+    for (at, c) in line.char_indices() {
+        if c < BOX || c >= BOX_LIMIT { continue }
+        let index = (c - BOX).to_u64()
+        if index >= parser.boxes.len() { fail Unsupported {} }
+        let box = parser.boxes[index]
+        if at > start {
+            let segment = line[start..at]
+            let left = matrix && segment.starts_with(" ")
+            let right = box.matrix && segment.ends_with(" ")
+            let text = if start == 0 { segment.trim_end() } else { segment.trim() }
+            if right && (!text.is_empty() || !left) { text.push(" ") }
+            if left { text = " $text" }
+            boxes.push(plain(move text))
+        }
+        matrix = box.matrix
+        boxes.push(box.clone())
+        start = at + 4
+    }
+    if start == 0 { return plain(line.clone()) }
+    if start < line.len() {
+        let text = line[start..].trim_start()
+        if matrix && line.byte(start) == ' ' { text = " $text" }
+        boxes.push(plain(move text))
+    }
+    compose(boxes)?
+}
+
+priv fn arrange(parser: Parser, text: str) -> Layout fails { Unsupported } {
+    let rows: Vec<str> = []
+    let first: u64 = 0
+    let cells: u64 = 0
+    for line in text.split("\n") {
+        let part = place(parser, line)?
+        if rows.is_empty() { first = part.baseline }
+        cells = std.num.max(cells, widest(part.lines))
+        rows.append_move(move part.lines)
+        if rows.len() * cells > MAX_CELLS { fail Unsupported {} }
+    }
+    if rows.is_empty() { rows.push("") }
+    Layout { lines: rows, width: cells, baseline: first }
+}
+
+priv fn flatten(move box: Layout) -> str {
+    let margin = std.u64.MAX
+    for line in box.lines {
+        let rest = line.trim_start_view()
+        if !rest.is_empty() { margin = std.num.min(margin, line.len() - rest.len()) }
+    }
+    let lines: Vec<str> = []
+    for line in box.lines { lines.push(line[std.num.min(margin, line.len())..].trim_end()) }
+    std.text.join(lines, "\n").trim_end().replace(PAD, " ")
+}
+
+priv fn fraction(mut p: Parser, top: str, bottom: str) -> str fails { Unsupported } {
+    let a = arrange(p, normalize(top))?
+    let b = arrange(p, normalize(bottom))?
+    let span = std.num.max(1, std.num.max(a.width, b.width))
+    let cells = span + 2
+    if cells * (a.lines.len() + b.lines.len() + 1) > MAX_CELLS { fail Unsupported {} }
+    let lines = [pad(line, cells, true) for line in a.lines]
+    lines.push(" ${std.text.repeat("─", span)} ")
+    for line in b.lines { lines.push(pad(line, cells, true)) }
+    store(mut p, Layout { lines, width: cells, baseline: a.lines.len() })?
+}
+
+priv struct Bounds {
+    lower: Option<str> = .None,
+    upper: Option<str> = .None,
+}
+
+priv fn limits(mut p: Parser, symbol: str, values: Bounds) -> str fails { Unsupported } {
+    let cells = width(symbol)
+    if values.lower is .Some(lower) { cells = std.num.max(cells, width(lower)) }
+    if values.upper is .Some(upper) { cells = std.num.max(cells, width(upper)) }
+    let lines: Vec<str> = []
+    if values.upper is .Some(upper) { lines.push("${pad(upper, cells, true)} ") }
+    let baseline = lines.len()
+    lines.push("${pad(symbol, cells, true)} ")
+    if values.lower is .Some(lower) { lines.push("${pad(lower, cells, true)} ") }
+    store(mut p, Layout { lines, width: cells + 1, baseline })?
+}
+
+priv fn script_box(p: Parser, value: Option<str>) -> Layout fails { Unsupported } {
+    if value is .Some(text) { return arrange(p, normalize(text))? }
+    Layout { lines: [], width: 0 }
+}
+
+priv fn raised(mut p: Parser, values: Bounds) -> str fails { Unsupported } {
+    let a = script_box(p, values.upper)?
+    let b = script_box(p, values.lower)?
+    let baseline = a.lines.len()
+    let cells = std.num.max(a.width, b.width)
+    let lines = move a.lines
+    lines.push("")
+    lines.append_move(move b.lines)
+    store(mut p, Layout { lines, width: cells, baseline })?
+}
+
+test "display blocks meet at the fraction bar and align Unicode operators" {
+    let p = Parser { source: "" }
+    let ratio = fraction(mut p, "1", "2")?
+    assert flatten(arrange(p, "x = $ratio")?) == "    1\nx = ─\n    2"
+    let sum = limits(mut p, "∑", Bounds { lower: .Some("n=1"), upper: .Some("∞") })?
+    assert flatten(arrange(p, "$sum$ratio")?).contains("∑")
+}

@@ -1,0 +1,175 @@
+namespace pi.ask
+
+priv fn sample() -> Request {
+    let q = Question { key: "branch", title: "Choose branch", prompt: "Which branch?", mode: .Single, choices: [
+        Choice { value: "dev", label: "Dév 🐈", description: "A branch", preview: "## Examples\n\n- One\n- Two\n\n```js\nconst 猫 = 'hello';\n```" },
+        Choice { value: "main", label: "Main", description: "Another branch" },
+    ] }
+    let text = Question { key: "details", title: "Details", prompt: "What next?", mode: .Text }
+    Request { questions: [q, text], independent: "Read files", blocked: "Merge changes" }
+}
+
+test "multi-question review preserves notes and never submits blank text" {
+    provide { pi.tui.SystemDictionary } {
+        let f = Form.new(sample())
+        let keys = pi.tui.Bindings.load()
+        let _ = f.handle(.Text("n"), keys)
+        let _ = f.handle(.Text("a note"), keys)
+        let _ = f.handle(.Key("enter"), keys)
+        let _ = f.handle(.Key("tab"), keys)
+        assert f.edit == .Text
+        let _ = f.handle(.Key("enter"), keys)
+        assert !f.error.is_empty()
+        let _ = f.handle(.Text("b12"), keys)
+        let _ = f.handle(.Key("escape"), keys)
+        assert f.edit == .None
+        let _ = f.handle(.Key("enter"), keys)
+        assert f.editor.value() == "b12"
+        let _ = f.handle(.Key("enter"), keys)
+        assert f.current == 2 && f.completed() == 1
+        let _ = f.handle(.Key("enter"), keys)
+        assert f.current == 0 && !f.error.is_empty()
+        let _ = f.handle(.Text("2"), keys)
+        let _ = f.handle(.Key("tab"), keys)
+        let .Finish(outcome) = f.handle(.Key("enter"), keys) else { assert false; return }
+        assert outcome.answers.len() == 2 && outcome.answers[0].note == "a note"
+        assert outcome.answers[1].text == "b12"
+    }
+}
+
+test "questionnaire rows fit terminal sizes, even with a wide character at the cursor" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+        let f = Form.new(sample())
+        let keys = pi.tui.Bindings.load()
+        for _ in 0..2 {
+            for width in [1u64, 5, 22, 57, 99, 103, 180] {
+                for height in [1u64, 4, 8, 24, 46] {
+                    let frame = f.frame(theme, .{ columns: width, rows: height }, false, keys)
+                    assert frame.rows.len() <= height
+                    for line in frame.rows {
+                        let plain = pi.tui.plain(line)
+                        assert pi.tui.width(plain) <= width
+                    }
+                    assert frame.cursor.x < width && frame.cursor.y < height
+                }
+            }
+            let _ = f.handle(.Key("tab"), keys)
+            let _ = f.handle(.Text("🇫🇷 foo 👩‍🔧"), keys)
+        }
+    }
+}
+
+test "queue control retains unclaimed results and keeps wait ownership" {
+    provide { std.sys.Host } {
+        let q = Queue {}
+        let ids: Vec<str> = []
+        for _ in 0..16 { ids.push(q.admit(sample(), false, "")?) }
+        assert (try q.admit(sample(), false, "")) is .Err(_)
+        q.hide(0)
+        assert q.visible().is_none()
+        let _ = q.control("cancel", ids[1])?
+        assert q.entries[1].item.delivery == .Waiter
+        assert q.visible().is_none()
+        assert (try q.admit(sample(), false, "")) is .Err(_)
+        q.resume(0)?
+        q.settle(0, Outcome {})
+        assert q.visible() == .Some(2)
+        let _ = q.admit(sample(), false, "")?
+        assert q.visible() == .Some(1)
+        let metadata = q.control("status", "")?
+        assert !(metadata.output.structured_content ?? std.json.Value.Null).encode().contains("\"outcome\"")
+        assert q.entries[0].item.delivery == .Pending
+        assert (try q.admit(sample(), false, "")) is .Err(_)
+        let full = q.control("await", ids[0])?
+        assert (full.output.structured_content ?? std.json.Value.Null).encode().contains("\"outcome\"")
+        assert q.entries[0].item.delivery == .Waiter
+        let _ = q.admit(sample(), false, "")?
+        assert (try q.index(ids[0])) is .Err(_)
+    }
+}
+
+test "a held confirm cannot submit a choice, text editor or review" {
+    provide { pi.tui.SystemDictionary } {
+        let f = Form.new(sample())
+        let keys = pi.tui.Bindings.load()
+        let decoder = pi.tui.Decoder.new()
+        let repeated = decoder.feed("\x1b[13;1:2u\x1b[49;1:2u\x1b[97;1:2u")
+        assert repeated.len() == 3 && repeated[0].repeated()
+        assert f.handle(repeated[0], keys) is .Stay
+        assert f.handle(repeated[1], keys) is .Stay
+        assert f.completed() == 0
+        assert f.handle(.Text("2"), keys) is .Stay
+        assert f.edit == .Text
+        assert f.handle(repeated[2], keys) is .Stay
+        assert f.handle(repeated[1], keys) is .Stay
+        assert f.handle(repeated[0], keys) is .Stay
+        assert f.edit == .Text
+        assert f.handle(.Key("enter"), keys) is .Stay
+        assert f.handle(repeated[0], keys) is .Stay
+        let .Finish(result) = f.handle(.Key("enter"), keys) else { fail pi.problem("Review unavailable.") }
+        assert result.answers[0].values == ["main"]
+        assert result.answers[1].text == "a1"
+    }
+}
+
+test "a pane can hand back a partial draft but cannot change the authored answers" {
+    provide { pi.tui.SystemDictionary } {
+        let keys = pi.tui.Bindings.load()
+        let remote = Form.new(sample())
+        let local = Form.new(sample())
+        let _ = remote.handle(.Text("1"), keys)
+        let _ = remote.handle(.Text("Stage 👩‍🔧"), keys)
+        let draft = remote.snapshot("branch-1", .Save)
+        assert local.import_revision(move draft)? is .Stay
+        assert local.current == 1 && local.editor.value() == "Stage 👩‍🔧"
+        let _ = remote.handle(.Key("enter"), keys)
+        let tampered = remote.snapshot("branch-1", .Submit)
+        tampered.drafts[0].selected = [1]
+        assert (try local.import_revision(move tampered)) is .Err(_)
+        assert local.current == 1 && local.editor.value() == "Stage 👩‍🔧"
+        let invalid = remote.snapshot("branch-1", .Save)
+        invalid.current = 999
+        assert (try local.import_revision(move invalid)) is .Err(_)
+        let .Finish(result) = local.import_revision(remote.snapshot("branch-1", .Submit))? else {
+            fail pi.problem("Valid answers rejected.")
+        }
+        assert result.answers[0].values == ["dev"]
+        assert result.answers[1].text == "Stage 👩‍🔧"
+    }
+}
+
+test "long previews scroll separately from choices and return to an edited answer in one row" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+        let f = Form.new(sample())
+        let keys = pi.tui.Bindings.load()
+        for i in 0..45 { f.request.questions[0].choices[0].preview.push("\n- Step $i") }
+        let dock = pi.tui.Size { columns: 57, rows: 12 }
+        let _ = f.frame(theme, dock, true, keys)
+        assert f.limit > f.height
+        let _ = f.handle(.Key("end"), keys)
+        let last = f.frame(theme, dock, true, keys)
+        assert f.top == f.limit && pi.tui.plain(std.text.join(last.rows, "\n")).contains("Step 44")
+        let _ = f.handle(.Key("pageup"), keys)
+        assert f.top == f.limit + 1 - f.height
+        let _ = f.handle(.Text("g"), keys)
+        assert f.top > 0
+        let _ = f.handle(.Text("g"), keys)
+        assert f.top == 0
+        let _ = f.handle(.Text("G"), keys)
+        assert f.top == f.limit && f.drafts[0].cursor == 0
+        let _ = f.handle(.Text("2"), keys)
+        assert f.edit == .Text
+        let _ = f.handle(.Text("a draft"), keys)
+        let row = f.frame(theme, .{ columns: 57, rows: 1 }, true, keys)
+        assert row.rows.len() == 1 && pi.tui.plain(row.rows[0]).contains("a draft")
+        assert row.cursor.hardware && row.cursor.y == 0 && row.cursor.x == 7
+        let _ = f.handle(.Key("pageup"), keys)
+        let scrolled = f.frame(theme, .{ columns: 57, rows: 1 }, true, keys)
+        assert !scrolled.cursor.hardware
+        let _ = f.handle(.Text("!"), keys)
+        let restored = f.frame(theme, .{ columns: 57, rows: 1 }, true, keys)
+        assert restored.cursor.hardware && pi.tui.plain(restored.rows[0]).contains("a draft!")
+    }
+}

@@ -1,0 +1,190 @@
+namespace pi.activity
+
+/// Guide entries describe the vertical strokes at earlier nesting levels.
+/// The final entry is the elbow pointing into this item.
+priv fn guide(trail: Vec<bool>, cells: u64, fold: str = "") -> str {
+    let levels = std.num.min(12, trail.len())
+    if levels * 3 > cells { levels = remaining(cells, 2) / 3 }
+    let text = if levels < trail.len() { "… " } else { "" }
+    if levels == 0 && !fold.is_empty() { text.push("$fold ") }
+    for i in trail.len() - levels..trail.len() {
+        if i + 1 < trail.len() { text.push(if trail[i] { "│  " } else { "   " }) }
+        else {
+            text.push(if trail[i] { "├" } else { "└" })
+            text.push(if fold.is_empty() { "─ " } else { "$fold " })
+        }
+    }
+    text
+}
+
+pub fn Item.mark(item: Item, now: u64) -> str {
+    let tick = now / 160
+    match item.state {
+        .Running => ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][tick % 10].clone(),
+        .Pending if item.started != 0 && item.kind != .Question => ["◌", "◔", "◑", "◕"][tick % 4].clone(),
+        .Pending => "○", .Paused => "‖", .Blocked => "⚠", .User | .Parent => "?", .Cancelled => "⊘",
+        _ => item.state.glyph(),
+    }
+}
+
+priv fn shortened(value: str, cells: u64) -> str {
+    if cells == 0 { return "" }
+    if pi.tui.width(value) <= cells { return value.clone() }
+    let end = pi.tui.fit(value, cells - 1)
+    "${value[..end].trim_end()}…"
+}
+
+priv fn Item.status_column(item: Item, width: u64, budget: u64, now: u64, interactive: bool) -> str {
+    if width < 32 { return "" }
+    let elapsed = item.elapsed(now)
+    if width < 60 && (try elapsed.find(" ")) is .Ok(i) { elapsed = elapsed[..i].clone() }
+    let resumable = !interactive && !item.summary.is_empty() && item.actions.any({ a => a.key == "u" })
+    let attention = match item.state {
+        .User if resumable => pi.tui.line(item.summary),
+        .User | .Parent | .Blocked => item.state.label(), _ => "",
+    }
+    let status = if !interactive && item.state == .Failed || item.state == .Cancelled && item.started == 0 {
+        let reason = shortened(pi.tui.line(item.summary), std.num.min(width / 3, 32))
+        if pi.tui.width(reason) <= budget || budget >= 10 { reason } else { "" }
+    } else if attention.is_empty() {
+        if pi.tui.width(elapsed) <= budget { elapsed } else { "" }
+    } else if !elapsed.is_empty() && pi.tui.width("$attention · $elapsed") <= budget {
+        "$attention · $elapsed"
+    } else if item.state == .Parent && !elapsed.is_empty() {
+        if pi.tui.width(elapsed) <= budget { elapsed } else { "" }
+    } else { attention }
+    if budget < std.num.min(9, pi.tui.width(status)) { return "" }
+    shortened(status, budget)
+}
+
+pub fn Item.identities(item: Item, kind: bool) -> Vec<str> {
+    if item.kind == .Question { return [""] }
+    if item.kind == .Task { return [if kind { "task" } else { "" }] }
+    let profile = pi.tui.line(item.profile)
+    if item.model.is_empty() {
+        if !profile.is_empty() { return [profile] }
+        if !item.route.is_empty() { return [pi.tui.line(item.route)] }
+        return [if kind { "subagent" } else { "" }]
+    }
+    let model = pi.tui.line(item.model)
+    let prefix = if profile.is_empty() { "" } else { "$profile → " }
+    let names: Vec<str> = []
+    if !item.extra.is_empty() { names.push("$prefix$model:${pi.tui.line(item.extra)}") }
+    names.push("$prefix$model")
+    if !prefix.is_empty() { names.push(model) }
+    names
+}
+
+priv fn labelled(title: str, name: str) -> str { if name.is_empty() { title.clone() } else { "$title · $name" } }
+
+priv fn Item.compact_label(item: Item, cells: u64, timed: bool) -> (str, str) {
+    let title = pi.tui.line(item.title)
+    if item.in_pane && item.state == .User && pi.tui.width(title) + 20 <= cells { title.push(" · needs your input") }
+    let options = item.identities(true)
+    let progress = if item.state == .Running { pi.tui.line(item.summary).trim() } else { "" }
+    if !progress.is_empty() && std.text.lower(progress) != item.state.label() {
+        for name in options {
+            if !item.profile.is_empty() && !item.model.is_empty() && name == item.model { continue }
+            let used = pi.tui.width(labelled(title, name)) + (if timed { 4 } else { 3 })
+            if cells >= used + 8 { return (title, " · $name · ${shortened(progress, cells - used)}") }
+        }
+    }
+    for name in options {
+        if pi.tui.width(labelled(title, name)) <= cells { return (title, if name.is_empty() { "" } else { " · $name" }) }
+    }
+    let profile = pi.tui.line(item.profile)
+    if !profile.is_empty() && pi.tui.width(labelled(title, profile)) <= cells { return (title, " · $profile") }
+    (shortened(title, cells), "")
+}
+
+pub fn Item.widget_line(item: Item, theme: pi.tui.Theme, trail: Vec<bool>, width: u64, now: u64) -> str {
+    let floor = std.num.min(12, pi.tui.width(pi.tui.line(item.title)))
+    let marker = if item.awaited { "◎ " } else { "" }
+    let lead = pi.tui.width(marker) + 2
+    let full = pi.tui.width(guide(trail, width))
+    let budget = remaining(width, full + floor + lead + 2)
+    let status = item.status_column(width, budget, now, false)
+    let right = pi.tui.width(status)
+    let left = if right == 0 { width } else { remaining(width, right + 2) }
+    let edge = guide(trail, remaining(left, lead + floor))
+    let prefix = pi.tui.width(edge) + lead
+    let (title, suffix) = item.compact_label(remaining(left, prefix), right != 0)
+    let glyph = item.mark(now)
+    if left < prefix { return theme.paint(item.state.role(), pi.tui.clip("$edge$marker$glyph ", left, "")) }
+    let row = "${theme.paint("dim", edge)}${theme.paint("accent", marker)}${theme.paint(item.state.role(), glyph)} "
+    row.push(theme.paint("text", title))
+    row.push(theme.paint("muted", suffix))
+    if !status.is_empty() {
+        let padding = remaining(width, right + prefix + pi.tui.width(title) + pi.tui.width(suffix))
+        row.push(std.text.repeat(" ", padding))
+        let role = if item.state is .User | .Parent | .Failed | .Blocked { item.state.role() } else { "muted" }
+        row.push(theme.paint(role, status))
+    }
+    row
+}
+
+priv fn branch_status(c: Counts, width: u64) -> str {
+    let parts = c.attention()
+    while parts.len() > 1 && pi.tui.width(std.text.join(parts, " · ")) > width {
+        if c.waiting > 0 && parts.any({ s => s.ends_with("waiting for reply") }) {
+            parts.retain { s => !s.ends_with("waiting for reply") }
+        } else { let _ = parts.pop() ?? break }
+    }
+    shortened(std.text.join(parts, " · "), width)
+}
+
+priv fn with_status(text: str, status: str, cells: u64) -> str {
+    if status.is_empty() { return pi.tui.clip(text, cells, "") }
+    let width = pi.tui.width(status)
+    if width >= cells { return pi.tui.clip(status, cells) }
+    "${pi.tui.pad(text, cells - width)}$status"
+}
+
+priv fn manager_guide(rows: Vec<Row>, index: u64, focus: str) -> Vec<bool> {
+    let row = rows[index]
+    if !focus.is_empty() && rows[0].source.is_some() { return row.trail.clone() }
+    let root = index
+    while root > 0 && rows[root].depth != 0 { root -= 1 }
+    let path: Vec<bool> = [rows[root].continues]
+    for turn in row.trail { path.push(turn) }
+    path
+}
+
+/// The manager has room for a continuation line. Keep the assignment
+/// visible on the first line and put its route below when necessary.
+pub fn Manager.member(m: Manager, index: u64, cells: u64, now: u64) -> Vec<str> {
+    let row = m.tree.rows[index]
+    let source = row.source ?? return []
+    let item = m.tree.items[source]
+    let title = pi.tui.line(item.title)
+    let path = manager_guide(m.tree.rows, index, m.selection.focus)
+    let fold = if !row.branch { "" } else if row.folded { "▸" } else { "▾" }
+    let mark = if item.awaited { "◎ " } else { "" }
+    let floor = std.num.min(12, pi.tui.width(title))
+    let lead = pi.tui.width(mark) + 2
+    let full = pi.tui.width(guide(path, cells, fold))
+    let budget = remaining(cells, full + floor + lead + 2)
+    let status = if row.folded { branch_status(row.counts, budget) } else { "" }
+    if status.is_empty() { status = item.status_column(cells, budget, now, true) }
+    let left = if status.is_empty() { cells } else { remaining(cells, pi.tui.width(status) + 2) }
+    let edge = guide(path, remaining(left, lead + floor), fold)
+    let prefix = "$edge$mark${item.mark(now)} "
+    let width = pi.tui.width(prefix)
+    let room = remaining(left, width)
+    let options = item.identities(item.kind != row.section || !m.selection.focus.is_empty())
+    for suffix in options {
+        let text = labelled(title, suffix)
+        if pi.tui.width(text) <= room { return [with_status("$prefix$text", status, cells)] }
+    }
+    let head = shortened("$prefix$title", left)
+    let lines: Vec<str> = [with_status(head, status, cells)]
+    let below = remaining(cells, width)
+    if below < 2 || options.is_empty() { return lines }
+    let selected = options.find_index { label => pi.tui.width(label) <= below } ?? (options.len() - 1)
+    let identity = shortened(options[selected], below)
+    if !identity.is_empty() {
+        let indent = pi.tui.pad(if row.branch && !row.folded { "│" } else { "" }, width)
+        lines.push("$indent$identity")
+    }
+    lines
+}

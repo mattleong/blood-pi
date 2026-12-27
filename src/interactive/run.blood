@@ -1,0 +1,207 @@
+namespace pi
+
+priv fn shell_line(mut a: Agent, input: str) needs { App } fails { Problem } {
+    let exclude = input.starts_with("!!")
+    let command = input[if exclude { 2 } else { 1 }..].trim()
+    if command.is_empty() { return }
+    Display.begin_shell(command, exclude)
+    let shell = a.bash(command, exclude) catch {
+        e => {
+            Display.finish_shell(ai.Shell { command, output: e.message.clone(), timestamp: milliseconds(), exit_code: .Some(1) })
+            fail e
+        },
+    }
+    Display.finish_shell(shell)
+}
+
+priv fn show_help(a: Agent) -> str {
+    let lines: Vec<str> = ["## Commands", ""]
+    for item in commands(a) { lines.push("`/${item.key}`  ${item.detail}") }
+    std.text.join(lines, "\n")
+}
+
+priv fn run_command(mut a: Agent, name: str, args: str) -> bool needs { App } fails { Problem } {
+    if command_named(a, name) is .Some(command) {
+        interactive_plugin(mut a, command, args)?
+        return true
+    }
+    if shared_command(mut a, name, args)? { return true }
+    match name {
+        "quit" | "exit" => a.shutting_down = true,
+        "settings" => settings_menu(mut a)?,
+        "model" => choose_model(mut a, args)?,
+        "thinking" => choose_thinking(mut a, args)?,
+        "scoped-models" => scoped_models(mut a)?,
+        "cycle-model" | "previous-model" => {
+            if a.cycle(name == "previous-model")? { report_model(mut a, "cycle")? }
+            else { notice("No other models available.")? }
+        },
+        "cycle-thinking" => {
+            if a.cycle_thinking()? is .Some(level) {
+                a.publish(.ThinkingLevelChanged(level))?
+                notice("Thinking level: ${level.name()}")?
+            }
+        },
+        "toggle-thinking" => {
+            a.config.effective.hide_thinking_block = Display.hidden()
+            save_preference(a, "hideThinkingBlock", .Bool(Display.hidden()))?
+        },
+        "save-thinking" => {
+            save_setting(mut a, "defaultThinkingLevel", wire.value(a.thinking))?
+            notice("Saved thinking level ${a.thinking.name()}")?
+        },
+        "new" => transition(mut a, .New {})?,
+        "resume" => {
+            if args.is_empty() { resume_picker(mut a)? } else { transition(mut a, .Resume(args.clone()))? }
+        },
+        "fork" => {
+            if args.is_empty() { fork_picker(mut a)? } else { transition(mut a, .Fork { id: args.clone() })? }
+        },
+        "clone" => {
+            let leaf = a.session.leaf.clone() ?? fail problem("No current entry selected.")
+            transition(mut a, .Fork { id: leaf, include: true })?
+        },
+        "name" => {
+            let label = if args.is_empty() { Display.ask("Session name", a.session.name(), false)? ?? return true } else { args.clone() }
+            a.rename(label)?
+            a.publish(.SessionInfoChanged(a.session.name()))?
+            notice("Session name: ${a.session.name()}")?
+        },
+        "login" | "logout" => manage_login(mut a, args, name == "logout")?,
+        "trust" => trust_project(a)?,
+        "reload" => {
+            provide { ProjectTrust.Dialog } { a.reload()? }
+            Display.refresh(a, true)?
+            for warning in a.config.settings_warnings { notice(warning)? }
+            notice("Reloaded skills, prompts, themes and keybindings.")?
+        },
+        "compact" => { let _ = a.compact(args)? },
+        "export" => {
+            let file = a.session.export_file(a.config.paths, args, viewer_options(a))?
+            notice("Exported to: $file")?
+        },
+        "import" => {
+            let path = if args.is_empty() { Display.ask("Import session JSONL", "", false)? ?? return true } else { args.clone() }
+            let result = provide { ProjectTrust.Dialog } { a.import_session(path)? }
+            if !result.cancelled { refresh_session(mut a)?; notice("Imported session ${a.session.header.id}")? }
+        },
+        "share" => share_session(a)?,
+        "bug" => bug_report(mut a, args)?,
+        "debug" => debug_log(a)?,
+        "changelog" => notice(changelog(a), "markdown")?,
+        _ => {
+            for command in builtin_commands() {
+                if command.key == name { fail problem("Command /$name is unavailable.") }
+            }
+            return false
+        },
+    }
+    true
+}
+
+priv fn interactive_input(mut a: Agent, move input: Prompt) needs { App } fails { Problem } {
+    if input.text.starts_with("!") { shell_line(mut a, input.text)?; return }
+    if input.text.starts_with("/") {
+        let end = input.text.find(" ") ?? input.text.len()
+        let name = input.text[1..end].clone()
+        let args = input.text[end..].trim()
+        if run_command(mut a, name, args)? { return }
+    }
+    let _ = a.prompt(move input)?
+}
+
+priv fn process_key(mut agent: Agent, move action: UserAction) needs { App } fails { Problem } {
+    match move action {
+        .Quit => agent.shutting_down = true,
+        .Submit { prompt, .. } => interactive_input(mut agent, move prompt)?,
+        .Command(name) => { let _ = run_command(mut agent, name, "")? },
+        .Shortcut(_) => {},
+        .Navigate(selection) => navigate_to(mut agent, move selection)?,
+        .RestoreQueue => dequeue_input(mut agent)?,
+        .ResumeInput(steering) => resume_input(mut agent, steering)?,
+        .Suspend => suspend()?,
+        .External => external_editor(agent)?,
+        .Copy(text) => copy_to_clipboard(text)?,
+        .Abort | .None => {},
+    }
+}
+
+priv fn terminal_session(mut a: Agent, move prompts: Vec<Prompt>) -> u8 needs { App } fails { Problem } {
+    start_checks(mut a, move prompts)?
+}
+
+priv fn run_interactive(mut a: Agent, move prompts: Vec<Prompt>, checking: bool) -> u8 needs { App, StartupChecks } fails { Problem } {
+    present_feedback(mut a)?
+    for prompt in move prompts {
+        if a.shutting_down { break }
+        interactive_input(mut a, move prompt) catch { e => notice(e.message, "error")? }
+    }
+    let refresh = true
+    while !a.shutting_down {
+        if !a.native.feedback.is_empty() { present_feedback(mut a)? }
+        if !a.shells.is_empty() || !a.finished_shells.is_empty() {
+            settle_side(mut a)?
+            refresh = true
+        }
+        if checking {
+            for update in move StartupChecks.drain() {
+                match move update {
+                    .Note(note) => notice(note.text, note.level)?,
+                    .Hyperlinks => Display.tmux_links(),
+                }
+            }
+        }
+        if receive_catalogs(mut a)? { Display.models(a); refresh = true }
+        if a.warmer.active() && tick_warming(mut a) { refresh = true }
+        if a.native.questions.watching { a.native.questions.route(a.native.caller.root) }
+        if a.native.manager.is_some() {
+            step_activity(mut a, 100)?
+            refresh = true
+            continue
+        }
+        if refresh { Display.refresh(a, false)? }
+        refresh = true
+        let action = if a.native.questions.visible().is_some() {
+            present_question(mut a, 100, false)?
+            UserAction.None
+        } else if poll_tree(mut a, 100) catch { e => { notice(e.message, "error")?; true } } {
+            UserAction.None
+        } else { Display.next(false)? }
+        if action is .None && a.watching() {
+            Display.pulse(a)
+            refresh = idle_delivery(mut a) catch { e => { notice(e.message, "error")?; true } }
+            if !a.watching() { refresh = true }
+            continue
+        }
+        process_key(mut a, move action) catch { e => notice(e.message, "error")? }
+    }
+    0
+}
+
+priv fn interactive(mut agent: Agent, move prompts: Vec<Prompt>, move token: str, mut timing: StartupTimings)
+    -> u8 needs { Interactive } fails { Problem } {
+    // Install command and tool contributions before constructing the first
+    // editor completion list. The benchmark takes this same startup path.
+    agent.start()?
+    defer retire_services(mut agent, .None)
+    mark_startup(mut timing, "activatePlugins")
+    if !timing.benchmark { print_timings(timing) }
+    let panel = Panel.open(agent)?
+    panel.resume.token = move token
+    panel.resume.update(agent)
+    let ui = std.sync.Mutex.new<Panel>(move panel)
+    let status = provide { Display.Local(move ui), Interaction.Terminal } {
+        let code = if timing.benchmark {
+            Display.refresh(agent, false)?
+            mark_startup(mut timing, "interactiveMode.init")
+            // Terminal capability replies must arrive before cooked input
+            // is restored. The wait is outside the reported interval.
+            Display.drain_replies(150)?
+            0u8
+        } else { terminal_session(mut agent, move prompts)? }
+        Display.finish(agent)
+        code
+    }
+    if timing.benchmark { print_timings(timing) }
+    status
+}

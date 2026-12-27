@@ -1,0 +1,190 @@
+namespace pi
+
+/// Commands entered by the user can run beside the model. Only the session
+/// owner writes the journal or reports completion to the requesting client.
+priv struct ShellTask {
+    config: Config,
+    command: str,
+    env: Vec<str>,
+}
+
+priv struct ShellSlot {
+    pending: Option<std.Box<ShellTask>>,
+    output: str = "",
+    cancelled: bool = false,
+    done: Option<Result<ai.Shell, Problem>> = .None,
+}
+
+priv struct ShellSlots {
+    last: u64 = 0,
+    active: Map<u64, ShellSlot> = Map.new(),
+}
+
+priv struct ShellChanges {
+    delta: str,
+    done: Option<Result<ai.Shell, Problem>>,
+}
+
+pub shareable service ShellJobs {
+    fn start(move input: ShellTask) -> u64
+    fn claim(ticket: u64) -> Option<ShellTask>
+    fn push(ticket: u64, chunk: str) -> bool
+    fn finish(ticket: u64, move result: Result<ai.Shell, Problem>)
+    fn drain(ticket: u64) -> Option<ShellChanges>
+    fn stopped(ticket: u64) -> bool
+    fn cancel(ticket: u64)
+    fn forget(ticket: u64)
+}
+
+priv fn release_shells(move jobs: std.sync.Mutex<ShellSlots>) { let _ = std.sync.Mutex.into_inner(move jobs) }
+
+pub layer ShellJobs.Local: ShellJobs needs { kernel.Dispatcher } {
+    let jobs: std.sync.Mutex<ShellSlots> = std.sync.Mutex.new<ShellSlots>(ShellSlots {})
+    defer release_shells(move jobs)
+    fn start(move input: ShellTask) -> u64 {
+        let ticket = jobs.with { mut s =>
+            s.last += 1
+            s.active.insert(s.last, ShellSlot { pending: .Some(std.Box.new(move input)) })
+            s.last
+        }
+        kernel.Dispatcher.schedule(.Shell(ticket))
+        ticket
+    }
+    fn claim(ticket: u64) -> Option<ShellTask> {
+        jobs.with { mut s =>
+            let slot = s.active.remove(ticket) ?? return .None
+            let job = std.mem.take(mut slot.pending)
+            s.active.insert(ticket, move slot)
+            let request = job ?? return .None
+            .Some(request.take())
+        }
+    }
+    fn push(ticket: u64, chunk: str) -> bool {
+        let (sent, wake) = jobs.with { mut s =>
+            let slot = s.active.remove(ticket) ?? return (true, false)
+            // Back pressure prevents an unbounded staging buffer when the
+            // terminal or an RPC reader stops consuming streamed output.
+            let ready = slot.output.len() < 262_144
+            let wake = ready && slot.output.is_empty()
+            if ready { slot.output.push(chunk) }
+            let sent = ready || slot.cancelled
+            s.active.insert(ticket, move slot)
+            (sent, wake)
+        }
+        if wake { kernel.Dispatcher.notify() }
+        sent
+    }
+    fn finish(ticket: u64, move result: Result<ai.Shell, Problem>) {
+        jobs.with { mut s =>
+            let slot = s.active.remove(ticket) ?? return
+            slot.done = .Some(move result)
+            s.active.insert(ticket, move slot)
+        }
+        kernel.Dispatcher.notify()
+    }
+    fn drain(ticket: u64) -> Option<ShellChanges> {
+        jobs.with { mut s =>
+            if s.active.get_view(ticket) is .Some(row) && row.output.is_empty() && row.done.is_none() { return .None }
+            let slot = s.active.remove(ticket) ?? return .None
+            let delta = std.mem.replace(mut slot.output, "")
+            let done = std.mem.take(mut slot.done)
+            if done.is_none() { s.active.insert(ticket, move slot) }
+            .Some(ShellChanges { delta, done })
+        }
+    }
+    fn stopped(ticket: u64) -> bool {
+        jobs.with { mut s =>
+            if s.active.get_view(ticket) is .Some(row) { return row.cancelled }
+            true
+        }
+    }
+    fn cancel(ticket: u64) {
+        jobs.with { mut s =>
+            let slot = s.active.remove(ticket) ?? return
+            slot.cancelled = true
+            s.active.insert(ticket, move slot)
+        }
+    }
+    fn forget(ticket: u64) { jobs.with { mut s => let _ = s.active.remove(ticket) } }
+}
+
+priv layer Progress.UserShell(ticket: u64): Progress needs { ShellJobs, std.sys.Clock } {
+    fn send(move update: Update) {
+        if update is .Shell(chunk) {
+            while !ShellJobs.push(ticket, chunk) { std.sys.Clock.sleep(std.time.millis(2)) }
+        }
+    }
+    fn cancelled() -> bool { ShellJobs.stopped(ticket) }
+}
+
+pub fn shell_worker(ticket: u64) needs { ShellJobs, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let task = ShellJobs.claim(ticket) ?? return
+    let outcome = provide { Progress.UserShell(ticket) } {
+        try tools.bash(task.config, tools.Bash { command: task.command.clone() }, "", .Some(task.env.clone()))
+    }
+    let result: Result<ai.Shell, Problem> = match move outcome {
+        .Ok(execution) => .Ok(move execution.message),
+        .Err(e) if e.message == "Command aborted" => .Ok(ai.Shell {
+            command: task.command.clone(), output: "", cancelled: true, timestamp: milliseconds(),
+        }),
+        .Err(e) => .Err(e),
+    }
+    ShellJobs.finish(ticket, move result)
+}
+
+priv struct UserShell {
+    ticket: u64,
+    id: str,
+    command: str,
+    exclude: bool,
+}
+
+priv fn start_shell(mut a: Agent, command: str, exclude: bool, id: str = "") -> u64 needs { Runtime } {
+    let ticket = ShellJobs.start(ShellTask {
+        config: a.config.clone(), command: command.clone(), env: shell_environment(a, false),
+    })
+    a.shells.push(UserShell { ticket, id: id.clone(), command: command.clone(), exclude })
+    ticket
+}
+
+priv fn cancel_shells(a: Agent) needs { ShellJobs } {
+    for process in a.shells { ShellJobs.cancel(process.ticket) }
+}
+
+priv fn finish_shells(mut a: Agent) needs { Runtime, Interaction } fails { Problem } {
+    cancel_shells(a)
+    while !a.shells.is_empty() {
+        poll_shells(mut a)?
+        if !a.shells.is_empty() { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+priv fn flush_shells(mut a: Agent) needs { Runtime } fails { Problem } {
+    let written: u64 = 0
+    defer a.finished_shells.drop_front(written)
+    for shell in a.finished_shells {
+        let _ = a.session.append(.Message(.BashExecution(shell.clone())))?
+        written += 1
+    }
+}
+
+priv fn poll_shells(mut a: Agent) needs { Runtime, Interaction } fails { Problem } {
+    let i: u64 = 0
+    while i < a.shells.len() {
+        let update = ShellJobs.drain(a.shells[i].ticket) ?? { i += 1; continue }
+        if !update.delta.is_empty() {
+            a.publish(.BashExecutionUpdate { id: a.shells[i].id.clone(), delta: move update.delta })?
+        }
+        let outcome = update.done ?? { i += 1; continue }
+        let shell = a.shells.remove(i) ?? break
+        match move outcome {
+            .Err(e) => Interaction.shell_finished(shell.ticket, shell.command, .Err(e))?,
+            .Ok(message) => {
+                if shell.exclude { message.exclude_from_context = .Some(true) }
+                a.finished_shells.push(message.clone())
+                if a.phase == .Idle { flush_shells(mut a)? }
+                Interaction.shell_finished(shell.ticket, shell.command, .Ok(move message))?
+            },
+        }
+    }
+}

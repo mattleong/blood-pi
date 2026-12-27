@@ -1,0 +1,98 @@
+namespace pi
+
+/// Only the active branch is shared. Carry tool schemas and the composed
+/// system prompt in a trailing viewer entry without mutating the live tree.
+priv fn share_json(a: Agent) -> str needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    let timestamp = iso_now()
+    let data = a.session.branch_jsonl(timestamp)
+    let tools: Vec<std.json.Value> = []
+    for t in a.model_tools() {
+        tools.push(wire.object([("name", wire.string(t.name)), ("description", wire.string(t.description)), ("parameters", t.parameters.clone())]))
+    }
+    let prompt = if (try a.model()) is .Ok(model) { a.system(model).render() } else { "" }
+    let viewer = wire.object([("systemPrompt", .Str(prompt)), ("tools", wire.array(move tools))])
+    let entry = Entry {
+        id: uuid()?[..8].clone(), timestamp, parent_id: a.session.leaf.clone(),
+        record: .Custom { custom_type: "pi.share", data: .Some(viewer) },
+    }
+    data.push("${entry.line()}\n")
+    data
+}
+
+/// Choose the entries before rendering. Both the readable transcript and
+/// the embedded interactive viewer must have the same disclosure boundary.
+priv fn share_branch(session: Session) -> Session {
+    let h = session.header
+    let branch = Session { header: Header { id: h.id.clone(), timestamp: h.timestamp.clone(), cwd: h.cwd.clone() } }
+    for index in session.path() {
+        let entry = session.entries[index].clone()
+        entry.parent_id = branch.leaf.clone()
+        insert_entry(mut branch, move entry)
+    }
+    branch
+}
+
+priv fn confirm_share(destination: str, details: str) -> bool needs { Display } fails { Problem } {
+    let menu = tui.Menu.new([
+        tui.Choice.item("cancel", "Cancel"),
+        tui.Choice.item("send", "Share with $destination", details),
+    ], "Share this session? Current branch only.")
+    for choice in mut menu.choices {
+        choice.scope = "Messages, tool output and system instructions may contain secrets."
+    }
+    menu.searchable = false
+    Display.choose(move menu)? is .Accept { key: "send", .. }
+}
+
+priv fn share_gist(a: Agent) -> str needs { Runtime } fails { Problem } {
+    let binary = std.sys.which("gh", .BinaryOnly) ?? fail problem("GitHub CLI (gh) is not installed. Install it from https://cli.github.com/")
+    let cmd = std.sys.command(binary)
+    cmd.args = ["auth", "status"]
+    cmd.timeout_ns = 20_000_000_000
+    let result = std.sys.Process.run_status(cmd) catch { e => fail io_problem(e) }
+    if result.status != .Code(0) { fail problem("GitHub CLI is not logged in. Run 'gh auth login' first.") }
+    let directory = scratch_path(a.config.temp_dir, "blood-pi-share", "")?
+    let file = std.path.join(directory, "session.html")
+    defer std.sys.Fs.remove(directory) ?? ()
+    let html = share_branch(a.session).html(viewer_options(a))
+    write_private(file, html) catch { e => fail io_problem(e) }
+    defer std.sys.Fs.remove(file) ?? ()
+    cmd.args = ["gist", "create", "--public=false", file.clone()]
+    cmd.timeout_ns = 120_000_000_000
+    let gist = std.sys.Process.run_status(cmd) catch { e => fail io_problem(e) }
+    if gist.status != .Code(0) { fail problem("Failed to create gist: ${gist.stderr.trim()}") }
+    let url = gist.stdout.trim()
+    let error = "Failed to parse gist ID from gh output"
+    let parsed = std.url.parse(url) ?? fail problem(error)
+    if parsed.scheme != "https" || parsed.host.is_empty() || !parsed.userinfo.is_empty() || parsed.query.is_some() ||
+        parsed.fragment.is_some() || url.contains("\n") || url.contains("\r") { fail problem(error) }
+    let pos = parsed.path.rfind("/") ?? fail problem(error)
+    let id = parsed.path[pos + 1..]
+    if !valid_id(id) { fail problem(error) }
+    let viewer = std.sys.Env.var("BPI_SHARE_VIEWER_URL") ?? std.sys.Env.var("PI_SHARE_VIEWER_URL") ?? "https://pi.dev/session/"
+    "Share URL: $viewer#$id\nGist: $url"
+}
+
+priv fn share_radius(a: Agent) -> str needs { Runtime } fails { Problem } {
+    let credential = a.registry.auth.resolve("radius")?
+    if credential.secret.is_empty() { fail problem("Radius authentication is not configured. Run '/login radius' first.") }
+    let request = http.Request {
+        method: "POST", url: "$RADIUS_ORIGIN/v1/artifacts?visibility=organization&title=blood+pi+session", body: share_json(a)?,
+    }
+    request.header("Content-Type", "application/x-ndjson")
+    request.header("Authorization", "Bearer ${credential.secret}")
+    let response = provide { Progress.Quiet } { http.fetch(request)? }
+    let data = response.json()?
+    let url = wire.text(wire.field(data, "artifact"), "canonical_url")
+    if !response.head.success() || url.is_empty() { fail problem("Failed to share session: ${wire.text(data, "error", "missing artifact URL")}") }
+    "Share URL: $url"
+}
+
+priv fn share_session(a: Agent) needs { App } fails { Problem } {
+    let target = a.config.effective.session_share_destination
+    let available = target != "gist" && a.registry.auth.available("radius") && gateway_origin(a.registry.auth, "radius") == RADIUS_ORIGIN
+    if target == "radius" && !available { fail problem("Radius authentication is not configured. Run '/login radius' first.") }
+    if available {
+        if confirm_share("your Radius organization", "Includes system instructions and tool schemas")? { notice(share_radius(a)?)? }
+    } else if confirm_share("GitHub", "Unlisted gist, anyone with the link can view it")? { notice(share_gist(a)?)? }
+}

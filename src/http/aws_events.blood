@@ -1,0 +1,105 @@
+namespace pi.http
+
+/// AWS event stream framing. Read to the next boundary, so neither the size of
+/// a curl read nor the alignment of the prelude affects parsing.
+pub struct AwsEvents {
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv size: u64 = 12,
+    priv header_length: u64 = 0,
+}
+
+pub fn AwsEvents.new() -> AwsEvents { AwsEvents {} }
+
+pub struct AwsEvent {
+    pub name: str,
+    pub payload: std.json.Value,
+}
+
+priv fn malformed_header() -> pi.Problem { pi.problem("Invalid AWS event stream header.") }
+
+priv fn frame_headers(data: [u8]) -> (str, str) fails { pi.Problem } {
+    let reader = std.bytes.Reader.new(data)
+    let kind = ""
+    let event = ""
+    while !reader.is_empty() {
+        let length = reader.u8() ?? fail malformed_header()
+        let key = std.text.from_utf8_slice(reader.take(length.to_u64()) ?? fail malformed_header()) ?? fail malformed_header()
+        let tag = reader.u8() ?? fail malformed_header()
+        let bytes: u64 = match tag {
+            0 | 1 => 0,
+            2 => 1,
+            3 => 2,
+            4 => 4,
+            5 | 8 => 8,
+            6 | 7 => (reader.u16_be() ?? fail malformed_header()).to_u64(),
+            9 => 16,
+            _ => fail malformed_header(),
+        }
+        let raw = reader.take(bytes) ?? fail malformed_header()
+        if tag != 7 { continue }
+        let value = std.text.from_utf8_slice(raw) ?? fail malformed_header()
+        match key {
+            ":message-type" => kind = move value,
+            ":event-type" | ":exception-type" | ":error-code" => event = move value,
+            ":error-message" => fail pi.problem(value),
+            _ => {},
+        }
+    }
+    if event.is_empty() { fail malformed_header() }
+    (kind, event)
+}
+
+priv fn AwsEvents.prelude(mut stream: AwsEvents) fails { pi.Problem } {
+    let bytes = stream.pending.view_of()
+    let reader = std.bytes.Reader.new(bytes)
+    let length = (reader.u32_be() ?? fail malformed_header()).to_u64()
+    let headers = (reader.u32_be() ?? fail malformed_header()).to_u64()
+    if length < 16 || length > 25_165_824 || headers > 131072 || headers > length - 16 {
+        fail pi.problem("Invalid AWS event stream frame length.")
+    }
+    if std.hash.crc32(bytes[..8]) != (reader.u32_be() ?? fail malformed_header()) {
+        fail pi.problem("AWS event stream prelude CRC mismatch.")
+    }
+    stream.header_length = headers
+    stream.size = length
+}
+
+priv fn AwsEvents.decode(stream: AwsEvents) -> AwsEvent fails { pi.Problem } {
+    let bytes = stream.pending.view_of()
+    let end = stream.size - 4
+    let trailer = std.bytes.Reader.new(bytes[end..])
+    if std.hash.crc32(bytes[..end]) != (trailer.u32_be() ?? fail malformed_header()) {
+        fail pi.problem("AWS event stream message CRC mismatch.")
+    }
+    let at = stream.header_length + 12
+    let (kind, name) = frame_headers(bytes[12..at])?
+    let raw = std.text.from_utf8_slice(bytes[at..end]) ?? fail pi.problem("Invalid AWS event encoding.")
+    let payload = if raw.is_empty() { pi.wire.object([]) } else {
+        std.json.Value.parse(raw) catch { e => fail pi.problem("Invalid AWS event payload: ${e.format()}") }
+    }
+    if kind is "exception" | "error" { fail pi.problem(pi.wire.text(payload, "message", name)) }
+    AwsEvent { name, payload }
+}
+
+pub fn AwsEvents.feed(mut stream: AwsEvents, data: [u8]) -> Vec<AwsEvent> fails { pi.Problem } {
+    let result: Vec<AwsEvent> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let end = std.num.min(data.len(), i + stream.size - stream.pending.len())
+        stream.pending.push_bytes(data[i..end])
+        i = end
+        if stream.pending.len() != stream.size { break }
+        if stream.size == 12 {
+            stream.prelude()?
+        } else {
+            result.push(stream.decode()?)
+            stream.pending.clear()
+            stream.size = 12
+        }
+    }
+    result
+}
+
+pub fn AwsEvents.end(stream: AwsEvents) fails { pi.Problem } {
+    if stream.pending.len() != 0 { fail pi.problem("AWS event stream truncated inside a frame.") }
+}

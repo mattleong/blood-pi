@@ -1,0 +1,238 @@
+namespace pi.previews
+
+/// Pi stores at most 200 UTF-16 units of each argument object in the
+/// visible receipt. Only that exact transport shape may be cut short.
+/// A preview never supplies input to a tool or to the guest runtime.
+pub struct Arguments {
+    pub fields: std.json.Value,
+    pub text: str,
+    pub complete: bool,
+    pub partial: str = "",
+}
+
+priv struct ArgumentReader {
+    raw: str,
+    cut: bool,
+    at: u64 = 0,
+    fields: Vec<(str, std.json.Value)> = [],
+    partial: str = "",
+    hidden: Vec<(u64, u64)> = [],
+}
+
+priv struct Atom {
+    value: Option<std.json.Value> = .None,
+    complete: bool = false,
+}
+
+priv fn space(c: u8) -> bool { c is ' ' | '\t' | '\r' | '\n' }
+
+priv fn ArgumentReader.spaces(mut r: ArgumentReader) {
+    while r.at < r.raw.len() && space(r.raw.byte(r.at)) { r.at += 1 }
+}
+
+priv fn ArgumentReader.hide(mut r: ArgumentReader, start: u64) {
+    // A sensitive object absorbs redactions belonging to its fields.
+    while !r.hidden.is_empty() && r.hidden[r.hidden.len() - 1].0 >= start {
+        r.hidden.truncate(r.hidden.len() - 1)
+    }
+    r.hidden.push((start, r.at))
+}
+
+priv fn diagnostic_key(key: str) -> bool {
+    let name = ""
+    for c in std.text.lower(pi.tui.line(key)).chars() {
+        if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { std.text.push_char(mut name, std.text.Char(c)) }
+    }
+    if name is "access" | "auth" | "refresh" { return true }
+    for label in ["token", "apikey", "accesskey", "authorization", "password", "passwd", "secret",
+                  "privatekey", "credential", "credentials", "accountid", "teamid"] {
+        if name.ends_with(label) { return true }
+    }
+    false
+}
+
+priv fn sensitive_text(value: str, cut: bool) -> bool {
+    let lower = std.text.lower(pi.tui.line(value))
+    if lower.contains("://") && (lower.contains("@") || cut) {
+        if matches(r#"[a-z][a-z\d+.-]*://[^/\s@]+@"#, lower) ||
+            cut && matches(r#"[a-z][a-z\d+.-]*://[^/\s@]*:[^/\s@]*$"#, lower) { return true }
+    }
+    if pi.plugins.redact(lower) != lower { return true }
+    if !(lower.contains("token") || lower.contains("key") || lower.contains("secret") || lower.contains("pass") ||
+        lower.contains("credential") || lower.contains("authorization") || lower.contains("bearer")) { return false }
+    matches(r#"\bbearer(?:\s|$)|\b(?:access[_-]?(?:token|key)|refresh[_-]?token|token|api[_-]?key|authorization|password|passwd|secret|private[_-]?key|credentials?)\b["']?\s*(?:[:=]|\s+|$)"#, lower)
+}
+
+priv fn ArgumentReader.string(mut r: ArgumentReader) -> (str, bool) fails { std.Malformed } {
+    let start = r.at
+    r.at += 1
+    let end = r.raw.len()
+    while r.at < r.raw.len() {
+        let c = r.raw.byte(r.at)
+        r.at += 1
+        if c == '"' {
+            let text = std.json.decode<str>(r.raw[start..r.at]) ?? fail std.Malformed { at: start }
+            return (text, true)
+        }
+        if c != '\\' { continue }
+        if r.at == end { end -= 1; break }
+        if r.raw.byte(r.at) == 'u' && end - r.at < 5 {
+            for i in r.at + 1..end {
+                let b = r.raw.byte(i)
+                if !std.text.is_ascii_digit(b) && !(b >= 'A' && b <= 'F' || b >= 'a' && b <= 'f') { fail std.Malformed { at: i } }
+            }
+            end = r.at - 1
+            r.at = r.raw.len()
+            break
+        }
+        r.at += 1
+    }
+    if !r.cut { fail std.Malformed { at: start } }
+    let prefix = "${r.raw[start..end]}\""
+    let value = std.json.decode<str>(prefix) ?? fail std.Malformed { at: start }
+    (value, false)
+}
+
+priv fn ArgumentReader.atom(mut r: ArgumentReader, depth: u64) -> Atom fails { std.Malformed } {
+    if depth > 16 { fail std.Malformed { at: r.at } }
+    if r.at == r.raw.len() { return Atom {} }
+    let start = r.at
+    let c = r.raw.byte(start)
+    if c == '"' {
+        let (text, complete) = r.string()?
+        let shown = if sensitive_text(text, !complete) {
+            r.hide(start)
+            "[REDACTED]"
+        } else { pi.tui.line(text) }
+        return Atom { value: .Some(.Str(shown)), complete }
+    }
+    if c == '{' || c == '[' { return Atom { complete: r.container(depth, c == '{')? } }
+    while r.at < r.raw.len() && !space(r.raw.byte(r.at)) && !(r.raw.byte(r.at) is ',' | '}' | ']') { r.at += 1 }
+    let piece = r.raw[start..r.at]
+    if piece.is_empty() { fail std.Malformed { at: start } }
+    if r.at == r.raw.len() && r.cut {
+        if "true".starts_with(piece) || "false".starts_with(piece) || "null".starts_with(piece) ||
+            matches(r#"^-$|^-?(?:0|[1-9]\d*)(?:(?:\.\d+)?(?:[eE][+-]?\d*)?|\.\d*)$"#, piece) { return Atom {} }
+        fail std.Malformed { at: start }
+    }
+    let value = std.json.Value.parse(piece) ?? fail std.Malformed { at: start }
+    Atom { value: .Some(move value), complete: true }
+}
+
+priv fn ArgumentReader.container(mut r: ArgumentReader, depth: u64, object: bool) -> bool fails { std.Malformed } {
+    let close: u8 = if object { '}' } else { ']' }
+    let keys: Set<str> = Set.new()
+    r.at += 1
+    r.spaces()
+    if r.at < r.raw.len() && r.raw.byte(r.at) == close { r.at += 1; return true }
+    while r.at < r.raw.len() {
+        let key = ""
+        if object {
+            if r.raw.byte(r.at) != '"' { fail std.Malformed { at: r.at } }
+            let (name, complete) = r.string()?
+            if !complete { return false }
+            if keys.contains(name) { fail std.Malformed { at: r.at } }
+            keys.insert(name.clone())
+            key = move name
+            r.spaces()
+            if r.at == r.raw.len() { return false }
+            if r.raw.byte(r.at) != ':' { fail std.Malformed { at: r.at } }
+            r.at += 1
+            r.spaces()
+        }
+        let start = r.at
+        let atom = r.atom(depth + 1)?
+        if object {
+            let hidden = diagnostic_key(key)
+            if hidden { r.hide(start) }
+            if depth == 0 && move atom.value is .Some(value) {
+                if !atom.complete { r.partial = key.clone() }
+                r.fields.push((key, if hidden { .Str("[REDACTED]") } else { move value }))
+            }
+        }
+        if !atom.complete { return false }
+        r.spaces()
+        if r.at == r.raw.len() { return false }
+        let delim = r.raw.byte(r.at)
+        r.at += 1
+        if delim == close { return true }
+        if delim != ',' { fail std.Malformed { at: r.at } }
+        r.spaces()
+        if r.at < r.raw.len() && r.raw.byte(r.at) == close { fail std.Malformed { at: r.at } }
+    }
+    false
+}
+
+pub fn Arguments.read(raw: str) -> Option<Arguments> {
+    if raw.is_empty() || raw.len() > 16384 || pi.kernel.units(raw) > 4096 { return .None }
+    let cut = raw.ends_with("...") && pi.kernel.units(raw) == 200
+    let r = ArgumentReader { cut, raw: if cut { raw[..raw.len() - 3].clone() } else { raw.clone() } }
+    r.spaces()
+    if r.at == r.raw.len() || r.raw.byte(r.at) != '{' { return .None }
+    let complete = r.container(0, true) ?? return .None
+    r.spaces()
+    if complete == cut || r.at != r.raw.len() { return .None }
+    let text = ""
+    let from: u64 = 0
+    for (start, end) in r.hidden {
+        text.push(raw[from..start])
+        text.push("\"[REDACTED]\"")
+        from = end
+    }
+    text.push(raw[from..])
+    .Some(Arguments { fields: pi.wire.object(move r.fields), complete, partial: move r.partial, text: pi.tui.line(text) })
+}
+
+priv fn sliced_argument(tail: str) -> str {
+    let framing = r#"{"padding":"",""#
+    let fill = std.text.repeat("z", 197 - framing.len() - tail.len())
+    "{\"padding\":\"$fill\",\"$tail..."
+}
+
+test "nested argument parsing preserves trusted complete fields and rejects ambiguous receipts" {
+    for bad in [r#"{"path":"cut..."#, r#"{"path":"a","\u0070ath":"b"}"#, r#"[{"path":"a"}]"#,
+        r#"{"a":[1,]}"#, r#"{"a":{},"b":{"a":1,"a":2}}"#, sliced_argument(r#"path":"bad\q"#),
+        sliced_argument(r#"path":"bad\u12z"#), sliced_argument(r#"path":"a","payload":garbage"#),
+        sliced_argument(r#"z":[[[[[[[[[[[[[[[[[[[[["#)] {
+        assert Arguments.read(bad).is_none()
+    }
+    let a = Arguments.read(sliced_argument(r#"path":"src/demo","limit":"10"#)) ?? fail std.Malformed { at: 0 }
+    assert !a.complete && a.partial == "limit" && pi.wire.text(a.fields, "path") == "src/demo"
+    let b = Arguments.read(sliced_argument(r#"path":"src/demo","offset":12"#)) ?? fail std.Malformed { at: 0 }
+    assert b.fields.get_view("offset").is_none() && pi.wire.text(b.fields, "path") == "src/demo"
+    assert Arguments.read(r#"{"a":"literal...","b":null,"nested":[{"s":42}]}"#).is_some()
+}
+
+test "only safe decoded values reach argument and heading text" {
+    for input in [r#"{"pass\u0077ord":"one two \"quoted\" private-value","path":"safe.ts"}"#,
+        r#"{"command":"curl -d '{\"password\":\"private-value\"}'"}"#,
+        r#"{"credentials":{"key":"private-value","more":[2,true]}}"#,
+        r#"{"command":"curl https://user:private-value@host/path"}"#,
+        sliced_argument(r#"command":"curl https://user:private-value"#),
+        sliced_argument(r#"command":"curl --password=\"private-value"#)] {
+        let a = Arguments.read(input) ?? fail std.Malformed { at: 0 }
+        assert !a.text.contains("private-value") && !a.fields.encode().contains("private-value")
+        assert a.text.contains("[REDACTED]")
+    }
+    let clean = Arguments.read(r#"{"command":"curl https://host:3000/path"}"#) ?? fail std.Malformed { at: 0 }
+    assert pi.wire.text(clean.fields, "command") == "curl https://host:3000/path"
+}
+
+/// Structured arguments remain user-visible, including values buried in
+/// lists of objects. Redact the subtree at a credential key in one step.
+pub fn diagnostic_json(value: std.json.Value, depth: u64 = 0) -> std.json.Value {
+    if depth > 32 { return .Str("…") }
+    if value is .Object { keys, values } {
+        let visible: Vec<(str, std.json.Value)> = []
+        for i in 0..keys.len() {
+            let item: std.json.Value = if diagnostic_key(keys[i]) { .Str("[REDACTED]") } else { diagnostic_json(values[i], depth + 1) }
+            visible.push((keys[i].clone(), move item))
+        }
+        return pi.wire.object(move visible)
+    }
+    if value is .List { items } {
+        return pi.wire.array([diagnostic_json(items[i], depth + 1) for i in 0..items.len()])
+    }
+    if value is .Str(text) && sensitive_text(text, false) { return .Str("[REDACTED]") }
+    value.clone()
+}

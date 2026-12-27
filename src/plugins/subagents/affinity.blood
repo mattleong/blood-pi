@@ -1,0 +1,70 @@
+namespace pi.agents
+
+/// A chain of same-model Codex forks may share its remote prompt prefix.
+/// Local session ids still own sockets, histories, tools and cancellation.
+pub struct Affinity {
+    pub model: str,
+    pub subscriber: str,
+    pub origin: str,
+}
+
+priv fn safe_affinity(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for c in id.chars() {
+        if c == '-' || c == '_' || c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' { continue }
+        return false
+    }
+    true
+}
+
+pub fn Affinity.child(parent: Option<Affinity>, session: str, child: str, mode: History, model: pi.ai.Model, same: bool)
+    -> Option<Affinity> {
+    if !same || mode != .Fork || model.provider != "openai-codex" || model.api != "openai-codex-responses" ||
+       !pi.openai.canonical(model.base_url) || !safe_affinity(session) { return .None }
+    let key = model.key()
+    let origin = if parent is .Some(link) && link.subscriber == session && link.model == key { link.origin.clone() }
+        else { session.clone() }
+    .Some(Affinity { model: key, subscriber: child.clone(), origin })
+}
+
+pub fn Affinity.prepare(link: Affinity, model: pi.ai.Model, move t: pi.ai.Transcript, key: pi.Credential)
+    -> pi.ai.Prepared fails { pi.Problem } {
+    if t.cache_retention == .None || link.subscriber != t.session_id || link.model != model.key() ||
+       model.api != "openai-codex-responses" || model.provider != "openai-codex" ||
+       !pi.openai.canonical(model.base_url) || !(key.route is .Default) || !safe_affinity(link.origin) {
+        return pi.ai.prepare_owned(model, move t, key)?
+    }
+    t.session_id = link.origin.clone()
+    let result = pi.ai.prepare_owned(model, move t, key)?
+    result.connection.session = link.subscriber.clone()
+    result
+}
+
+test "matching Codex forks reuse only the remote affinity through an unbroken chain" {
+    let m = pi.ai.Model {
+        id: "demo", provider: "openai-codex", api: "openai-codex-responses", base_url: "https://chatgpt.com/backend-api/codex",
+    }
+    let first = Affinity.child(.None, "root", "first", .Fork, m, true)
+    let next = Affinity.child(first, "first", "second", .Fork, m, true) ?? fail pi.problem("Fork was not recognized.")
+    let t = pi.ai.Transcript { session_id: "second" }
+    let auth = pi.Credential { secret: "fake", account: "account" }
+    let prepared = next.prepare(m, t.clone(), auth)?
+    assert prepared.connection.session == "second"
+    assert prepared.request.headers.get("session-id")? == "root"
+    assert prepared.request.headers.get("x-client-request-id")? == "root"
+    assert pi.wire.text(std.json.Value.parse(prepared.request.body)?, "prompt_cache_key") == "root"
+    assert Affinity.child(first, "first", "child", .Fresh, m, true).is_none()
+    assert Affinity.child(first, "first", "child", .Fork, m, false).is_none()
+    assert Affinity.child(.None, "bad\rvalue", "child", .Fork, m, true).is_none()
+    let reset = Affinity.child(first, "new", "child", .Fork, m, true) ?? fail pi.problem("No local affinity.")
+    assert reset.origin == "new"
+    let proxy = pi.ai.Model { base_url: "https://other.example/codex", ..m.clone() }
+    assert Affinity.child(first, "first", "child", .Fork, proxy, true).is_none()
+    assert next.prepare(proxy, t.clone(), auth)?.request.headers.get("session-id")? == "second"
+    t.session_id = "switched"
+    assert next.prepare(m, t.clone(), auth)?.request.headers.get("session-id")? == "switched"
+    t.session_id = "second"
+    t.cache_retention = .None
+    let uncached = next.prepare(m, move t, auth)?
+    assert !uncached.request.headers.contains("session-id") && !uncached.request.body.contains("prompt_cache_key")
+}

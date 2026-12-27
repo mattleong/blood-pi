@@ -1,0 +1,309 @@
+"""Drive the native questionnaire in the same terminal as a streaming session."""
+import json
+import re
+import os
+import select
+import signal
+from pathlib import Path
+import threading
+import time
+import unittest
+
+import terminal
+from questionnaires import question, request, asynchronous
+from subagents import Tree, content, tools
+
+
+def followup(action):
+    def answer(_server, req):
+        receipt = next(m["content"] for m in req["messages"] if m["role"] == "tool")
+        rid = re.search(r"Request (\S+) ·", receipt)[1]
+        return "ask_user_async_control", {"action": action, "requestId": rid}
+    return answer
+
+
+class QuestionUI(Tree):
+    terminal = terminal.TerminalTests.terminal
+
+    def test_rex_status_question_and_unblock(self):
+        self.scripts = [("ask_user", request())]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("\x1b]7501;?\x1b\\")
+            tty.wait("7501;state=idle")
+            tty.send("choose\r")
+            tty.wait("7501;state=blocked:app=bpi:kind=question")
+            tty.wait("Which branch?")
+            tty.send("2")
+            tty.wait("7501;state=working")
+            tty.wait("7501;state=done")
+        self.assertEqual(tty.log.count(b"7501;state=blocked"), 1)
+
+    def test_choice_note_hide_and_resume_while_blocked(self):
+        self.scripts = [("ask_user", request(askedBy="Designer"))]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("choose\r")
+            tty.wait("Which branch?")
+            tty.wait("Designer asks")
+            tty.wait("Preview")
+            tty.resize(180, 56)
+            tty.wait("Main branch")
+            tty.wait("│")
+            tty.resize(57, 46)
+            tty.wait("Preview")
+            tty.send("n")
+            tty.wait("Note for Branch")
+            tty.send("preserve changes\r")
+            tty.wait("Edit note — preserve changes")
+            tty.send("b")
+            tty.wait("/ask-user to resume")
+            tty.send("/ask-user\r")
+            tty.wait("Edit note — preserve changes")
+            tty.send("2")
+            tty.wait("Done ✓")
+            self.assertIn("dev (Dev)", content(self.roots[-1]))
+            self.assertIn("Note: preserve changes", content(self.roots[-1]))
+
+    def test_reload_removes_hidden_questions_when_the_owner_is_disabled(self):
+        self.scripts = [("ask_user_async", asynchronous(question("text", "subject",
+                         title="Subject", prompt="Write subject")))]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("Write subject")
+            tty.send("Unsubmitted draft")
+            tty.wait("Unsubmitted draft")
+            tty.send("\x1b")
+            tty.wait("Write an answer")
+            tty.send("b")
+            tty.wait("/ask-user to resume")
+            self.settings({"bpi": {"plugins": {"ask-user": False}}})
+            tty.send("/reload\r")
+            tty.wait("Reloaded")
+            tty.send("/activity\r")
+            tty.wait("No session activity.")
+            tty.send("q")
+            tty.wait("Done ✓")
+            self.settings({})
+            tty.send("/reload\r")
+            tty.wait("Reloaded")
+            tty.send("/ask-user\r")
+            tty.wait("No hidden questionnaire")
+        self.assertNotIn("Unsubmitted draft", json.dumps(self.roots))
+
+    def test_async_queue_and_activity_resume(self):
+        self.scripts = [
+            ("ask_user_async", asynchronous(question("text", "first", title="Subject", prompt="Write subject"))),
+            ("ask_user_async", asynchronous(question("text", "second", title="Body", prompt="Write body"))),
+        ]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("Write subject")
+            tty.send("Important draft")
+            tty.wait("Important draft")
+            tty.send("\x1b")
+            tty.wait("Write an answer")
+            tty.send("b")
+            tty.wait("/ask-user to resume")
+            tty.send("/activity\r")
+            tty.wait("Activity")
+            tty.wait("queued")
+            tty.send("u")
+            tty.wait("Write subject")
+            tty.send("\r")
+            tty.wait("Important draft")
+            tty.send("\r")
+            tty.wait("Write body")
+            tty.send("Text body\r")
+            tty.wait("Text body")
+            tty.wait("Done ✓")
+            # The second response must also reach the model, once.
+            deadline = time.monotonic() + 3
+            while "Text body" not in content(self.roots[-1]) and time.monotonic() < deadline:
+                if select.select([tty.fd], [], [], .02)[0]:
+                    tty.log += os.read(tty.fd, 65536)
+            history = content(self.roots[-1])
+            self.assertEqual(history.count("- first: Important draft"), 1)
+            self.assertEqual(history.count("- second: Text body"), 1)
+
+    def test_text_external_editor_multiple_review(self):
+        editor = self.dir / "my-editor"
+        editor.write_text('#!/bin/sh\nprintf "external b123" > "$1"\n')
+        editor.chmod(0o700)
+        self.env["VISUAL"] = str(editor)
+        self.scripts = [("ask_user", request(question("text", "why"), question("multiple", "what")))]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("ask\r")
+            tty.wait("0 / 4,000 characters")
+            tty.send("\x07")
+            tty.wait("external b123")
+            tty.send("\r")
+            tty.wait("0 selected")
+            tty.send("21")
+            tty.wait("2 selected")
+            tty.send("jjj\r")
+            tty.wait("Submit answers")
+            tty.send("\r")
+            tty.wait("Done ✓")
+            text = content(self.roots[-1])
+            self.assertIn("external b123", text)
+            self.assertIn("main (Main), dev (Dev)", text)
+
+    def test_editor_failure_preserves_draft_and_cleans_backup(self):
+        editor = self.dir / "failing-editor"
+        editor.write_text('#!/bin/sh\ncp "$1" "$1~"\nprintf "%s" "$1" > "$HOME/path"\n'
+                          'printf "rejected text" > "$1"\nexit 3\n')
+        editor.chmod(0o700)
+        self.env["VISUAL"] = str(editor)
+        self.scripts = [("ask_user", request(question("text")))]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("ask\r")
+            tty.wait("0 / 4,000")
+            tty.send("preserve\x07")
+            tty.wait("External editor exited with status 3.")
+            self.assertNotIn(b"rejected text", tty.log)
+            self.assertFalse(Path((self.home / "path").read_text()).parent.exists())
+            tty.send(" it\r")
+            tty.wait("Done ✓")
+            self.assertIn("preserve it", content(self.roots[-1]))
+
+    def test_editor_interrupted_and_reaped_before_terminal_shutdown(self):
+        editor = self.dir / "hanging-editor"
+        editor.write_text('#!/bin/sh\ntrap "" INT TERM\nprintf "%s %s" "$$" "$1" > "$HOME/path"\n'
+                          'echo "fixture editor ready"\nexec /bin/sleep 10\n')
+        editor.chmod(0o700)
+        self.env["VISUAL"] = str(editor)
+        self.scripts = [("ask_user", request(question("text")))]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("ask\r")
+            tty.wait("0 / 4,000")
+            tty.send("draft\x07")
+            tty.wait("fixture editor ready")
+            pid, path = (self.home / "path").read_text().split(" ", 1)
+            self.assertEqual(Path(path).read_text(), "draft")
+            tty.proc.send_signal(signal.SIGINT)
+            tty.wait("External editor was interrupted.")
+            self.assertFalse(Path(path).parent.exists())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid), 0)
+            tty.send("\x07")
+            tty.wait("fixture editor ready")
+            pid, path = (self.home / "path").read_text().split(" ", 1)
+            self.assertEqual(Path(path).read_text(), "draft")
+            tty.proc.terminate()
+            tty.shutdown()
+        self.assertFalse(Path(path).parent.exists())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid), 0)
+
+    def test_async_admission_while_busy_and_delivery(self):
+        arrived = threading.Event()
+        delivered = threading.Event()
+        def independent(_peer, req):
+            arrived.set()
+            self.release.wait(4)
+        def receipt(_peer, req):
+            delivered.set()
+        self.scripts = [("ask_user_async", asynchronous()), independent, receipt]
+        with self.terminal("--approve") as tty:
+            tty.send("start\r")
+            tty.wait("Which branch?")
+            self.assertTrue(arrived.wait(2), "the next request was blocked on user input")
+            self.assertIn("ask_user_async_control", tools(self.roots[0]))
+            self.assertIn("delivery status pending", content(self.roots[1]))
+            tty.send("1")
+            tty.wait("ⓘ ask", 2)
+            self.release.set()
+            tty.wait("answers Branch · 1 answer")
+            self.assertTrue(delivered.wait(2))
+            tty.wait("Done ✓")
+            self.assertIn("main (Main)", content(self.roots[-1]))
+        file, = list((self.agent / "sessions").rglob("*.jsonl"))
+        rows = [json.loads(line) for line in file.read_text().splitlines()]
+        receipt, = [r for r in rows if r.get("customType") == "pi-ask-user-async-delivery"]
+        notice, = [r for r in rows if r.get("customType") == "pi-ask-user-async-answer"]
+        self.assertEqual(receipt["data"]["deliveryId"], notice["details"]["deliveryId"])
+        self.assertEqual(receipt["data"]["generation"], notice["details"]["generation"])
+
+    def test_async_answer_after_interrupt(self):
+        arrived = threading.Event()
+        def independent(_peer, req):
+            arrived.set()
+            self.release.wait(4)
+        self.scripts = [("ask_user_async", asynchronous()), independent]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("Which branch?")
+            self.assertTrue(arrived.wait(2))
+            tty.send("b")
+            tty.wait("/ask-user to resume")
+            tty.send("\x1b")
+            tty.wait("Aborted", 3)
+            self.release.set()
+            tty.send("/ask-user\r")
+            tty.wait("Which branch?")
+            tty.send("1")
+            tty.wait("Done ✓")
+            self.assertEqual(content(self.roots[-1]).count("main (Main)"), 1)
+
+    def test_activity_cancel_requires_confirmation(self):
+        self.scripts = [("ask_user", request())]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("Which branch?")
+            tty.send("b")
+            tty.wait("/ask-user to resume")
+            tty.send("/activity\r")
+            tty.wait("Activity")
+            tty.send("x")
+            tty.wait("discard its draft")
+            tty.send("nx")
+            tty.wait("discard its draft")
+            tty.send("y")
+            tty.wait("Questionnaire cancelled")
+            tty.send("q")
+            tty.wait("Done ✓")
+            self.assertIn("cancelled", content(self.roots[-1]))
+
+    def test_type_long_answer_in_a_single_burst(self):
+        self.scripts = [("ask_user", request(question("text", "description")))]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("0 / 4,000 characters")
+            text = "review the pending files " * 30 + "and test"
+            tty.send(text + "\r")
+            tty.wait("Done ✓", 3)
+            self.assertIn(text, content(self.roots[-1]))
+
+    def test_async_await_takes_receipt(self):
+        self.scripts = [("ask_user_async", asynchronous()), followup("await")]
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("start\r")
+            tty.wait("Which branch?")
+            time.sleep(.15)
+            tty.send("2")
+            tty.wait("Done ✓")
+            self.assertEqual(len(self.roots), 3)
+            body = content(self.roots[2])
+            self.assertEqual(body.count("dev (Dev)"), 1)
+            self.assertIn("delivery status waiter", body)
+
+    def test_cancel_from_script_does_not_leave_visible_form(self):
+        self.scripts = [("codemode", {"code": """
+          const req = await tools.ask_user_async(%s)
+          const requestId=req.request.requestId
+          const answers = await tools.ask_user_async_control({action:"status"})
+          let denied=false
+          try { await tools.ask_user_async_control({action:"await",requestId}) } catch {denied=true}
+          const cancel = await tools.ask_user_async_control({action:"cancel",requestId})
+          return [answers.requests[0].status, denied, cancel.requests[0].status]
+        """ % json.dumps(asynchronous())})]
+        with self.terminal("--no-session", "--approve", "--tools", "+codemode") as tty:
+            tty.send("try\r")
+            tty.wait("Which branch?")
+            tty.wait("Done ✓")
+            body = self.roots[-1]["messages"]
+            responses = [m["content"] for m in body if m["role"] == "tool"]
+            self.assertIn('["pending",true,"cancelled"]', responses[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

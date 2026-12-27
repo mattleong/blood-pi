@@ -1,0 +1,156 @@
+namespace pi.codemode
+
+pub struct Namespace {
+    pub name: str,
+    pub description: str = "",
+    pub instructions: str = "",
+    pub pending: bool = false,
+    pub prefix: str = "",
+    pub alias: str = "",
+}
+
+pub struct Catalog {
+    pub tools: Vec<pi.mcp.Searchable> = [],
+    pub spaces: Vec<Namespace> = [],
+}
+
+pub fn Catalog.tool(c: Catalog, name: str) -> Option<pi.ai.Tool> {
+    let wanted = comparable(name)
+    let result: Option<pi.ai.Tool> = .None
+    let count: u64 = 0
+    for item in c.tools {
+        let actual = item.tool.name
+        if actual == name { return .Some(item.tool.clone()) }
+        if comparable(actual) == wanted { count += 1; result = .Some(item.tool.clone()) }
+    }
+    if count == 1 { result } else { .None }
+}
+
+priv fn loose(name: str) -> str {
+    let normalized = std.text.lower(identifier(name.trim().replace(".", "__").replace("/", "__")))
+    if normalized.starts_with("mcp__") { normalized[5..].clone() } else { normalized }
+}
+
+pub fn Catalog.space(c: Catalog, name: str) -> Option<Namespace> {
+    let wanted = loose(name)
+    for space in c.spaces {
+        if loose(space.name) == wanted || !space.alias.is_empty() && loose(space.alias) == wanted { return .Some(space.clone()) }
+    }
+    .None
+}
+
+/// Scripts refer to a namespace or a tool in it. Match the longest full
+/// prefix so a slow sibling cannot delay the requested tool.
+pub fn Catalog.namespace_for(c: Catalog, name: str) -> Option<Namespace> {
+    if c.space(name) is .Some(space) { return .Some(move space) }
+    let best: Option<Namespace> = .None
+    let longest: u64 = 0
+    for space in c.spaces {
+        let prefix = if space.prefix.is_empty() { "${space.name}__" } else { space.prefix.clone() }
+        if space.name.len() > longest && name.starts_with(prefix) {
+            longest = space.name.len()
+            best = .Some(space.clone())
+        }
+    }
+    best
+}
+
+pub fn Catalog.discovery_targets(c: Catalog, method: str, args: Vec<std.json.Value>) -> Vec<str> {
+    let wanted: Vec<str> = []
+    for i in 0..args.len() {
+        if method == "searchTools" && i == 0 { continue }
+        let values: Vec<std.json.Value> = if args[i].is_array() { pi.wire.items(args[i].clone()) } else { [args[i].clone()] }
+        for arg in values {
+            let key = arg.as_str() ?? pi.wire.text(arg, "namespace")
+            if c.namespace_for(key) is .Some(space) && space.pending && !wanted.contains(space.name) {
+                wanted.push(space.name.clone())
+            }
+        }
+    }
+    wanted
+}
+
+pub fn Catalog.within(c: Catalog, name: str) -> Vec<pi.mcp.Searchable> {
+    if name.is_empty() { return c.tools.clone() }
+    let space = c.space(name) ?? return []
+    let prefix = if space.prefix.is_empty() { "${space.name}__" } else { space.prefix.clone() }
+    let found: Vec<pi.mcp.Searchable> = []
+    for item in c.tools {
+        if !item.tool.name.starts_with(prefix) { continue }
+        let row = item.clone()
+        row.summary = ""
+        found.push(move row)
+    }
+    found
+}
+
+priv fn summary(t: pi.ai.Tool) -> std.json.Value {
+    pi.wire.object([("name", .Str(identifier(t.name))), ("description", .Str(description(t)))])
+}
+
+pub fn Catalog.start(c: Catalog, move code: str, move store: Map<str, str>) -> Start {
+    let tools: Vec<Declaration> = []
+    for entry in c.tools {
+        let tool = entry.tool
+        tools.push(Declaration { name: tool.name.clone(), js_name: identifier(tool.name), description: description(tool) })
+    }
+    let globals = [
+        "api", "searchTools", "describeTool", "describeNamespace", "models.getModelsOfType", "models.getAvailableOfType",
+        "models.getModelOfType", "models.classify", "models.generateImages",
+    ]
+    Start {
+        code, tools, store, globals: [Global { name: name.clone() } for name in globals],
+        pending: [ns.name.clone() for ns in c.spaces if ns.pending],
+    }
+}
+
+priv fn Catalog.listing(c: Catalog, space: Namespace) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("name", pi.wire.string(space.name))
+    if !space.description.is_empty() { obj.push("description", pi.wire.string(space.description)) }
+    if !space.instructions.is_empty() { obj.push("instructions", pi.wire.string(space.instructions)) }
+    obj.push("tools", pi.wire.array([.Str(identifier(item.tool.name)) for item in c.within(space.name)]))
+    obj.finish()
+}
+
+priv fn Catalog.search(c: Catalog, query: str, options: std.json.Value, defaults: u64) -> Vec<pi.ai.Tool> {
+    let tools = c.within(pi.wire.text(options, "namespace"))
+    pi.mcp.rank(tools, query, pi.wire.count(options, "limit", defaults))
+}
+
+pub fn Catalog.describe(c: Catalog, id: u64, name: str, args: Vec<std.json.Value>) -> Reply fails { pi.Problem } {
+    let first = args.get(0) ?? .Null
+    let key = first.as_str() ?? ""
+    match name {
+        "api" => Reply.json(id, .Str(c.api(args))),
+        "describeTool" => {
+            if !(first is .Str(_)) { fail pi.problem("describeTool() expects a tool name") }
+            for item in c.tools {
+                if item.tool.name == key || identifier(item.tool.name) == key {
+                    return Reply.json(id, .Str(description(item.tool)))
+                }
+            }
+            Reply { id }
+        },
+        "describeNamespace" => {
+            if !(first is .Str(_)) { fail pi.problem("describeNamespace() expects a namespace name") }
+            let wanted = identifier(key)
+            for space in c.spaces {
+                if wanted == identifier(space.name) || !space.alias.is_empty() && wanted == identifier(space.alias) {
+                    return Reply.json(id, c.listing(space))
+                }
+            }
+            Reply { id }
+        },
+        "searchTools" => {
+            if !(first is .Str(_)) { fail pi.problem("searchTools() expects a query string") }
+            let options = args.get(1) ?? .Null
+            let limit = pi.wire.field(options, "limit")
+            if !(limit is .Null) && (limit.as_u64() ?? 0) == 0 { fail pi.problem("searchTools() limit must be a positive integer") }
+            if !(pi.wire.field(options, "namespace") is .Str(_) | .Null) { fail pi.problem("searchTools() namespace must be a string") }
+            let matches = c.search(key, options, 8)
+            Reply.json(id, pi.wire.array([summary(item) for item in matches]))
+        },
+        _ => fail pi.problem("Unknown CodeMode function $name"),
+    }
+}

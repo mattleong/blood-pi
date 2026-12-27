@@ -1,0 +1,168 @@
+namespace pi
+
+priv fn random_token() -> str needs { std.sys.Random } fails { Problem } {
+    let bytes = std.sys.Random.bytes(32) ?? fail problem("Cannot generate OAuth state.")
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+pub fn query_values(query: str) -> Map<str, str> fails { Problem } {
+    let params: Map<str, str> = Map.new()
+    for part in query.split("&") {
+        let end = part.find("=") ?? continue
+        let key = ""
+        let value = ""
+        std.enc.push_percent_decode_form(mut key, part[..end]) ?? fail problem("Invalid URL encoding.")
+        std.enc.push_percent_decode_form(mut value, part[end + 1..]) ?? fail problem("Invalid URL encoding.")
+        if params.contains(key) { fail problem("Duplicate URL parameter.") }
+        params.insert(move key, move value)
+    }
+    params
+}
+
+/// PKCE and the callback belong to one grant. Carry them together until
+/// verification so neither a redirect nor a nonce can be swapped by position.
+priv struct Authorization {
+    priv redirect: str,
+    priv verifier: str,
+    priv state: str = "",
+    priv nonce: str = "",
+}
+
+priv fn sign_in_request(client: OAuthClient, grant: Authorization)
+    -> str needs { std.sys.Random } fails { Problem } {
+    let challenge = std.enc.base64_str(std.crypto.sha256(grant.verifier), .UrlNoPad)
+    let params: Vec<(str, str)> = [("code_challenge", challenge), ("code_challenge_method", "S256")]
+    if client.provider == "openrouter" { params.push(("callback_url", grant.redirect.clone())) }
+    else {
+        params.push(("response_type", "code"))
+        params.push(("client_id", client.client_id.clone()))
+        params.push(("redirect_uri", grant.redirect.clone()))
+        params.push(("scope", client.scopes.clone()))
+        params.push(("state", grant.state.clone()))
+    }
+    match client.provider {
+        "google-ai-ultra" => params.push(("nonce", grant.nonce.clone())),
+        "openai" => {
+            params.push(("agent_name_hint", APP_NAME))
+            params.push(("ext_agent_host_id", uuid()?))
+            params.push(("resource", "https://api.openai.com/v1"))
+            params.push(("nonce", random_token()?))
+        },
+        "openai-codex" => {
+            params.push(("id_token_add_organizations", "true"))
+            params.push(("codex_cli_simplified_flow", "true"))
+            params.push(("originator", "pi"))
+        },
+        "radius" => params.push(("handoff", "url")),
+        _ => {},
+    }
+    "${client.authorize}?${form_body(params)}"
+}
+
+priv fn callback_fields(raw: str, state: str) -> Map<str, str> fails { Problem } {
+    let query = if (try raw.find("?")) is .Ok(at) { raw[at + 1..].clone() } else { raw.clone() }
+    let params = query_values(query)?
+    if !state.is_empty() && (params.get("state") ?? "") != state { fail problem("Invalid OAuth state.") }
+    if params.contains("error") { fail problem("Authorization denied.") }
+    if (params.get("code") ?? "").is_empty() { fail problem("Missing authorization code.") }
+    params
+}
+
+priv fn socket_ready(fd: std.os.Fd, wait_ms: u64) -> bool needs { std.sys.Poll } fails { Problem } {
+    let poller = std.sys.Poll.open() catch { e => fail io_problem(e) }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), .{ raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail io_problem(e) }
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ms * 1000000)) catch { e => fail io_problem(e) }
+    count > 0
+}
+
+priv fn callback_path(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll } fails { Problem } {
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() < 16384 && socket_ready(fd, 1000)? {
+        let count = std.sys.Net.recv_upto(fd, mut bytes, 4096) catch { e => fail io_problem(e) }
+        if count == 0 { break }
+        let data = bytes.view_of()
+        let end = std.bytes.find_byte(data, 0, data.len(), '\n')
+        if end == data.len() { continue }
+        let request = std.text.from_utf8_lossy(data[..end])
+        let parts = request.split(" ")
+        if parts.len() != 3 || parts[0] != "GET" { break }
+        return parts[1].clone()
+    }
+    fail problem("Invalid callback request.")
+}
+
+priv fn accept_callback(listener: std.os.Fd, path: str, state: str, timeout: u64 = 600) -> Map<str, str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Login } fails { Problem } {
+    let deadline = std.sys.Clock.now() + timeout * 1000000000
+    while std.sys.Clock.now() < deadline {
+        if Login.reply()? is .Some(raw) { return callback_fields(raw, state)? }
+        if !socket_ready(listener, 100)? { continue }
+        let fd = std.sys.Net.accept(listener) catch { e => fail io_problem(e) }
+        defer std.sys.Net.close(move fd) ?? ()
+        let target = callback_path(fd) ?? continue
+        if !target.starts_with("$path?") {
+            std.sys.Net.send(fd, "HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n") ?? ()
+            continue
+        }
+        let params = callback_fields(target, state) catch {
+            e => {
+                std.sys.Net.send(fd, "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nInvalid sign-in request.") ?? ()
+                if e.message == "Authorization denied." { fail e }
+                continue
+            },
+        }
+        std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nAuthorization received. Return to your terminal to finish signing in.") ?? ()
+        return params
+    }
+    fail problem("Sign-in timed out.")
+}
+
+priv fn browser_login(move client: OAuthClient, browser: bool) -> std.json.Value needs { Runtime, Login } fails { Problem } {
+    let verifier = random_token()?
+    let state = random_token()?
+    if client.provider == "openrouter" {
+        client.path = "/callback/$state"
+        state = ""
+    }
+    if client.provider == "anthropic" && !browser {
+        let redirect = "https://platform.claude.com/oauth/code/callback"
+        let grant = Authorization { redirect, verifier, state: state.clone() }
+        offer_url(sign_in_request(client, grant)?, false)?
+        let pasted = required_answer("Paste the authorization code", true)?
+        let parts = pasted.split("#")
+        if parts.len() > 1 && parts[1] != state { fail problem("Invalid OAuth state.") }
+        return exchange_code(client, parts[0], grant)?
+    }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(client.port), .{ reuse_addr: false })
+        ?? fail problem("Cannot open the local sign-in callback port.")
+    defer std.sys.Net.close(move listener) ?? ()
+    let port = std.sys.Net.local_port(listener) catch { e => fail io_problem(e) }
+    let redirect = "http://${client.host}:$port${client.path}"
+    let nonce = random_token()?
+    let grant = Authorization { redirect, verifier, nonce, state: state.clone() }
+    offer_url(sign_in_request(client, grant)?, browser, "", browser && !state.is_empty())?
+    if client.provider == "google-ai-ultra" {
+        Login.inform("Google AI Ultra requests use Google’s Unpaid Services terms. Google may log and review prompts and responses. https://ai.google.dev/gemini-api/terms#unpaid-services")?
+    }
+    let params = if browser { accept_callback(listener, client.path, state)? }
+        else { callback_fields(required_answer("Paste the final redirect URL", true)?, state)? }
+    let code = params.get("code") ?? fail problem("Missing authorization code.")
+    if client.provider == "google-ai-ultra" { return google_grant(client, code, grant)? }
+    if client.provider == "openai" {
+        let id = params.get("client_id") ?? fail problem("Missing assigned OpenAI client ID.")
+        if id.is_empty() || id == "dynamic_agent_client" { fail problem("Invalid OpenAI client ID.") }
+        client.client_id = id
+    }
+    exchange_code(client, code, grant)?
+}
+
+test "OAuth callbacks verify state, preserve encoded codes, and reject duplicates" {
+    let params = callback_fields("/callback?state=unique&code=xx%2Byy%3D", "unique")?
+    assert params.get("code")? == "xx+yy="
+    assert !(try callback_fields("code=x&state=other", "unique")).is_ok()
+    assert !(try callback_fields("code=x&state=unique&state=duplicate", "unique")).is_ok()
+    assert !(try callback_fields("state=unique&error=denied", "unique")).is_ok()
+    assert form_body([("a", "b c+&")]) == "a=b+c%2B%26"
+}

@@ -1,0 +1,206 @@
+namespace pi.codemode
+
+@derive(Copy, Eq)
+pub enum Detail { Declaration, Full, Short, Outline }
+
+/// Named types are scoped to one answer. A speculative namespace listing
+/// gets its own copy and commits it only if the list fits.
+pub struct Types {
+    names: Vec<str> = [],
+    definitions: Map<str, str> = Map.new(),
+}
+
+priv struct Render {
+    mode: Detail,
+    tagged: bool,
+    resolving: Set<str> = Set.new(),
+    expansions: u64 = 0,
+    steps: u64 = 0,
+}
+
+priv fn reference(root: std.json.Value, pointer: str) -> Option<std.json.Value> {
+    if pointer == "#" { return .Some(root.clone()) }
+    if !pointer.starts_with("#/") { return .None }
+    let target = root.clone()
+    for step in pointer[2..].clone().split("/") {
+        let key = step.replace("~1", "/").replace("~0", "~")
+        if target.is_array() {
+            let index = std.num.parse_u64(key) ?? return .None
+            target = pi.wire.items(move target).get(index) ?? return .None
+        } else { target = target.get(key) ?? return .None }
+    }
+    .Some(move target)
+}
+
+priv fn either(choices: Vec<str>) -> str {
+    let unique: Vec<str> = []
+    for ty in choices {
+        if ty == "unknown" { return "unknown" }
+        if !unique.contains(ty) { unique.push(ty.clone()) }
+    }
+    if unique.is_empty() { "never" } else { std.text.join(unique, " | ") }
+}
+
+priv fn compound(ty: str) -> bool {
+    let depth: u64 = 0
+    let quoted = false
+    let escape = false
+    for c in ty.chars() {
+        if escape { escape = false; continue }
+        if quoted && c == '\\' { escape = true; continue }
+        if c == '"' { quoted = !quoted; continue }
+        if quoted { continue }
+        if c is '{' | '(' | '[' | '<' { depth += 1 }
+        else if depth > 0 && c is '}' | ')' | ']' | '>' { depth -= 1 }
+        else if depth == 0 && c is '|' | '&' { return true }
+    }
+    false
+}
+
+priv fn key_name(name: str) -> str {
+    if !name.is_empty() && identifier(name) == name { name.clone() } else { std.json.encode(name) }
+}
+
+priv fn optional(field: str, required: Vec<std.json.Value>) -> str {
+    if required.contains(pi.wire.string(field)) { "" } else { "?" }
+}
+
+pub fn Types.lines(writer: Types) -> Vec<str> {
+    let output: Vec<str> = []
+    for name in writer.names {
+        let body = writer.definitions.get(name) ?? continue
+        output.push("type $name = $body;")
+    }
+    output
+}
+
+pub fn Types.render(mut writer: Types, shape: std.json.Value, mode: Detail, tagged: bool = true) -> str {
+    let context = Render { mode, tagged }
+    writer.format(shape, shape, 0, mut context)
+}
+
+priv fn Types.format(mut writer: Types, shape: std.json.Value, root: std.json.Value, depth: u64, mut ctx: Render) -> str {
+    if depth > 64 || ctx.steps >= 16384 { return "unknown" }
+    ctx.steps += 1
+    if shape == .Bool(false) { return "never" }
+    if !shape.is_object() { return "unknown" }
+    if shape.get_view("$$ref") is .Some(.Str(path)) {
+        if ctx.expansions >= 32 || ctx.resolving.contains(path) { return "unknown" }
+        let target = reference(root, path) ?? return "unknown"
+        ctx.expansions += 1
+        let _ = ctx.resolving.insert(path.clone())
+        let result = writer.format(target, root, depth, mut ctx)
+        let _ = ctx.resolving.remove(path)
+        return result
+    }
+    if shape.get_view("const") is .Some(literal) { return literal.encode() }
+    if shape.get_view("enum") is .Some(values) && values.is_array() {
+        return either([v.encode() for v in pi.wire.items(values.to_owned())])
+    }
+    for key in ["anyOf", "oneOf", "allOf", "type"] {
+        let choices = shape.get_view(key) ?? continue
+        if !choices.is_array() { continue }
+        let types: Vec<str> = []
+        for part in pi.wire.items(choices.to_owned()) {
+            let child = if key == "type" { pi.wire.overlay(shape, pi.wire.object([("type", part.clone())])) }
+                else { part.clone() }
+            let text = writer.format(child, root, depth, mut ctx)
+            if key == "allOf" {
+                if text == "unknown" { continue }
+                if text.contains(" | ") { text = "($text)" }
+            }
+            types.push(move text)
+        }
+        if key != "allOf" { return either(types) }
+        return if types.is_empty() { "unknown" } else { std.text.join(types, " & ") }
+    }
+    let kind = pi.wire.text(shape, "type")
+    if kind is "string" | "boolean" | "number" | "null" { return kind }
+    if kind == "integer" { return "number" }
+    if kind.is_empty() {
+        if shape.get_view("properties").is_some() || shape.get_view("additionalProperties").is_some() ||
+            ctx.mode == .Declaration && shape.get_view("required").is_some() { kind = "object" }
+        else if shape.get_view("items").is_some() || ctx.mode == .Declaration && shape.get_view("prefixItems").is_some() {
+            kind = "array"
+        }
+    }
+    if kind == "array" {
+        let items = pi.wire.field(shape, "items")
+        if ctx.mode == .Declaration && (shape.get_view("items").is_none() || items.is_array()) {
+            let tuple = shape.get("prefixItems") ?? items.clone()
+            let types: Vec<str> = []
+            for entry in pi.wire.items(move tuple) {
+                types.push(writer.format(entry, root, depth, mut ctx))
+            }
+            return if types.is_empty() { "unknown[]" } else { "[${std.text.join(types, ", ")}]" }
+        }
+        let child = writer.format(items, root, depth, mut ctx)
+        if ctx.mode == .Declaration { return "Array<$child>" }
+        return if compound(child) { "($child)[]" } else { "${child}[]" }
+    }
+    if kind != "object" { return "unknown" }
+    writer.object_type(shape, root, depth, mut ctx)
+}
+
+priv fn Types.object_type(mut writer: Types, shape: std.json.Value, root: std.json.Value, depth: u64, mut ctx: Render) -> str {
+    let fields = pi.wire.field(shape, "properties")
+    let names = pi.wire.keys(fields)
+    let extra = pi.wire.field(shape, "additionalProperties")
+    let declaration = ctx.mode == .Declaration
+    if declaration { names.sort() }
+    else if names.is_empty() {
+        if extra.is_object() { return "Record<string, ${writer.format(extra, root, depth + 1, mut ctx)}>" }
+        return if fields.is_object() && extra != .Bool(true) { "{}" } else { "object" }
+    } else if ctx.mode == .Outline && depth >= 2 { return "{…}" }
+    let required = pi.wire.items(pi.wire.field(shape, "required"))
+    let rows: Vec<str> = []
+    let notes: Vec<Vec<str>> = []
+    let multiline = false
+    for name in names {
+        let prop = pi.wire.field(fields, name)
+        let ty = writer.format(prop, root, depth + 1, mut ctx)
+        let field = "${key_name(name)}${optional(name, required)}: $ty"
+        if declaration {
+            let words = comments(prop, ctx.tagged)
+            if !words.is_empty() { multiline = true }
+            notes.push(move words)
+            field.push(";")
+        } else { field.push(note(prop, ctx.mode)) }
+        rows.push(move field)
+    }
+    if declaration {
+        let explicit = shape.get_view("additionalProperties").is_some()
+        if explicit && extra != .Bool(false) || !explicit && rows.is_empty() {
+            let ty = writer.format(extra, root, depth + 1, mut ctx)
+            rows.push("[key: string]: $ty;")
+        }
+        if rows.is_empty() { return "{}" }
+        if !multiline { return "{ ${std.text.join(rows, " ")} }" }
+        let out = "{"
+        for i in 0..rows.len() {
+            if i < notes.len() {
+                for line in notes[i] { out.push("\n  // $line") }
+            }
+            out.push("\n  ${rows[i].replace("\n", "\n  ")}")
+        }
+        out.push("\n}")
+        return out
+    }
+    let text = "{ ${std.text.join(rows, "; ")} }"
+    let title = pi.wire.text(shape, "title")
+    if depth == 0 || ctx.mode == .Outline || title.is_empty() || identifier(title) != title { return text }
+    if writer.definitions.get_view(title) is .Some(prior) {
+        return if prior == text { title } else { text }
+    }
+    writer.definitions.insert(title.clone(), move text)
+    writer.names.push(title.clone())
+    title
+}
+
+test "schema writer follows local pointers once per path and preserves tuple syntax" {
+    let writer = Types {}
+    let recursive = std.json.Value.parse(r##"{"properties":{"siblings":{"type":"array","items":{"$ref":"#"}}}}"##)?
+    assert writer.render(recursive, .Full) == "{ siblings?: { siblings?: unknown[] }[] }"
+    let tuple = std.json.Value.parse(r#"{"type":"array","prefixItems":[{"enum":[1,2]},{"type":["null","string","null"]}]}"#)?
+    assert writer.render(tuple, .Declaration) == "[1 | 2, null | string]"
+}

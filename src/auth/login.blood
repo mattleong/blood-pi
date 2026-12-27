@@ -1,0 +1,226 @@
+namespace pi
+
+/// Never route these values through the conversation or its event stream.
+pub struct LoginPage {
+    url: str,
+    code: str = "",
+    manual: bool = false,
+}
+
+/// Login flows use the same prompts for the one-shot command and the live TUI.
+/// Secrets bypass the chat editor, its history and the session event stream.
+pub service Login {
+    fn ask(title: str, secret: bool) -> str fails { Problem }
+    fn select(title: str, items: Vec<str>) -> u64 fails { Problem }
+    fn inform(text: str) fails { Problem }
+    fn authorize(move page: LoginPage) -> bool fails { Problem }
+    fn reply() -> Option<str> fails { Problem } { .None }
+}
+
+priv fn terminal_answer(title: str) -> str needs { std.sys.Stdio, std.sys.Tty } fails { Problem } {
+    let bytes = std.sys.Tty.prompt_no_echo("$title: ", 65536) ?? fail problem("Login cancelled.")
+    let raw = bytes.into_str() ?? fail problem("Invalid UTF-8 in answer.")
+    raw.trim()
+}
+
+pub layer Login.Terminal: Login needs { std.sys.Stdio, std.sys.Tty } {
+    fn ask(title: str, _secret: bool) -> str fails { Problem } { terminal_answer(title)? }
+    fn select(title: str, items: Vec<str>) -> u64 fails { Problem } {
+        std.sys.Stdio.eprintln(title)
+        for i in 0..items.len() { std.sys.Stdio.eprintln("  ${i + 1}. ${items[i]}") }
+        let selection = std.num.parse_u64(terminal_answer("Select an option")?) ?? fail problem("Login cancelled.")
+        if selection == 0 || selection > items.len() { fail problem("Invalid selection.") }
+        selection - 1
+    }
+    fn inform(text: str) { std.sys.Stdio.eprintln(text) }
+    fn authorize(move page: LoginPage) -> bool {
+        if !page.code.is_empty() { std.sys.Stdio.eprintln("Enter this device code to sign in: ${page.code}") }
+        std.sys.Stdio.eprintln(page.url)
+        true
+    }
+}
+
+pub layer Login.Panel: Login needs { Display } {
+    fn ask(title: str, secret: bool) -> str fails { Problem } {
+        let answer = Display.ask(title, "", secret)? ?? fail problem("Login cancelled.")
+        answer.trim()
+    }
+    fn select(title: str, items: Vec<str>) -> u64 fails { Problem } {
+        let choices = [tui.Choice.item("$i", items[i], "") for i in 0..items.len()]
+        let .Accept { key, .. } = Display.choose(tui.Menu.new(move choices, title, ""))? else { fail problem("Login cancelled.") }
+        std.num.parse_u64(key) ?? fail problem("Login cancelled.")
+    }
+    fn reply() -> Option<str> fails { Problem } { Display.login_reply()? }
+    fn authorize(move page: LoginPage) -> bool fails { Problem } {
+        let open_now = page.code.is_empty()
+        Display.login_page(move page)?
+        open_now
+    }
+    fn inform(text: str) fails { Problem } { Display.login_info(text)? }
+}
+
+priv fn required_answer(label: str, secret: bool = false) -> str needs { Login } fails { Problem } {
+    let value = Login.ask(label, secret)?
+    if value.is_empty() { fail problem("Login cancelled.") }
+    value
+}
+
+priv fn api_key_login(provider: str) -> std.json.Value needs { Login } fails { Problem } {
+    let record = std.json.object()
+    record.push("type", .Str("api_key"))
+    let title = provider_title(provider)
+    let label = "Enter $title API key"
+    let env = std.json.object()
+    let ask_key = true
+    if provider == "amazon-bedrock" {
+        match Login.select("Select Amazon Bedrock authentication method:", [
+            "Bearer token", "AWS profile", "Existing AWS credential chain",
+        ])? {
+            0 => label = "Enter Amazon Bedrock bearer token",
+            1 => {
+                env.push("AWS_PROFILE", .Str(required_answer("Enter AWS profile name")?))
+                ask_key = false
+            },
+            _ => {
+                let _ = Login.ask("Configure AWS credentials, then press Enter to continue", false)?
+                ask_key = false
+            },
+        }
+    } else if provider == "google-vertex" {
+        let method = Login.select("Select Google Vertex AI authentication method:", [
+            "Google Cloud API key", "Application Default Credentials", "Service account credentials file",
+        ])?
+        label = "Enter Google Cloud API key"
+        if method > 0 {
+            ask_key = false
+            env.push("GOOGLE_CLOUD_PROJECT", .Str(required_answer("Enter Google Cloud project ID")?))
+            env.push("GOOGLE_CLOUD_LOCATION", .Str(required_answer("Enter Google Cloud location")?))
+            if method == 2 {
+                env.push("GOOGLE_APPLICATION_CREDENTIALS", .Str(required_answer("Enter service account credentials file path")?))
+            }
+        }
+    } else if provider.starts_with("cloudflare-") { label = "Enter Cloudflare API key" }
+    if ask_key { record.push("key", .Str(required_answer(label, true)?)) }
+    if provider.starts_with("cloudflare-") {
+        env.push("CLOUDFLARE_ACCOUNT_ID", .Str(required_answer("Enter Cloudflare account ID")?))
+        if provider == "cloudflare-ai-gateway" {
+            env.push("CLOUDFLARE_GATEWAY_ID", .Str(required_answer("Enter Cloudflare AI Gateway ID")?))
+        }
+    }
+    let extras = env.finish()
+    if !wire.keys(extras).is_empty() { record.push("env", extras) }
+    record.finish()
+}
+
+priv fn login(paths: Paths, provider: str, key: bool, browser: bool) -> str
+    needs { Runtime, Login } fails { Problem } {
+    let name = provider_title(provider)
+    let file = paths.global("auth.json")
+    let gateway = gateway_origin(read_auth(paths)?, provider)
+    let account = !key && (supports_oauth(provider) || !gateway.is_empty())
+    if account {
+        let credentials = oauth_login(provider, browser, gateway)?
+        store_auth(paths, provider, .Some(move credentials))?
+        return "Logged in to $name. Credentials saved to $file"
+    }
+    if ai.key_names(provider).is_empty() && supports_oauth(provider) {
+        fail problem("$name has no API key login. Omit --api-key to sign in.")
+    }
+    let credentials = if provider == llama.PROVIDER { llama_login()? } else { api_key_login(provider)? }
+    store_auth(paths, provider, .Some(move credentials))?
+    "Saved API key for $name. Credentials saved to $file"
+}
+
+priv fn login_selection(a: Agent, id: str, preferred: str) -> Option<Selection> {
+    let gateway = !gateway_origin(a.registry.auth, id).is_empty()
+    if gateway {
+        if a.session.context().model is .Some(pair) {
+            let (provider, model) = pair
+            if provider == id && exact_chat(a.registry, id, model) is .Some(item) { return .Some(item) }
+        }
+        let settings = a.config.effective
+        if settings.default_provider == id && exact_chat(a.registry, id, settings.default_model) is .Some(item) {
+            return .Some(item)
+        }
+        if exact_chat(a.registry, id, preferred) is .Some(item) { return .Some(item) }
+    }
+    for (provider, model) in ai.defaults() {
+        if provider == id && exact_chat(a.registry, id, model) is .Some(item) { return .Some(item) }
+    }
+    if gateway && a.registry.available.contains(id) {
+        let index = a.registry.models.find_index { m => m.kind == .Chat && m.provider == id } ?? return .None
+        return .Some(Selection { index })
+    }
+    .None
+}
+
+priv fn select_after_login(mut a: Agent, id: str, preferred: str)
+    needs { Runtime, Interaction } fails { Problem } {
+    let .Some(item) = login_selection(a, id, preferred) else {
+        Interaction.present(.Notify {
+            message: "No default model is available for $id. Use /model to select a model.", level: "warning",
+        })?
+        return
+    }
+    let model = a.registry.models[item.index].id.clone()
+    a.select(item)?
+    Interaction.present(.Notify { message: "Selected $model." })?
+}
+
+priv fn manage_login(mut a: Agent, arg: str, remove: bool) needs { App } fails { Problem } {
+    let id = provider_id(arg)
+    a.registry.materialize()?
+    let registry = a.registry
+    if id.is_empty() {
+        let ids: Vec<str> = []
+        if remove {
+            ids = [k.clone() for k in registry.auth.stored.keys_view()]
+        } else {
+            for (name, _) in ai.defaults() { ids.push(name.clone()) }
+            if llama_enabled(a) { ids.push(llama.PROVIDER.clone()) }
+            for custom in registry.auth.providers.keys_view() {
+                if !ids.contains(custom) { ids.push(custom.clone()) }
+            }
+        }
+        if ids.is_empty() { notice("No stored credentials.")?; return }
+        ids.sort()
+        let choices: Vec<tui.Choice> = []
+        for name in ids {
+            let detail = if registry.auth.is_oauth(name) { "OAuth" } else if registry.auth.stored.contains(name) { "API key" } else { "" }
+            choices.push(tui.Choice.item(name, provider_title(name), detail))
+        }
+        let caption = if remove { "Log out of a provider" } else { "Log in to a provider" }
+        let .Accept { key, .. } = Display.choose(tui.Menu.new(move choices, caption, ""))? else { return }
+        id = key
+    }
+    if !registry.known_provider(id) && !registry.auth.stored.contains(id) { fail problem("Unknown provider.") }
+    let message = if remove { logout(a.config.paths, id)? } else {
+        Display.authenticating(.Some("Log in to ${provider_title(id)}"))
+        defer Display.authenticating(.None)
+        provide { Login.Panel } {
+            let key = supports_oauth(id) && !ai.key_names(id).is_empty() &&
+                Login.select("Log in to ${provider_title(id)}", ["Sign in with an account", "Enter API key"])? == 1
+            login(a.config.paths, id, key, true)?
+        }
+    }
+    a.warmer.stop("inactive")
+    cancel_catalogs(mut a)
+    a.registry.auth = read_auth(a.config.paths)?
+    a.registry.refresh()
+    if id == llama.PROVIDER {
+        if remove { a.replace_models(id, cached_llama(a.config.paths, a.registry.auth))? }
+        else { refresh_llama(mut a)? }
+    }
+    if !remove { schedule_catalogs(mut a, id) }
+    notice(message)?
+    if !remove && id != llama.PROVIDER {
+        if a.catalog_ticket != 0 { a.login_provider = id.clone() }
+        if a.selected.is_none() {
+            if a.catalog_ticket != 0 && (!gateway_origin(a.registry.auth, id).is_empty() || login_selection(a, id, "").is_none()) {
+                notice("Refreshing model catalog…")?
+            } else { select_after_login(mut a, id, "")? }
+        }
+    }
+    Display.refresh(a, false)?
+    if !remove && id == "radius" { offer_radius_server(mut a)? }
+}

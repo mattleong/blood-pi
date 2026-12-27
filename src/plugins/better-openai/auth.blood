@@ -1,0 +1,55 @@
+namespace pi.openai
+
+pub struct Account {
+    priv token: str,
+    priv id: str,
+}
+
+priv fn valid_header(text: str) -> bool {
+    if text.is_empty() { return false }
+    for c in text.chars() { if c <= 32 || c >= 127 { return false } }
+    true
+}
+
+priv fn credentials(key: pi.Credential) -> Account fails { pi.Problem } {
+    let malformed = pi.problem("OpenAI registry credentials are malformed.")
+    let token = key.secret.trim()
+    let id = key.account.trim()
+    if token.starts_with("{") {
+        let doc = std.json.Value.parse(token) ?? fail malformed
+        token = pi.wire.text(doc, "access", pi.wire.text(doc, "token")).trim()
+        id = pi.wire.text(doc, "accountId", pi.wire.text(doc, "account_id")).trim()
+    } else if id.is_empty() { id = (pi.ai.codex_account(key) ?? fail malformed).trim() }
+    if !valid_header(token) || !valid_header(id) { fail malformed }
+    Account { token, id }
+}
+
+pub fn Account.read(auth: pi.Auth) -> Account needs { pi.KeyCommands, pi.http.Routing, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { pi.Problem } {
+    if !auth.available("openai-codex") {
+        fail pi.problem("Missing openai-codex OAuth credentials. Run /login openai-codex.")
+    }
+    let key = auth.resolve("openai-codex") ?? fail pi.problem("Unable to read openai-codex credentials. Run /login openai-codex.")
+    credentials(key)?
+}
+
+pub fn Account.authorize(account: Account, mut request: pi.http.Request) fails { pi.Problem } {
+    if !(request.url is "https://chatgpt.com/backend-api/wham/usage" | "https://chatgpt.com/backend-api/codex/responses" |
+                        "https://chatgpt.com/backend-api/codex/responses/compact") {
+        fail pi.problem("Unrecognized Codex endpoint.")
+    }
+    request.header("Authorization", "Bearer ${account.token}")
+    request.header("ChatGPT-Account-Id", account.id)
+}
+
+test "subscription calls require an account and restrict the token to Codex" {
+    let a = credentials(pi.Credential { secret: r#"{"account_id":"acct","token":"abc"}"# })?
+    let r = pi.http.Request { url: "https://chatgpt.com/backend-api/wham/usage" }
+    a.authorize(mut r)?
+    assert r.headers.get("chatgpt-account-id")? == "acct"
+    assert r.headers.get("authorization")? == "Bearer abc"
+    let other = pi.http.Request { url: "https://api.example.com/backend-api/wham/usage" }
+    assert (try a.authorize(mut other)).is_err()
+    assert other.headers.is_empty()
+    assert (try credentials(pi.Credential { secret: "missing" })).is_err()
+    assert (try credentials(pi.Credential { secret: "a\nb", account: "p" })).is_err()
+}

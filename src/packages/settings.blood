@@ -1,0 +1,81 @@
+namespace pi
+
+priv struct PackageToggle {
+    pub index: u64,
+    pub relative: str,
+    pub kind: ResourceKind,
+    pub active: bool,
+}
+
+priv fn resource_choices(config: Config, local: bool) -> (Vec<tui.Choice>, Vec<PackageToggle>) needs { std.sys.Fs } {
+    let list: Vec<tui.Choice> = []
+    let toggles: Vec<PackageToggle> = []
+    let settings = if local { config.project } else { config.global }
+    let scope = if local { Source.Project } else { Source.User }
+    for i in 0..settings.packages.len() {
+        let pkg = declaration(settings.packages[i], config.paths, scope) ?? continue
+        let root = pkg.installation.path(pkg.base)
+        let items = package_items(pkg, root, Resources {}) ?? continue
+        for (resource, active) in items {
+            let relative = std.path.relative(root, resource.path)
+            let key = "${list.len()}"
+            list.push(tui.Choice {
+                key, title: "${resource.kind.plural()}/${resource.name}", detail: pkg.spec.source.clone(),
+                tags: relative.clone(), checked: .Some(active), help: resource.path.clone(),
+            })
+            toggles.push(PackageToggle { index: i, relative, kind: resource.kind, active })
+        }
+    }
+    (list, toggles)
+}
+
+priv fn toggle_package(mut config: Config, local: bool, item: PackageToggle) needs { std.sys.Fs } fails { Problem } {
+    let entries = if local { config.project.packages } else { config.global.packages }
+    let entry = entries[item.index]
+    let pkg = declaration(entry, config.paths, if local { .Project } else { .User })?
+    let raw = if entry.is_object() { entry.clone() } else { wire.object([("source", entry.clone())]) }
+    let original = pkg.spec.patterns(item.kind)
+    let patterns = original.clone() ?? []
+    let force = "+${item.relative}"
+    let off = "-${item.relative}"
+    patterns = [pattern.clone() for pattern in patterns if pattern != force && pattern != off]
+    if original is .Some(list) && list.is_empty() && !item.active { patterns.push("!**") }
+    patterns.push(if item.active { off } else { force })
+    let updated = wire.overlay(raw, wire.object([(item.kind.plural(), wire.value(patterns))]))
+    let _ = set_package(config.paths, pkg.base, pkg.installation, .Some(updated.clone()))?
+    if local { config.project.packages[item.index] = updated } else { config.global.packages[item.index] = updated }
+}
+
+priv fn package_settings(config: Config, start_local: bool) needs { Interactive } fails { Problem } {
+    if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { fail problem("bpi config requires an interactive terminal.") }
+    if start_local && !config.trusted { fail problem("Project is not trusted. Use --approve to modify local package config.") }
+    let cfg = config.clone()
+    let local = start_local
+    let themes = standalone_themes(config)
+    let theme = themes.render(color_depth(config.effective))?
+    let tty = tui.Terminal.open(true)?
+    let panel = Panel {
+        tty, full: true, theme, themes, keys: tui.Bindings.load(), settings: cfg.effective.clone(), hardware: false,
+        editor: tui.Editor.new(), chat: tui.Chat.new(), source: tui.Completions { paths: cfg.paths.clone() },
+    }
+    defer panel.tty.close()
+    let cursor = ""
+    loop {
+        let (items, toggles) = resource_choices(cfg, local)
+        let label = if local { "Project" } else { "User" }
+        let menu = tui.Menu.new(move items, "$label package resources", cursor)
+        menu.hint = if cfg.trusted { "Enter/Space toggle · Tab switch scope · Escape close" } else { "Enter/Space toggle · Escape close" }
+        menu.settings = true
+        menu.tabs = true
+        match panel.choose(move menu)? {
+            .Cancel => break,
+            .Shortcut(key) if key == "tab" && cfg.trusted => { local = !local; cursor = "" },
+            .Accept { key, .. } => {
+                let index = std.num.parse_u64(key) ?? continue
+                toggle_package(mut cfg, local, toggles[index])?
+                cursor = key.clone()
+            },
+            _ => {},
+        }
+    }
+}

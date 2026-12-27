@@ -1,0 +1,168 @@
+namespace pi
+
+priv fn available_indices(a: Agent, limited: bool) -> Vec<u64> {
+    if limited { return [s.index for s in a.scope] }
+    let result: Vec<u64> = []
+    for i in 0..a.registry.models.len() {
+        let m = a.registry.models[i]
+        if m.kind == .Chat && a.registry.available.contains(m.provider) { result.push(i) }
+    }
+    result
+}
+
+@derive(Copy, Eq)
+priv enum ModelList { Scoped, All, Preferences }
+
+priv fn preferred_model(a: Agent, i: u64) -> bool {
+    let m = a.registry.models[i]
+    m.provider == a.config.effective.default_provider && m.id == a.config.effective.default_model
+}
+
+priv fn model_picker(a: Agent, mode: ModelList = .Preferences) -> tui.Menu {
+    let choices: Vec<tui.Choice> = []
+    let initial = ""
+    let scoped = mode == .Scoped
+    let indices = available_indices(a, scoped)
+    if !scoped {
+        indices.sort_by_key { i =>
+            let priority: u8 = if a.selected == .Some(i) { 0 } else if preferred_model(a, i) { 1 } else { 2 }
+            (priority, std.text.lower(a.registry.models[i].provider), i)
+        }
+    }
+    for i in indices {
+        let m = a.registry.models[i]
+        let current = a.selected == .Some(i)
+        if current { initial = m.key() }
+        let row = tui.model_choice(m, .Selector, preferred_model(a, i))
+        row.checked = .Some(current)
+        choices.push(move row)
+    }
+    let title = if a.scope.is_empty() || mode == .Preferences {
+        "Only showing models from configured providers. Use /login to add providers."
+    } else if scoped { "Scope: scoped" } else { "Scope: all" }
+    let menu = tui.Menu.new(move choices, title, initial)
+    menu.model_picker = true
+    menu.instructions = [("tui.select.confirm", "to select")]
+    if mode is .Scoped | .All {
+        menu.shortcuts.push(("app.models.save", .Save))
+        menu.instructions.push(("app.models.save", "to set as default"))
+        menu.tabs = true
+        if !a.scope.is_empty() { menu.instructions.push(("tui.input.tab", "scope (all/scoped)")) }
+    }
+    menu.instructions.push(("tui.select.cancel", "to cancel"))
+    menu
+}
+
+priv fn report_model(mut a: Agent, _source: str, save: bool = false) needs { App } fails { Problem } {
+    let m = a.model()?
+    notice(if save { "Default model: ${m.key()}" } else { "Model: ${m.id}" })?
+}
+
+priv fn model_refresh_status(a: Agent, failures: Vec<str>) -> str {
+    if a.catalog_ticket != 0 { return "Refreshing model catalogs…" }
+    if failures.is_empty() { return "" }
+    "Could not refresh ${std.text.join(failures, ", ")}. Searching cached models."
+}
+
+priv fn pick_model(mut a: Agent, initial: str) -> tui.Decision needs { App } fails { Problem } {
+    kernel.Dispatcher.dialog(true)
+    defer kernel.Dispatcher.dialog(false)
+    schedule_catalogs(mut a)
+    let mode = if a.scope.is_empty() { ModelList.All } else { ModelList.Scoped }
+    let menu = model_picker(a, mode)
+    let failures: Vec<str> = []
+    menu.status = model_refresh_status(a, failures)
+    if !initial.is_empty() { menu.restore(initial, "") }
+    loop {
+        if collect_catalogs(mut a, mut failures)? {
+            Display.models(a)
+            let current = if menu.current() is .Some(c) { c.key.clone() } else { "" }
+            let query = menu.query.value()
+            // An exact /model command can arrive before its catalog.
+            // Never commit a choice after the user has started editing it.
+            if !initial.is_empty() && initial == query && current.is_empty() &&
+                a.scope.is_empty() && exact_reference(a, initial) is .Some(hit) {
+                return .Accept { key: a.registry.models[hit.index].key() }
+            }
+            if a.scope.is_empty() { mode = .All }
+            menu = model_picker(a, mode)
+            menu.status = model_refresh_status(a, failures)
+            menu.restore(query, current)
+        }
+        let decision = Display.step_menu(mut menu)?
+        if decision is .Shortcut("tab") {
+            if a.scope.is_empty() { continue }
+            mode = if mode == .All { .Scoped } else { .All }
+            let query = menu.query.value()
+            menu = model_picker(a, mode)
+            menu.status = model_refresh_status(a, failures)
+            if !query.is_empty() { menu.restore(query, "") }
+            continue
+        }
+        if !(decision is .Pending) { return decision }
+    }
+}
+
+priv fn choose_model(mut a: Agent, pattern: str) needs { App } fails { Problem } {
+    if llama_enabled(a) && !a.options.offline && !offline_environment()
+        && llama_address(a.registry.auth).is_some() {
+        refresh_llama(mut a) catch { e => notice(e.message, "warning")? }
+    }
+    let save = false
+    let selected = if exact_reference(a, pattern) is .Some(hit) { hit } else {
+        let key = match pick_model(mut a, pattern)? {
+            .Accept { key, .. } => key.clone(),
+            .Run { op: .Save, key, .. } if !key.is_empty() => { save = true; key.clone() },
+            _ => return,
+        }
+        a.registry.select(key)?
+    }
+    a.select(selected)?
+    if save { persist_default(mut a, selected)? }
+    report_model(mut a, "set", save)?
+}
+
+/// Persisting an out-of-scope default must also make that model reachable
+/// on the next cycle and on the next launch. Retain patterns and overrides.
+priv fn persist_default(mut a: Agent, selection: Selection) needs { App } fails { Problem } {
+    let model = a.model()?
+    let key = model.key()
+    let extend = !a.scope.is_empty() && (a.scope.find_index { s => s.index == selection.index }).is_none()
+    let fields = wire.object([("defaultProvider", wire.string(model.provider)), ("defaultModel", wire.string(model.id))])
+    update_object(a.config.paths.global("settings.json")) { current =>
+        let overrides = fields.clone()
+        if extend && !a.config.effective.enabled_models.is_empty() {
+            let patterns = if !a.config.project.enabled_models.is_empty() { wire.items(wire.value(a.config.project.enabled_models)) }
+                else { wire.items(wire.field(current, "enabledModels")) }
+            let same = patterns.find_index { item => item is .Str(id) && std.text.lower(id) == std.text.lower(key) }
+            if !patterns.is_empty() && same.is_none() {
+                patterns.push(wire.string(key))
+                overrides = wire.overlay(fields, wire.object([("enabledModels", wire.array(move patterns))]))
+            }
+        }
+        wire.overlay(current, overrides)
+    }?
+    if extend {
+        let patterns = scope_patterns(a, a.config)
+        patterns.push(key.clone())
+        a.live_scope = .Some(move patterns)
+        a.scope.push(selection)
+        Display.models(a)
+    }
+    refresh_model_preferences(mut a.config, a.options)
+}
+
+priv fn choose_thinking(mut a: Agent, argument: str) needs { App } fails { Problem } {
+    let value = argument.clone()
+    if value.is_empty() {
+        let choices = [tui.Choice { key: t.name(), title: t.name(), checked: .Some(t == a.thinking) } for t in a.levels()]
+        let menu = tui.Menu.new(move choices, "Select thinking level", a.thinking.name())
+        let .Accept { key, .. } = Display.choose(move menu)? else { return }
+        value = key
+    }
+    let level = ai.Thinking.parse(value) ?? fail problem("Invalid thinking level: $value")
+    a.set_thinking(level)?
+    a.publish(.ThinkingLevelChanged(a.thinking))?
+    notice("Thinking level: ${a.thinking.name()}")?
+}
+

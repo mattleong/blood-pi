@@ -1,0 +1,137 @@
+namespace pi.workspace
+
+/// Trial the worker patch against a private index. A rejected three-way
+/// apply with no unmerged stages (e.g. a missing target) cannot be left
+/// for a successor to resolve. This path never touches the worker index.
+priv fn trial(g: Git, s: Space, fresh: str, carry: str) -> (str, Vec<str>)
+    needs { IO } fails { pi.agents.Failure } {
+    let name = "${s.dir}/index-${uuid()?}"
+    defer cleanup_index(name)
+    let scratch = Git { scratch: name.clone(), ..g.clone() }
+    let _ = scratch.run(["read-tree", fresh.clone()])?
+    let patch = git_patch(g, s.record.baseline, carry)?
+    if !patch.is_empty() {
+        let path = "$name.diff"
+        std.sys.Fs.write_atomic(path, patch.view_of()) catch { e => fail io(e) }
+        defer { std.sys.Fs.remove(path) ?? () }
+        let result = scratch.status(["apply", "--cached", "--3way", "--binary", "--whitespace=nowarn", path.clone()])?
+        if result.status != .Code(0) {
+            let unmerged = scratch.fields(["ls-files", "--unmerged", "-z"])?
+            if unmerged.is_empty() {
+                fail error("workspace_rebase_refused", "The parent checkout no longer accepts this patch. The worker and its review are unchanged.")
+            }
+            return merge(g, fresh, carry)?
+        }
+    }
+    (scratch.oid(["write-tree"])?, [])
+}
+
+/// Both synthetic commits have the old baseline as their unique common
+/// parent. Merge in the object database before touching the private checkout.
+priv fn merge(g: Git, fresh: str, carry: str) -> (str, Vec<str>) needs { std.sys.Process } fails { pi.agents.Failure } {
+    let result = g.status(["merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", fresh.clone(), carry.clone()])?
+    let refused = error("workspace_rebase_refused", "Cannot merge the proposal against the new baseline. Rebase needs Git 2.38 or newer.")
+    if result.status != .Code(0) && result.status != .Code(1) { fail refused }
+    let text = std.text.from_utf8(result.stdout) ?? fail refused
+    let fields = text.split("\0")
+    if fields.is_empty() || !oid(fields[0]) { fail refused }
+    let paths: Vec<str> = []
+    for i in 1..fields.len() {
+        let path = fields[i]
+        if path.is_empty() { break }
+        if !safe(path) { fail refused }
+        if !paths.contains(path) { paths.push(path.clone()) }
+    }
+    if result.status == .Code(1) && paths.is_empty() { fail refused }
+    (fields[0].clone(), paths)
+}
+
+pub struct Rebuild {
+    pub conflicts: Vec<str>,
+    previous: Capture,
+    index: std.bytes.Bytes,
+    head: str,
+    paths: Vec<str>,
+}
+
+pub fn Rebuild.restore(undo: Rebuild, s: Space) needs { IO } fails { pi.agents.Failure } {
+    let w = Git.at(s.worker())?
+    if identity(w.root)? != s.record.worker_identity { fail error("workspace_worker_changed", "Checkout identity changed during rebase.") }
+    install(w, s.dir, undo.previous.tree, undo.paths)?
+    let name = index_path(w)?
+    std.sys.Fs.write_atomic(name, undo.index.view_of()) catch { e => fail io(e) }
+    let _ = w.run(["update-ref", "--no-deref", "HEAD", undo.head.clone()])?
+}
+
+priv fn replace_files(w: Git, s: Space, undo: Rebuild, fresh: str, merged: str)
+    needs { IO } fails { pi.agents.Failure } {
+    let index = "${s.dir}/index-${uuid()?}"
+    defer cleanup_index(index)
+    let scratch = Git { scratch: index.clone(), ..w.clone() }
+    let _ = scratch.run(["read-tree", undo.previous.tree.clone()])?
+    let _ = scratch.run(["update-index", "--refresh"], "workspace_rebase_refused")?
+    let _ = scratch.run(["read-tree", "-m", "-u", undo.previous.tree.clone(), merged.clone()], "workspace_rebase_refused")?
+    let _ = w.run(["read-tree", fresh.clone()])?
+    let _ = w.run(["update-ref", "--no-deref", "HEAD", fresh.clone(), undo.head.clone()])?
+}
+
+pub fn Space.rebase(mut s: Space, hooks: pi.agents.Hooks, run_id: str) -> Rebuild needs { IO, pi.Progress } fails { pi.agents.Failure } {
+    let g = Git.at(s.record.source_root)?
+    s.verify(g)?
+    let w = Git.at(s.worker())?
+    if w.status(["symbolic-ref", "--quiet", "HEAD"])?.status != .Code(1) {
+        fail error("workspace_rebase_refused", "Rebase requires a detached worker checkout.")
+    }
+    let head = w.oid(["rev-parse", "--verify", "HEAD"])?
+    let old = capture(w.root, s.dir, true, s.record.included_paths)?
+    let parent = capture(g.root, s.dir, false, [])?
+    let id = s.record.workspace_id
+    let base = s.record.baseline
+    verify_submodules(g, base, old.tree)?
+    verify_submodules(g, base, parent.tree)?
+    let carry = g.commit(old.tree, base, id, .RebaseWorker)?
+    let fresh = g.commit(parent.tree, base, id, .RebaseBase)?
+    let (merged, conflicts) = trial(g, s, fresh, carry)?
+    let paths = difference(g, old.tree, merged)?
+    verify_flags(w, paths)?
+    let tracked = entries(w, old.tree)?
+    for path in paths {
+        real_parents(w.root, path)?
+        if !tracked.contains(path) && (try std.sys.Fs.lstat(std.path.join(w.root, path))).is_ok() {
+            fail error("workspace_rebase_refused", "Would overwrite a local file at ${pi.tui.line(path)}.")
+        }
+    }
+    let worker_index = index_path(w)?
+    let index = std.sys.Fs.read_regular_bounded_nofollow(worker_index, 268435456) catch { e => fail io(e) }
+    let undo = Rebuild { head, paths, previous: old, conflicts, index }
+    errdefer { undo.restore(s) ?? () }
+    replace_files(w, s, undo, fresh, merged)?
+    s.hook(hooks, true, .Worker, w.root, run_id)?
+    s.verify(g)?
+    let check = capture(w.root, s.dir, true, s.record.included_paths)?
+    if check.tree != merged { fail error("workspace_rebase_refused", "Rebase setup changed the merged files. Capture retained at refs/pi/workspaces/$id/rebase-worker.") }
+    checkpoint()?
+    s.record.baseline = fresh
+    undo
+}
+
+/// A failed directory sync can happen after a successful rename. Establish
+/// which baseline the record actually names before undoing any files.
+pub fn Space.recover(s: Space, undo: Option<Rebuild>) needs { IO } fails { pi.agents.Failure } {
+    let uncertain = error("workspace_recovery", "Check the saved record before recovering refs/pi/workspaces/${s.record.workspace_id}/rebase-worker.")
+    let base = std.path.parent(s.dir) ?? fail uncertain
+    let saved = Space.read(base, s.record.workspace_id, s.record.source_root) ?? fail uncertain
+    if saved.record.run_id != s.record.run_id || saved.record.baseline != s.record.baseline ||
+        saved.record.status != s.record.status || saved.record.epoch != s.record.epoch {
+        let prior = s.clone()
+        if (try prior.write()).is_err() {
+            let check = Space.read(base, s.record.workspace_id, s.record.source_root) ?? fail uncertain
+            if check.record.run_id != s.record.run_id || check.record.baseline != s.record.baseline { fail uncertain }
+        }
+    }
+    if undo is .Some(rebuilt) {
+        rebuilt.restore(s) catch {
+            err => fail error("workspace_recovery", "${err.message} Worker snapshot: refs/pi/workspaces/${s.record.workspace_id}/rebase-worker."),
+        }
+    }
+}

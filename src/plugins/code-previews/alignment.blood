@@ -1,0 +1,162 @@
+namespace pi.previews
+
+pub struct Line {
+    pub sign: str,
+    pub prefix: str,
+    pub text: str,
+    pub marks: Vec<pi.tui.Span> = [],
+}
+
+pub fn Line.parse(row: str) -> Line {
+    if row.is_empty() || !(row.byte(0) is '+' | '-' | ' ') { return Line { sign: "", prefix: "", text: row.clone() } }
+    let index: u64 = 1
+    while index < row.len() && row.byte(index) == ' ' { index += 1 }
+    let a = index
+    while index < row.len() && std.text.is_ascii_digit(row.byte(index)) { index += 1 }
+    if index > a && index < row.len() && row.byte(index) == ' ' { index += 1 }
+    else { index = 1 }
+    Line { sign: row[..1].clone(), prefix: row[..index].clone(), text: row[index..].clone() }
+}
+
+pub fn Line.changed(row: Line) -> bool { row.sign is "+" | "-" }
+
+@derive(Copy)
+priv struct Candidate {
+    index: u64 = 0,
+    score: u64 = 0,
+    next: u64 = 0,
+}
+
+priv fn consider(mut candidate: Candidate, other: u64, score: u64) {
+    if score > candidate.score {
+        candidate.next = candidate.score
+        candidate.score = score
+        candidate.index = other
+    } else if score > candidate.next { candidate.next = score }
+}
+
+priv fn strong(c: Candidate) -> bool {
+    c.score >= 275 && c.score > c.next + 70 && c.score * 5 >= c.next * 6
+}
+
+priv struct Features {
+    tokens: Vec<Term>,
+    values: Vec<(str, u64)> = [],
+    weight: u64 = 0,
+    best: Candidate = Candidate {},
+}
+
+priv fn feature(mut line: Features, mut seen: Set<str>, move text: str, weight: u64) {
+    if !seen.insert(text.clone()) { return }
+    line.weight += weight
+    line.values.push((text, weight))
+}
+
+priv fn features(text: str) -> Features {
+    let words = terms(text)
+    let f = Features { tokens: [] }
+    let seen = Set.new<str>()
+    let prior = ""
+    for word in words {
+        let token = std.text.lower(word.text)
+        feature(mut f, mut seen, token.clone(), word.weight)
+        if word.weight > 1 && !prior.is_empty() { feature(mut f, mut seen, "$prior\0$token", 5) }
+        if word.weight > 1 { prior = token }
+    }
+    f.tokens = words
+    f
+}
+
+/// Build an inverted index over inserted terms. At most 32 candidates
+/// per feature keeps repetitive generated files out of a quadratic path.
+/// Reciprocal matches allow reordered lines without forcing a pairing.
+priv fn align(mut rows: Vec<Line>, start: u64, end: u64, smart: bool, mut cells: u64) {
+    let size = end - start
+    if cells == 0 || size < 2 || size > 2048 { return }
+    let parts: Vec<Features> = []
+    let index = Map.new<str, Vec<u64>>()
+    let additions: u64 = 0
+    let features_left: u64 = 32768
+    for i in 0..size {
+        let row = rows[start + i]
+        let f = features(row.text)
+        if f.values.len() > features_left { return }
+        features_left -= f.values.len()
+        if row.sign == "+" {
+            additions += 1
+            for (text, _) in f.values { index.push_entry(text.clone(), i) }
+        }
+        parts.push(move f)
+    }
+    if additions == 0 || additions == size { return }
+    let hits = [0u64 for _ in 0..size]
+    for i in 0..size {
+        if rows[start + i].sign != "-" { continue }
+        let candidates: Vec<u64> = []
+        for (text, weight) in parts[i].values {
+            let locations = index.get_view(text) ?? continue
+            let count = locations.len()
+            if count > 32 { continue }
+            let rarity = if count == 1 { 4 } else if count <= 3 { 3 } else { 2 }
+            for j in 0..count {
+                let k = locations[j]
+                if hits[k] == 0 { candidates.push(k) }
+                hits[k] += weight * rarity
+            }
+        }
+        for k in candidates {
+            let total = parts[i].weight + parts[k].weight
+            let score = hits[k] * 500 / std.num.max(1, total)
+            consider(mut parts[i].best, k, score)
+            consider(mut parts[k].best, i, score)
+            hits[k] = 0
+        }
+    }
+    for i in 0..size {
+        if rows[start + i].sign != "-" { continue }
+        let best = parts[i].best
+        let k = if size == 2 { 1 - i } else {
+            if !strong(best) { continue }
+            let reciprocal = parts[best.index].best
+            if reciprocal.index != i || !strong(reciprocal) { continue }
+            best.index
+        }
+        let left = parts[i].tokens
+        let right = parts[k].tokens
+        let cost = (left.len() + 1) * (right.len() + 1)
+        if cost > cells { continue }
+        cells -= cost
+        let change = emphasis(left, right, smart)
+        rows[start + i].marks = change.removed
+        rows[start + k].marks = change.added
+    }
+}
+
+pub fn aligned(text: str, limit: u64, mode: str) -> Vec<Line> {
+    let lines = text.split("\n")
+    let n = std.num.min(limit, lines.len())
+    let rows = [Line.parse(lines[i]) for i in 0..n]
+    if mode == "off" || text.len() > 400_000 { return rows }
+    let cells: u64 = 1_000_000
+    let i: u64 = 0
+    while i < n && cells > 0 {
+        if !rows[i].changed() { i += 1; continue }
+        let start = i
+        while i < n && rows[i].changed() { i += 1 }
+        if i == n && i < lines.len() && Line.parse(lines[i]).changed() { break }
+        align(mut rows, start, i, mode == "smart", mut cells)
+    }
+    rows
+}
+
+test "reordered lines pair across a block, ambiguous and clipped lines stay plain" {
+    let sample = "- 1 const beforeCount = 123\n- 2 const afterCount = 456\n+ 1 const afterCount = 457\n+ 2 const beforeCount = 124\n  3 Context"
+    let rows = aligned(sample, 6, "all")
+    assert rows[0].text == "const beforeCount = 123"
+    assert rows[0].marks == [pi.tui.Span { start: 22, end: 23 }]
+    assert rows[2].marks == [pi.tui.Span { start: 21, end: 22 }]
+    for row in aligned(sample, 3, "all") { assert row.marks.is_empty() }
+    let duplicate = "-1 fn alpha()\n-2 fn alpha()\n+1 fn beta()\n+2 fn beta()"
+    for row in aligned(duplicate, 4, "all") { assert row.marks.is_empty() }
+    for row in aligned(sample, 6, "off") { assert row.marks.is_empty() }
+}

@@ -1,0 +1,238 @@
+namespace pi.previews
+
+/// Only the registered alias is known for a call inside CodeMode.
+/// Preserve its exact spelling. A shortened name cannot be inverted.
+priv fn nested_remote(name: str) -> Option<str> {
+    if !name.starts_with("mcp__") || name.len() > 64 || name.len() == 64 && matches(r#"_[0-9a-f]{8}$"#, name) { return .None }
+    let parts = captured(name, r#"^mcp__([A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*)__([A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*)$"#) ?? return .None
+    let server = parts.text(name, 1) ?? return .None
+    let tool = parts.text(name, 2) ?? return .None
+    .Some("$server / $tool")
+}
+
+priv fn resource_label(name: str) -> str {
+    match name {
+        "read_mcp_resource" => "MCP read resource", "list_mcp_resources" => "MCP list resources",
+        "list_mcp_resource_templates" => "MCP list templates", _ => "",
+    }
+}
+
+priv fn Arguments.field(a: Arguments, key: str) -> str {
+    let text = pi.wire.text(a.fields, key)
+    if !text.is_empty() && key == a.partial { text.push("…") }
+    text
+}
+
+priv fn nested_task(a: Arguments) -> (str, str) {
+    let action = if a.partial == "action" { "" } else { a.field("action") }
+    let subject = match action {
+        "start" => {
+            let name = a.field("name")
+            if name.is_empty() { a.field("command") } else { name }
+        },
+        "wait" if a.field("until") == "exit" => "for exit",
+        "wait" if a.field("until") == "output" && !a.field("contains").is_empty() => "for \"${a.field("contains")}\"",
+        "list" if a.field("state") is "active" | "completed" => a.field("state"),
+        _ => "",
+    }
+    ("task ${action.replace("_", " ")}".trim(), subject)
+}
+
+priv fn target(child: Child, policy: Policy) -> (str, str) {
+    let name = child.name
+    if nested_remote(name) is .Some(subject) { return ("MCP call", subject) }
+    let resource = resource_label(name)
+    let label = if resource.is_empty() { tool_title(name) } else { resource.clone() }
+    let .Some(a) = child.preview else { return (label, "") }
+    if !resource.is_empty() {
+        let server = a.field("server")
+        let uri = if name == "read_mcp_resource" { a.field("uri") } else { "" }
+        if server.is_empty() || uri.is_empty() { return (label, "$server$uri") }
+        return (label, "$server / $uri")
+    }
+    if name == "background_task" { return nested_task(a) }
+    let path = a.field("path")
+    if path.is_empty() { path = a.field("file_path") }
+    let shown = path_label(policy, path)
+    let subject = match name {
+        "read" => {
+            let range = if a.partial == "offset" { "" }
+                else if a.partial == "limit" { read_range(pi.wire.without(a.fields, "limit")) }
+                else if a.complete || numeric_arg(a.fields, "offset").is_some() { read_range(a.fields) } else { "" }
+            if !shown.is_empty() { shown.push(range) }
+            shown
+        },
+        "write" | "edit" => shown,
+        "ls" => if shown.is_empty() && a.complete { "." } else { shown },
+        "find" | "grep" => {
+            let pattern = a.field("pattern")
+            if pattern.is_empty() && name == "find" && a.complete { pattern = "*" }
+            if shown.is_empty() && a.complete { shown = "." }
+            if shown.is_empty() || pattern.is_empty() { "$pattern$shown" } else { "$pattern in $shown" }
+        },
+        "bash" => a.field("command"),
+        _ => "",
+    }
+    (label, subject)
+}
+
+pub fn Child.label(child: Child, policy: Policy) -> (str, str) {
+    let (title, subject) = target(child, policy)
+    (pi.kernel.clipped(pi.plugins.redact(pi.tui.line(title)), 100), pi.kernel.clipped(pi.tui.line(subject), 200))
+}
+
+pub fn Child.arguments(child: Child) -> str {
+    if child.args is "" | "{}" | "[]" { return "" }
+    let .Some(a) = child.preview else { return child.args.clone() }
+    if !a.complete || a.text.contains("[REDACTED]") || a.fields.encode() != a.text { return a.text.clone() }
+    for key in pi.wire.keys(a.fields) {
+        let included = match child.name {
+            "bash" => key == "command",
+            "read" => key is "path" | "file_path" | "offset" | "limit",
+            "find" | "grep" => key is "path" | "pattern",
+            "ls" => key == "path",
+            _ => false,
+        }
+        if !included { return a.text.clone() }
+        let item = pi.wire.field(a.fields, key)
+        if item is .Str(text) {
+            if pi.kernel.units(text) > 200 || text != std.text.join(std.text.split_whitespace(text), " ") { return a.text.clone() }
+        } else if item.as_f64().is_none() { return a.text.clone() }
+    }
+    ""
+}
+
+priv fn Child.scope(child: Child, policy: Policy) -> str {
+    if child.name == "ls" { return "" }
+    let .Some(a) = child.preview else { return "" }
+    if !a.complete { return "" }
+    let path = a.field("path")
+    if a.fields.get_view("file_path").is_some() {
+        let alias = a.field("file_path")
+        if a.fields.get_view("path").is_some() && path != alias { return "" }
+        if child.name == "read" { path = alias }
+    }
+    if path.is_empty() || path != path.trim() || path.contains("://") || path.contains("[REDACTED]") { return "" }
+    let parts: Vec<str> = []
+    let shown = path_label(policy, path)
+    for item in shown.split("/") {
+        if item == ".." { return "" }
+        if !item.is_empty() && item != "." { parts.push(item.clone()) }
+    }
+    if child.name == "read" && !parts.is_empty() { parts.truncate(parts.len() - 1) }
+    let scope = std.text.join(parts, "/")
+    if scope.is_empty() || scope == "~" { return "" }
+    if shown.starts_with("/") { "/$scope" } else { scope }
+}
+
+pub fn Child.issue(c: Child) -> Option<Issue> {
+    if c.state != .Error { return .None }
+    let reason = c.error
+    let message = ""
+    if c.name == "bash" && finished_shell(reason) is .Some(exit) { message = exit.message }
+    if rejection(reason) is .Some(r) { message = r.reason }
+    if message.is_empty() {
+        let s = Summary { action: "", state: .Error }
+        file_issue(mut s, reason, false)
+        if !s.issues.is_empty() { message = s.issues[0].message.clone() }
+    }
+    if message.is_empty() { message = pi.plugins.quote(reason).line }
+    if message.is_empty() { message = "The nested call failed" }
+    let detail = if message == reason { "" } else { reason.clone() }
+    .Some(Issue { message, state: .Error, detail })
+}
+
+pub struct Branch {
+    pub start: u64,
+    pub count: u64,
+    pub state: State,
+    pub label: str,
+    pub subject: str,
+}
+
+pub struct Branches {
+    pub items: Vec<Branch> = [],
+}
+
+priv fn state_at(c: Child, settled: bool) -> State {
+    if settled && c.state == .Running { .Unconfirmed } else { c.state }
+}
+
+priv fn routine(c: Child, settled: bool) -> bool { c.routine && state_at(c, settled) is .Ok | .Running }
+
+priv fn branch(calls: Vec<Child>, start: u64, end: u64, policy: Policy, settled: bool) -> Branch {
+    let first = calls[start]
+    let state = state_at(first, settled)
+    if end == start + 1 {
+        let (label, subject) = first.label(policy)
+        return Branch { start, count: 1, state, label, subject }
+    }
+    let scope = first.scope(policy)
+    for j in start + 1..end {
+        if state_at(calls[j], settled) == .Running { state = .Running }
+        if !scope.is_empty() && scope != calls[j].scope(policy) { scope = "" }
+    }
+    let count = end - start
+    let noun = match first.name { "read" => "reads", "ls" => "listings", _ => "searches" }
+    let subject = if scope.is_empty() { "" } else { "in $scope" }
+    Branch { start, count, state, label: "$count $noun", subject }
+}
+
+pub fn tool_title(name: str) -> str {
+    match name {
+        "ls" => "list", "grep" => "search", "tool_search" => "find tools",
+        "background_task" => "task", "agent_start" => "start agent", "agent_await" => "await agent",
+        "agent_lifecycle" => "agent", "agent_profiles" => "agent profiles", "agent_read" => "inspect agents",
+        "agent_worktree" => "worktree", "agent_send" => "message agent", "agent_contact_parent" => "contact parent",
+        "agent_message" => "agent message", "agent_report" => "agent report", "agent_question" => "agent question",
+        "subagents_stopped" => "subagents stopped", "subagent_update" => "subagent update",
+        "shared_checkout" => "shared checkout", "ask_user" => "ask", "ask_user_async" => "ask asynchronously",
+        "ask_user_async_control" => "question", "ask_user_answers" => "answers", "session_list" => "list sessions",
+        "session_read" => "read session", "session_send" => "message session", "session_message" => "session message",
+        "openai_image" => "OpenAI image", _ => name.clone(),
+    }
+}
+
+@derive(Copy)
+pub enum TreeView { Live, Settled, ExpandedLive, Expanded }
+
+/// Keep every inspected call in submission order. Only routine groups
+/// may collapse, and never across an uninspected record.
+pub fn Tree.branches(t: Tree, p: Policy, view: TreeView) -> Branches {
+    let settled = view is .Settled | .Expanded
+    let expanded = view is .Expanded | .ExpandedLive
+    let group = !expanded && t.complete()
+    let items: Vec<Branch> = []
+    let i: u64 = 0
+    while i < t.children.len() {
+        let start = i
+        i += 1
+        if group && routine(t.children[start], settled) {
+            while i < t.children.len() && t.children[i].name == t.children[start].name && routine(t.children[i], settled) { i += 1 }
+        }
+        items.push(branch(t.children, start, i, p, settled))
+    }
+    Branches { items }
+}
+
+test "group only adjacent inspections with trustworthy scope and keep every call available" {
+    let policy = Policy { cwd: "/work" }
+    let doc = std.json.Value.parse(r#"{"calls":[
+        {"id":"1","name":"read","args":"{\"path\":\"src/a\",\"limit\":4,\"offset\":\"2\"}","status":"ok"},
+        {"id":"2","name":"read","args":"{\"file_path\":\"/work/src/b\"}","status":"ok"},
+        {"id":"3","name":"read","args":"{\"path\":\"src/c\"}","status":"ok","cost":0},
+        {"id":"4","name":"read","args":"{\"path\":\"src/d\"}","status":"running"},
+        {"id":"5","name":"read","args":"{\"path\":\"test/a\"}","status":"ok"},
+        {"id":"6","name":"read","args":"{\"path\":\"test/b\"}","status":"ok","durationMs":1000}
+    ]}"#)?
+    let t = Tree.decode(doc)
+    let live = t.branches(policy, .Live)
+    assert live.items.len() == 4
+    assert live.items[0].subject == "in src" && live.items[0].label == "2 reads"
+    assert live.items[2].state == .Running && live.items[2].subject.is_empty()
+    let full = t.branches(policy, .Expanded)
+    assert full.items.len() == 6 && full.items[0].subject == "src/a:2-5" && full.items[3].state == .Unconfirmed
+    t.rejected = 1
+    let compact = t.branches(policy, .Settled)
+    assert compact.items.len() == 6 && compact.items[0].count == 1
+}

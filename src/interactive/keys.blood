@@ -1,0 +1,179 @@
+namespace pi
+
+pub enum UserAction {
+    None,
+    Quit,
+    Abort,
+    Submit { prompt: Prompt, follow: bool },
+    Shortcut { key: str },
+    Command { name: str },
+    Suspend,
+    External,
+    Copy { text: str },
+    RestoreQueue,
+    ResumeInput { steering: bool },
+    Navigate { selection: TreeSelection },
+}
+
+priv fn submit_input(mut p: Panel, follow: bool) -> UserAction {
+    if p.editor.text.trim().is_empty() && p.attached.is_empty() { return .None }
+    let text = p.editor.take().trim()
+    let images = std.mem.take(mut p.attached)
+    p.viewport.bottom()
+    p.completion.close()
+    .Submit { prompt: Prompt { text, images }, follow }
+}
+
+priv fn clear_editor(mut p: Panel) {
+    p.editor.reset()
+    p.completion.close()
+    p.attached.clear()
+}
+
+pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs { tui.Dictionary, std.sys.Clock, std.sys.Fs, std.sys.Env, clipboard.Reader } {
+    p.dirty = true
+    let now = std.sys.Clock.now()
+    if input is .Mouse(event) {
+        if !p.full { return .None }
+        if event.button == .Right { start_paste(mut p, .TextOnly); return .None }
+        if p.viewport.toggle_tool(mut p.chat, event) { return .None }
+        if p.viewport.mouse(event, p.chat, p.settings, now) is .Some(text) { return .Copy(text) }
+        return .None
+    }
+    let key = input.name()
+    if p.keys.matches("tui.input.copy", key) && p.viewport.selection(p.chat) is .Some(text) {
+        p.viewport.clear_selection()
+        return .Copy(text)
+    }
+    if input is .Key(_) | .Text(_) | .RepeatKey(_) | .RepeatText(_) | .Paste(_) { p.viewport.clear_selection() }
+    if key == "eof" { return .Quit }
+    if p.full && p.viewport.handle(input, p.keys) { return .None }
+    if p.keys.matches("app.clear", key) {
+        clear_editor(mut p)
+        if p.last_clear > 0 && now - p.last_clear < 500_000_000 { return .Quit }
+        p.last_clear = now
+        return .None
+    }
+    if p.keys.matches("app.exit", key) && p.editor.text.is_empty() { return .Quit }
+    if p.keys.matches("app.interrupt", key) {
+        if p.completion.active() { p.completion.close(); return .None }
+        if busy { return .Abort }
+        if p.editor.text.starts_with("!") { clear_editor(mut p); return .None }
+        if !p.viewport.follow { p.viewport.bottom(); return .None }
+        if p.editor.text.is_empty() && p.last_escape != 0 && now - p.last_escape < 500_000_000 {
+            p.last_escape = 0
+            let name = p.settings.double_escape_action
+            if name == "tree" || name == "fork" { return .Command(name.clone()) }
+        }
+        p.last_escape = now
+        return .None
+    }
+    p.last_escape = 0
+    p.last_clear = 0
+    match p.completion.handle(mut p.editor, key, p.keys, p.source, p.settings.autocomplete_max_visible) {
+        .Handled => return .None,
+        .Submit => return submit_input(mut p, false),
+        .Pass => {},
+    }
+    if p.keys.matches("app.message.followUp", key) { return submit_input(mut p, true) }
+    if p.keys.matches("tui.input.submit", key) {
+        if p.editor.at > 0 && p.editor.text.byte(p.editor.at - 1) == '\\' {
+            p.editor.replace(p.editor.at - 1, p.editor.at, "\n")
+            return .None
+        }
+        return submit_input(mut p, false)
+    }
+    if p.keys.matches("app.message.dequeue", key) { return .RestoreQueue }
+    if p.keys.matches("app.tools.expand", key) {
+        p.chat.toggle_all()
+        p.chat.note(if p.chat.expanded { "Tool output: expanded" } else { "Tool output: collapsed" })
+        return .None
+    }
+    if p.keys.matches("app.thinking.toggle", key) {
+        p.chat.hide_thinking = !p.chat.hide_thinking
+        p.chat.invalidate()
+        return .Command("toggle-thinking")
+    }
+    if p.keys.matches("app.editor.external", key) { return .External }
+    if p.keys.matches("app.clipboard.pasteImage", key) { start_paste(mut p, .All); return .None }
+    if p.keys.matches("app.suspend", key) { return .Suspend }
+    if p.keys.matches("app.message.copy", key) { return .Command("copy") }
+    if p.keys.matches("app.model.select", key) { return .Command("model") }
+    if p.keys.matches("app.model.cycleForward", key) { return .Command("cycle-model") }
+    if p.keys.matches("app.model.cycleBackward", key) { return .Command("previous-model") }
+    if p.keys.matches("app.thinking.cycle", key) { return .Command("cycle-thinking") }
+    if p.keys.matches("app.thinking.save", key) { return .Command("save-thinking") }
+    let session = p.keys.action("app.session", key)
+    if session is "new" | "tree" | "fork" | "resume" { return .Command(session) }
+    let height = std.num.max(1, p.viewport.height)
+    let scroll = if p.full { p.keys.action("tui.altScreen", key) } else { "" }
+    match scroll {
+        "pageUp" => p.viewport.scroll(true, height),
+        "pageDown" => p.viewport.scroll(false, height),
+        "halfPageUp" => p.viewport.scroll(true, (height + 1) / 2),
+        "halfPageDown" => p.viewport.scroll(false, (height + 1) / 2),
+        "lineUp" => p.viewport.scroll(true, 1),
+        "lineDown" => p.viewport.scroll(false, 1),
+        "top" => p.viewport.scroll(true, p.viewport.top),
+        "bottom" => p.viewport.bottom(),
+        "previousPrompt" => p.viewport.move_prompt(p.chat, true),
+        "nextPrompt" => p.viewport.move_prompt(p.chat, false),
+        "search" => { if p.full { p.completion.close(); p.viewport.start_search() } },
+        _ => {
+            if p.editor.handle(input, p.keys, input_width(p, p.size), p.size.rows) {
+                p.completion.edited(p.editor, p.source, input, p.keys)
+            }
+            else if input is .Key(name) | .RepeatKey(name) { return .Shortcut(name.clone()) }
+        },
+    }
+    .None
+}
+
+/// Keep active jobs and transient UI on their usual clocks. Once the
+/// editor is settled, only the next scheduled footer change needs a timer.
+priv fn editor_wait(p: Panel, busy: bool) -> u64 needs { std.sys.Clock } {
+    if busy { return 0 }
+    if !p.busy.is_empty() || p.activity.counts.active > 0 { return 100 }
+    if p.watching || !p.tty.wakes_on_resize() || p.viewport.fading() ||
+            p.activity_rows.due != std.u64.MAX || !p.activity.failures.is_empty() { return 200 }
+    let due = p.quota_meter.deadline()
+    if p.cosmic && p.repo.active() && p.repo.ticket == 0 { due = std.num.min(due, p.repo.due) }
+    let now = std.sys.Clock.now()
+    if due <= now { return 0 }
+    std.num.min(5000, 1 + (due - now - 1) / 1_000_000)
+}
+
+pub fn Panel.next(mut p: Panel, busy: bool) -> UserAction needs { tui.Console, std.sys.Env, std.sys.Random, clipboard.Reader, cosmic.Probes, openai.Subscriptions, intercom.Hub } fails { Problem } {
+    // A selected navigation is a barrier. Cancellation may still be
+    // draining provider events. Leave subsequent input in order for the
+    // restored editor, including a clear or paste sent in the same batch.
+    if busy && (p.after_turn.find_index { a => a is .Navigate(_) }).is_some() { return .None }
+    if !busy && !p.after_turn.is_empty() { return p.after_turn.remove(0) ?? .None }
+    if !busy && std.mem.take(mut p.resume_input) is .Some(steering) { return .ResumeInput(steering) }
+    let edited = false
+    while !p.exiting {
+        if p.quota_meter.tick() { p.quota() }
+        if p.cosmic && p.repo.active() && p.repo.update(std.sys.Clock.now()) { p.footer_width = 0; p.dirty = true }
+        if p.index >= p.pending.len() && p.completion.tick(mut p.editor, p.source) { p.dirty = true }
+        // Coalesce the full input batch. Never make local editor feedback
+        // wait behind a streaming token's rate limit.
+        // A busy read is nonblocking. Include a ready key in this frame
+        // instead of first painting the previous editor beneath a token.
+        let read_first = busy && !edited && p.paste_ticket == 0
+        if !read_first { p.draw(p.dirty && p.index >= p.pending.len() && (edited || !busy))? }
+        let delay = editor_wait(p, busy)
+        if p.paste_ticket != 0 {
+            if !poll_paste(mut p, busy)? { return .None }
+            edited = true
+            continue
+        }
+        let next = p.read(p.completion.wait(delay))?
+        if read_first && next.is_none() { p.draw()? }
+        if next is .Some(input) {
+            edited = true
+            let action = p.key(input, busy)
+            if !(action is .None) { return action }
+        } else if busy || p.watching || p.tty.take_notification() || p.intercom != 0 && intercom.Hub.pending(p.intercom) { return .None }
+    }
+    .Quit
+}

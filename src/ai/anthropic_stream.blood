@@ -1,0 +1,85 @@
+namespace pi.ai
+
+priv fn anthropic_usage(mut s: Stream, m: Model, delta: std.json.Value) {
+    let u = s.message.usage.clone()
+    u.input = pi.wire.count(delta, "input_tokens", u.input)
+    u.output = pi.wire.count(delta, "output_tokens", u.output)
+    u.cache_read = pi.wire.count(delta, "cache_read_input_tokens", u.cache_read)
+    u.cache_write = pi.wire.count(delta, "cache_creation_input_tokens", u.cache_write)
+    let creation = pi.wire.field(delta, "cache_creation")
+    u.long_writes = .Some(pi.wire.count(creation, "ephemeral_1h_input_tokens", u.long_writes ?? 0))
+    u.price(m.cost)
+    s.message.usage = u
+}
+
+priv fn anthropic_start(mut s: Stream, key: str, block: std.json.Value) needs { pi.Progress } {
+    match pi.wire.text(block, "type") {
+        "text" => s.text(key, pi.wire.text(block, "text"), true),
+        "thinking" => {
+            s.thinking(key, pi.wire.text(block, "thinking"), true)
+            s.signature(key, pi.wire.text(block, "signature"))
+        },
+        "redacted_thinking" => {
+            s.thinking(key, "", true)
+            s.signature(key, pi.wire.text(block, "data"), true)
+        },
+        "tool_use" => {
+            let input = pi.wire.field(block, "input")
+            let chunk = if input.is_object() && !pi.wire.keys(input).is_empty() { input.encode() } else { "" }
+            s.call(key, .{ id: pi.wire.text(block, "id"), name: pi.wire.text(block, "name"), chunk })
+        },
+        _ => {},
+    }
+}
+
+priv fn anthropic_stop(mut s: Stream, raw: str) {
+    match raw {
+        "end_turn" | "stop_sequence" | "pause_turn" => s.stop(.Stop, raw),
+        "max_tokens" | "model_context_window_exceeded" => s.stop(.Length, raw),
+        "tool_use" => s.stop(.ToolUse, raw),
+        "" => {},
+        _ => { s.stop(.Error, raw); s.message.error_message = "Provider stop_reason: $raw" },
+    }
+}
+
+pub fn anthropic_event(mut s: Stream, m: Model, data: std.json.Value) -> bool needs { pi.Progress, std.sys.Clock } fails { pi.Problem } {
+    let key = "part.${pi.wire.count(data, "index")}"
+    match pi.wire.text(data, "type") {
+        "message_start" => {
+            let raw = pi.wire.field(data, "message")
+            s.response(m, pi.wire.text(raw, "id"), pi.wire.text(raw, "model"))
+            input_transformations(mut s, raw, true)
+            anthropic_usage(mut s, m, pi.wire.field(raw, "usage"))
+        },
+        "content_block_start" => anthropic_start(mut s, key, pi.wire.field(data, "content_block")),
+        "content_block_delta" => {
+            let delta = pi.wire.field(data, "delta")
+            match pi.wire.text(delta, "type") {
+                "text_delta" => s.text(key, pi.wire.text(delta, "text")),
+                "thinking_delta" => s.thinking(key, pi.wire.text(delta, "thinking")),
+                "signature_delta" => s.signature(key, pi.wire.text(delta, "signature")),
+                "input_json_delta" => s.call(key, .{ chunk: pi.wire.text(delta, "partial_json") }),
+                _ => {},
+            }
+        },
+        "content_block_stop" => s.close(key),
+        "message_delta" => {
+            input_transformations(mut s, data, true)
+            anthropic_usage(mut s, m, pi.wire.field(data, "usage"))
+            anthropic_stop(mut s, pi.wire.text(pi.wire.field(data, "delta"), "stop_reason"))
+        },
+        "message_stop" => return false,
+        "message" => {
+            s.response(m, pi.wire.text(data, "id"), pi.wire.text(data, "model"))
+            let parts = pi.wire.items(pi.wire.field(data, "content"))
+            for i in 0..parts.len() { anthropic_start(mut s, "part.$i", parts[i]) }
+            input_transformations(mut s, data, true)
+            anthropic_usage(mut s, m, pi.wire.field(data, "usage"))
+            anthropic_stop(mut s, pi.wire.text(data, "stop_reason"))
+            return false
+        },
+        "error" => fail provider_error(data),
+        _ => {},
+    }
+    true
+}

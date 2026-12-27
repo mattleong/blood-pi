@@ -1,0 +1,48 @@
+namespace pi.intercom
+
+pub enum Response {
+    Delivered(Identity, Disposition),
+    Read(Identity, Last),
+    Uncertain(Identity, Fault),
+    Refused(Refusal, Option<Identity>),
+}
+
+priv fn attempt(address: Address, to: str, request: Request) -> Response needs { Browser } fails { pi.Problem } {
+    let record = match move resolve(address, to)? {
+        .Target(r) => r,
+        .Refused(code, session) => return .Refused(code, move session),
+    }
+    let session = record.identity()
+    let result = try call(record, address.registry.uid, request)
+    match move result {
+        .Ok(.Delivered(how)) => .Delivered(move session, how),
+        .Ok(.Last(message)) => .Read(move session, move message),
+        .Ok(.Refused(code)) => .Refused(code, .Some(move session)),
+        .Err(.Cancelled) => fail pi.problem("Intercom request cancelled."),
+        .Err(fault) if fault.uncertain() && request is .Deliver(_) => .Uncertain(move session, fault),
+        .Err(fault) => {
+            if dead(record.pid, record.started) { return .Refused(.SessionNotFound, .None) }
+            let code: Refusal = if fault.silent() { .SessionUnresponsive } else { .SessionUnreachable }
+            .Refused(code, .Some(move session))
+        },
+        _ => .Refused(.SessionUnavailable, .Some(move session)),
+    }
+}
+
+/// A reloading peer can disappear briefly. Retry once only after definite
+/// non-delivery, and resolve the id again so the new instance is challenged.
+priv fn send_or_read(address: Address, to: str, text: Option<str>) -> Response needs { Browser } fails { pi.Problem } {
+    let request: Request = if text is .Some(body) {
+        if !fits(body, MAX_MESSAGE) { return .Refused(.SessionMessageTooLong, .None) }
+        .Deliver(Inbound { from: address.me.clone(), message_id: random(16)?, text: body.clone() })
+    } else { .ReadLast }
+    let first = attempt(address, to, request)?
+    if first is .Refused(code, _) && code is .SessionNotFound | .SessionUnreachable | .SessionUnavailable {
+        for _ in 0..25 {
+            if pi.Progress.cancelled() { fail pi.problem("Intercom request cancelled.") }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        return attempt(address, to, request)?
+    }
+    first
+}

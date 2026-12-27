@@ -1,0 +1,155 @@
+namespace pi
+
+priv fn debug_log(a: Agent) needs { App } fails { Problem } {
+    let path = a.config.paths.global("bpi-debug.log")
+    let temp = "$path.${uuid()?}.tmp"
+    let text = "Debug output at ${iso_now()}\n${Display.debug_lines()}\n=== Agent messages (JSONL) ===\n"
+    let ctx = a.session.context()
+    for message in ctx.messages { text.push("${std.json.encode(message)}\n") }
+    write_private(temp, text) catch { e => fail io_problem(e) }
+    errdefer { std.sys.Fs.remove(temp) ?? () }
+    std.sys.Fs.rename(temp, path) catch { e => fail io_problem(e) }
+    notice("✓ Debug log written\n$path")?
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Report {
+    id: str,
+    created_at: str,
+    hint: str,
+    session_included: bool = false,
+    summary_included: bool = false,
+    delivery: str = "zip",
+    @std.Json(omit_empty) path: str = "",
+}
+
+/// Only include fields needed to diagnose an issue. Raw settings, provider
+/// headers, error bodies, command environments and API keys are deliberately
+/// outside this allowlist. Transcript and generated summary need separate opt-in.
+priv fn report_files(a: Agent, report: Report, summary: str) -> Vec<ReportFile>
+    needs { std.sys.Env, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let terminal = wire.object([
+        ("term", wire.value(std.sys.Env.var("TERM"))), ("program", wire.value(std.sys.Env.var("TERM_PROGRAM"))),
+        ("programVersion", wire.value(std.sys.Env.var("TERM_PROGRAM_VERSION"))),
+    ])
+    let environment = wire.object([
+        ("version", wire.string(VERSION)), ("application", wire.string(APP_NAME)), ("runtime", .Str("bpi/Blood")), ("terminal", terminal),
+        ("platform", .Str(if std.os.macos() { "darwin" } else { "unix" })),
+    ])
+    let session = std.json.object()
+    session.push("id", wire.string(a.session.header.id))
+    session.push("included", .Bool(report.session_included))
+    session.push("summaryIncluded", .Bool(report.summary_included))
+    session.push("messageCount", wire.number(a.stats().total_messages))
+    if report.session_included { session.push("cwd", wire.string(a.config.paths.cwd)) }
+    let model = if (try a.model()) is .Ok(m) {
+        wire.object([("id", wire.string(m.id)), ("provider", wire.string(m.provider)), ("api", wire.string(m.api))])
+    } else { std.json.Value.Null }
+    let metadata = wire.object([
+        ("schemaVersion", wire.number(1)), ("id", wire.string(report.id)), ("createdAt", wire.string(report.created_at)),
+        ("hint", wire.string(report.hint)), ("environment", environment), ("session", session.finish()),
+        ("model", model), ("thinkingLevel", wire.value(a.thinking)),
+        ("tools", wire.value(a.active.names())),
+    ])
+    let failures: Vec<std.json.Value> = []
+    let count: u64 = 0
+    for i in a.session.path() {
+        let entry = a.session.entries[i]
+        let .Message(.Assistant(m)) = entry.record else { continue }
+        count += 1
+        if m.stop_reason != .Error && m.stop_reason != .Aborted && m.diagnostics.is_empty() { continue }
+        failures.push(wire.object([
+            ("entryId", wire.string(entry.id)), ("timestamp", wire.string(entry.timestamp)), ("provider", wire.string(m.provider)),
+            ("model", wire.string(m.model)), ("api", wire.string(m.api)), ("stopReason", wire.value(m.stop_reason)),
+            ("diagnosticCount", wire.number(m.diagnostics.len())),
+        ]))
+    }
+    let diag = wire.object([
+        ("schemaVersion", wire.number(1)), ("sessionId", wire.string(a.session.header.id)),
+        ("assistantMessageCount", wire.number(count)), ("assistant", wire.array(move failures)), ("crashes", wire.array([])),
+    ])
+    let files = [
+        ReportFile { name: "report.json", text: "${metadata.encode()}\n" },
+        ReportFile { name: "diagnostics.json", text: "${diag.encode()}\n" },
+    ]
+    if report.session_included { files.push(ReportFile { name: "session.jsonl", text: share_json(a)?, mime: "application/x-ndjson" }) }
+    if report.summary_included { files.push(ReportFile { name: "summary.md", text: "$summary\n", mime: "text/markdown" }) }
+    files
+}
+
+priv fn upload_report(a: Agent, gateway: str, files: Vec<ReportFile>) -> str needs { Runtime } fails { Problem } {
+    if a.options.offline || offline_environment() {
+        fail problem("Uploading bug reports requires online mode. Use Export as Zip instead.")
+    }
+    if !mcp.trusted_url(gateway) { fail problem("Expected HTTPS or a local report endpoint.") }
+    let boundary = "----bpi-${uuid()?}"
+    let body = ""
+    for file in files {
+        body.push("--$boundary\r\nContent-Disposition: form-data; name=\"${file.name}\"; filename=\"${file.name}\"\r\n")
+        body.push("Content-Type: ${file.mime}\r\n\r\n${file.text}\r\n")
+    }
+    body.push("--$boundary--\r\n")
+    let request = http.Request { method: "POST", url: "$gateway/v1/bug-reports", body }
+    request.header("Content-Type", "multipart/form-data; boundary=$boundary")
+    if gateway == RADIUS_ORIGIN && gateway_origin(a.registry.auth, "radius") == RADIUS_ORIGIN && a.registry.auth.available("radius") {
+        let key = a.registry.auth.resolve("radius")?
+        request.header("Authorization", "Bearer ${key.secret}")
+    }
+    let reply = provide { Progress.Quiet } { http.fetch(request)? }
+    let data = reply.json()?
+    let id = wire.text(wire.field(data, "bug_report"), "id")
+    if !wire.flag(data, "ok") || id.is_empty() { fail problem(wire.text(data, "description", "Bug report upload failed.")) }
+    id
+}
+
+priv fn report_choices(title: str, move choices: Vec<tui.Choice>) -> str needs { Display } fails { Problem } {
+    let menu = tui.Menu.new(move choices, title)
+    menu.searchable = false
+    if Display.choose(move menu)? is .Accept { key, .. } { return key.clone() }
+    "cancel"
+}
+
+priv fn bug_report(mut a: Agent, hint: str) needs { App } fails { Problem } {
+    let text = Display.ask("Report a bug · What went wrong? Leave out secrets.", hint, false)? ?? return
+    let content = report_choices("Attach session content?", [
+        tui.Choice.item("none", "No transcript", "Only the description and basic diagnostics"),
+        tui.Choice.item("session", "Include the transcript", "Includes system instructions, local files and tool output"),
+        tui.Choice.item("summary", "Generate a summary", "Sends transcript to your model and uses tokens"),
+    ])?
+    if content == "cancel" { return }
+    let gateway = std.sys.Env.var("PI_RADIUS_GATEWAY") ?? RADIUS_ORIGIN
+    let method = report_choices("Bug report", [
+        tui.Choice.item("zip", "Export as Zip", a.config.paths.cwd),
+        tui.Choice.item("upload", "Upload Report", "Send report to ${tui.line(gateway)}"),
+        tui.Choice.item("cancel", "Cancel"),
+    ])?
+    if method == "cancel" { return }
+    let report = Report {
+        id: uuid()?, created_at: iso_now(), hint: text.trim(), session_included: content == "session",
+        summary_included: content == "summary", delivery: method.clone(),
+    }
+    let summary = ""
+    if report.summary_included {
+        let model = a.model()?
+        let files = Artifacts {}
+        let messages = a.session.context().messages
+        let plain = conversation(messages, mut files)
+        let prompt = "Summarize steps to reproduce this issue, observed failures and relevant configuration. Omit secrets and sensitive content.\nIssue: $text\n<conversation>\n$plain\n</conversation>"
+        a.aborted = false
+        a.phase = .Compacting
+        let result = try summarize(mut a, model, prompt)
+        a.phase = .Idle
+        summary = ai.text_content(result?.content)
+    }
+    let files = report_files(a, report, summary)?
+    if method == "zip" {
+        report.path = a.config.paths.resolve("blood-pi-bug-report-${report.id}.zip")
+        write_archive(report.path, files)?
+        notice("Bug report exported to: ${report.path}\nReport ID: ${report.id}")?
+    } else {
+        report.id = upload_report(a, gateway, files)?
+        notice("Bug report uploaded. Report ID: ${tui.line(report.id)}")?
+    }
+    let _ = a.session.append(.Custom { custom_type: "pi.bug-report", data: .Some(wire.value(report)) })?
+}

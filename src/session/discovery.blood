@@ -1,0 +1,135 @@
+namespace pi
+
+pub struct SessionInfo {
+    pub path: str,
+    pub header: Header,
+    pub modified: i64,
+}
+
+priv fn session_header(path: str) -> Option<SessionInfo> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? return .None
+    if stat.kind != .File { return .None }
+    let buf = std.sys.Fs.read_exact_at(fd, 0, std.num.min(stat.len, 65536)) ?? return .None
+    let prefix = std.text.from_utf8_lossy(buf)
+    let end = prefix.find("\n") ?? prefix.len()
+    let header = std.json.decode<Header>(strip_bom(prefix[..end].clone())) ?? return .None
+    if header.kind != "session" || header.id.is_empty() { return .None }
+    .Some(SessionInfo { path: path.clone(), header, modified: stat.modified.ns })
+}
+
+priv fn session_slug(cwd: str) -> str {
+    let start: u64 = if cwd.starts_with("/") || cwd.starts_with("\\") { 1 } else { 0 }
+    let slug = cwd[start..].clone().replace("/", "-").replace("\\", "-").replace(":", "-")
+    "--$slug--"
+}
+
+/// Pi 0.30.0 wrote sessions one level above sessions/. Honor those files
+/// until a canonical copy exists. Opening a selector never moves a session.
+priv fn root_sessions(agent: str, root: str) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let items: Vec<SessionInfo> = []
+    for entry in move (std.sys.Fs.list(agent) ?? return items) {
+        if entry.kind != .File || !entry.name.ends_with(".jsonl") { continue }
+        let info = session_header(std.path.join(agent, entry.name)) ?? continue
+        if info.header.cwd.is_empty() { continue }
+        let path = std.path.join(std.path.join(root, session_slug(info.header.cwd)), entry.name)
+        if !(std.sys.Fs.exists(path) ?? true) { items.push(move info) }
+    }
+    items
+}
+
+priv fn collect_sessions(directory: str, cwd: str, mut sessions: Vec<SessionInfo>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(directory) ?? return
+    for entry in entries {
+        if entry.kind != .File || !entry.name.ends_with(".jsonl") { continue }
+        let file = std.path.join(directory, entry.name)
+        let info = session_header(file) ?? continue
+        if cwd.is_empty() || info.header.cwd == cwd || session_identity(info.header.cwd) == session_identity(cwd) { sessions.push(move info) }
+    }
+}
+
+pub fn Config.sessions_list(config: Config, global: bool = false) -> Vec<SessionInfo> needs { std.sys.Fs } {
+    let sessions: Vec<SessionInfo> = []
+    if global && !config.custom_sessions {
+        collect_sessions(config.sessions, "", mut sessions)
+        let root = config.paths.global("sessions")
+        let dirs = std.sys.Fs.list(root) ?? []
+        for dir in dirs {
+            if dir.kind != .Dir { continue }
+            let path = std.path.join(root, dir.name)
+            if path != config.sessions { collect_sessions(path, "", mut sessions) }
+        }
+    } else {
+        let cwd = if !global && config.custom_sessions { config.paths.cwd.clone() } else { "" }
+        collect_sessions(config.sessions, cwd, mut sessions)
+    }
+    if !config.custom_sessions {
+        for item in move root_sessions(config.paths.agent, config.paths.global("sessions")) {
+            if global || session_identity(item.header.cwd) == session_identity(config.paths.cwd) { sessions.push(move item) }
+        }
+    }
+    sessions.sort_by_key { info => -info.modified }
+    sessions
+}
+
+priv fn locate_session(config: Config, id: str) -> str needs { std.sys.Fs } fails { Problem } {
+    if session_path(id) { return config.paths.resolve(id) }
+    for global in [false, true] {
+        let sessions = config.sessions_list(global)
+        for item in sessions {
+            if item.header.id == id { return item.path.clone() }
+        }
+        for item in sessions {
+            if item.header.id.starts_with(id) { return item.path.clone() }
+        }
+    }
+    fail problem("No session found matching '$id'")
+}
+
+pub fn Session.start(config: Config, opts: Options) -> Session
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    if !opts.persist { return Session.create(config, false, opts.session_id)? }
+    if !opts.session_id.is_empty() {
+        for info in config.sessions_list() {
+            if info.header.id != opts.session_id { continue }
+            if opts.session is .Fork { .. } { fail problem("Session already exists with id '${opts.session_id}'") }
+            return Session.open(info.path)?
+        }
+    }
+    match opts.session {
+        .Fresh => Session.create(config, true, opts.session_id)?,
+        .Latest | .Choose => {
+            let sessions = config.sessions_list()
+            if sessions.is_empty() { return Session.create(config, true)? }
+            Session.open(sessions[0].path)?
+        },
+        .Resume(id) => Session.open(locate_session(config, id)?)?,
+        .Fork(id) => {
+            let original = Session.open(locate_session(config, id)?)?
+            original.fork(config, original.leaf, true, opts.session_id)?
+        },
+    }
+}
+
+priv fn session_path(id: str) -> bool {
+    id.contains("/") || id.contains("\\") || id.ends_with(".jsonl")
+}
+
+priv fn changes_directory(session: Session, current: str) -> bool {
+    !session.current_directory && !session.header.cwd.is_empty() && session.header.cwd != current
+}
+
+priv fn missing_workspace(session: Session, current: str) -> bool needs { std.sys.Fs } {
+    if !changes_directory(session, current) { return false }
+    let dir = session.header.cwd
+    let entry = std.sys.Fs.stat(dir) ?? return true
+    if entry.kind != .Symlink { return entry.kind != .Dir }
+    let path = std.sys.Fs.resolve(dir) ?? return true
+    (std.sys.Fs.stat(path) ?? return true).kind != .Dir
+}
+
+priv fn missing_directory(session: Session, fallback: str) -> Problem {
+    let file = if session.file is .Some(path) { "\nSession file: $path" } else { "" }
+    problem("Stored session working directory does not exist: ${session.header.cwd}$file\nCurrent working directory: $fallback")
+}

@@ -1,0 +1,276 @@
+namespace pi.mermaid
+
+/// Assign ranks on the acyclic part of the graph. A link to a node
+/// currently on the DFS stack returns on an outside lane, as do links
+/// skipping one or more ranks. Disconnected diagrams keep their own axes.
+priv struct Order {
+    priv state: Vec<u8>,
+    priv post: Vec<u64> = [],
+    priv returning: Vec<bool>,
+    priv outgoing: Vec<Vec<u64>>,
+}
+
+priv fn visit(mut order: Order, graph: Graph, id: u64) {
+    order.state[id] = 1
+    let links = order.outgoing[id].clone()
+    for j in links {
+        let target = graph.edges[j].b
+        if order.state[target] == 1 { order.returning[j] = true }
+        else if order.state[target] == 0 { visit(mut order, graph, target) }
+    }
+    order.state[id] = 2
+    order.post.push(id)
+}
+
+priv struct Layout {
+    priv horizontal: bool,
+    priv backward: bool,
+    priv rank: Vec<u64>,
+    priv lane: Vec<u64>,
+    priv size: Box = Box { w: 0, h: 0 },
+    priv group_boxes: Vec<Box> = [],
+}
+
+priv fn ranks(g: Graph) -> Layout {
+    let n = g.nodes.len()
+    let order = Order {
+        state: [0u8 for _ in 0..n],
+        returning: [false for _ in 0..g.edges.len()],
+        outgoing: [[] for _ in 0..n],
+    }
+    let incoming = [false for _ in 0..n]
+    for j in 0..g.edges.len() {
+        order.outgoing[g.edges[j].a].push(j)
+        incoming[g.edges[j].b] = true
+    }
+    for i in 0..n { if !incoming[i] && order.state[i] == 0 { visit(mut order, g, i) } }
+    for i in 0..n { if order.state[i] == 0 { visit(mut order, g, i) } }
+    let rank = [0u64 for _ in 0..n]
+    order.post.reverse()
+    for i in order.post {
+        for j in order.outgoing[i] {
+            if order.returning[j] { continue }
+            let b = g.edges[j].b
+            rank[b] = std.num.max(rank[b], rank[i] + 1)
+        }
+    }
+    Layout {
+        horizontal: g.dir is .Left | .Right, backward: g.dir is .Left | .Up,
+        rank, lane: [0u64 for _ in 0..g.edges.len()],
+    }
+}
+
+priv fn max_depth(g: Graph) -> u64 {
+    let limit: u64 = 0
+    for group in g.groups {
+        let depth: u64 = 1
+        let parent = group.parent
+        while parent is .Some(i) { depth += 1; parent = g.groups[i].parent }
+        limit = std.num.max(limit, depth)
+    }
+    limit
+}
+
+priv fn place_layers(mut layout: Layout, mut g: Graph, depth: u64) {
+    let horizontal = layout.horizontal
+    let count: u64 = 1
+    for rank in layout.rank { count = std.num.max(count, rank + 1) }
+    let rows: Vec<Vec<u64>> = [[] for _ in 0..count]
+    let along = [0u64 for _ in 0..count]
+    let cross = [0u64 for _ in 0..count]
+    let gaps = [(if horizontal { 4u64 } else { 2u64 }) + depth * 4 for _ in 0..count]
+    let spacing = (if horizontal { 1u64 } else { 3u64 }) + depth * 4
+    let breadth: u64 = 0
+    for i in 0..g.nodes.len() {
+        let r = layout.rank[i]
+        let b = g.nodes[i].rect
+        if !rows[r].is_empty() { cross[r] += spacing }
+        rows[r].push(i)
+        along[r] = std.num.max(along[r], if horizontal { b.w } else { b.h })
+        cross[r] += if horizontal { b.h } else { b.w }
+        breadth = std.num.max(breadth, cross[r])
+    }
+    for edge in g.edges {
+        let rank = layout.rank[edge.a]
+        if horizontal { gaps[rank] = std.num.max(gaps[rank], width(edge.text) + 3 + depth * 4) }
+        else if !edge.near.is_empty() || !edge.far.is_empty() { gaps[rank] = 3 + depth * 4 }
+    }
+    let main = depth * 2
+    let pad = depth * 2 + (if horizontal { 0 } else { breadth % 2 })
+    for r in 0..count {
+        let start = pad + (breadth - cross[r]) / 2
+        for id in rows[r] {
+            let box = g.nodes[id].rect
+            if horizontal {
+                box.x = main + (along[r] - box.w) / 2
+                box.y = start
+                start += box.h + spacing
+            } else {
+                box.y = main + (along[r] - box.h) / 2
+                box.x = start
+                start += box.w + spacing
+            }
+            g.nodes[id].rect = box
+        }
+        main += along[r]
+        if r + 1 < count { main += gaps[r] }
+    }
+    main += depth * 2
+    let across = pad + breadth + depth * 2
+    layout.size = if horizontal { Box { w: main, h: across } } else { Box { w: across, h: main } }
+    if layout.backward {
+        for i in 0..g.nodes.len() {
+            let b = g.nodes[i].rect
+            if horizontal { g.nodes[i].rect.x = main - b.x - b.w }
+            else { g.nodes[i].rect.y = main - b.y - b.h }
+        }
+    }
+}
+
+priv fn place_groups(mut layout: Layout, g: Graph) {
+    let boxes = [Box { w: 0, h: 0 } for _ in g.groups]
+    for pos in 0..g.groups.len() {
+        let i = g.groups.len() - pos - 1
+        let left = std.u64.MAX
+        let top = std.u64.MAX
+        let right: u64 = 0
+        let bottom: u64 = 0
+        let members = [node.rect for node in g.nodes if node.group == .Some(i)]
+        for j in i + 1..g.groups.len() {
+            if g.groups[j].parent == .Some(i) && boxes[j].w > 0 { members.push(boxes[j]) }
+        }
+        if members.is_empty() { continue }
+        for b in members {
+            left = std.num.min(left, b.x - 2)
+            top = std.num.min(top, b.y - 2)
+            right = std.num.max(right, b.right() + 2)
+            bottom = std.num.max(bottom, b.bottom() + 2)
+        }
+        let w = std.num.max(right + 1 - left, width(g.groups[i].name) + 4)
+        boxes[i] = Box { x: left, y: top, w, h: bottom + 1 - top }
+        layout.size.w = std.num.max(layout.size.w, left + w)
+    }
+    layout.group_boxes = move boxes
+}
+
+priv fn place_edges(mut layout: Layout, g: Graph) {
+    for j in 0..g.edges.len() {
+        let edge = g.edges[j]
+        let b = g.nodes[edge.b].rect
+        let a = g.nodes[edge.a].rect
+        let outside = layout.rank[edge.b] != layout.rank[edge.a] + 1
+        if outside {
+            if layout.horizontal {
+                layout.size.h += 2
+                layout.lane[j] = layout.size.h - 1
+                if edge.a == edge.b { layout.size.w = std.num.max(layout.size.w, a.right() + 3) }
+            } else {
+                layout.size.w += 2
+                layout.lane[j] = layout.size.w - 1
+                if edge.a == edge.b { layout.size.h = std.num.max(layout.size.h, a.bottom() + 3) }
+            }
+        }
+        if !layout.horizontal {
+            let extra = std.num.max(width(edge.text), std.num.max(width(edge.near), width(edge.far)))
+            let pos = if outside { layout.lane[j] } else { b.cx() }
+            layout.size.w = std.num.max(layout.size.w, pos + extra + 1)
+        }
+    }
+}
+
+priv fn tip(mark: Head, dir: Direction) -> str {
+    match mark {
+        .None => "",
+        .Arrow => match dir { .Up => "▲", .Down => "▼", .Left => "◄", .Right => "▶" },
+        .Triangle => match dir { .Up => "△", .Down => "▽", .Left => "◁", .Right => "▷" },
+        .Circle => "○", .Cross => "×", .Diamond => "◆", .OpenDiamond => "◇",
+    }
+}
+
+priv fn horizontal_edge(mut c: Canvas, e: Edge, a: Box, b: Box, backward: bool) {
+    let start = if backward { a.x } else { a.right() }
+    let finish = if backward { b.right() + 1 } else { b.x - 1 }
+    let bend = if backward { start - 1 } else { start + 1 }
+    c.across(start, bend, a.cy(), .Edge, e.dashed)
+    c.down(bend, a.cy(), b.cy(), .Edge, e.dashed)
+    c.across(bend, finish, b.cy(), .Edge, e.dashed)
+    c.put(start, a.cy(), tip(e.tail, if backward { .Right } else { .Left }), .Edge)
+    c.put(finish, b.cy(), tip(e.head, if backward { .Left } else { .Right }), .Edge)
+    if !e.text.is_empty() {
+        let middle = (std.num.min(start, finish) + std.num.max(start, finish)) / 2
+        c.put(centered(middle, e.text), b.cy() - 1, e.text, .Note)
+    }
+}
+
+priv fn vertical_edge(mut c: Canvas, e: Edge, a: Box, b: Box, backward: bool) {
+    let start = if backward { a.y } else { a.bottom() }
+    let finish = if backward { b.bottom() + 1 } else { b.y - 1 }
+    let bend = if backward { start - 1 } else { start + 1 }
+    c.down(a.cx(), start, bend, .Edge, e.dashed)
+    c.across(a.cx(), b.cx(), bend, .Edge, e.dashed)
+    c.down(b.cx(), bend, finish, .Edge, e.dashed)
+    c.put(a.cx(), start, tip(e.tail, if backward { .Down } else { .Up }), .Edge)
+    c.put(b.cx(), finish, tip(e.head, if backward { .Up } else { .Down }), .Edge)
+    let line = if e.far.is_empty() { finish } else if backward { finish + 1 } else { finish - 1 }
+    c.put(b.cx() + 1, line, e.text, .Note)
+    c.put(a.cx() + 1, bend, e.near, .Note)
+    c.put(b.cx() + 1, finish, e.far, .Note)
+}
+
+priv fn return_edge(mut c: Canvas, e: Edge, a: Box, b: Box, lane: u64, horizontal: bool) {
+    if horizontal {
+        if e.a == e.b {
+            c.across(a.right(), a.right() + 2, a.cy(), .Edge, e.dashed)
+            c.down(a.right() + 2, a.cy(), lane, .Edge, e.dashed)
+        } else { c.down(a.cx(), a.bottom(), lane, .Edge, e.dashed) }
+        let start = if e.a == e.b { a.right() + 2 } else { a.cx() }
+        c.across(start, b.cx(), lane, .Edge, e.dashed)
+        c.down(b.cx(), b.bottom() + 1, lane, .Edge, e.dashed)
+        c.put(a.cx(), a.bottom(), tip(e.tail, .Up), .Edge)
+        c.put(b.cx(), b.bottom() + 1, tip(e.head, .Up), .Edge)
+        c.put(centered((start + b.cx()) / 2, e.text), lane - 1, e.text, .Note)
+    } else {
+        if e.a == e.b {
+            c.down(a.cx(), a.bottom(), a.bottom() + 2, .Edge, e.dashed)
+            c.across(a.cx(), lane, a.bottom() + 2, .Edge, e.dashed)
+        } else { c.across(a.right(), lane, a.cy(), .Edge, e.dashed) }
+        let start = if e.a == e.b { a.bottom() + 2 } else { a.cy() }
+        c.down(lane, start, b.cy(), .Edge, e.dashed)
+        c.across(b.right() + 1, lane, b.cy(), .Edge, e.dashed)
+        c.put(a.right(), a.cy(), tip(e.tail, .Left), .Edge)
+        c.put(b.right() + 1, b.cy(), tip(e.head, .Left), .Edge)
+        c.put(lane + 1, (start + b.cy()) / 2, e.text, .Note)
+    }
+}
+
+priv fn graph_art(move graph: Graph, theme: pi.tui.Theme, available: u64, links: bool) -> Option<Art> {
+    if graph.nodes.is_empty() { return .None }
+    graph.prepare()
+    let layout = ranks(graph)
+    let depth = max_depth(graph)
+    place_layers(mut layout, mut graph, depth)
+    place_groups(mut layout, graph)
+    place_edges(mut layout, graph)
+    let c = Canvas.new(layout.size.w, layout.size.h, available)
+    if c.visible() {
+        for i in 0..layout.group_boxes.len() {
+            let bounds = layout.group_boxes[i]
+            if bounds.w == 0 { continue }
+            c.frame(bounds)
+            c.put(bounds.x + 1, bounds.y, " ${graph.groups[i].name} ", .Title)
+        }
+        for node in graph.nodes { draw_node(mut c, graph, node, theme.depth, links) }
+        for i in 0..graph.edges.len() {
+            let e = graph.edges[i]
+            let a = graph.nodes[e.a].rect
+            let b = graph.nodes[e.b].rect
+            c.heavy = e.thick
+            if layout.lane[i] > 0 { return_edge(mut c, e, a, b, layout.lane[i], layout.horizontal) }
+            else if layout.horizontal { horizontal_edge(mut c, e, a, b, layout.backward) }
+            else { vertical_edge(mut c, e, a, b, layout.backward) }
+        }
+    }
+    let art = c.finish(theme)
+    art.warnings = move graph.warnings
+    .Some(art)
+}

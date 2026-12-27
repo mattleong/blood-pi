@@ -1,0 +1,250 @@
+namespace pi.tui
+
+@derive(Copy, Eq)
+pub struct Size {
+    pub columns: u64,
+    pub rows: u64,
+}
+
+@derive(Copy, Eq)
+pub struct Cursor {
+    pub x: u64 = 0,
+    pub y: u64 = 0,
+    pub hardware: bool = false,
+}
+
+pub struct Frame {
+    pub rows: Vec<str> = [],
+    pub cursor: Cursor = Cursor {},
+    pub pictures: Vec<Placement> = [],
+}
+
+pub struct Renderer {
+    pub fullscreen: bool,
+    pub clear_on_shrink: bool = false,
+    pub size: Size = Size { columns: 0, rows: 0 },
+    priv previous: Frame = Frame {},
+}
+
+priv fn vertical(from: u64, to: u64) -> str {
+    if from > to { return "\x1b[${from - to}A" }
+    if from < to { return "\x1b[${to - from}B" }
+    ""
+}
+
+/// A growing transcript often moves the visible text up one row. Move
+/// that exact matching region on the alternate screen instead of rewriting
+/// the whole transcript. Keep the editor, footer and image placements out
+/// of the scroll. The vacated last row is blank even if its old text matched.
+priv fn scroll_prefix(mut output: str, old: Frame, next: Frame) -> u64 {
+    let n = next.rows.len()
+    if n < 5 || n != old.rows.len() || !old.pictures.is_empty() || !next.pictures.is_empty() ||
+            next.rows[0] == old.rows[0] { return 0 }
+    let moved: u64 = 0
+    let changes: u64 = 0
+    while moved + 1 < n && next.rows[moved] == old.rows[moved + 1] {
+        if next.rows[moved] != old.rows[moved] { changes += 1 }
+        moved += 1
+    }
+    if changes < 4 { return 0 }
+    output.push("\x1b[1;${moved + 1}r\x1b[H\x1b[M\x1b[r")
+    moved
+}
+
+/// An animated indicator often occupies one cell before a stable label.
+/// Repaint only that cell when text, styles and cell boundaries agree.
+/// A space after the optional SGR keeps combining marks out of the suffix.
+priv fn leading_cell(old: str, next: str) -> u64 {
+    if next.len() < 32 || old.len() != next.len() { return 0 }
+    let at: u64 = 0
+    if next.starts_with("\x1b[") {
+        at = control_limit(next, 0)
+        if at >= next.len() || next.byte(at - 1) != 109 || !old.starts_with(next[..at]) { return 0 }
+    }
+    let n = std.text.scalar_len(next.byte(at))
+    let end = at + n
+    if end >= next.len() || std.text.scalar_len(old.byte(at)) != n || old[end..] != next[end..] { return 0 }
+    let gap = end
+    if next[end..].starts_with("\x1b[") {
+        gap = control_limit(next, end)
+        if gap >= next.len() || next.byte(gap - 1) != 109 { return 0 }
+    }
+    if next.byte(gap) != 32 || width(next[at..end]) != 1 || width(old[at..end]) != 1 { return 0 }
+    end
+}
+
+priv fn redraw_full(mut output: str, old: Frame, next: Frame, size: Size, resized: bool, gallery: Gallery) {
+    if resized { output.push("\x1b[H\x1b[2J") }
+    let erase = !resized && old.pictures != next.pictures
+    let moved = if resized || next.rows.len() > size.rows { 0 } else { scroll_prefix(mut output, old, next) }
+    for i in moved..next.rows.len() {
+        let vacated = moved != 0 && i == moved
+        if !resized && !vacated && i < old.rows.len() && old.rows[i] == next.rows[i] {
+            if !erase || !old.pictures.any({ box =>
+                box.protocol == .Iterm && i >= box.y && i < box.y + box.rows && !next.pictures.contains(box)
+            }) { continue }
+        }
+        if (resized || vacated) && next.rows[i].is_empty() { continue }
+        if !resized && !vacated && !erase && i < old.rows.len() && next.pictures.is_empty() {
+            let end = leading_cell(old.rows[i], next.rows[i])
+            if end != 0 {
+                output.push("\x1b[${i + 1};1H${next.rows[i][..end]}$RESET")
+                continue
+            }
+        }
+        output.push("\x1b[${i + 1};1H\x1b[2K${next.rows[i]}$RESET")
+    }
+    if !resized && old.rows.len() > next.rows.len() { output.push("\x1b[${next.rows.len() + 1};1H\x1b[J") }
+    render_pictures(mut output, old, next, gallery, resized)
+    output.push("\x1b[${next.cursor.y + 1};${next.cursor.x + 1}H")
+}
+
+/// Repaint only the changed suffix. In regular mode the terminal owns old
+/// scrollback, so never move the cursor above the current visible region.
+priv fn redraw_regular(mut output: str, old: Frame, next: Frame, size: Size, resized: bool, gallery: Gallery) {
+    let first: u64 = 0
+    if !resized {
+        let both = std.num.min(old.rows.len(), next.rows.len())
+        while first < both && old.rows[first] == next.rows[first] { first += 1 }
+        if old.pictures != next.pictures {
+            for box in old.pictures { if !next.pictures.contains(box) { first = std.num.min(first, box.y) } }
+            for box in next.pictures { if !old.pictures.contains(box) { first = std.num.min(first, box.y) } }
+        }
+    }
+    let visible = std.num.max(old.rows.len(), size.rows) - size.rows
+    output.push("\r")
+    if first < visible || resized && !old.rows.is_empty() {
+        output.push("\x1b[H\x1b[2J")
+        first = std.num.max(size.rows, next.rows.len()) - size.rows
+    } else if first > old.cursor.y && first >= old.rows.len() && first > 0 {
+        output.push(vertical(old.cursor.y, first - 1))
+        output.push("\r\n")
+    } else { output.push(vertical(old.cursor.y, first)) }
+    output.push("\x1b[J")
+    for i in first..next.rows.len() {
+        if i > first { output.push("\r\n") }
+        output.push(next.rows[i])
+        if !next.pictures.is_empty() { output.push(gallery.inline(next.pictures, i)) }
+        output.push(RESET)
+    }
+    let last = if first < next.rows.len() { next.rows.len() - 1 } else { first }
+    output.push(vertical(last, next.cursor.y))
+    output.push("\r")
+    if next.cursor.x > 0 { output.push("\x1b[${next.cursor.x}C") }
+}
+
+pub fn Renderer.draw(mut r: Renderer, move frame: Frame, size: Size, gallery: Gallery = Gallery {}) -> str {
+    if size.rows == 0 || size.columns == 0 { return "" }
+    let shrink = r.clear_on_shrink && !r.fullscreen && frame.rows.len() < r.previous.rows.len()
+    let resized = size != r.size || shrink
+    let same = !resized && frame.rows == r.previous.rows && frame.pictures == r.previous.pictures
+    if same && frame.cursor == r.previous.cursor { return "" }
+    let output = "\x1b[?2026h\x1b[?25l\x1b[?7l"
+    if r.fullscreen { redraw_full(mut output, r.previous, frame, size, resized, gallery) }
+    else if same {
+        output.push(vertical(r.previous.cursor.y, frame.cursor.y))
+        output.push("\r\x1b[${frame.cursor.x + 1}G")
+    } else { redraw_regular(mut output, r.previous, frame, size, resized, gallery) }
+    output.push("\x1b[?7h")
+    if frame.cursor.hardware { output.push("\x1b[?25h") }
+    output.push("\x1b[?2026l")
+    r.size = size
+    r.previous = frame
+    output
+}
+
+pub fn Renderer.end(r: Renderer) -> str {
+    if r.fullscreen {
+        let clear = ""
+        clear_placements(mut clear, r.previous.pictures, [])
+        return "$clear\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?1049l"
+    }
+    let last = std.num.max(r.previous.rows.len(), 1) - 1
+    "${vertical(r.previous.cursor.y, last)}\r\n"
+}
+
+
+test "fullscreen transcript scroll clears exactly the vacated row and restores the margins" {
+    let size = Size { columns: 80, rows: 7 }
+    let before = Frame { rows: ["a", "b", "c", "d", "e", "draft", "footer"] }
+    for vacant in ["", "e", "other"] {
+        let screen = Renderer { fullscreen: true }
+        let _ = screen.draw(before.clone(), size)
+        let frame = Frame { rows: ["b", "c", "d", "e", vacant.clone(), "draft", "footer"] }
+        let delta = screen.draw(frame.clone(), size)
+        assert delta.contains("\x1b[1;5r\x1b[H\x1b[M\x1b[r")
+        assert !delta.contains("draft") && !delta.contains("footer")
+        if vacant.is_empty() { assert !delta.contains("\x1b[2K") }
+        else { assert delta.contains("\x1b[5;1H\x1b[2K$vacant$RESET") }
+        assert screen.draw(frame.clone(), size).is_empty()
+        let later = screen.draw(Frame { rows: ["b", "c", "d", "e", vacant.clone(), "edited", "footer"] }, size)
+        assert later.contains("\x1b[6;1H\x1b[2Kedited") && !later.contains("\x1b[M")
+    }
+}
+
+test "transcript scroll falls back for small changes, resize, main screen and pictures" {
+    let size = Size { columns: 40, rows: 6 }
+    let old = Frame { rows: ["one", "two", "three", "four", "five", "draft"] }
+    let next = Frame { rows: ["two", "three", "four", "five", "six", "draft"] }
+    let regular = Renderer { fullscreen: false }
+    let _ = regular.draw(old.clone(), size)
+    assert !regular.draw(next.clone(), size).contains("\x1b[M")
+    let screen = Renderer { fullscreen: true }
+    let _ = screen.draw(old.clone(), size)
+    assert !screen.draw(next.clone(), Size { columns: 50, ..size }).contains("\x1b[M")
+    let out = ""
+    let small = Frame { rows: ["two", "three", "unchanged", "four", "five", "draft"] }
+    assert scroll_prefix(mut out, old, small) == 0
+    next.pictures.push(Placement {
+        protocol: .Kitty, index: 0, id: 1, instance: 0, x: 0, y: 3, columns: 1, rows: 1, height: 1,
+    })
+    assert scroll_prefix(mut out, old, next) == 0
+    old.pictures = next.pictures.clone()
+    assert scroll_prefix(mut out, old, next) == 0 && out.is_empty()
+}
+
+test "status ticks repaint just the changed cell and never split glyph clusters" {
+    let size = Size { columns: 80, rows: 1 }
+    let screen = Renderer { fullscreen: true }
+    let label = " subagent running · 阅读 the reports"
+    let before = "\x1b[36m⠋\x1b[39m$label"
+    let after = "\x1b[36m⠙\x1b[39m$label"
+    let _ = screen.draw(Frame { rows: [before.clone()] }, size)
+    let tick = screen.draw(Frame { rows: [after.clone()] }, size)
+    assert tick.contains("\x1b[1;1H\x1b[36m⠙$RESET") && !tick.contains("subagent")
+    assert leading_cell("A$label", "B$label") == 1
+    assert leading_cell("書$label", "語$label") == 0
+    assert leading_cell("á$label", "é$label") == 0
+    assert leading_cell("a\x1b[39ḿ$label", "e\x1b[39ḿ$label") == 0
+    assert leading_cell(before, "\x1b[33m⠙\x1b[39m$label") == 0
+    assert leading_cell(before, "\x1b[36m⠙\x1b[39m changed $label") == 0
+    assert leading_cell("\x1b[2Ka$label", "\x1b[2Kb$label") == 0
+    assert leading_cell("a\x1b[2K$label", "b\x1b[2K$label") == 0
+    assert leading_cell("\x1b[36ma\x1b[39m$label", "\x1b[36m行$label") == 0
+    let update = screen.draw(Frame { rows: ["\x1b[35m⠙\x1b[39m$label"] }, size)
+    assert update.contains("\x1b[1;1H\x1b[2K") && update.contains(label)
+}
+
+test "optional main screen clearing handles shrink but preserves normal incremental output" {
+    for enabled in [false, true] {
+        let screen = Renderer { fullscreen: false, clear_on_shrink: enabled }
+        let size = Size { rows: 8, columns: 80 }
+        let frame = Frame { rows: ["kept", "gone"], cursor: Cursor { y: 1 } }
+        let _ = screen.draw(move frame, size)
+        let delta = screen.draw(Frame { rows: ["kept"] }, size)
+        assert delta.contains("\x1b[2J") == enabled
+        assert delta.contains("kept") == enabled
+        assert !delta.contains("gone")
+    }
+}
+
+test "fullscreen updates leave unchanged lines untouched" {
+    let screen = Renderer { fullscreen: true }
+    let size = Size { rows: 3, columns: 30 }
+    let frame = Frame { rows: ["one", "two", "three"] }
+    assert screen.draw(frame.clone(), size).contains("one")
+    assert screen.draw(frame.clone(), size).is_empty()
+    frame.rows[1] = "second"
+    let delta = screen.draw(move frame, size)
+    assert !delta.contains("one") && delta.contains("second") && !delta.contains("three")
+}

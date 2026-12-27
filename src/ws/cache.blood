@@ -1,0 +1,139 @@
+namespace pi.ws
+
+/// Continuations are valid only on the same live connection. Keep hashes of
+/// the previous request and response prefix in memory, never duplicate a whole
+/// transcript in the connection pool.
+pub struct Continuation {
+    pub response: str = "",
+    priv options: str = "",
+    priv prefix: str = "",
+    priv items: u64 = 0,
+}
+
+priv fn digest(data: std.json.Value) -> str { std.enc.base64_str(std.crypto.sha256(data.encode()), .UrlNoPad) }
+
+priv fn parameters(body: std.json.Value) -> str {
+    let options = std.json.object()
+    for name in pi.wire.keys(body) {
+        if name is "input" | "previous_response_id" | "max_output_tokens" { continue }
+        options.push(name, pi.wire.field(body, name))
+    }
+    digest(options.finish())
+}
+
+pub fn Continuation.remember(body: std.json.Value, response: str, move output: Vec<std.json.Value>) -> Continuation {
+    let input = pi.wire.items(pi.wire.field(body, "input"))
+    input.append_move(move output)
+    let items = input.len()
+    Continuation {
+        response: response.clone(), options: parameters(body), items, prefix: digest(pi.wire.array(move input)),
+    }
+}
+
+pub fn Continuation.resume(c: Continuation, body: std.json.Value) -> std.json.Value {
+    if c.response.is_empty() || c.options != parameters(body) { return body.clone() }
+    let input = pi.wire.items(pi.wire.field(body, "input"))
+    if input.len() < c.items { return body.clone() }
+    let prefix = pi.wire.array([input[i].clone() for i in 0..c.items])
+    if digest(prefix) != c.prefix { return body.clone() }
+    pi.wire.overlay(body, pi.wire.object([
+        ("previous_response_id", pi.wire.string(c.response)),
+        ("input", pi.wire.array([input[i].clone() for i in c.items..input.len()])),
+    ]))
+}
+
+pub struct Socket {
+    pub session: str,
+    pub identity: str,
+    pub channel: Channel,
+    pub last_use: u64,
+    pub continuation: Continuation = Continuation {},
+}
+
+pub fn Socket.close(move socket: Socket) needs { std.sys.Process, std.sys.Net } { socket.channel.close() }
+
+pub shareable service Sessions {
+    fn take(session: str, identity: str) -> Option<Socket> from {}
+    fn keep(move socket: Socket)
+    fn fallback(session: str)
+    fn disabled(session: str) -> bool
+    fn forget(session: str)
+}
+
+priv fn dispose(move pool: std.sync.Mutex<Vec<Socket>>) needs { std.sys.Process, std.sys.Net } {
+    let active = std.sync.Mutex.into_inner(move pool)
+    active.drain_with { move socket => socket.close() }
+}
+
+priv fn purge(mut pool: Vec<Socket>, session: str) needs { std.sys.Process, std.sys.Net } {
+    let i = pool.len()
+    while i > 0 {
+        i -= 1
+        if pool[i].session == session {
+            let old = pool.remove(i) ?? continue
+            old.close()
+        }
+    }
+}
+
+priv fn free_ids(move ids: std.sync.Mutex<Set<str>>) {
+    let _ = std.sync.Mutex.into_inner(move ids)
+}
+
+pub layer Sessions.Local: Sessions needs { std.sys.Process, std.sys.Net, std.sys.Clock } {
+    let pool: std.sync.Mutex<Vec<Socket>> = std.sync.Mutex.new<Vec<Socket>>([])
+    let failed: std.sync.Mutex<Set<str>> = std.sync.Mutex.new<Set<str>>(Set.new<str>())
+    defer dispose(move pool)
+    defer free_ids(move failed)
+
+    fn take(session: str, identity: str) -> Option<Socket> {
+        pool.with { mut active =>
+            let now = std.sys.Clock.now()
+            let i = active.len()
+            while i > 0 {
+                i -= 1
+                if now - active[i].last_use >= 300_000_000_000 ||
+                    (active[i].session == session && active[i].identity != identity) {
+                    let stale = active.remove(i) ?? continue
+                    stale.close()
+                } else if active[i].session == session { return .Some(active.remove(i) ?? continue) }
+            }
+            .None
+        }
+    }
+
+    fn keep(move socket: Socket) {
+        pool.with { mut active =>
+            purge(mut active, socket.session)
+            if socket.session.is_empty() { socket.close() }
+            else { active.push(move socket) }
+        }
+    }
+
+    fn fallback(session: str) {
+        if !session.is_empty() { failed.with { mut ids => let _ = ids.insert(session.clone()) } }
+    }
+
+    fn disabled(session: str) -> bool { failed.with { ids => ids.contains(session) } }
+
+    fn forget(session: str) {
+        pool.with { mut active => purge(mut active, session) }
+        failed.with { mut ids => let _ = ids.remove(session) }
+    }
+}
+
+test "WebSocket continuation requires matching settings and the entire prior response" {
+    let body = std.json.Value.parse(r#"{"model":"demo","input":["a"],"max_output_tokens":48}"#)?
+    let c = Continuation.remember(body, "response-1", [.Str("b")])
+    let next = std.json.Value.parse(r#"{"model":"demo","input":["a","b","c"],"max_output_tokens":12}"#)?
+    let result = c.resume(next)
+    assert pi.wire.text(result, "previous_response_id") == "response-1"
+    assert pi.wire.field(result, "input") == pi.wire.array([.Str("c")])
+    for different in [
+        r#"{"model":"demo","input":["x","b","c"]}"#, r#"{"model":"demo","input":["a"]}"#,
+        r#"{"model":"other","input":["a","b","c"]}"#, r#"{"model":"demo","input":["a","x","c"]}"#,
+    ] {
+        let data = std.json.Value.parse(different)?
+        assert c.resume(data) == data
+    }
+}

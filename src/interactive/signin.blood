@@ -1,0 +1,103 @@
+namespace pi
+
+/// This screen owns its own masked input and disappears with the login
+/// operation. The chat, prompt history and saved session see no codes.
+priv struct SignIn {
+    title: str,
+    page: LoginPage = LoginPage { url: "" },
+    note: str = "",
+    status: str = "",
+    field: tui.Editor,
+}
+
+priv fn sign_in(title: str) -> SignIn {
+    SignIn { title: tui.line(title), field: tui.Editor.new() }
+}
+
+priv fn login_frame(view: SignIn, p: Panel, size: tui.Size) -> tui.Frame {
+    let w = size.columns
+    let line = p.theme.paint("border", std.text.repeat("─", w))
+    let frame = tui.Frame {}
+    frame.rows.push(line.clone())
+    frame.rows.push(p.theme.paint("accent", tui.clip(view.title, w)))
+    if !view.note.is_empty() {
+        for span in tui.wrap_ranges(view.note, w) {
+            frame.rows.push(p.theme.paint("muted", view.note[span.start..span.end].clone()))
+        }
+    }
+    if !view.page.url.is_empty() {
+        frame.rows.append_move(tui.link_rows(view.page.url, p.theme, w, std.num.max(2, size.rows / 3), p.caps.links))
+        if !view.page.code.is_empty() {
+            frame.rows.push(p.theme.paint("warning", tui.clip("Enter code: ${view.page.code}", w)))
+            let open = binding_hints(p.keys, [("tui.input.submit", "to open browser and copy code")])
+            if !open.is_empty() { frame.rows.push(p.theme.paint("muted", tui.clip(open, w))) }
+        }
+        if view.page.manual {
+            frame.rows.push(p.theme.paint("muted", tui.clip("Waiting for browser or paste the final redirect URL", w)))
+            let field = view.field.render(w, 2, .{ hardware: p.hardware, masked: true })
+            frame.cursor = field.cursor
+            frame.cursor.y += frame.rows.len()
+            frame.rows.append_move(move field.rows)
+        }
+        let binding = p.keys.label("app.message.copy")
+        let hint = if binding.is_empty() { "" } else { "$binding to copy URL · " }
+        let cancel = binding_hints(p.keys, [("tui.select.cancel", "to cancel")])
+        frame.rows.push(p.theme.paint("dim", tui.clip("$hint$cancel", w)))
+    }
+    if !view.status.is_empty() { frame.rows.push(p.theme.paint("accent", tui.clip(view.status, w))) }
+    frame.rows.push(line)
+    frame
+}
+
+priv fn show_login(mut p: Panel, move view: SignIn) needs { tui.Console } fails { Problem } {
+    let frame = login_frame(view, p, p.tty.size())
+    p.login = .Some(move view)
+    p.modal(move frame)?
+}
+
+priv fn mount_login(mut p: Panel, move page: LoginPage) needs { tui.Console } fails { Problem } {
+    let view = std.mem.take(mut p.login) ?? sign_in("Sign in")
+    view.page = move page
+    show_login(mut p, move view)?
+}
+
+priv fn login_note(mut p: Panel, text: str) needs { tui.Console } fails { Problem } {
+    let view = std.mem.take(mut p.login) ?? sign_in("Sign in")
+    view.note = tui.plain(text)
+    show_login(mut p, move view)?
+}
+
+priv fn read_login(mut p: Panel) -> Option<str>
+    needs { tui.Console, std.sys.Process, std.sys.Env } fails { Problem } {
+    let view = std.mem.take(mut p.login) ?? fail problem("Login cancelled.")
+    let dirty = p.size != p.tty.size()
+    let first = true
+    while first || p.index < p.pending.len() {
+        first = false
+        let input = p.read(0)? ?? break
+        let key = input.name()
+        if key == "eof" || p.exiting || p.keys.matches("tui.select.cancel", key) { fail problem("Login cancelled.") }
+        if p.keys.matches("app.message.copy", key) {
+            if !view.page.url.is_empty() {
+                view.status = if (try copy_to_clipboard(view.page.url)).is_ok() {
+                    "Copied URL to clipboard"
+                } else { "Could not copy URL. Copy it manually." }
+                dirty = true
+            }
+        } else if p.keys.matches("tui.input.submit", key) {
+            if !view.page.code.is_empty() && !input.repeated() {
+                let opened = open_login_page(view.page.url)
+                let copied = (try copy_to_clipboard(view.page.code)).is_ok()
+                let launch = if opened { "Browser open requested" } else { "Open the URL manually" }
+                let copy = if copied { "Code copied" } else { "Copy the code manually" }
+                view.status = "$copy · $launch"
+                dirty = true
+            } else if view.page.manual {
+                let text = view.field.value().trim()
+                if !text.is_empty() { return .Some(text) }
+            }
+        } else if view.page.manual && view.field.handle(input, p.keys, p.size.columns, p.size.rows) { dirty = true }
+    }
+    if dirty { show_login(mut p, move view)? } else { p.login = .Some(move view) }
+    .None
+}

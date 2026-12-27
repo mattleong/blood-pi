@@ -1,0 +1,89 @@
+namespace pi
+
+/// Only names are restored. Never trust a session file to provide a tool
+/// implementation, schema, exposure or permission.
+pub struct Loadout {
+    names: Vec<str> = [],
+    mentioned: Set<str> = Set.new(),
+}
+
+priv fn add_tool(mut tools: Loadout, name: str) {
+    let _ = tools.mentioned.insert(name.clone())
+    if !tools.names.contains(name) { tools.names.push(name.clone()) }
+}
+
+priv fn remove_tool(mut tools: Loadout, name: str) {
+    let _ = tools.mentioned.insert(name.clone())
+    if tools.names.find_index({ n => n == name }) is .Some(i) { let _ = tools.names.remove(i) ?? "" }
+}
+
+/// Inspect the actual branch rather than the compacted provider context.
+/// Removed tools are still mentioned and must stay off when re-registered.
+pub fn Session.loadout(s: Session) -> Option<Loadout> {
+    let recorded = false
+    let tools = Loadout {}
+    for i in s.path() {
+        let .Message(.System(update)) = s.entries[i].record else { continue }
+        recorded = true
+        for dropped in update.tools_removed { remove_tool(mut tools, dropped.name) }
+        for added in update.tools_added { add_tool(mut tools, added.name) }
+    }
+    if recorded { .Some(move tools) } else { .None }
+}
+
+pub fn ToolSelection.uses_defaults(selection: ToolSelection) -> bool {
+    if selection.disabled || selection.no_builtin { return false }
+    if selection.include is .Some(entries) { return !entries.is_empty() && modifier(entries[0]) }
+    true
+}
+
+priv fn defaults_for(config: Config) -> Vec<str> {
+    let names: Vec<str> = ["read", "bash", "edit", "write"]
+    if config.effective.default_tools is .Some(entries) { return modified_tools(names, entries) }
+    names
+}
+
+priv fn selected_defaults(selection: ToolSelection, config: Config) -> Vec<str> {
+    let defaults = defaults_for(config)
+    if selection.include is .Some(entries) { return modified_tools(defaults, entries) }
+    defaults
+}
+
+/// A reload activates additions to the configured defaults, preserving
+/// choices already made in this running session.
+priv fn reload_loadout(a: Agent, next: Config) -> Option<Loadout> {
+    if !a.options.tools.uses_defaults() { return .None }
+    let tools = a.loadout.clone() ?? Loadout {}
+    let previous = selected_defaults(a.options.tools, a.config)
+    for name in a.active.names() { add_tool(mut tools, name) }
+    for name in selected_defaults(a.options.tools, next) {
+        if !previous.contains(name) { add_tool(mut tools, name) }
+    }
+    .Some(move tools)
+}
+
+priv fn select_loadout(mut a: Agent, move desired: Option<Loadout>) fails { Problem } {
+    a.mcp.loaded.clear()
+    a.loadout = move desired
+    if a.loadout is .Some(active) {
+        for name in active.names {
+            if name.starts_with("mcp__") || mcp.resource_tool(name) {
+                if permits_mcp(a.options.tools, name) { let _ = a.mcp.loaded.insert(name.clone()) }
+            }
+        }
+    }
+    a.rebuild_tools()?
+}
+
+pub fn Agent.restore_tools(mut a: Agent) fails { Problem } {
+    let desired: Option<Loadout> = if a.options.tools.uses_defaults() { a.session.loadout() } else { .None }
+    select_loadout(mut a, move desired)?
+}
+
+priv fn requested(a: Agent, name: str) -> bool {
+    if a.mcp.loaded.contains(name) { return true }
+    let names = if a.loadout is .Some(t) { t.names.clone() } else { defaults_for(a.config) }
+    if a.options.tools.disabled || a.options.tools.no_builtin { names.clear() }
+    if a.options.tools.include is .Some(entries) { names = modified_tools(names, entries) }
+    names.contains(name)
+}

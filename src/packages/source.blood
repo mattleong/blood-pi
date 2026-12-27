@@ -1,0 +1,150 @@
+namespace pi
+
+@derive(std.Json)
+pub struct PackageSpec {
+    pub source: str,
+    @std.Json(omit_empty) pub prompts: Option<Vec<str>> = .None,
+    @std.Json(omit_empty) pub skills: Option<Vec<str>> = .None,
+    @std.Json(omit_empty) pub themes: Option<Vec<str>> = .None,
+    pub autoload: bool = true,
+}
+
+pub fn PackageSpec.parse(value: std.json.Value) -> PackageSpec fails { Problem } {
+    if value is .Str(text) { return PackageSpec { source: text.clone() } }
+    std.json.decode<PackageSpec>(value.encode()) ?? fail problem("Invalid package declaration.")
+}
+
+pub fn PackageSpec.patterns(spec: PackageSpec, kind: ResourceKind) -> Option<Vec<str>> {
+    match kind {
+        .Prompt => spec.prompts.clone(),
+        .Skill => spec.skills.clone(), .Theme => spec.themes.clone(),
+    }
+}
+
+pub enum PackageSource {
+    Local { path: str },
+    Git { url: str, slug: str, revision: str },
+    Npm { name: str, version: str },
+}
+
+pub fn package_url(source: str) -> bool {
+    source.starts_with("npm:") || source.starts_with("git:")
+        || source.starts_with("https://") || source.starts_with("http://") || source.starts_with("ssh://")
+}
+
+priv fn valid_component(name: str) -> bool {
+    if name.is_empty() || name is "." | ".." || name.starts_with("-") || name.starts_with(".") { return false }
+    for c in name.chars() {
+        if c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c is '-' | '_' | '.' | '+' { continue }
+        return false
+    }
+    true
+}
+
+priv fn npm_source(raw: str) -> PackageSource from {} fails { Problem } {
+    let at = raw.rfind("@") ?? 0
+    let name = if at == 0 { raw.clone() } else { raw[..at].clone() }
+    let version = if at == 0 { "" } else { raw[at + 1..].clone() }
+    let invalid = "Invalid npm package name or version."
+    if name.starts_with("@") {
+        let parts = name[1..].clone().split("/")
+        if parts.len() != 2 || !valid_component(parts[0]) || !valid_component(parts[1]) { fail problem(invalid) }
+    } else if !valid_component(name) { fail problem(invalid) }
+    if !version.is_empty() {
+        for c in version.chars() {
+            if c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c is '.' | '-' | '+' | '~' | '^' | '*' | '<' | '>' | '=' | ' ' | '|' { continue }
+            fail problem(invalid)
+        }
+    }
+    .Npm { name, version }
+}
+
+priv fn git_source(raw: str) -> PackageSource from {} fails { Problem } {
+    let invalid = "Invalid git package URL or ref."
+    let source = if raw.starts_with("git:") && !raw.starts_with("git://") { raw[4..].trim() } else { raw.trim() }
+    let scp = source.starts_with("git@")
+    let protocol = (try source.find("://")).is_ok()
+    let repo = if scp || protocol { source.clone() } else { "https://$source" }
+    let start = if scp { (repo.find(":") ?? fail problem(invalid)) + 1 }
+        else { (repo.find_from("/", (repo.find("://") ?? fail problem(invalid)) + 3) ?? fail problem(invalid)) + 1 }
+    let revision = ""
+    if (try repo.find_from("@", start)) is .Ok(at) {
+        revision = repo[at + 1..].clone()
+        repo = repo[..at].clone()
+        if revision.is_empty() || revision.ends_with("/") || revision.contains("..") { fail problem(invalid) }
+        for part in revision.split("/") { if !valid_component(part) { fail problem(invalid) } }
+    }
+    if repo.ends_with("/") { repo = repo[..repo.len() - 1].clone() }
+    if repo.len() <= start { fail problem(invalid) }
+    let host = if scp {
+        if start < 6 { fail problem(invalid) }
+        std.text.lower(repo[4..start - 1])
+    } else {
+        let url = std.url.parse(repo) ?? fail problem(invalid)
+        if !(url.scheme is "http" | "https" | "ssh" | "git") || url.userinfo.contains(":") { fail problem(invalid) }
+        if !protocol && !url.host.contains(".") && url.host != "localhost" { fail problem(invalid) }
+        std.text.lower(url.host)
+    }
+    if !valid_component(host) { fail problem(invalid) }
+    // Validate the raw path before URL resolution can fold dot segments.
+    let path = repo[start..].clone()
+    if path.ends_with(".git") { path = path[..path.len() - 4].clone() }
+    let parts = path.split("/")
+    if parts.len() < 2 { fail problem(invalid) }
+    for part in parts { if !valid_component(part) { fail problem(invalid) } }
+    .Git { url: repo, slug: "$host/$path", revision }
+}
+
+pub fn PackageSource.parse(source: str, base: str, home: str) -> PackageSource from {} fails { Problem } {
+    if source.is_empty() || source.contains("\0") { fail problem("Missing package source.") }
+    if source.starts_with("npm:") { return npm_source(source[4..].trim())? }
+    if package_url(source) { return git_source(source)? }
+    .Local(absolute(base, home, source))
+}
+
+pub fn PackageSource.identity(source: PackageSource) -> str {
+    match source {
+        .Git { slug, .. } => "git:$slug",
+        .Npm { name, .. } => "npm:$name",
+        .Local(path) => path.clone(),
+    }
+}
+
+pub fn PackageSource.path(source: PackageSource, base: str) -> str {
+    match source {
+        .Git { slug, .. } => std.path.join(base, "git/$slug"),
+        .Npm { name, .. } => std.path.join(base, "npm/node_modules/$name"),
+        .Local(path) => path.clone(),
+    }
+}
+
+pub fn ResourceKind.plural(kind: ResourceKind) -> str {
+    match kind { .Prompt => "prompts", .Skill => "skills", .Theme => "themes" }
+}
+
+pub fn ResourceKind.enabled(kind: ResourceKind, options: Resources) -> bool {
+    match kind {
+        .Prompt => !options.no_templates, .Skill => !options.no_skills,
+        .Theme => !options.no_themes,
+    }
+}
+
+test "package identities normalize equivalent sources without erasing pins" {
+    let npm = PackageSource.parse("npm:@scope/name@1.2.3", "/", "/")?
+    assert npm.identity() == "npm:@scope/name"
+    assert npm.path("/pkg") == "/pkg/npm/node_modules/@scope/name"
+    let git = PackageSource.parse("git:github.com/org/repo.git@v1", "/", "/")?
+    assert git.identity() == "git:github.com/org/repo"
+    assert git is .Git { revision: "v1", .. }
+    assert git.identity() == PackageSource.parse("git:git@github.com:org/repo", "/", "/")?.identity()
+    assert PackageSource.parse("git@github.com:org/repo", "/", "/")? is .Local(_)
+    assert PackageSource.parse("github.com/org/repo", "/", "/")? is .Local(_)
+    let other = PackageSource.parse("ssh://git@github.com:2222/org/repo.git@feature/one", "/", "/")?
+    assert other.identity() == git.identity()
+    assert other is .Git { url: "ssh://git@github.com:2222/org/repo.git", revision: "feature/one", .. }
+    assert PackageSource.parse("git:git.test/team/sub/repo", "/", "/")?.identity() == "git:git.test/team/sub/repo"
+    assert !(try PackageSource.parse("git:github.com/org/%2e%2e/repo", "/", "/")).is_ok()
+    assert !(try PackageSource.parse("git:github.com/../Repo", "/", "/")).is_ok()
+    assert !(try PackageSource.parse("npm:@scope/../name", "/", "/")).is_ok()
+    assert !(try PackageSource.parse("git:github.com/org/repo@--help", "/", "/")).is_ok()
+}

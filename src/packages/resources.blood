@@ -1,0 +1,126 @@
+namespace pi
+
+priv struct Declaration {
+    pub spec: PackageSpec,
+    pub installation: PackageSource,
+    pub base: str,
+    pub scope: Source,
+    pub delta: Option<PackageSpec> = .None,
+}
+
+priv fn declaration(value: std.json.Value, paths: Paths, scope: Source) -> Declaration fails { Problem } {
+    let base = match scope {
+        .Project => paths.project(""),
+        .Temporary => paths.global("tmp/packages"),
+        _ => paths.agent.clone(),
+    }
+    let spec = PackageSpec.parse(value)?
+    let installation = PackageSource.parse(spec.source, if scope == .Temporary { paths.cwd } else { base }, paths.home)?
+    if scope == .Temporary && !(installation is .Local(_)) {
+        base = std.path.join(base, std.enc.hex_32(std.crypto.sha256(spec.source)))
+    }
+    Declaration { spec, installation, base, scope }
+}
+
+priv fn declarations(cfg: Config, mut warnings: Vec<str>) -> Vec<Declaration> {
+    let result: Vec<Declaration> = []
+    for scope in [Source.User, Source.Project] {
+        if scope == .Project && !cfg.trusted { continue }
+        let settings = if scope == .Project { cfg.project } else { cfg.global }
+        for entry in settings.packages {
+            let current = declaration(entry, cfg.paths, scope) catch {
+                e => { warnings.push(e.message); continue },
+            }
+            let id = current.installation.identity()
+            if (result.find_index { old => old.installation.identity() == id }) is .Some(i) {
+                if !current.spec.autoload && scope == .Project && result[i].scope == .User {
+                    result[i].delta = .Some(current.spec)
+                } else { result[i] = current }
+            } else { result.push(move current) }
+        }
+    }
+    result.sort_by_key { pkg => pkg.scope != .Project }
+    result
+}
+
+priv fn apply_delta(filter: Filters, relative: str, inherited: bool) -> bool {
+    if filter.off.contains(relative) { return false }
+    if filter.on.contains(relative) { return true }
+    if matches_path(filter.exclude, relative) { return false }
+    inherited || matches_path(filter.include, relative)
+}
+
+priv fn package_items(pkg: Declaration, root: str, options: Resources) -> Vec<(Resource, bool)>
+    needs { std.sys.Fs } fails { Problem } {
+    let manifest = manifest_resources(root, pkg.scope, options)?
+    let resources: Vec<(Resource, bool)> = []
+    for kind in [ResourceKind.Prompt, ResourceKind.Skill, ResourceKind.Theme] {
+        let filter = Filters.compile(pkg.spec.patterns(kind))?
+        let delta = if pkg.delta is .Some(d) { Filters.compile(d.patterns(kind))? } else { Filters {} }
+        for item in manifest.entries {
+            if item.kind != kind { continue }
+            let relative = std.path.relative(root, item.path)
+            let included = if pkg.spec.autoload { filter.accept(relative) } else { apply_delta(filter, relative, false) }
+            let enabled = apply_delta(delta, relative, included)
+            let entry = item.clone()
+            entry.base_dir = root.clone()
+            entry.package_source = pkg.spec.source.clone()
+            resources.push((entry, enabled))
+        }
+    }
+    resources
+}
+
+priv fn load_package(mut lib: Library, pkg: Declaration, resources: Resources, offline: bool, npm: Vec<str>)
+    needs { PackageIO } fails { Problem } {
+    let update = pkg.scope == .Temporary
+    let path = pkg.installation.install(pkg.base, if offline { .Offline } else if update { .Temporary } else { .Cached }, npm) catch {
+        e => {
+            let cached = pkg.installation.path(pkg.base)
+            if !update || !(std.sys.Fs.exists(cached) ?? false) { fail e }
+            if pkg.installation is .Npm { version, .. } && !cached_npm(cached, version) { fail e }
+            lib.warnings.push(e.message)
+            cached
+        },
+    }
+    let items = package_items(pkg, path, resources)?
+    for (item, active) in move items {
+        if !active || !first_resource(mut lib, item.kind, item.path) { continue }
+        if (lib.entries.find_index { other => other.kind == item.kind && other.name == item.name }) is .Some(_) { continue }
+        lib.entries.push(move item)
+    }
+}
+
+priv fn is_resource_package(path: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(std.path.join(path, "package.json")) ?? false { return true }
+    for name in ["skills", "prompts", "themes"] {
+        if std.sys.Fs.exists(std.path.join(path, name)) ?? false { return true }
+    }
+    false
+}
+
+priv fn load_temporary(mut lib: Library, config: Config, opts: Options) needs { PackageIO } {
+    let offline = opts.offline || offline_environment()
+    for source in opts.resources.packages {
+        if !package_url(source) && !is_resource_package(config.paths.resolve(source)) {
+            lib.errors.push("Expected a resource package. Custom extensions are unsupported: $source")
+            continue
+        }
+        try {
+            let pkg = declaration(wire.string(source), config.paths, .Temporary)?
+            load_package(mut lib, pkg, opts.resources, offline, config.effective.npm_command)?
+        } catch { e => lib.errors.push(e.message) }
+    }
+}
+
+priv fn load_packages(mut lib: Library, config: Config, opts: Options) needs { PackageIO } {
+    let offline = opts.offline || offline_environment()
+    let r = opts.resources
+    if r.no_skills && r.no_themes && r.no_templates { return }
+    let list = declarations(config, mut lib.warnings)
+    for pkg in list {
+        load_package(mut lib, pkg, r, offline, config.effective.npm_command) catch {
+            e => lib.warnings.push("Skipping package ${pkg.spec.source}: ${e.message}"),
+        }
+    }
+}

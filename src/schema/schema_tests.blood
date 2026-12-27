@@ -1,0 +1,96 @@
+namespace pi.schema
+
+test "coerce to declared types without mutating the offered arguments" {
+    let schema = std.json.Value.parse(r###"{
+      "type":"object","required":["path","items","ok","n"],
+      "properties":{"path":{"type":"string"},"n":{"type":"integer"},"ok":{"type":"boolean"},
+                    "extra":{"type":"number"},"items":{"type":"array","items":{"type":"integer"}}}
+    }"###)?
+    let original = std.json.Value.parse(r#"{"path":25,"n":"3.9","ok":"TRUE","extra":null,"items":"2"}"#)?
+    let result = compile(schema, true).parse(original)
+    assert result.ok()
+    assert result.value.encode() == r#"{"path":"25","n":3,"ok":true,"items":[2]}"#
+    assert original.get("extra")?.is_null()
+    assert !compile(schema).parse(original).ok()
+}
+
+test "references reject only fields using the unresolved definition" {
+    let schema = std.json.Value.parse(r###"{
+        "$defs":{"port":{"type":"integer","minimum":1,"maximum":65535}},
+        "type":"object","properties":{"port":{"$ref":"#/$defs/port"},"missing":{"$ref":"#/$defs/no"}}
+    }"###)?
+    let validator = compile(schema, true)
+    assert validator.parse(std.json.Value.parse(r#"{"port":"8080"}"#)?).ok()
+    let bad = validator.parse(std.json.Value.parse(r#"{"port":-4,"missing":"v"}"#)?)
+    assert bad.errors.len() == 2
+    assert bad.errors[0].location() == "port"
+    assert bad.errors[1].keyword == "$$ref"
+}
+
+test "dotted pointers, tuples, union matching and optional null fields" {
+    let schema = std.json.Value.parse(r###"{
+        "type":"array","items":{"type":"object","required":["a/b~x"],"additionalProperties":false,
+        "properties":{"a/b~x":{"anyOf":[{"type":"integer"},{"const":"skip"}]},"maybe":{"type":["null","string"]}}}
+    }"###)?
+    let validator = compile(schema, true)
+    let result = validator.parse(std.json.Value.parse(r#"[{"a/b~x":"skip","maybe":null},{"a/b~x":"42"}]"#)?)
+    assert result.ok()
+    assert result.value.at(0)?.get("maybe")?.is_null()
+    assert result.value.at(1)?.get("a/b~x")?.as_u64() == .Some(42)
+    let bad = validator.parse(std.json.Value.parse(r#"[{"oops":1}]"#)?)
+    assert bad.errors[0].location() == "0.a/b~x"
+    assert bad.errors[1].message == "unknown field"
+    let tuple = std.json.Value.parse(r#"{"prefixItems":[{"type":"string"},{"type":"number"}],"items":false}"#)?
+    assert compile(tuple).parse(std.json.Value.parse(r#"["a",1]"#)?).ok()
+    assert !compile(tuple).parse(std.json.Value.parse(r#"["a",1,2]"#)?).ok()
+}
+
+test "compound assertions and formats" {
+    let schema = std.json.Value.parse(r###"{
+        "type":"object","properties":{"ip":{"format":"ipv4"},"tag":{"pattern":"^V[0-9]+$"}},
+        "dependentRequired":{"tag":["ip"]},"if":{"required":["ip"]},"then":{"required":["tag"]}
+    }"###)?
+    let validator = compile(schema)
+    assert validator.parse(std.json.Value.parse(r#"{"ip":"127.0.0.1","tag":"V1"}"#)?).ok()
+    assert !validator.parse(std.json.Value.parse(r#"{"ip":"256.0.0.1"}"#)?).ok()
+    assert !validator.parse(std.json.Value.parse(r#"{"tag":"v3"}"#)?).ok()
+    assert valid_format("date", "2024-02-29")
+    assert !valid_format("date", "2023-02-29")
+    assert valid_format("email", "pi@example.org")
+    assert !valid_format("email", "example.org")
+    assert valid_format("uuid", "a79b7cc9-c352-4505-9a62-0b8a221e824f")
+}
+
+test "borrowed reference targets survive nested tuple validation and caller edits" {
+    let schema = std.json.Value.parse(r###"{
+        "type":"array","prefixItems":[{"$ref":"external#/$defs/a~1b~0c/1"}],
+        "items":[false,{"type":"integer"}],"additionalItems":false
+    }"###)?
+    let validator = compile(schema, true)
+    validator.definitions.insert("external", std.json.Value.parse(r###"{
+        "$defs":{"a/b~c":[false,{"type":"object","required":["value"],
+          "properties":{"value":{"oneOf":[{"enum":["yes","no"]},{"type":"integer"}]}}}]}
+    }"###)?)
+    assert validator.resolve("external#/$$defs/a~1b~0c/1") is .Some(target) && target.is_object()
+    let input = std.json.Value.parse(r#"[{"value":"yes"},"3"]"#)?
+    let result = validator.parse(input)
+    assert result.ok()
+    assert result.value.at(1)?.as_u64() == .Some(3)
+    result.value = .Null
+    assert !validator.parse(std.json.Value.parse(r#"[{"value":"other"},3]"#)?).ok()
+    assert !validator.parse(std.json.Value.parse(r#"[{"value":"yes"},3,4]"#)?).ok()
+    assert validator.parse(input).value.encode() == r#"[{"value":"yes"},3]"#
+    assert input.at(1)?.as_str() == .Some("3")
+}
+
+test "absent and malformed schema lists use the same empty fallback" {
+    let node = std.json.Value.parse(r#"{"properties":[],"required":"other","allOf":1}"#)?
+    assert compile(node).parse(std.json.Value.parse("{}")?).ok()
+    let choice = std.json.Value.parse(r#"{"enum":7}"#)?
+    let invalid = compile(choice).parse(std.json.Value.parse("7")?)
+    assert invalid.errors[0].message == "expected one of 7"
+    let options = std.json.Value.parse(r#"{"enum":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20]}"#)?
+    let mismatch = compile(options).parse(std.json.Value.parse("30")?)
+    assert mismatch.errors[0].message.ends_with("19, ... and 1 more]")
+    assert compile(options).parse(std.json.Value.parse("20")?).ok()
+}

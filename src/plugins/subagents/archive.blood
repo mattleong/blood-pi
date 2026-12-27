@@ -1,0 +1,55 @@
+namespace pi
+
+/// Keep the archive header counts about the agent's own words. A cut
+/// marker lives in the file itself so a future reader can see the limit.
+priv fn archive_body(text: str, mut report: agents.Report) -> str {
+    let body = kernel.prefix(text, 1048576)
+    report.chars = kernel.units(body)
+    report.lines = std.text.count(body, "\n") + 1
+    report.complete = report.chars == report.original
+    if !report.complete {
+        body.push("\n\n[Report truncated: this file holds the first ${grouped_count(report.chars)} of ${grouped_count(report.original)} characters.]")
+    }
+    body
+}
+
+priv fn save_report(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = private_file(path)?
+    errdefer { std.sys.Fs.remove(path) ?? () }
+    std.sys.Fs.write_all(fd, body) catch {
+        e => { std.sys.Fs.close_quiet(move fd); fail e },
+    }
+    // A deferred write error can surface only when the descriptor closes.
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn archive_report(agent: Agent, text: str, failure: bool) -> agents.Report
+    needs { std.sys.Random, std.sys.Fs, std.sys.Clock, agents.Supervisor } {
+    let who = agent.native.caller
+    let clean = tui.plain(text).trim()
+    let report = agents.Report.capture(clean)
+    if clean.is_empty() || failure && report.original <= 240 { return report }
+    if !valid_id(who.root) || !valid_id(who.id) { return report }
+    let nonce = uuid() ?? return report
+    let directory = agent.config.paths.global("subagents/reports")
+    let qualifier = if failure { "failure-" } else { "" }
+    let path = "$directory/${who.root}/${who.id}-$qualifier${who.generation}-$nonce.md"
+    if kernel.units(path) > 384 || tui.line(path).trim() != path || path.contains("  ") { return report }
+    let _ = evidence_root(agent.config.paths) ?? return report
+    evidence_dir(directory) ?? return report
+    let body = archive_body(clean, mut report)
+    if agents.Supervisor.prune_due(body.len()) { prune_reports(directory, who.root) }
+    evidence_dir("$directory/${who.root}") ?? return report
+    save_report(path, body) ?? return report
+    report.path = path
+    report
+}
+
+test "a cut file names both sizes and leaves marker lines out of report metadata" {
+    let text = "a".repeat(1048575)
+    text.push("🌊\nother")
+    let report = agents.Report.capture(text)
+    let body = archive_body(text, mut report)
+    assert !report.complete && report.lines == 1 && report.chars == 1048575
+    assert body.ends_with("first 1,048,575 of 1,048,583 characters.]")
+}

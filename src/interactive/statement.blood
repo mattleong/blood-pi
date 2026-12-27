@@ -1,0 +1,63 @@
+namespace pi
+
+priv struct LineCost {
+    key: str,
+    cost: f64 = 0.0,
+    tokens: u64 = 0,
+}
+
+priv fn add_cost(mut lines: Vec<LineCost>, key: str, usage: ai.Usage) {
+    let cost = usage.cost.total
+    let tokens = usage.prompt_tokens() + usage.output
+    if tokens == 0 && cost == 0.0 { return }
+    if (lines.find_index { line => line.key == key }) is .Some(index) {
+        lines[index].tokens += tokens
+        lines[index].cost += cost
+    } else { lines.push(LineCost { key: key.clone(), cost, tokens }) }
+}
+
+priv fn breakdown(a: Agent, mut rows: Vec<str>, total: f64) {
+    let lines: Vec<LineCost> = []
+    let meter = CacheMeter {}
+    for index in a.session.path() {
+        let entry = a.session.entries[index]
+        let _ = meter.record(entry, a.registry.models)
+        match entry.record {
+            .Message(.Assistant(m)) => add_cost(mut lines, served_key(m), m.usage),
+            .Usage { provider, model, usage, .. } => add_cost(mut lines, "$provider/$model", usage),
+            .Message(.ToolResult(result)) => if result.usage is .Some(usage) { add_cost(mut lines, "Tools/summaries", usage) },
+            .Compaction { usage: .Some(u), .. } | .BranchSummary { usage: .Some(u), .. } => add_cost(mut lines, "Tools/summaries", u),
+            _ => {},
+        }
+    }
+    if total <= 0.0 && meter.tokens == 0 { return }
+    rows.push("")
+    rows.push("## Cost")
+    rows.push("Total: $$${std.text.fmt_f64_fixed(total, 3)}")
+    let selected = if a.selected is .Some(i) { a.registry.models[i].key() } else { "" }
+    if lines.len() > 1 || lines.len() == 1 && lines[0].key != selected {
+        lines.sort_by { x, y => if x.cost > y.cost { .Less } else if x.cost < y.cost { .Greater } else { .Equal } }
+        for line in lines {
+            rows.push("  ${line.key}: $$${std.text.fmt_f64_fixed(line.cost, 3)} (${count_label(line.tokens)} tokens)")
+        }
+    }
+    if meter.tokens > 0 {
+        let events = if meter.count == 1 { "1 miss" } else { "${meter.count} misses" }
+        let detail = "${grouped_count(meter.tokens)} tokens, $events"
+        if meter.cost >= 0.0001 { detail = "$$${std.text.fmt_f64_fixed(meter.cost, 3)} ($detail)" }
+        rows.push("Cache Re-billed: $detail")
+    }
+}
+
+priv fn token_statement(t: Tokens, mut rows: Vec<str>) {
+    let inputs = t.input + t.cache_read + t.cache_write
+    rows.push("Input: ${grouped_count(inputs)}")
+    if inputs > 0 && t.cache_read + t.cache_write > 0 {
+        let percent = std.text.fmt_f64_fixed(t.cache_read.to_f64() * 100.0 / inputs.to_f64(), 1)
+        rows.push("  Cached: ${grouped_count(t.cache_read)} ($percent%)")
+        let written = if t.cache_write > 0 { " (${grouped_count(t.cache_write)} written to cache)" } else { "" }
+        rows.push("  Uncached: ${grouped_count(t.input + t.cache_write)}$written")
+    }
+    rows.push("Output: ${grouped_count(t.output)}")
+    rows.push("Total: ${grouped_count(t.total)}")
+}

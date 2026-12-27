@@ -1,0 +1,219 @@
+namespace pi
+
+pub struct Registry {
+    pub models: Vec<ai.Model>,
+    pub auth: Auth,
+    pub available: Set<str> = Set.new(),
+    priv consulted: Set<str> = Set.new(),
+    priv recommended: Map<str, str> = Map.new(),
+    priv partial: bool = false,
+    priv custom: Set<str> = Set.new(),
+    priv deferred: Set<str> = Set.new(),
+}
+
+priv fn override_model(model: ai.Model, entry: std.json.Value) -> ai.Model fails { Problem } {
+    let merged = merge_settings(wire.value(model), wire.without(entry, "headers"))
+    let updated = std.json.decode<ai.Model>(merged.encode()) catch {
+        e => fail problem("Invalid override for ${model.key()}: ${e.format()}"),
+    }
+    ai.Model { provider: model.provider.clone(), id: model.id.clone(), kind: model.kind, ..updated }
+}
+
+priv fn provider_defaults(mut model: ai.Model, spec: ProviderConfig) {
+    if spec.oauth != "radius" && !spec.base_url.is_empty() { model.base_url = spec.base_url.clone() }
+    if !spec.api.is_empty() && model.kind == .Chat { model.api = spec.api.clone() }
+    if spec.compat is .Some(defaults) {
+        model.compat = if model.compat is .Some(compat) {
+            .Some(wire.overlay(compat, defaults))
+        } else { .Some(defaults.clone()) }
+    }
+}
+
+priv fn configure_provider(mut models: Vec<ai.Model>, id: str, spec: ProviderConfig) fails { Problem } {
+    for model in mut models {
+        if model.provider != id { continue }
+        provider_defaults(mut model, spec)
+        let overrides = match model.kind {
+            .Chat => spec.model_overrides.get_view(model.id),
+            .Image => spec.image_model_overrides.get_view(model.id),
+            .Classifier => spec.classifier_model_overrides.get_view(model.id),
+        }
+        if overrides is .Some(patch) { model = override_model(model, patch)? }
+    }
+    for entry in spec.models {
+        let model_id = wire.text(entry, "id")
+        if model_id.is_empty() { fail problem("A model in provider $id has no id.") }
+        let kind: ai.ModelKind = match wire.text(entry, "type", "chat") {
+            "image" => ai.ModelKind.Image,
+            "classifier" => .Classifier,
+            "chat" => .Chat,
+            _ => fail problem("Unknown model type in $id/$model_id."),
+        }
+        let old = models.find_index { m => m.id == model_id && m.provider == id && m.kind == kind }
+        let base = if old is .Some(index) { models[index].clone() } else {
+            let model = ai.Model { provider: id.clone(), id: model_id.clone(), name: model_id.clone(), base_url: "", api: "", kind }
+            provider_defaults(mut model, spec)
+            model
+        }
+        let model = override_model(base, entry)?
+        if model.base_url.is_empty() || model.api.is_empty() {
+            fail problem("Model $id/$model_id needs baseUrl and api in models.json.")
+        }
+        if old is .Some(index) { models[index] = model } else { models.push(move model) }
+    }
+}
+
+pub fn Registry.load(paths: Paths, extensions: bool = true) -> Registry needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    load_registry(paths, extensions, "", false)?
+}
+
+priv fn session_registry(config: Config, opts: Options, context: Context) -> Registry needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let prefix = opts.provider.clone()
+    let term = opts.model
+    if term.is_empty() {
+        if context.model is .Some(pair) {
+            let (provider, _) = pair
+            prefix = provider.clone()
+        } else {
+            prefix = config.effective.default_provider.clone()
+            term = config.effective.default_model
+        }
+    }
+    if prefix.is_empty() && !term.is_empty() {
+        if (try term.find("/")) is .Ok(i) { prefix = term[..i].clone() }
+    }
+    let selective = term.is_empty() || !prefix.is_empty()
+    let registry = load_registry(config.paths, config.plugins.has(.Llama), std.text.lower(prefix), selective)?
+    // Preserve full ambiguity and fallback checks for an unknown prefix,
+    // unqualified id or an unusual model id that itself contains a slash.
+    if selective && !opts.model.is_empty() && opts.provider.is_empty() {
+        let hits = model_candidates(registry, opts.model, Query {})
+        if hits.is_empty() || split_provider(registry, opts.model, Query {}).is_none() {
+            registry.materialize()?
+        }
+    }
+    registry
+}
+
+priv fn load_registry(paths: Paths, extensions: bool, provider: str, selective: bool) -> Registry
+    needs { std.sys.Fs, std.sys.Env } fails { Problem } {
+    let auth = read_auth(paths)?
+    let deferred: Set<str> = Set.new()
+    // A gateway alias on the built-in origin inherits its catalog. Other
+    // sessions can defer Radius like any inactive provider.
+    let alias = auth.providers.keys_view().any { id => id != "radius" && gateway_origin(auth, id) == RADIUS_ORIGIN }
+    let models = ai.provider_groups { id =>
+        if !selective || id == provider || id == "radius" && alias || auth.providers.contains(id) || auth.available(id) {
+            true
+        } else {
+            let _ = deferred.insert(id.clone())
+            false
+        }
+    } ?? fail problem("Cannot decode the bundled model catalog.")
+    // A gateway with its own origin must supply its own catalog. It can
+    // never inherit the built-in gateway's destination for a bearer token.
+    if !deferred.contains("radius") {
+        for id in auth.providers.keys_view() {
+            let origin = gateway_origin(auth, id)
+            if origin.is_empty() { continue }
+            if origin != RADIUS_ORIGIN { models.retain { m => m.provider != id } }
+            else if id != "radius" {
+                let aliases = [ai.Model { provider: id.clone(), ..m.clone() } for m in models if m.provider == "radius"]
+                models.append_move(move aliases)
+            }
+        }
+    }
+    restore_catalogs(mut models, auth, deferred, false)
+    filter_copilot(mut models, auth)
+    if extensions { models.append_move(cached_llama(paths, auth)) }
+    for id in auth.providers.keys_view() {
+        if auth.providers.get_view(id) is .Some(spec) { configure_provider(mut models, id, spec)? }
+    }
+    let registry = Registry { models, auth, deferred }
+    registry.refresh()
+    registry
+}
+
+/// Materialize inactive providers only when resolving an arbitrary name or
+/// listing the entire catalog. Existing model indices stay valid.
+pub fn Registry.materialize(mut registry: Registry) needs { std.sys.Fs } fails { Problem } {
+    if registry.deferred.is_empty() { return }
+    let rest = ai.provider_groups { id => registry.deferred.contains(id) } ?? fail problem("Cannot decode the bundled model catalog.")
+    restore_catalogs(mut rest, registry.auth, registry.deferred, true)
+    filter_copilot(mut rest, registry.auth)
+    if registry.partial {
+        let known: Set<str> = Set.new()
+        for model in registry.models { let _ = known.insert("${model.provider}/${catalog_key(model)}") }
+        for model in move rest { if !known.contains("${model.provider}/${catalog_key(model)}") { registry.models.push(move model) } }
+        registry.partial = false
+    } else { registry.models.append_move(move rest) }
+    registry.deferred = Set.new()
+}
+
+pub fn Registry.refresh(mut registry: Registry) needs { std.sys.Env, std.sys.Fs } {
+    let checked: Set<str> = Set.new()
+    registry.available = Set.new()
+    for model in registry.models {
+        if checked.insert(model.provider.clone()) && registry.auth.available(model.provider) {
+            let _ = registry.available.insert(model.provider.clone())
+        }
+    }
+}
+
+pub fn Registry.chat_models(registry: Registry) -> Vec<ai.Model> {
+    [m.clone() for m in registry.models if m.kind == .Chat && registry.available.contains(m.provider)]
+}
+
+/// Dynamic providers may add, remove or reorder models between two prompts.
+/// Rebind the selected key and cycling scope before publishing a new catalog.
+pub fn Agent.replace_models(mut a: Agent, provider: str, move updates: Vec<ai.Model>)
+    needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let changed: Set<str> = Set.new()
+    let _ = changed.insert(provider.clone())
+    apply_provider_updates(mut a, changed, move updates)?
+}
+
+/// Publish one generation in a single pass. Preserve provider order for
+/// cycling and rebind model indices only after every override has validated.
+priv fn apply_provider_updates(mut a: Agent, changed: Set<str>, move updates: Vec<ai.Model>)
+    needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let current = if a.selected is .Some(i) { a.registry.models[i].key() } else { "" }
+    let next = move updates
+    for provider in changed.items_view() {
+        if a.registry.auth.providers.get_view(provider) is .Some(spec) {
+            configure_provider(mut next, provider, spec)?
+        }
+    }
+    let groups: Map<str, Vec<ai.Model>> = Map.new()
+    for model in move next {
+        let id = model.provider.clone()
+        let group = groups.remove(id) ?? []
+        group.push(move model)
+        groups.insert(id, move group)
+    }
+    let published: Set<str> = Set.new()
+    let models: Vec<ai.Model> = []
+    for m in a.registry.models {
+        if !changed.contains(m.provider) { models.push(m.clone()); continue }
+        if published.insert(m.provider.clone()) {
+            if groups.remove(m.provider) is .Some(group) { models.append_move(move group) }
+        }
+        if !a.registry.custom.is_empty() && a.registry.custom.contains(m.key()) &&
+            !(models.any { item => item.kind == m.kind && item.id == m.id && item.provider == m.provider }) {
+            models.push(m.clone())
+        }
+    }
+    for provider in changed.items_view() {
+        if groups.remove(provider) is .Some(group) { models.append_move(move group) }
+    }
+    let registry = Registry {
+        models, auth: a.registry.auth.clone(), deferred: a.registry.deferred.clone(), custom: a.registry.custom.clone(),
+    }
+    registry.refresh()
+    let scope = registry.scope(scope_patterns(a, a.config))?
+    let index = registry.models.find_index { m => m.kind == .Chat && m.key() == current }
+    a.registry = registry
+    a.scope = scope
+    a.selected = index
+    if index is .Some(i) { a.thinking = a.registry.models[i].clamp(a.thinking) }
+}

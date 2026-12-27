@@ -1,0 +1,90 @@
+namespace pi
+
+priv struct CatalogJob {
+    provider: str,
+    source: CatalogSource,
+    revision: Revision,
+}
+
+priv struct CatalogPlan {
+    auth: Auth,
+    jobs: Vec<CatalogJob>,
+    env: std.sys.EnvMap,
+}
+
+priv enum CatalogResult {
+    Unchanged,
+    Changed { id: str, preferred: str },
+    Warning { id: str, message: str },
+    Failed { id: str, message: str },
+}
+
+priv fn plan_catalogs(auth: Auth, force: bool, only: str = "") -> Option<CatalogPlan>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let providers: Vec<str> = []
+    for (id, _) in ai.defaults() {
+        if (only.is_empty() || id == only) && auth.available(id) { providers.push(id.clone()) }
+    }
+    for id in auth.providers.keys_view() {
+        if (only.is_empty() || id == only) && !providers.contains(id) &&
+            catalog_source(auth, id) is .Some(.Gateway { .. }) && auth.available(id) {
+            providers.push(id.clone())
+        }
+    }
+    if providers.is_empty() { return .None }
+    let saved = revisions(store_body(auth))
+    let jobs: Vec<CatalogJob> = []
+    let now = milliseconds()
+    for id in move providers {
+        let source = catalog_source(auth, id) ?? continue
+        let revision = saved.get(id) ?? Revision {}
+        if !force && source is .Public && recent_catalog(revision, now) { continue }
+        jobs.push(CatalogJob { provider: id, source, revision })
+    }
+    if jobs.is_empty() { return .None }
+    .Some(CatalogPlan { auth: auth.clone(), jobs, env: std.sys.Env.snapshot() })
+}
+
+priv fn run_catalog(auth: Auth, job: CatalogJob) -> CatalogResult needs { CatalogIO } fails { Problem } {
+    let id = job.provider
+    let started = milliseconds()
+    let key = ""
+    if !(job.source is .Public) {
+        match try auth.resolve(id, true, 0) {
+            .Ok(credential) => key = credential.secret,
+            .Err(e) => {
+                if auth.is_oauth(id) { return .Warning { id: id.clone(), message: "Warning: skipped model catalog for $id: ${e.message}\nLog in again with `bpi auth login $id` to refresh it." } }
+                fail e
+            },
+        }
+        if Progress.cancelled() { fail problem("Model catalog refresh timed out.") }
+    }
+    let publication = match job.source {
+        .Public => public_catalog(auth, id, job.revision, started)?,
+        .Personal => router_catalog(auth, key)?,
+        .Gateway { origin, .. } => gateway_catalog(id, origin, key)?,
+    }
+    if Progress.cancelled() { fail problem("Model catalog refresh timed out.") }
+    publish_catalog(auth, id, started, publication)?
+    if publication is .Checked { return .Unchanged }
+    let preferred = if publication is .Update { preferred: choice, .. } { choice.clone() } else { "" }
+    .Changed { id: id.clone(), preferred }
+}
+
+priv bundle CatalogWorker = { KeyCommands, http.Routing, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+
+priv fn fetch_job(plan: CatalogPlan, index: u64) -> CatalogResult needs { CatalogWorker, Progress } {
+    let job = plan.jobs[index]
+    provide { std.sys.Env.Fixed(plan.env.clone()) } {
+        run_catalog(plan.auth, job) catch { e => CatalogResult.Failed { id: job.provider.clone(), message: "${job.provider}: ${e.message}" } }
+    }
+}
+
+priv fn refresh_catalogs(plan: CatalogPlan) -> Vec<CatalogResult> needs { CatalogWorker, Progress } {
+    std.tasks.for_n_bounded(plan.jobs.len(), 8) { index => fetch_job(plan, index) }
+}
+
+priv layer TimedCatalog(until: u64): Progress needs { std.sys.Clock } {
+    fn send(move _update: Update) {}
+    fn cancelled() -> bool { std.sys.Clock.now() >= until }
+}

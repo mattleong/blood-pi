@@ -1,0 +1,118 @@
+namespace pi.agents
+
+@derive(std.Json)
+pub struct Skipped { pub candidate: Override, pub code: str, pub reason: str }
+pub fn Skipped.line(s: Skipped) -> str { "${s.candidate.model}: ${s.reason}" }
+
+priv fn Card.selection(c: Card) -> std.json.Value {
+    let choice = c.choice
+    let source = if choice.parent_model { "profile-parent-candidate" } else { "profile-candidate" }
+    let scope = if choice.source == "builtin" { "built-in" } else { choice.source.clone() }
+    let subject = launch_subject(c.role, c.profile)
+    let reason = if choice.model_override.is_some() { "$subject selected model override candidate 1." }
+        else { "$subject selected $scope route candidate ${choice.candidate + 1}." }
+    let skipped: Vec<std.json.Value> = []
+    for i in 0..std.num.min(8, choice.skipped.len()) { skipped.push(pi.wire.value(choice.skipped[i])) }
+    let base = pi.wire.object([
+        ("source", .Str(source)), ("candidateIndex", pi.wire.number(choice.candidate)),
+        ("reason", .Str(reason)), ("skippedCandidates", pi.wire.array(move skipped)),
+    ])
+    if choice.warning.is_empty() { return base }
+    pi.wire.overlay(base, pi.wire.object([("warning", .Str(pi.kernel.clipped(choice.warning, 1024)))]))
+}
+
+/// Snapshot counts, including settled children, from the same locked tree
+/// used to observe a run. Nothing in a saved card can refer to a live Run.
+pub fn Table.tree_counts(t: Table, index: u64) -> (u64, u64) {
+    let parent = t.runs[index].card.who
+    let direct: u64 = 0
+    let total: u64 = 0
+    for i in index + 1..t.runs.len() {
+        let target = t.runs[i].card.who
+        if target.root != parent.root { continue }
+        if target.parent == parent.id { direct += 1; total += 1 }
+        else if target.depth > parent.depth + 1 && t.ancestor(parent, target) { total += 1 }
+    }
+    (direct, total)
+}
+
+pub fn Card.workspace_details(c: Card, move base: std.json.Value, outcome: bool) -> std.json.Value {
+    if c.who.access != .Writer { return base }
+    let b = std.json.object()
+    b.push("writerWorkspaceMode", pi.wire.value(c.choice.isolation))
+    if !c.cwd.is_empty() && pi.kernel.units(c.cwd) <= 1024 { b.push("cwd", pi.wire.string(c.cwd)) }
+    if c.workspace is .Some(w) {
+        b.push("workspaceId", pi.wire.string(w.workspace_id))
+        if !w.cwd.is_empty() && pi.kernel.units(w.cwd) <= 1024 { b.push("sourceCwd", pi.wire.string(w.cwd)) }
+        if outcome && w.outcome() is .Some(v) { b.push("workspaceOutcome", v) }
+    }
+    pi.wire.overlay(base, b.finish())
+}
+
+pub fn Card.diagnostic(c: Card) -> str { if c.user_error.is_empty() { c.error.clone() } else { c.user_error.clone() } }
+
+pub fn Card.metadata(c: Card) -> std.json.Value {
+    let b = std.json.object()
+    b.push("id", pi.wire.string(c.who.id))
+    b.push("name", pi.wire.string(c.name))
+    b.push("state", pi.wire.value(c.state.public_state()))
+    b.push("profile", pi.wire.value(c.profile))
+    if !c.role.is_empty() { b.push("agent", pi.wire.string(c.role)) }
+    b.push("reportGeneration", pi.wire.number(c.generation))
+    b.push("parentRunId", .Str(if c.who.parent == "main" { "root" } else { c.who.parent.clone() }))
+    b.push("depth", pi.wire.number(c.who.depth))
+    b.push("directChildCount", pi.wire.number(c.direct_children))
+    b.push("descendantCount", pi.wire.number(c.descendants))
+    b.push("model", pi.wire.string(c.choice.model))
+    b.push("effort", pi.wire.value(c.choice.effort))
+    b.push("openaiFastMode", c.choice.speed.value())
+    b.push("context", pi.wire.value(c.choice.mode))
+    b.push("writeIntent", pi.wire.value(c.who.access))
+    b.push("startedAt", pi.wire.number(c.started))
+    b.push("lastActivityAt", pi.wire.number(std.num.max(c.started, c.progress.last)))
+    let usage = pi.wire.value(c.usage)
+    if c.usage.total_tokens == 0 && c.usage.cost == 0.0 { usage = pi.wire.without(usage, "cost") }
+    b.push("usage", usage)
+    if c.state == .Failed { b.push("cleanup", pi.wire.object([("disposition", .Str("pending"))])) }
+    b.push("selection", c.selection())
+    if c.choice.model_override is .Some(v) { b.push("modelOverride", pi.wire.value(v)) }
+    if c.ended != 0 { b.push("endedAt", pi.wire.number(c.ended)) }
+    if !c.progress.open.is_empty() {
+        let tool = c.progress.open[c.progress.open.len() - 1]
+        if !tool.name.is_empty() { b.push("currentTool", pi.wire.string(tool.name)) }
+    }
+    if !c.progress.note.is_empty() { b.push("progress", .Str(pi.kernel.clipped(c.progress.note, 512))) }
+    let warnings = c.warnings
+    let latest = if warnings.last_system || warnings.child.is_empty() { warnings.system } else { warnings.child }
+    if !latest.is_empty() {
+        b.push("warning", .Str(pi.kernel.clipped(latest, 512)))
+        b.push("warningSource", .Str(if warnings.last_system || warnings.child.is_empty() { "system" } else { "child" }))
+        if !warnings.system.is_empty() && warnings.system != latest { b.push("systemWarning", .Str(pi.kernel.clipped(warnings.system, 512))) }
+    }
+    if !c.error.is_empty() { b.push("error", .Str(pi.kernel.clipped(c.diagnostic(), 8192))) }
+    if !c.question.is_empty() { b.push("question", pi.wire.object([("message", .Str(pi.kernel.clipped(c.question, 2048)))])) }
+    c.workspace_details(b.finish(), true)
+}
+
+/// Save only display text that belongs to this delivery. The report file
+/// reference is metadata. Rendering never reopens it.
+pub fn Receipt.display(r: Receipt, show: bool, budget: u64) -> std.json.Value {
+    let card = r.card.metadata()
+    if !r.card.state.finished() { return card }
+    let b = std.json.object()
+    let status = if r.delivered { "delivered" } else if r.report.text.is_empty() && r.report.path.is_empty() { "missing" } else { "available" }
+    b.push("reportStatus", .Str(status))
+    if show && !r.report.text.is_empty() {
+        let text = pi.kernel.clipped(r.report.text, std.num.min(16384, budget))
+        if text != r.report.text { b.push("finalTextTruncated", .Bool(true)) }
+        b.push("finalText", .Str(text))
+        if r.report.truncated() {
+            b.push("reportTruncation", pi.wire.object([
+                ("retainedChars", pi.wire.number(pi.kernel.units(r.report.text))), ("originalChars", pi.wire.number(r.report.original)),
+                ("originalLines", pi.wire.number(r.report.original_lines)),
+            ]))
+        }
+    }
+    if show && !r.report.path.is_empty() { b.push("reportArchive", r.report.file()) }
+    pi.wire.overlay(card, b.finish())
+}

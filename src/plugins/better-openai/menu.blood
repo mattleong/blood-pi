@@ -1,0 +1,96 @@
+namespace pi
+
+priv fn openai_groups(a: Agent, config: openai.Settings) -> Vec<tui.Choice> {
+    let speed = a.native.openai.speed
+    let shown = if speed == .Normal { "off" }
+        else if speed.allowed(openai_model(a)) { "${speed.mark()} ${speed.setting()} (active)" }
+        else { "${speed.setting()} (paused for this model)" }
+    let compact = if config.compact { "on" } else { "off" }
+    let refresh = plugins.display_duration(config.usage.refresh_interval_ms)
+    let img = config.image
+    let details = if img.enabled { "on · ${plugins.redact(img.default_model)} · ${img.output_format} to ${img.default_save}" } else { "off" }
+    [
+        tui.Choice.item("fast", "Fast mode", shown),
+        tui.Choice.item("compaction.enabled", "OpenAI compaction", compact),
+        tui.Choice.item("usage", "Usage", "refresh every $refresh"),
+        tui.Choice.item("image", "Image tool", details),
+        tui.Choice.item("diagnostics", "Diagnostics", "debug info · config"),
+    ]
+}
+
+priv fn openai_info(a: Agent) needs { App } fails { Problem } {
+    let selected = ""
+    loop {
+        let options: Vec<tui.Choice> = [
+            tui.Choice.item("debug", "Debug info", "tier, model and subscription"),
+            tui.Choice.item("paths", "Config paths", "selected, project and global files"),
+            tui.Choice.item("raw", "Redacted config", "selected file"),
+        ]
+        selected = pick_option("Diagnostics", move options, selected)? ?? return
+        let (title, text) = match selected {
+            "debug" => ("Debug info", openai.diagnostics(a, openai_model(a))),
+            "paths" => ("Config paths", openai.paths(a.config)),
+            _ => {
+                let raw = read_object(openai.location(a.config)) catch {
+                    e => { notice(e.message, "warning")?; continue },
+                }
+                ("Redacted config", plugins.config_preview(raw))
+            },
+        }
+        let rows: Vec<tui.Choice> = []
+        for line in text.split("\n") {
+            rows.push(tui.Choice.item("${rows.len()}", line))
+        }
+        let _ = pick_option(title, move rows, "", "↑↓ scroll · / filter · esc back")?
+    }
+}
+
+priv fn openai_fields(fields: Vec<plugins.Field>, section: str, doc: std.json.Value) -> Vec<tui.Choice> {
+    let options: Vec<tui.Choice> = []
+    for field in fields {
+        if !field.key.starts_with("$section.") && !(field.key == "persistState" && section == "fast") { continue }
+        let value = field.show(openai.get(doc, field.key))
+        options.push(tui.Choice {
+            key: field.key.clone(), title: field.label.clone(), detail: plugins.redact(value),
+            help: field.help.clone(), tags: field.key.clone(),
+        })
+    }
+    options
+}
+
+priv fn openai_menu(mut a: Agent) needs { App } fails { Problem } {
+    let group = ""
+    let selected = ""
+    let defaults = openai.Settings {}.document(.Normal)
+    let fields = openai.preferences()
+    loop {
+        let .Some(config) = a.native.openai.settings else { return }
+        let doc = config.document(a.native.openai.speed)
+        if group.is_empty() {
+            let next = pick_option("Better OpenAI settings", openai_groups(a, config), selected, "↑↓ move · enter open · esc close")? ?? return
+            selected = next.clone()
+            if next == "diagnostics" { openai_info(a)?; continue }
+            if next != "compaction.enabled" { group = next; selected = ""; continue }
+        } else {
+            let options = openai_fields(fields, group, doc)
+            let title = match group { "fast" => "Fast mode", "usage" => "Usage", _ => "Image tool" }
+            let .Some(next) = pick_option(title, move options, selected)? else { selected = group; group = ""; continue }
+            selected = next
+        }
+        let i = fields.find_index { f => f.key == selected } ?? continue
+        let field = fields[i].clone()
+        if selected == "image.defaultModel" {
+            for model in a.registry.models {
+                if model.provider == "openai-codex" && model.kind == .Chat && !field.values.contains(model.id) {
+                    field.values.push(model.id.clone())
+                }
+            }
+        }
+        let value = openai.get(doc, selected)
+        let raw = if selected == "fast.enabled" { pick_text(field.label, field.values, a.native.openai.speed.setting())? ?? continue }
+            else { setting_input(field, value, openai.get(defaults, selected))? ?? continue }
+        let text = openai_setting(mut a, selected, raw) catch { e => { notice(e.message, "warning")?; continue } }
+        notice(text)?
+        Display.refresh(a, false)?
+    }
+}

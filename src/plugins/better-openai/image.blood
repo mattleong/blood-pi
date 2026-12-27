@@ -1,0 +1,93 @@
+namespace pi.openai
+
+priv const HOSTED_MODEL: str = "gpt-image-2.5-sunburst"
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ImageParams {
+    pub prompt: str,
+    pub model: str = "",
+    pub images: Vec<str> = [],
+    pub image_model: str = HOSTED_MODEL,
+    pub action: str = "auto",
+    pub output_format: str = "",
+    pub save: str = "",
+    pub save_dir: str = "",
+}
+
+priv fn blank(v: std.json.Value) -> bool {
+    v is .Null || v is .Str(text) && text.trim().is_empty()
+}
+
+/// Several providers fill every optional property with an empty placeholder.
+/// Drop only those, then apply the published schema. Keep the prompt verbatim.
+pub fn prepare_images(args: std.json.Value) -> std.json.Value fails { pi.Problem } {
+    if pi.wire.text(args, "prompt").trim().is_empty() { fail pi.problem("Expected a nonblank image prompt.") }
+    let out = std.json.object()
+    for key in pi.wire.keys(args) {
+        let value = pi.wire.field(args, key)
+        if blank(value) && key is "action" | "images" | "model" | "imageModel" | "outputFormat" | "save" | "saveDir" { continue }
+        if key == "images" && value is .List { .. } {
+            let entries: Vec<std.json.Value> = []
+            for item in move pi.wire.items(move value) {
+                if !blank(item) { entries.push(move item) }
+            }
+            if !entries.is_empty() { out.push(key, pi.wire.array(move entries)) }
+        } else { out.push(key, value) }
+    }
+    out.finish()
+}
+
+pub fn ImageParams.resolve(value: std.json.Value, config: ImageConfig, current: str) -> ImageParams needs { std.sys.Env } fails { pi.Problem } {
+    if !config.enabled { fail pi.problem("Image generation is off. Turn it on in /openai settings.") }
+    let p = std.json.decode<ImageParams>(value.encode()) ?? fail pi.problem("Invalid OpenAI image parameters.")
+    if p.prompt.trim().is_empty() || pi.ai.text_units(p.prompt) > 32768 { fail pi.problem("Supply an image prompt of up to 32768 characters.") }
+    p.model = p.model.trim()
+    if p.model.is_empty() { p.model = if current.starts_with("openai-codex/") { current.clone() } else { config.default_model.clone() } }
+    let models = p.model.split("/")
+    let id = models[models.len() - 1]
+    if !id.is_empty() { p.model = id.clone() }
+    if p.output_format.is_empty() { p.output_format = config.output_format.clone() }
+    if p.save.is_empty() { p.save = config.default_save.clone() }
+    if p.save == "custom" {
+        p.save_dir = p.save_dir.trim()
+        if p.save_dir.is_empty() { p.save_dir = (std.sys.Env.var("PI_IMAGE_SAVE_DIR") ?? "").trim() }
+        if p.save_dir.is_empty() || p.save_dir.contains("\0") { fail pi.problem("save=custom requires saveDir or PI_IMAGE_SAVE_DIR.") }
+    }
+    p
+}
+
+pub fn ImageParams.request(p: ImageParams, account: Account, move content: Vec<std.json.Value>, timeout: u64)
+    -> pi.http.Request fails { pi.Problem } {
+    let tool = std.json.object()
+    tool.push("type", .Str("image_generation"))
+    tool.push("model", pi.wire.string(p.image_model))
+    tool.push("output_format", pi.wire.string(p.output_format))
+    if p.action != "auto" { tool.push("action", pi.wire.string(p.action)) }
+    let user = pi.wire.object([("role", .Str("user")), ("content", pi.wire.array(move content))])
+    let body = pi.wire.object([
+        ("model", pi.wire.string(p.model)), ("instructions", .Str("")),
+        ("input", pi.wire.array([user])), ("tools", pi.wire.array([tool.finish()])),
+        ("tool_choice", pi.wire.object([("type", .Str("image_generation"))])),
+        ("parallel_tool_calls", .Bool(false)), ("store", .Bool(false)), ("stream", .Bool(true)),
+        ("include", pi.wire.array([])), ("client_metadata", pi.wire.object([("x-codex-installation-id", .Str("pi-better-openai"))])),
+    ])
+    let req = pi.http.Request.json("https://chatgpt.com/backend-api/codex/responses", move body)
+    account.authorize(mut req)?
+    req.header("OpenAI-Beta", "responses=experimental")
+    req.header("Accept", "text/event-stream")
+    req.header("originator", "codex_cli_rs")
+    req.header("User-Agent", "codex_cli_rs/0.0.0 (pi-better-openai)")
+    req.error_budget = .Some(pi.http.ErrorBudget { bytes: 16 * 1024, timeout_ms: 1000 })
+    req.timeout_ms = timeout
+    req.idle_ms = timeout
+    req
+}
+
+test "blank image options leave the original prompt alone" {
+    let doc = prepare_images(std.json.Value.parse(r#"{"prompt":"  hello  ","images":[null,"", "a"],"model":" ","action":null}"#)?)?
+    assert pi.wire.text(doc, "prompt") == "  hello  "
+    assert doc.get_view("model").is_none()
+    assert doc.get_view("action").is_none()
+    assert pi.wire.items(pi.wire.field(doc, "images")).len() == 1
+}

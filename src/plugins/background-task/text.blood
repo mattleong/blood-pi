@@ -1,0 +1,148 @@
+namespace pi.background
+
+/// Keep one decoder per pipe. Incomplete UTF-8, CRLF and control sequences
+/// can all span arbitrary read boundaries.
+@derive(Copy, Eq)
+priv enum Escape { Text, Start, Intermediate, Parameters, Payload, Terminator }
+
+@derive(Copy, Eq)
+priv enum Line { Start, Middle, Carriage }
+
+pub struct Decoder {
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv state: Escape = .Text,
+    priv length: u64 = 0,
+    priv line: Line = .Start,
+}
+
+/// A malformed sequence can end just before this character. Return false
+/// to feed the character back to the plain-text path in that case.
+priv fn Decoder.control(mut decoder: Decoder, c: u32) -> bool {
+    decoder.length += if c > 65535 { 2 } else { 1 }
+    if decoder.length > 4096 || c is 24 | 26 {
+        decoder.state = .Text
+        return decoder.length <= 4096
+    }
+    if decoder.state == .Payload {
+        if c == 7 || c == 156 { decoder.state = .Text }
+        if c == 27 { decoder.state = .Terminator }
+        return true
+    }
+    if decoder.state == .Terminator {
+        if c == 92 { decoder.state = .Text; return true }
+        // The previous ESC started a fresh sequence, e.g. an SGR after a
+        // broken OSC title. Process its first byte in the new state.
+        decoder.length = 2
+        decoder.state = .Start
+    }
+    if c == 27 { decoder.length = 1; decoder.state = .Start; return true }
+    if c < 32 || c > 126 { decoder.state = .Text; return false }
+    decoder.state = match decoder.state {
+        .Start if c == 91 => .Parameters,
+        .Start if c is 93 | 80 | 88 | 94 | 95 => .Payload,
+        .Parameters => if c < 64 { .Parameters } else { .Text },
+        _ => if c < 48 { .Intermediate } else { .Text },
+    }
+    true
+}
+
+// If every byte is printable ASCII, a tab or a newline, there is no
+// terminal escape or multibyte character to decode.
+priv const PLAIN_OUTPUT: std.bytes.ByteSet = std.bytes.ByteSet.range(32, 126).union(std.bytes.ByteSet.range(9, 10))
+
+pub fn Decoder.consume(mut decoder: Decoder, bytes: [u8], final: bool = false) -> str {
+    if !bytes.is_empty() && decoder.pending.is_empty() && decoder.state == .Text && decoder.line != .Carriage &&
+        PLAIN_OUTPUT.find_first_not(bytes, 0).is_none() {
+        decoder.line = if bytes[bytes.len() - 1] == 10 { .Start } else { .Middle }
+        decoder.length = 1
+        return std.text.from_utf8_lossy(bytes)
+    }
+    decoder.pending.push_bytes(bytes)
+    let end = if final { decoder.pending.len() } else { pi.kernel.complete_prefix(decoder.pending.view_of()) }
+    let text = std.text.from_utf8_lossy(decoder.pending.view_range(0, end))
+    decoder.pending.consume(end)
+    let plain = ""
+    for c in text.chars() {
+        if decoder.state != .Text && decoder.control(c) { continue }
+        decoder.length = 1
+        if c == 27 { decoder.state = .Start; continue }
+        if c == 155 { decoder.state = .Parameters; continue }
+        if c is 144 | 152 | 157 | 158 | 159 { decoder.state = .Payload; continue }
+        if c == 13 {
+            if decoder.line == .Middle { plain.push("\n"); decoder.line = .Carriage }
+        } else if c == 10 {
+            if decoder.line != .Carriage { plain.push("\n") }
+            decoder.line = .Start
+        } else if c == 9 || c >= 32 && (c < 127 || c >= 160) {
+            std.text.push_scalar(mut plain, c)
+            decoder.line = .Middle
+        }
+    }
+    plain
+}
+
+pub fn limit(text: str, size: u64) -> str from {} {
+    if text.len() <= size { return text.clone() }
+    let end: u64 = 0
+    let count: u64 = 0
+    while end < text.len() && count < size {
+        end = std.text.next_grapheme(text, end)
+        count += 1
+    }
+    text[..end].clone()
+}
+
+test "terminal controls, multibyte characters and carriage returns span reads" {
+    let source = "A\x1b[31mé\x1b[0m\x1b]52;c;something\x1b\\💬\r\nB\rC\r\n\tD"
+    let bytes = std.bytes.of_str(source)
+    for cut in 0..bytes.len() + 1 {
+        let decoder = Decoder {}
+        let output = decoder.consume(bytes.view_of()[..cut])
+        output.push(decoder.consume(bytes.view_of()[cut..], true))
+        assert output == "Aé💬\nB\nC\n\tD"
+    }
+}
+
+test "redraws and broken escape sequences resume cleanly across every possible pipe split" {
+    for (input, expected) in [
+        ("\r 10%\r\r\x1b[2K 55%\r\n", " 10%\n 55%\n"),
+        ("line\r\x1b[0m\nend\n\r\n", "line\nend\n\n"),
+        ("\x1b]0;title\x1b[32mgreen\x1b[0m\n", "green\n"),
+        ("\x1b[12\nnext\n", "\nnext\n"),
+        ("\x1b7\x1b(Ba\tb\x08c\r\n", "a\tbc\n"),
+        ("\x1b]52;secret\x18safe\x1b_Payload\x1akept", "safekept"),
+    ] {
+        let bytes = std.bytes.of_str(input)
+        for cut in 0..bytes.len() + 1 {
+            let decoder = Decoder {}
+            let output = decoder.consume(bytes.view_of()[..cut])
+            output.push(decoder.consume(bytes.view_of()[cut..], true))
+            assert output == expected
+        }
+    }
+    let decoder = Decoder {}
+    let long = "\x1b]"
+    for _ in 0..4094 { long.push("x") }
+    long.push("visible")
+    assert decoder.consume(std.bytes.of_str(long).view_of()) == "visible"
+}
+
+test "plain output carries line state into control sequences and across reads" {
+    let decoder = Decoder {}
+    let span = std.text.repeat("0123456789\t ~", 800)
+    assert decoder.consume(span) == span
+    assert decoder.consume("\r") == "\n"
+    assert decoder.consume("\n") == ""
+    assert decoder.consume("\tline\n") == "\tline\n"
+    assert decoder.consume("\r") == ""
+    assert decoder.consume("\x1b]52;c;") == ""
+    assert decoder.consume(span[..2000]) == ""
+    assert decoder.consume("\x07abc") == "abc"
+    assert decoder.consume("\x1b[") == ""
+    assert decoder.consume("32mgreen") == "green"
+    let letters = "漢字"
+    let bytes: [u8] = letters
+    assert decoder.consume(bytes[..2]) == ""
+    assert decoder.consume(bytes[2..]) == letters
+    assert decoder.consume("ok\x7f\x08\n", true) == "ok\n"
+}

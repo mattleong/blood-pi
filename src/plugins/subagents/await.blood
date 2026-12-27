@@ -1,0 +1,105 @@
+namespace pi.agents
+
+/// Messages that arrived before admission stay in the normal inbox. They
+/// cannot wake this wait, or a later wait made before that inbox drains.
+@derive(Copy, Eq)
+pub struct Claim { pub ticket: u64, pub after: u64 }
+
+pub struct Wait {
+    pub ids: Vec<str>,
+    pub any: bool = false,
+    pub script: bool = false,
+    pub seconds: u64 = 3600,
+}
+
+pub struct Observation {
+    pub outcome: str,
+    pub targets: Vec<Receipt> = [],
+    pub attention: Vec<Card> = [],
+    pub messages: Vec<Letter> = [],
+}
+
+pub fn Table.claim(mut t: Table, caller: Caller, request: Wait) fails { Failure } {
+    let selected: Vec<u64> = []
+    let missing: Vec<str> = []
+    for id in request.ids {
+        let .Some(i) = t.by_id(caller.root, id) else { missing.push(id.clone()); continue }
+        if !t.ancestor(caller, t.runs[i].card.who) { fail failure("not_descendant", "Wait only for your own descendants.") }
+        if t.runs[i].claimant.is_some() { fail failure("completion_claim_conflict", "$id is already being awaited.") }
+        selected.push(i)
+    }
+    if !missing.is_empty() {
+        let line = "Subagent runs not found: ${std.text.join(missing, ", ")}."
+        fail guided("subagent_runs_not_found", line, "$line Call agent_read without agentIds for current run IDs.")
+    }
+    let claim = Claim { ticket: caller.ticket, after: t.sequence }
+    for i in selected { t.runs[i].claimant = .Some(claim) }
+}
+
+pub fn Table.release(mut t: Table, caller: Caller, request: Wait) {
+    for id in request.ids {
+        let i = t.by_id(caller.root, id) ?? continue
+        let .Some(guard) = t.runs[i].claimant else { continue }
+        if guard.ticket == caller.ticket { t.runs[i].claimant = .None }
+    }
+}
+
+pub fn Run.latest(run: Run) -> Receipt {
+    if run.card.state.finished() && !run.results.is_empty() { return run.results[run.results.len() - 1].clone() }
+    Receipt { card: run.card.clone(), report: Report {} }
+}
+
+/// Read and claim outcomes in the same critical section. A timeout or
+/// a CodeMode attention error never swallows a pending question.
+pub fn Table.poll(mut t: Table, caller: Caller, request: Wait, timeout: bool) -> Option<Observation> fails { Failure } {
+    let ready: u64 = 0
+    let after = t.sequence
+    let selected: Vec<u64> = []
+    for id in request.ids {
+        let i = t.by_id(caller.root, id) ?? fail failure("run_not_found", "Unknown run $id.")
+        let conflict = failure("completion_claim_conflict", "The claim on $id has expired.")
+        let claim = t.runs[i].claimant ?? fail conflict
+        if claim.ticket != caller.ticket { fail conflict }
+        after = claim.after
+        selected.push(i)
+        if t.runs[i].card.state.finished() { ready += 1 }
+    }
+    let done = ready == selected.len() || request.any && ready > 0
+    let attention: Vec<u64> = []
+    for i in 0..t.runs.len() {
+        let card = t.runs[i].card
+        if card.who.root != caller.root { continue }
+        if card.state == .Paused && selected.contains(i) ||
+           card.state == .WaitingForParent && t.recipient(card.who) == caller.id {
+            attention.push(i)
+        }
+    }
+    let outcome = if timeout { "timed_out" } else if !attention.is_empty() {
+        if request.script { fail failure("parent_action_required", "A subagent needs attention. End the script and respond directly.") }
+        "attention"
+    } else if done { "finished" }
+    else if t.letters.any({ msg => msg.serial > after && msg.root == caller.root && msg.to == caller.id }) { "message" }
+    else { return .None }
+    let result = Observation { outcome }
+    for i in selected {
+        let last = t.runs[i].latest()
+        let (direct, total) = t.tree_counts(i)
+        last.card.direct_children = direct
+        last.card.descendants = total
+        if result.outcome != "timed_out" && !last.delivered && last.card.state.finished() && !t.runs[i].results.is_empty() {
+            let n = t.runs[i].results.len()
+            t.runs[i].results[n - 1].delivered = true
+        }
+        result.targets.push(move last)
+    }
+    if timeout { return .Some(move result) }
+    for i in attention {
+        if !selected.contains(i) { result.attention.push(t.runs[i].card.clone()) }
+    }
+    for msg in t.letters {
+        if msg.serial > after && msg.to == caller.id && msg.root == caller.root && result.messages.len() < 12 {
+            result.messages.push(msg.clone())
+        }
+    }
+    .Some(move result)
+}

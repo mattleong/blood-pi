@@ -1,0 +1,147 @@
+namespace pi.intercom
+
+priv bundle Server = { Unix, Hub, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.ProcSys }
+
+priv struct Peer {
+    key: u64,
+    fd: std.os.Fd,
+    handshake: Handshake = .Begin,
+    expires: u64,
+    incoming: std.bytes.Bytes = std.bytes.Bytes.new(),
+    outgoing: std.bytes.Bytes = std.bytes.Bytes.new(),
+    offset: u64 = 0,
+    writing: bool = false,
+}
+
+priv fn Peer.close(move peer: Peer) needs { std.sys.Net } {
+    let Peer { fd, .. } = move peer
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn close_all(move clients: Vec<Peer>) needs { std.sys.Net } {
+    clients.drain_with { move p => p.close() }
+}
+
+priv fn Peer.watch(mut p: Peer, mut poller: std.sys.Poller, writing: bool) -> bool needs { std.sys.Poll } {
+    if p.writing == writing { return true }
+    let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify(mut poller, p.fd.borrow().raw_fd(), .{ raw: p.key }, interest) ?? return false
+    p.writing = writing
+    true
+}
+
+/// One outstanding reply per peer. Apply backpressure before decoding
+/// further input. Both buffers are bounded independently by MAX_FRAME.
+priv fn Peer.progress(mut p: Peer, mut poller: std.sys.Poller, ticket: u64, secret: str) -> bool needs { Server } {
+    if !p.writing {
+        match try std.sys.Net.recv_upto(p.fd, mut p.incoming, 16384) {
+            .Ok(0) => return false,
+            .Ok(_) => {},
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return true,
+            .Err(_) => return false,
+        }
+    }
+    loop {
+        while p.offset < p.outgoing.len() {
+            match try std.sys.Net.send_from(p.fd, p.outgoing, p.offset) {
+                .Ok(0) => return false,
+                .Ok(n) => p.offset += n,
+                .Err(std.sys.IoError { kind: .WouldBlock, .. }) => return p.watch(mut poller, true),
+                .Err(_) => return false,
+            }
+        }
+        if p.handshake is .Rejected { return false }
+        let frame = (decode_line(mut p.incoming) ?? return false) ?? return p.watch(mut poller, false)
+        let response = handle_frame(mut p.handshake, ticket, secret, frame) ?? return false
+        p.outgoing = encode(response)
+        p.offset = 0
+        if p.outgoing.len() > MAX_FRAME + 1 { return false }
+        if p.handshake is .Confirmed { p.expires = std.sys.Clock.now() + 10000000000 }
+    }
+}
+
+priv fn forget(mut peers: Vec<Peer>, mut poller: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    let peer = peers.remove(i) ?? return
+    std.sys.Poll.deregister(mut poller, peer.fd.borrow().raw_fd()) ?? ()
+    peer.close()
+}
+
+priv fn timeout(mut peers: Vec<Peer>, mut poller: std.sys.Poller) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let until = now + 10000000000
+    let i = peers.len()
+    while i > 0 {
+        i -= 1
+        if peers[i].expires <= now { forget(mut peers, mut poller, i) }
+        else { until = std.num.min(until, peers[i].expires) }
+    }
+    if peers.is_empty() { .None } else { .Some(until - now) }
+}
+
+priv fn admit(listener: std.os.Fd, uid: u32, mut peers: Vec<Peer>, mut poller: std.sys.Poller, key: u64) needs { Server } {
+    let fd = std.sys.Net.accept_nonblocking(listener) ?? return
+    if peers.len() >= 32 || !Unix.same_user(fd, uid) {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    std.sys.Poll.register(mut poller, fd.borrow().raw_fd(), .{ raw: key }, std.sys.Interest.of(.Readable)) ?? { std.sys.Net.close_quiet(move fd); return }
+    peers.push(Peer { key, fd, expires: std.sys.Clock.now() + 2000000000 })
+}
+
+/// The control socket coalesces renames and signals retirement with EOF.
+/// No timers run while idle, and only a single worker ever writes the record.
+priv fn run(ticket: u64, reg: Registry, mut record: Record, listener: std.os.Fd, control: std.os.Fd) needs { Server } fails { pi.Problem } {
+    let poller = std.sys.Poll.open() catch { e => fail pi.io_problem(e) }
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register(mut poller, listener.borrow().raw_fd(), .{ raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail pi.io_problem(e) }
+    std.sys.Poll.register(mut poller, control.borrow().raw_fd(), .{ raw: 2 }, std.sys.Interest.of(.Readable)) catch { e => fail pi.io_problem(e) }
+    let key = 2u64
+    let peers: Vec<Peer> = []
+    defer close_all(move peers)
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let wait = timeout(mut peers, mut poller)
+        let _ = std.sys.Poll.wait(mut poller, mut events, wait) catch { e => fail pi.io_problem(e) }
+        for event in events {
+            let k = event.token.raw
+            if k == 1 {
+                key += 1
+                admit(listener, reg.uid, mut peers, mut poller, key)
+            } else if k == 2 {
+                let buf = std.bytes.Bytes.new()
+                if (std.sys.Net.recv_upto(control, mut buf, 4096) ?? 0) == 0 { return }
+                let current = Hub.address(ticket) ?? return
+                record.name = current.me.name.clone()
+                reg.write(record)?
+            } else {
+                let i = peers.find_index { p => p.key == k } ?? continue
+                if !peers[i].progress(mut poller, ticket, record.token) { forget(mut peers, mut poller, i) }
+            }
+        }
+    }
+}
+
+priv fn host(ticket: u64) needs { Server } fails { pi.Problem } {
+    let Address { registry, instance, me } = Hub.address(ticket) ?? return
+    let record = registry.reserve(instance, me, random(32)?)?
+    defer registry.retire(record)
+    let (control, writer) = Unix.pair()?
+    defer std.sys.Net.close_quiet(move control)
+    if !Hub.attach(ticket, move writer) { return }
+    let listener = listen(record.socket)?
+    defer std.sys.Net.close_quiet(move listener)
+    let current = Hub.address(ticket) ?? return
+    record.name = current.me.name.clone()
+    registry.write(record)?
+    registry.sweep(instance, ticket)
+    if !Hub.current(ticket) { return }
+    run(ticket, registry, mut record, listener, control)?
+}
+
+pub fn serve(ticket: u64) needs { Server } {
+    let active = ticket
+    loop {
+        host(active) catch { e => Hub.failed(active, e.message) }
+        active = Hub.next_publication(active) ?? return
+    }
+}

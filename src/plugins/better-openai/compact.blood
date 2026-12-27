@@ -1,0 +1,61 @@
+namespace pi.openai
+
+pub struct CompactResult {
+    pub usage: pi.ai.Usage,
+    pub details: std.json.Value,
+}
+
+pub fn compact_request(model: pi.ai.Model, transcript: pi.ai.Transcript, key: pi.Credential, guidance: str) -> pi.http.Request fails { pi.Problem } {
+    if !eligible_model(model) { fail pi.problem("OpenAI compaction requires an OpenAI Responses model.") }
+    let input = pi.ai.compact_input(model, transcript, key)?
+    if input.is_empty() { fail pi.problem("OpenAI compaction has no input.") }
+    let instructions = transcript.system.trim()
+    let custom = guidance.trim()
+    if !custom.is_empty() {
+        if !instructions.is_empty() { instructions.push("\n\n") }
+        instructions.push("Compaction guidance:\n$custom")
+    }
+    let body: Vec<(str, std.json.Value)> = [("model", pi.wire.string(model.id)), ("input", pi.wire.array(move input))]
+    if !instructions.is_empty() { body.push(("instructions", .Str(instructions))) }
+    if !transcript.service_tier.is_empty() { body.push(("service_tier", pi.wire.string(transcript.service_tier))) }
+    let req = model.request(model.endpoint("/responses/compact"), pi.wire.object(move body), key, transcript)
+    req.header("accept", "application/json")
+    if !key.secret.is_empty() { req.header("authorization", "Bearer ${key.secret}") }
+    for name in key.headers.keys_view() { req.header(name, key.headers.get(name) ?? continue) }
+    if (req.headers.get("authorization") ?? "").trim().is_empty() { fail pi.problem("OpenAI API credentials were unavailable.") }
+    req
+}
+
+priv fn tokens(raw: std.json.Value, name: str) -> u64 fails { pi.Problem } {
+    let count = pi.wire.field(raw, name).as_u64() ?? fail pi.problem("Missing OpenAI compaction usage.")
+    if count > 9007199254740991 { fail pi.problem("Invalid OpenAI compaction usage.") }
+    count
+}
+
+priv fn compact_usage(model: pi.ai.Model, raw: std.json.Value) -> pi.ai.Usage fails { pi.Problem } {
+    let prompt = tokens(raw, "input_tokens")?
+    let output = tokens(raw, "output_tokens")?
+    let total = tokens(raw, "total_tokens")?
+    let cached = if raw.get_view("input_tokens_details") is .Some(detail) { std.num.min(prompt, tokens(detail, "cached_tokens")?) } else { 0 }
+    let usage = pi.ai.Usage { input: prompt - cached, cache_read: cached, output }
+    usage.price(model.cost)
+    usage.total_tokens = total
+    usage
+}
+
+pub fn compact(request: pi.http.Request, model: pi.ai.Model, omitted: Vec<str>) -> CompactResult
+    needs { pi.http.Routing, std.sys.Process, pi.Progress, std.sys.Clock } fails { pi.Problem } {
+    let reply = pi.http.fetch(request, 20 * 1024 * 1024)?
+    let data = reply.json()?
+    let output = pi.wire.items(pi.wire.field(data, "output"))
+    if pi.wire.text(data, "object") != "response.compaction" || !valid_output(output) {
+        fail pi.problem("OpenAI returned an invalid compaction checkpoint.")
+    }
+    let usage = compact_usage(model, pi.wire.field(data, "usage"))?
+    let cp = pi.wire.object([
+        ("version", pi.wire.number(1)), ("provider", .Str("openai")), ("api", .Str("openai-responses")),
+        ("model", pi.wire.string(model.id)), ("output", pi.wire.array(move output)),
+        ("omittedEntryIds", pi.wire.value(omitted)), ("createdAt", pi.wire.number(pi.milliseconds())),
+    ])
+    CompactResult { usage, details: pi.wire.object([("type", .Str(CHECKPOINT)), ("checkpoint", cp)]) }
+}

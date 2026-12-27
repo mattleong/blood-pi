@@ -1,0 +1,188 @@
+namespace pi.previews
+
+priv fn message_status(data: std.json.Value) -> (str, str) {
+    match pi.wire.text(data, "disposition") {
+        "answered" => ("answered", "Answered its pending question"),
+        "resumed" => ("resumed", "Resumed the finished run with this message as its next assignment"),
+        "guided" => match pi.wire.text(data, "mainState") {
+            "held" => ("held", "It reads the message once you answer or send the next prompt"),
+            "busy" => ("queued", "It reads the message when its current turn ends"),
+            _ if pi.wire.flag(data, "parked") => ("queued", "It reads the message once its own question is answered"),
+            _ => ("", ""),
+        },
+        _ => ("", ""),
+    }
+}
+
+priv fn agent_refusal(code: str, subject: str) -> str {
+    match code {
+        "agent_self_target" => "An agent can't message itself",
+        "agent_not_found" => "$subject isn't in this session",
+        "agent_unavailable" => "$subject can't receive messages right now",
+        "too_many_targets" => "Too many agents were named",
+        "agent_ids_required" => "No agent was named",
+        "verbose_without_agents" => "Verbose details need named agents",
+        "scripted_agent_send_not_supported" => "Scripts can't send agent messages",
+        "message_required" => "The message is empty",
+        "message_too_large" => "The message is too long",
+        _ => "",
+    }
+}
+
+priv fn run_failure(code: str, subject: str) -> str {
+    let key = std.text.lower(code)
+    if key.contains("notfound") || key.contains("not_found") { return "A requested subagent was not found" }
+    if key.contains("capacity") { return "No subagent capacity is left" }
+    if key.contains("nesting_depth_limit") { return "The subagent nesting limit was reached" }
+    for (match_key, phrase) in [
+        ("parent_question_missing", " has no open question"), ("question_ownership_mismatch", "'s question is no longer waiting"),
+        ("question_transport_closed", "'s question was cancelled"), ("reply_send_failed", " didn't receive the reply"),
+        ("completion_claim_conflict", "'s outcome is claimed by another wait"),
+        ("report_delivery_backlog", "'s earlier outcome is still being delivered"), ("not_running", " isn't running"),
+        ("run_starting", " is still starting"), ("reply_in_flight", " is still receiving an earlier reply"),
+        ("in_flight", " is already handling a request"), ("state_invalid", " can't do that right now"),
+        ("state_reclaimed", " can't do that right now"), ("resume_unavailable", " can't be resumed"),
+    ] { if key.contains(match_key) { return "$subject$phrase" } }
+    ""
+}
+
+priv fn rejected_agent(mut s: Summary, data: std.json.Value, body: str, action: str, subject: str, explicit: bool = false) {
+    let detail = pi.wire.text(data, "message", body)
+    let code = pi.wire.text(data, "code")
+    let text = detail.trim()
+    if text.starts_with("[") && (try text.find("] ")) is .Ok(end) && end > 1 {
+        if code.is_empty() { code = text[1..end].clone() }
+        text = text[end + 2..].trim()
+    }
+    if pi.wire.flag(data, "unconfirmed") {
+        let noun = match action { "send" => "message", "interrupt" | "stop" => action.clone(), _ => "action" }
+        s.state = .Unconfirmed
+        let label = if explicit { "$subject: the" } else { "The" }
+        s.issue(.Warning, "$label $noun couldn't be confirmed", detail)
+        return
+    }
+    let message = agent_refusal(code, subject)
+    if message.is_empty() { message = run_failure(code, subject) }
+    if message.is_empty() {
+        let brief = pi.plugins.quote(text, 120, true)
+        let id = pi.wire.text(data, "id")
+        let raw = brief.line
+        if !raw.is_empty() && !raw.contains("agent_") && !raw.contains("agent-") && (id.is_empty() || !raw.contains(id)) {
+            message = if explicit { "$subject: $raw" } else { raw.clone() }
+        } else {
+            let verb = match action {
+                "send" => "send a message to", "await" => "wait for", "models" => "inspect", "question" => "ask",
+                "revise" => "request a revision of", "progress" => "send progress to", "warning" => "send the warning to",
+                _ => action.clone(),
+            }
+            let target = if explicit { subject.clone() } else { std.text.lower(subject) }
+            message = "Couldn't $verb $target"
+        }
+    }
+    s.issue(.Error, message, detail)
+}
+
+priv fn send_panel(mut s: Summary, e: Entry, body: str) -> bool {
+    let typed = pi.wire.text(e.args, "to").trim()
+    let text = pi.wire.text(e.args, "message")
+    let data = e.details
+    let confirmed = e.state == .Ok && pi.wire.text(data, "action") == "agent_send" && pi.wire.count(data, "version") == 1
+    let to = if confirmed { pi.wire.text(data, "to") } else { typed.clone() }
+    let name = if confirmed { pi.wire.text(data, "name") } else if typed.is_empty() { "agent" } else { typed.clone() }
+    if confirmed && (name.is_empty() || to.is_empty() || !(pi.wire.text(data, "disposition") is "answered" | "resumed" | "guided")) {
+        return false
+    }
+    if e.state == .Ok && !confirmed { return false }
+    let p = AgentPanel { title: "message → $name" }
+    s.action = "message agent"
+    if confirmed || to == "main" { s.subject = name.clone() }
+    if confirmed && message_status(data).0 == "queued" { p.row("→ Queued", "muted", .Unnamed) }
+    if !text.trim().is_empty() {
+        p.row("Message", "accent", .Expanded)
+        p.words(text)
+    }
+    if confirmed {
+        s.direction = .Outgoing
+        let (label, delivery) = message_status(data)
+        s.fact(label)
+        if label == "held" {
+            s.issue(.Info, "The main agent needs your input first",
+                "The message is in the main agent's conversation. It reaches the model when an open dialog closes, or after an interrupt, on the user's next prompt.")
+        }
+        p.row(label, "muted", .Preview)
+        s.field("Delivery", delivery)
+        if to != name { s.record("$name: $to") }
+        p.disclosed = to != name || !label.is_empty() || !text.trim().is_empty()
+    } else {
+        s.field("To", typed)
+        if e.state == .Error { rejected_agent(mut s, data, body, "send", if to == "main" { "The main agent" } else { "The agent" }) }
+    }
+    s.set_panel(move p)
+    true
+}
+
+priv fn read_failure(mut s: Summary, e: Entry, body: str) {
+    let ids = agent_ids(e.args, "agentIds")
+    let p = AgentPanel { title: read_request(ids) }
+    s.action = "inspect agents"
+    let main = ids.len() == 1 && ids[0] == "main"
+    if main { s.subject = "main" }
+    if ids.len() > 1 { s.fact(counted(ids.len(), "agent")) }
+    if !ids.is_empty() { p.row("Requested ${std.text.join(ids, ", ")}", "dim", .Expanded, 0, true) }
+    let subject = if main { "The main agent" } else if ids.len() == 1 { "The agent" } else { "The agents" }
+    rejected_agent(mut s, e.details, body, if ids.is_empty() { "list" } else { "read" }, subject)
+    s.set_panel(move p)
+}
+
+/// In a child's transcript the result of contacting the parent is a
+/// receipt, except for an answer. Keep the two speakers distinct.
+priv fn contact_panel(mut s: Summary, e: Entry, body: str) -> bool {
+    let kind = pi.wire.text(e.args, "kind")
+    let message = pi.tui.plain(pi.wire.text(e.args, "message")).trim()
+    if message.is_empty() || !(kind is "progress" | "warning" | "question") { return false }
+    let asking = kind == "question"
+    let received = e.state == .Ok
+    let text = body.trim()
+    if received && !asking && text != "Parent received $kind." { return false }
+    let reply = ""
+    if received && asking {
+        if text.starts_with("Parent reply: ") { reply = text[14..].clone() }
+        else { reply = pi.wire.text(e.details, "displayReply") }
+        if reply.trim().is_empty() { return false }
+    }
+    let p = AgentPanel { title: "contact parent · $kind" }
+    s.action = kind.clone()
+    let waiting = asking && e.state == .Running
+    if waiting {
+        s.state = .Attention
+        let question = pi.plugins.question_excerpt(message)
+        s.issue(.Attention, question)
+        p.row("Waiting for reply", "warning", .Preview)
+        p.disclosed = question != message
+    }
+    if kind == "warning" && e.state != .Error {
+        let warning = pi.plugins.quote(message)
+        let line = if warning.line.is_empty() { "A warning was sent to the parent" } else { warning.line.clone() }
+        p.disclosed = line != message
+        s.issue(.Warning, line, if p.disclosed { message.clone() } else { "" })
+    } else if !waiting || p.disclosed {
+        let label = match kind { "question" => "Question", "warning" => "Warning", _ => "Progress" }
+        p.row(label, "accent", .Expanded)
+        p.words(message)
+    }
+    if received && asking {
+        s.fact("answered")
+        p.words("Parent replied: $reply", .Preview, 0)
+        p.row("Reply", "accent", .Expanded)
+        p.words(reply, .Expanded)
+    } else if received {
+        s.fact("received")
+        if kind == "progress" { p.row("✓ Received", "muted") }
+    } else if asking && (e.state == .Cancelled || e.state == .Error &&
+        pi.wire.text(e.details, "message", text) == "Parent question was cancelled.") {
+        s.state = .Cancelled
+        s.fact("cancelled")
+    } else if e.state == .Error { rejected_agent(mut s, e.details, body, kind, "the parent") }
+    s.set_panel(move p)
+    true
+}

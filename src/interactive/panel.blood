@@ -1,0 +1,342 @@
+namespace pi
+
+pub bundle Interactive = { Runtime, tui.Console }
+
+priv struct Widget {
+    priv rows: Vec<str>,
+    priv above: bool,
+}
+
+priv struct Footer {
+    priv path: str = "",
+    priv usage: str = "",
+    priv model: str = "",
+    priv thinking: ai.Thinking = .Off,
+    priv custom: cosmic.Footer = cosmic.Footer {},
+}
+
+/// Opt-in instrumentation for the alternate benchmark entry point. Never
+/// record editor contents. Timings are drained after the terminal loop.
+@derive(Copy, std.Json)
+pub struct FrameTiming {
+    pub ns: u64,
+    pub keys: u64,
+    pub streaming: bool,
+}
+
+pub struct Panel {
+    priv measure: bool = false,
+    priv login: Option<SignIn> = .None,
+    priv timings: Vec<FrameTiming> = [],
+    priv tty: tui.Terminal,
+    priv full: bool,
+    priv theme: tui.Theme,
+    priv themes: tui.Themes,
+    priv keys: tui.Bindings,
+    priv chat: tui.Chat,
+    priv cache_meter: CacheMeter = CacheMeter {},
+    priv viewport: tui.Viewport = tui.Viewport.new(false),
+    priv editor: tui.Editor,
+    priv settings: Settings,
+    priv hardware: bool,
+    priv tmux_links: bool = false,
+    priv caps: tui.Capabilities = tui.Capabilities {},
+    priv footer: Footer = Footer {},
+    priv header: Startup = Startup {},
+    priv busy: str = "",
+    priv started: u64 = 0,
+    priv painted: u64 = 0,
+    priv size: tui.Size = .{ columns: 0, rows: 0 },
+    priv pending: Vec<tui.Input> = [],
+    priv resume_input: Option<bool> = .None,
+    priv after_turn: Vec<UserAction> = [],
+    priv index: u64 = 0,
+    priv dirty: bool = true,
+    priv intercom: u64 = 0,
+    priv watching: bool = false,
+    priv cosmic: bool = false,
+    priv tree: Option<TreeDialog> = .None,
+    priv presenting_form: bool = false,
+    priv presenting_activity: bool = false,
+    priv offline: bool = false,
+    priv style: cosmic.Settings = cosmic.Settings {},
+    priv quota_meter: openai.Meter = openai.Meter.new(),
+    priv repo: cosmic.Checkout = cosmic.Checkout {},
+    priv rendered: cosmic.Rendered = cosmic.Rendered {},
+    priv footer_width: u64 = 0,
+    priv working: cosmic.Working = cosmic.Working.new(),
+    priv activity: activity.Widget = activity.Widget {},
+    priv activity_tick: u64 = 0,
+    priv activity_rows: activity.WidgetRows = activity.WidgetRows.new(),
+    priv last_clear: u64 = 0,
+    priv last_escape: u64 = 0,
+    priv completion: tui.Completion = tui.Completion.new(),
+    priv source: tui.Completions,
+    priv status: Map<str, str> = Map.new(),
+    priv widgets: Map<str, Widget> = Map.new(),
+    priv queued: Vec<str> = [],
+    priv paste_ticket: u64 = 0,
+    priv paste_mode: clipboard.Mode = .All,
+    priv paste_dir: str = "",
+    priv attached: Vec<ai.Block> = [],
+    priv exiting: bool = false,
+    priv subscription_shown: bool = false,
+    priv title: str = "",
+    priv titled_count: u64 = 0,
+    priv resume: ResumeReport = ResumeReport {},
+    priv finished: bool = false,
+    priv hint: Option<str> = .None,
+}
+
+priv fn theme_choice(library: Library, name: str) -> tui.ThemeChoice needs { std.sys.Fs } {
+    let choice = tui.ThemeChoice { name: name.clone() }
+    if name == "system" { return choice }
+    if library.get(.Theme, name) is .Some(resource) {
+        match try read_object(resource.path) {
+            .Ok(data) => { choice.data = move data },
+            .Err(err) => { choice.error = err.message },
+        }
+    } else if name != "light" && name != "dark" {
+        choice.error = "Theme not found."
+    }
+    choice
+}
+
+pub fn theme_choices(a: Agent) -> tui.Themes needs { std.sys.Fs, std.sys.Env } {
+    let name = if a.options.theme.is_empty() { a.config.effective.theme.clone() } else { a.options.theme.clone() }
+    choices_for(a.library, name)
+}
+
+priv fn standalone_themes(config: Config, opts: Options = Options {}) -> tui.Themes needs { std.sys.Fs, std.sys.Env } {
+    let library = Library {}
+    let r = opts.resources
+    load_roots(mut library, config, .Theme, "themes", r.no_themes, config.global.themes, config.project.themes)
+    for path in r.themes { direct(mut library, config.paths, .Theme, "themes", path) }
+    choices_for(library, if opts.theme.is_empty() { config.effective.theme } else { opts.theme })
+}
+
+priv fn choices_for(library: Library, name: str) -> tui.Themes needs { std.sys.Fs, std.sys.Env } {
+    let fallback_light = tui.light_hint(std.sys.Env.var("COLORFGBG") ?? "")
+    if tui.auto_theme(name) is .Some((day, night)) {
+        return tui.Themes { primary: theme_choice(library, day), dark: .Some(theme_choice(library, night)), fallback_light }
+    }
+    tui.Themes { primary: theme_choice(library, tui.theme_name(name, false)), fallback_light }
+}
+
+priv fn color_depth(settings: Settings) -> tui.Depth needs { std.sys.Env } {
+    let true_color = settings.terminal.true_color ?? tui.Capabilities.detect().true_color
+    if std.sys.Env.var("NO_COLOR").is_some() { .None } else if true_color { .TrueColor } else { .Indexed }
+}
+
+priv fn apply_theme(mut p: Panel, move theme: tui.Theme) {
+    p.theme = move theme
+    p.header.paint = .None
+    p.activity_rows = activity.WidgetRows.new()
+    p.footer_width = 0
+    p.chat.invalidate()
+    p.dirty = true
+}
+
+priv fn update_theme(mut p: Panel, a: Agent) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    p.themes = theme_choices(a)
+    let theme = p.themes.render(color_depth(a.config.effective), p.tty.colors)?
+    apply_theme(mut p, move theme)
+}
+
+pub fn count_label(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 10000 { return "${std.text.fmt_f64_fixed(n.to_f64() / 1000.0, 1)}k" }
+    if n < 1000000 { return "${(n.to_f64() / 1000.0).round().to_u64()}k" }
+    "${std.text.fmt_f64_fixed(n.to_f64() / 1000000.0, 1)}M"
+}
+
+priv fn footer(a: Agent) -> Footer {
+    let stats = a.stats()
+    let path = a.config.paths.cwd.clone()
+    let home = a.config.paths.home
+    if path == home || path.starts_with("$home/") { path = "~${path[home.len()..]}" }
+    let custom = if a.config.plugins.has(.CosmicUI) { cosmic.Footer.capture(a, stats, path) } else { cosmic.Footer {} }
+    if !a.session.name().is_empty() { path.push(" • ${a.session.name()}") }
+    let parts: Vec<str> = []
+    let t = stats.tokens
+    if t.input > 0 { parts.push("↑${count_label(t.input)}") }
+    if t.output > 0 { parts.push("↓${count_label(t.output)}") }
+    if t.cache_read > 0 { parts.push("R${count_label(t.cache_read)}") }
+    if t.cache_write > 0 { parts.push("W${count_label(t.cache_write)}") }
+    let billing = a.billing_label()
+    if stats.cost > 0.0 || !billing.is_empty() { parts.push("$$${std.text.fmt_f64_fixed(stats.cost, 3)}") }
+    if !billing.is_empty() { parts.push(billing) }
+    if stats.context_usage is .Some(usage) {
+        let pct = if usage.percent is .Some(p) { std.text.fmt_f64_fixed(p, 1) } else { "?" }
+        parts.push("$pct%/${count_label(usage.context_window)}")
+        if a.config.effective.compaction.enabled { parts.push("(auto)") }
+    }
+    let name = "no model"
+    if a.selected is .Some(i) {
+        let model = a.registry.models[i]
+        name = model.id.clone()
+        let speed = a.native.openai.speed.effective(model)
+        if speed != .Normal { name.push(" ${speed.mark()}") }
+        if model.reasoning { name.push(" • ${a.thinking.name()}") }
+    }
+    Footer { custom, path: tui.line(path), usage: std.text.join(parts, " "), model: tui.line(name), thinking: a.thinking }
+}
+
+pub fn Panel.open(a: Agent) -> Panel needs { Interactive } fails { Problem } {
+    let settings = a.config.effective
+    let keys = tui.Bindings.read(a.config.paths.global("keybindings.json"))
+    let themes = theme_choices(a)
+    let theme = themes.render(color_depth(settings))?
+    let full = (a.options.screen ?? settings.tui_mode) == .Fullscreen
+    let hardware = settings.show_hardware_cursor || std.sys.Env.var("PI_HARDWARE_CURSOR") == .Some("1")
+    let accelerated = !std.os.macos() || std.sys.Env.var("SSH_CONNECTION").is_some() ||
+        std.sys.Env.var("SSH_TTY").is_some() || std.sys.Env.var("SSH_CLIENT").is_some()
+    let caps = tui.Capabilities.detect()
+    let tty = tui.Terminal.open(full)?
+    kernel.Dispatcher.listen(tty.waker())
+    let panel = Panel {
+        tty, keys, full, hardware, theme, themes, caps, viewport: tui.Viewport.new(accelerated), source: tui.Completions { paths: a.config.paths.clone() }, settings: settings.clone(), editor: tui.Editor.new(),
+        chat: tui.Chat.new(settings.hide_thinking_block, settings.output_pad),
+    }
+    sync_panel(mut panel, a, true)
+    startup_notes(mut panel, a)
+    panel
+}
+
+pub fn Panel.terminal_settings(mut p: Panel) needs { std.sys.Env } {
+    let config = p.settings.terminal
+    p.tty.clear_on_shrink(config.clear_on_shrink ?? (std.sys.Env.var("PI_CLEAR_ON_SHRINK") == .Some("1")))
+    p.caps = tui.Capabilities.configured(config, p.tmux_links)
+    p.chat.expand_key = shortcut(p.keys, "app.tools.expand")
+    p.chat.interrupt_key = shortcut(p.keys, "app.interrupt")
+    p.chat.format.links = p.caps.links
+    p.chat.format.mermaid = p.settings.markdown.mermaid.clone()
+    p.chat.format.show_urls = p.settings.markdown.show_link_urls
+    p.chat.format.indent = p.settings.markdown.code_block_indent.clone()
+    p.chat.gallery.protocol = p.caps.images
+    p.chat.gallery.enabled = config.show_images
+    p.chat.gallery.width = config.image_width_cells
+}
+
+priv fn sync_panel(mut p: Panel, a: Agent, reset: bool) needs { Runtime } {
+    if reset { cancel_paste(mut p); p.paste_dir = a.config.temp_dir.clone() }
+    if reset || a.session.entries.len() != p.titled_count {
+        p.titled_count = a.session.entries.len()
+        let dir = std.path.file_name(a.config.paths.cwd) ?? a.config.paths.cwd.clone()
+        let name = a.session.name()
+        p.tty.program.session(a.session.header.id, name)
+        let text = if name.is_empty() { "$APP_NAME - $dir" } else { "$APP_NAME - $name - $dir" }
+        let title = tui.clip(tui.line(text), 512)
+        if title != p.title {
+            p.title = title
+            std.sys.Stdio.write_out_no_sigpipe("\x1b]0;${p.title}\x07") ?? ()
+        }
+    }
+    let previous_model = p.footer.model.clone()
+    p.footer = footer(a)
+    p.intercom = a.native.intercom
+    p.watching = a.watching() || a.catalog_ticket != 0 || a.warmer.active()
+    p.cosmic = a.config.plugins.has(.CosmicUI)
+    p.footer_width = 0
+    if reset {
+        if p.cosmic {
+            p.offline = a.options.offline
+            p.reload_style(a.config)
+        } else {
+            if p.repo.active() { cosmic.Probes.cancel() }
+            p.repo = cosmic.Checkout {}
+        }
+    }
+    p.quota_meter.activate(a, !p.cosmic || p.style.visible("openai.usage"))
+    p.quota()
+    p.settings = a.config.effective.clone()
+    p.dirty = true
+    if reset || p.source.arguments.is_empty() || previous_model != p.footer.model { p.source = completion_source(a) }
+    if !reset {
+        if previous_model != p.footer.model { check_subscription(mut p, a) }
+        return
+    }
+    p.completion.close()
+    p.viewport.bottom()
+    p.viewport.clear_selection()
+    p.chat = tui.Chat.new(p.settings.hide_thinking_block, p.settings.output_pad)
+    p.chat.policy = previews.Policy.for_session(a)
+    p.terminal_settings()
+    p.header = startup(a, p.keys)
+    p.editor.history.clear()
+    let context = a.session.context()
+    let costs = charge_history(mut p, a)
+    for i in 0..context.messages.len() {
+        let m = context.messages[i]
+        if m is .User { content, .. } {
+            let text = ai.text_content(content)
+            p.editor.remember(text)
+        }
+        p.chat.format.index(a.config.paths, m)
+        p.chat.message(m)
+        if !costs.is_empty() && !(m is .System(_)) && costs.remove(context.origins[i]) is .Some(labels) {
+            for label in labels { add_charge(mut p, label) }
+        }
+    }
+    p.chat.restore_questions(a)
+    check_subscription(mut p, a)
+    if !p.theme.warning.is_empty() { p.chat.note(p.theme.warning, "warning") }
+    if !p.keys.issue.is_empty() { p.chat.note(p.keys.issue, "warning") }
+    if a.selected.is_none() { p.chat.note("No models available. Use /login to configure a provider.", "warning") }
+}
+
+pub fn Panel.event(mut p: Panel, event: Event) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    p.tty.program.observe(event)
+    if event is .MessageEnd(message) { p.chat.format.index(p.source.paths, message) }
+    p.chat.event(event, std.sys.Clock.now())
+    if p.cosmic { p.working.update(event, std.sys.Clock.now()) }
+    match event {
+        .AgentStart | .TurnStart => { p.busy = "Working…"; p.started = std.sys.Clock.now() },
+        .ToolExecutionStart { tool_name, .. } => p.busy = "Running $tool_name…",
+        .AgentSettled { .. } | .AgentEnd { .. } => p.busy = "",
+        .SummarizationRetryAttemptStart { source, .. } => {
+            p.busy = if source == "branchSummary" { "Summarizing branch…" } else { "Compacting context…" }
+        },
+        .AutoRetryStart { attempt, max_attempts, delay_ms, .. } |
+        .SummarizationRetryScheduled { attempt, max_attempts, delay_ms, .. } => p.busy = "Retry $attempt/$max_attempts in ${delay_ms / 1000}s…",
+        .QueueUpdate { steering, follow_up } => {
+            if steering.is_empty() && follow_up.is_empty() { p.resume_input = .None }
+            p.queued = ["Steering: $s" for s in steering]
+            for entry in follow_up { p.queued.push("Follow-up: $entry") }
+        },
+        .CompactionStart { .. } => { p.busy = "Compacting context…"; p.started = std.sys.Clock.now() },
+        .CompactionEnd { error_message, aborted, .. } => {
+            p.busy = ""
+            if !aborted && error_message.is_empty() { p.chat.note("Context compacted.") }
+        },
+        .ThinkingLevelChanged(level) => {
+            p.footer.thinking = level
+            p.footer.custom.effort = .Some(level)
+            p.footer_width = 0
+        },
+        .ToolExecutionEnd { tool_name, .. } if tool_name is "edit" | "write" | "bash" => {
+            p.repo.due = 0
+            if tool_name == "bash" { p.repo.pr_due = 0 }
+        },
+        _ => {},
+    }
+    p.dirty = true
+}
+
+pub fn Panel.present(mut p: Panel, action: ui.Action) needs { std.sys.Stdio, std.sys.Fs } fails { Problem } {
+    match action {
+        .Notify { message, level } => {
+            if level is "markdown" | "session" { p.chat.format.resolve(p.source.paths, message) }
+            p.chat.note(message, level)
+        },
+        .SetStatus { key, text } => p.status.insert(key.clone(), tui.line(text)),
+        .SetWidget { key, lines, .. } if lines.is_empty() => { let _ = p.widgets.remove(key) },
+        .SetWidget { key, lines, placement } => p.widgets.insert(key.clone(), Widget {
+            rows: [tui.line(row) for row in lines], above: placement != "belowEditor",
+        }),
+        .SetTitle(title) => output("\x1b]0;${tui.line(title)}\x07")?,
+        .SetEditorText(text) => { p.completion.close(); p.editor.set_text(text) },
+        .PasteToEditor(text) => { p.completion.close(); p.editor.paste(text) },
+    }
+    p.dirty = true
+}

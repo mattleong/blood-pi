@@ -1,0 +1,406 @@
+namespace pi
+
+priv struct TreeCursor {
+    filter: str,
+    selected: str,
+    query: str = "",
+    hint: str = "",
+    terms: Vec<str> = [],
+    timestamps: bool = false,
+    folded: Set<u64> = Set.new(),
+    labels: Map<str, (str, str)> = Map.new(),
+}
+
+priv fn filter_key(current: str, op: tui.MenuOp) -> str {
+    let modes = ["default", "no-tools", "user-only", "labeled-only", "all"]
+    let index = modes.find_index { m => m == current } ?? 0
+    let next = match op {
+        .Default => 0, .NoTools => 1, .User => 2, .Labeled => 3, .All => 4,
+        .Next => (index + 1) % modes.len(), .Previous => (index + modes.len() - 1) % modes.len(),
+        _ => return current.clone(),
+    }
+    if next == index { "default" } else { modes[next].clone() }
+}
+
+priv fn copy_entry(e: Entry) -> str {
+    match e.record {
+        .Message(.BashExecution(b)) => b.command.clone(),
+        .Message(.User { content, .. }) | .Message(.Custom { content, .. }) => ai.text_content(content, ""),
+        .Message(.ToolResult(r)) => ai.text_content(r.content, ""),
+        .Message(.Assistant(a)) => {
+            let body = ai.text_content(a.content, "")
+            if body.is_empty() { a.error_message.clone() } else { body }
+        },
+        .CustomMessage { content, .. } => ai.text_content(as_blocks(content), ""),
+        .Compaction { summary, .. } | .BranchSummary { summary, .. } => summary.clone(),
+        _ => "",
+    }
+}
+
+priv fn TreeCursor.matches(cursor: TreeCursor, entry: Entry) -> bool {
+    if cursor.terms.is_empty() { return true }
+    let source = match entry.record {
+        .Message(.ToolResult(t)) => "toolResult ${t.tool_name} ${ai.text_content(t.content, "")}",
+        .Message(.BashExecution(b)) => "bashExecution ${b.command}",
+        .BranchSummary { summary, .. } => "branch summary $summary",
+        .SessionInfo(name) => "title $name",
+        .ContextEdit { target_id, replacement } => "context edit ${if replacement.is_none() { "omit" } else { "replace" }} $target_id",
+        .CustomMessage { custom_type, content, .. } => "$custom_type ${ai.text_content(as_blocks(content), "")}",
+        .Custom { custom_type, .. } => "custom $custom_type",
+        _ => entry_title(entry),
+    }
+    let (label, _) = cursor.labels.get(entry.id) ?? ("", "")
+    let text = std.text.lower("$label ${entry.id} $source")
+    for term in cursor.terms { if !text.contains(term) { return false } }
+    true
+}
+
+priv fn TreeCursor.includes(cursor: TreeCursor, entry: Entry, leaf: Option<str>) -> bool {
+    if entry.record is .Usage { .. } { return false }
+    if entry.record is .Message(.Assistant(m)) && m.stop_reason is .Stop | .ToolUse &&
+        !(leaf is .Some(id) && id == entry.id) &&
+        (m.content.find_index { b => b is .Text { text, .. } && !text.trim().is_empty() }).is_none() { return false }
+    let show = match cursor.filter {
+        "all" => true, "labeled-only" => cursor.labels.contains(entry.id),
+        "user-only" => entry.record is .Message(.User { .. }),
+        "no-tools" if entry.record is .Message(.ToolResult(_)) => false,
+        _ => entry.record is .Message(_) | .CustomMessage { .. } | .BranchSummary { .. } | .Compaction { .. },
+    }
+    show && cursor.matches(entry)
+}
+
+/// A hidden entry forwards its closest visible ancestor. This keeps branch
+/// navigation linear even with a long sequence of hidden tool results.
+priv struct Branches {
+    parent: Vec<Option<u64>> = [],
+    children: Vec<Vec<u64>> = [],
+    roots: Vec<u64> = [],
+    active: Set<u64> = Set.new(),
+    selected: Option<u64> = .None,
+}
+
+priv fn add_branch(mut children: Vec<u64>, index: u64, active: bool) {
+    if active && !children.is_empty() {
+        let prefix: Vec<u64> = [index]
+        prefix.append_move(std.mem.take(mut children))
+        children = move prefix
+    } else { children.push(index) }
+}
+
+priv fn Branches.visible(s: Session, cursor: TreeCursor) -> Branches {
+    let tree = Branches {}
+    for i in s.path() { tree.active.insert(i) }
+    let nearest: Vec<Option<u64>> = []
+    for i in 0..s.entries.len() {
+        let e = s.entries[i]
+        let parent: Option<u64> = .None
+        if e.parent_id is .Some(id) && (try s.index(id)) is .Ok(j) && j < i { parent = nearest[j] }
+        tree.parent.push(parent)
+        tree.children.push([])
+        let visible = cursor.includes(e, s.leaf)
+        let selected: Option<u64> = if visible { .Some(i) } else { parent }
+        if e.id == cursor.selected { tree.selected = selected }
+        nearest.push(selected)
+        if !visible { continue }
+        if parent is .Some(j) { add_branch(mut tree.children[j], i, tree.active.contains(i)) }
+        else { add_branch(mut tree.roots, i, tree.active.contains(i)) }
+    }
+    tree
+}
+
+priv fn Branches.start(tree: Branches, i: u64) -> bool {
+    let parent = tree.parent[i] ?? return true
+    tree.children[parent].len() > 1
+}
+
+priv fn Branches.step(tree: Branches, mut cursor: TreeCursor, current: u64, up: bool) -> u64 {
+    let i = current
+    if up {
+        if tree.start(i) && !tree.children[i].is_empty() && cursor.folded.insert(i) { return i }
+        loop {
+            i = tree.parent[i] ?? return i
+            if tree.start(i) { return i }
+        }
+    }
+    if cursor.folded.remove(i) { return i }
+    while !tree.children[i].is_empty() {
+        let branch = tree.children[i].len() > 1
+        i = tree.children[i][0]
+        if branch || cursor.folded.contains(i) { break }
+    }
+    i
+}
+
+priv struct TreeLine {
+    node: u64,
+    guide: str = "",
+    fork: bool = false,
+    last: bool = true,
+}
+
+/// Iterative traversal avoids consuming a call frame per session entry.
+/// Cap the visual guide while preserving the actual navigation depth.
+priv fn Branches.menu(tree: Branches, s: Session, cursor: TreeCursor) -> tui.Menu {
+    let stack: Vec<TreeLine> = [TreeLine { node: i } for i in tree.roots]
+    stack.reverse()
+    let choices: Vec<tui.Choice> = []
+    let initial: u64 = 0
+    while !stack.is_empty() {
+        let row = stack.pop() ?? break
+        let i = row.node
+        let e = s.entries[i]
+        let folded = cursor.folded.contains(i)
+        let children = tree.children[i]
+        let fork = children.len() > 1
+        let guide = row.guide.clone()
+        if row.fork && guide.len() < 48 { guide.push(if row.last { "    " } else { "│   " }) }
+        if !folded {
+            let n = children.len()
+            while n > 0 {
+                n -= 1
+                stack.push(TreeLine { node: children[n], guide: guide.clone(), fork, last: n + 1 == children.len() })
+            }
+        }
+        let title = tui.line(entry_title(e)).trim()
+        let prefix = row.guide.clone()
+        let mark = if folded { "⊞" } else if !children.is_empty() { "⊟" } else { "─" }
+        if row.fork { prefix.push(if row.last { "└─$mark " } else { "├─$mark " }) }
+        else if folded { prefix.push("⊞ ") }
+        prefix.push(if tree.active.contains(i) { "• " } else { "  " })
+        if (try cursor.labels.get(e.id)) is .Ok(pair) {
+            let (label, timestamp) = pair
+            let date = if cursor.timestamps { "${tui.line(timestamp)} " } else { "" }
+            title = "[${tui.line(label)}] $date$title"
+        }
+        if tree.selected == .Some(i) { initial = choices.len() }
+        choices.push(tui.Choice {
+            key: e.id.clone(), title: "$prefix${tui.clip(title, 320)}",
+            help: if cursor.hint.is_empty() { "${e.id} · ${e.timestamp}" } else { cursor.hint.clone() },
+        })
+    }
+    let menu = tui.Menu.new(move choices, "Session tree · ${cursor.filter}")
+    menu.tree = true
+    menu.instructions = [
+        ("tui.select.confirm", "select"), ("app.tree.filter.cycleForward", "filter"),
+        ("app.tree.editLabel", "label"), ("app.tree.toggleLabelTimestamp", "time"),
+        ("app.message.copy", "copy"), ("app.tree.foldOrUp", "fold"), ("app.tree.unfoldOrDown", "unfold"),
+        ("tui.select.cancel", "cancel"),
+    ]
+    menu.selected = if tree.selected.is_some() || menu.choices.is_empty() { initial } else { menu.choices.len() - 1 }
+    menu.query.reset(cursor.query)
+    menu.shortcuts = [
+        ("app.message.copy", .Copy),
+        ("app.tree.foldOrUp", .Fold), ("app.tree.unfoldOrDown", .Unfold),
+        ("app.tree.editLabel", .Label), ("app.tree.toggleLabelTimestamp", .Timestamps),
+        ("app.tree.filter.default", .Default), ("app.tree.filter.noTools", .NoTools),
+        ("app.tree.filter.userOnly", .User), ("app.tree.filter.labeledOnly", .Labeled),
+        ("app.tree.filter.all", .All), ("app.tree.filter.cycleForward", .Next), ("app.tree.filter.cycleBackward", .Previous),
+    ]
+    menu
+}
+
+pub enum TreeStep {
+    Absent,
+    Pending,
+    Cancelled,
+    Current,
+    Selected(TreeSelection),
+}
+
+@derive(Copy, Eq)
+priv enum TreePage { Browse, Label, Summary, Focus, ById }
+
+/// Keep the selection and search editor on the terminal while agent events
+/// continue to update the conversation. Only entry IDs cross turn boundaries.
+priv struct TreeDialog {
+    cursor: TreeCursor,
+    tree: Branches = Branches {},
+    menu: tui.Menu,
+    page: TreePage = .Browse,
+    entry: Option<TextEntry> = .None,
+    direct: bool = false,
+}
+
+priv fn TreeDialog.rebuild(mut d: TreeDialog, s: Session) {
+    d.tree = Branches.visible(s, d.cursor)
+    d.menu = d.tree.menu(s, d.cursor)
+    d.page = .Browse
+}
+
+priv fn tree_dialog(a: Agent, target: str, initial: str) -> TreeDialog {
+    let cursor = TreeCursor { filter: a.config.effective.tree_filter_mode.clone(), selected: a.session.leaf.clone() ?? "" }
+    let menu = tui.Menu.new([])
+    if !target.is_empty() {
+        cursor.selected = target.clone()
+        return TreeDialog { cursor, menu, page: .ById, direct: true }
+    }
+    if !initial.is_empty() { cursor.selected = initial.clone() }
+    for e in a.session.entries {
+        if e.record is .Label { target_id, label } {
+            if label.is_empty() { let _ = cursor.labels.remove(target_id) }
+            else { cursor.labels.insert(target_id.clone(), (label.clone(), e.timestamp.clone())) }
+        }
+    }
+    let dialog = TreeDialog { cursor, menu }
+    dialog.rebuild(a.session)
+    dialog
+}
+
+priv fn TreeDialog.select(mut d: TreeDialog, a: Agent) -> TreeStep fails { Problem } {
+    let plan = a.session.plan(d.cursor.selected)?
+    if plan.old_leaf == .Some(d.cursor.selected.clone()) && plan.new_leaf == plan.old_leaf { return .Current }
+    if a.config.effective.branch_summary.skip_prompt {
+        return .Selected(TreeSelection { id: d.cursor.selected.clone() })
+    }
+    d.page = .Summary
+    d.menu = tui.Menu.new([
+        tui.Choice.item("skip", "No summary"), tui.Choice.item("yes", "Summarize"),
+        tui.Choice.item("focus", "Summarize with custom prompt"),
+    ], "Summarize branch?")
+    d.menu.searchable = false
+    .Pending
+}
+
+priv fn TreeDialog.submit(mut d: TreeDialog, mut a: Agent, move choice: tui.Decision)
+    -> TreeStep needs { Runtime } fails { Problem } {
+    if choice is .Pending { return .Pending }
+    if d.page == .Focus {
+        if choice is .Accept { key, .. } {
+            return .Selected(TreeSelection { id: d.cursor.selected.clone(), summary: .Focus(key.clone()) })
+        }
+        d.page = .Summary
+        d.menu.dirty = true
+        return .Pending
+    }
+    if d.page == .Label {
+        if choice is .Accept { key, .. } {
+            let label = key.trim()
+            let id = d.cursor.selected.clone()
+            let (previous, _) = d.cursor.labels.get(id) ?? ("", "")
+            if label != previous {
+                let _ = a.session.append(.Label { target_id: id.clone(), label: label.clone() })?
+                if label.is_empty() { let _ = d.cursor.labels.remove(id) }
+                else { d.cursor.labels.insert(id, (label, iso_now())) }
+            }
+        }
+        let query = std.mem.replace(mut d.menu.query, tui.Editor.new())
+        d.rebuild(a.session)
+        d.menu.query = move query
+        return .Pending
+    }
+    if d.page == .Summary {
+        if choice is .Accept { key, .. } {
+            if key == "focus" {
+                d.page = .Focus
+                d.entry = .Some(text_entry("Custom summarization instructions"))
+                return .Pending
+            }
+            let summary = if key == "yes" { BranchSummary.Standard } else { BranchSummary.Skip }
+            return .Selected(TreeSelection { id: d.cursor.selected.clone(), summary })
+        }
+        if d.direct { return .Cancelled }
+        d.rebuild(a.session)
+        return .Pending
+    }
+    if choice is .Accept { key, .. } {
+        d.cursor.selected = key.clone()
+        return d.select(a)?
+    }
+    let .Run { op, key, query } = choice else { return .Cancelled }
+    if !key.is_empty() { d.cursor.selected = key.clone() }
+    d.cursor.hint = ""
+    if d.cursor.query != query {
+        d.cursor.folded.clear()
+        d.cursor.terms = std.text.split_whitespace(std.text.lower(query))
+        d.cursor.query = query.clone()
+    }
+    match op {
+        .Search => {},
+        .Copy => {
+            let text = if key.is_empty() { "" } else { copy_entry(a.session.entries[a.session.index(key)?]) }
+            d.cursor.hint = if text.trim().is_empty() { "Selected entry has no text to copy" }
+                else if (try copy_to_clipboard(text)) is .Err(e) { e.message.clone() }
+                else { "Copied to clipboard" }
+        },
+        .Label if !key.is_empty() => {
+            let (previous, _) = d.cursor.labels.get(key) ?? ("", "")
+            d.page = .Label
+            d.entry = .Some(text_entry("Edit label (empty to remove)", previous))
+            return .Pending
+        },
+        .Timestamps => d.cursor.timestamps = !d.cursor.timestamps,
+        .Fold | .Unfold if !key.is_empty() => {
+            let next = d.tree.step(mut d.cursor, a.session.index(key)?, op == .Fold)
+            d.cursor.selected = a.session.entries[next].id.clone()
+        },
+        _ => {
+            let filter = filter_key(d.cursor.filter, op)
+            d.cursor.folded.clear()
+            d.cursor.filter = filter
+        },
+    }
+    let editor = std.mem.replace(mut d.menu.query, tui.Editor.new())
+    d.rebuild(a.session)
+    d.menu.query = move editor
+    .Pending
+}
+
+priv fn TreeDialog.tick(mut d: TreeDialog, mut a: Agent, mut p: Panel, wait: u64)
+    -> TreeStep needs { tui.Console, Runtime } fails { Problem } {
+    if d.page == .ById { return d.select(a)? }
+    let now = std.sys.Clock.now()
+    let repaint = p.dirty && (wait != 0 || now - p.painted >= 16_000_000)
+    let choice = if std.mem.take(mut d.entry) is .Some(entry) {
+        if repaint { entry.dirty = true }
+        let result = step_entry(mut entry, mut p, wait)?
+        if result is .Pending { d.entry = .Some(move entry) }
+        result
+    } else {
+        if repaint { d.menu.dirty = true }
+        p.step_menu(mut d.menu, wait)?
+    }
+    if repaint { p.dirty = false; p.painted = now }
+    d.submit(mut a, move choice)?
+}
+
+priv fn tick_tree(mut p: Panel, mut a: Agent, wait: u64) -> TreeStep needs { tui.Console, Runtime } fails { Problem } {
+    let dialog = std.mem.take(mut p.tree) ?? return .Absent
+    let result = loop {
+        let step = dialog.tick(mut a, mut p, wait)?
+        if !(step is .Pending) || p.index >= p.pending.len() { break step }
+    }
+    if result is .Pending { p.tree = .Some(move dialog) }
+    else { p.dirty = true }
+    result
+}
+
+test "active children lead and filtered selections follow the selected branch, not the active one" {
+    provide { std.sys.Host } {
+        let s = Session { header: Header { id: "tree", cwd: "/tmp", timestamp: "2026-01-01T00:00:00Z" } }
+        let start = s.append(.Message(Prompt { text: "original" }.message(1)))?
+        let older = s.append(.Message(Prompt { text: "old branch" }.message(2)))?
+        let metadata = s.append(.ThinkingLevelChange(.Low))?
+        let _ = s.append(.Message(Prompt { text: "more" }.message(3)))?
+        s.branch(start)?
+        let active = s.append(.Message(Prompt { text: "other branch" }.message(4)))?
+        let cursor = TreeCursor { selected: metadata.clone(), filter: "default" }
+        let tree = Branches.visible(s, cursor)
+        let menu = tree.menu(s, cursor)
+        assert menu.choices.len() == 4 && menu.choices[1].key == active
+        assert menu.current() is .Some(row) && row.key == older
+        assert tree.step(mut cursor, 0, false) == 4
+        assert tree.step(mut cursor, 3, true) == 1
+        assert tree.step(mut cursor, 1, true) == 1
+        assert tree.menu(s, cursor).choices.len() == 3
+        assert tree.step(mut cursor, 1, false) == 1
+        assert tree.step(mut cursor, 1, false) == 3
+        cursor.filter = "labeled-only"
+        assert Branches.visible(s, cursor).menu(s, cursor).choices.is_empty()
+        cursor.filter = "all"
+        let restored = Branches.visible(s, cursor).menu(s, cursor)
+        assert restored.current() is .Some(row) && row.key == metadata
+        cursor.terms = ["more", "user"]
+        let found = Branches.visible(s, cursor)
+        assert found.roots == [3u64] && found.menu(s, cursor).choices.len() == 1
+    }
+}

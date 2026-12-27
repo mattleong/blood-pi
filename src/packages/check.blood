@@ -1,0 +1,94 @@
+namespace pi
+
+/// A lookup captures only the resolved package location and the command
+/// needed to check that source. Local directories and pins need no process.
+priv struct PackageProbe {
+    pub name: str,
+    pub directory: str,
+    pub source: PackageSource,
+    pub npm: Vec<str> = [],
+    pub cwd: str,
+}
+
+priv fn update_probes(cfg: Config) -> Vec<PackageProbe> needs { std.sys.Fs } {
+    let ignored: Vec<str> = []
+    let results: Vec<PackageProbe> = []
+    for entry in move declarations(cfg, mut ignored) {
+        let name = match entry.installation {
+            .Local(_) => continue,
+            .Git { slug, revision, .. } => { if !revision.is_empty() { continue }; slug.clone() },
+            .Npm { name, version } => { if semver.parse(version).is_some() { continue }; name.clone() },
+        }
+        let directory = entry.installation.path(entry.base)
+        if !(std.sys.Fs.exists(directory) ?? false) { continue }
+        results.push(PackageProbe {
+            name, directory, source: entry.installation, npm: cfg.effective.npm_command.clone(), cwd: cfg.paths.cwd.clone(),
+        })
+    }
+    results
+}
+
+priv bundle ProbeIO = { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, Progress }
+
+/// All probes are best effort and use the same cancellation path as
+/// provider traffic. Limit both wall time and the bytes a tool can publish.
+priv fn probe_output(tool: str, cwd: str, move args: Vec<str>, timeout: u64, env: Option<Vec<str>> = .None)
+    -> str needs { ProbeIO } fails { Problem } {
+    if Progress.cancelled() { fail problem("Cancelled.") }
+    let binary = std.sys.which(tool, .BinaryOnly) ?? fail problem("Missing program.")
+    let cmd = std.sys.command(binary)
+    cmd.cwd = cwd.clone()
+    cmd.args = move args
+    cmd.env = env.clone()
+    let data = capture_limited(cmd, timeout, 1_048_576)? ?? fail problem("Command did not complete successfully.")
+    data.into_str_lossy().trim()
+}
+
+priv fn PackageProbe.npm_update(p: PackageProbe, version: str) -> bool needs { ProbeIO } {
+    let installed = installed_release(p.directory) ?? return false
+    let (program, args) = npm_view(p.npm, p.name, version) ?? return false
+    let raw = probe_output(program, p.cwd, move args, 10_000_000_000) ?? return false
+    let release = registry_version(raw, version) ?? return false
+    release.compare(installed) == .Greater
+}
+
+priv fn git_probe(path: str, move args: Vec<str>) -> str needs { ProbeIO } {
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if !k.starts_with("GIT_") && k != "PWD" { env.push("$k=$v") }
+    }
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+    env.push("GIT_OPTIONAL_LOCKS=0")
+    let safe: Vec<str> = ["-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never", "-c", "core.askPass="]
+    safe.append_move(move args)
+    probe_output("git", path, move safe, 10_000_000_000, .Some(move env)) ?? ""
+}
+
+priv fn git_update(directory: str, origin: str) -> bool needs { ProbeIO } {
+    if git_probe(directory, ["config", "--get", "remote.origin.url"]) != origin { return false }
+    let local = git_probe(directory, ["rev-parse", "HEAD"])
+    if local.len() != 40 && local.len() != 64 { return false }
+    let upstream = git_probe(directory, ["rev-parse", "--abbrev-ref", "@{upstream}"])
+    let targets: Vec<str> = []
+    if upstream.starts_with("origin/") { targets.push("refs/heads/${upstream[7..]}") }
+    targets.push("HEAD")
+    for target in targets {
+        let head = git_probe(directory, ["ls-remote", "origin", target.clone()])
+        for line in head.split("\n") {
+            let fields = std.text.split_whitespace(line)
+            if fields.len() == 2 && fields[1] == target && fields[0].len() == local.len() {
+                return fields[0] != local
+            }
+        }
+    }
+    false
+}
+
+priv fn package_changed(p: PackageProbe) -> bool needs { ProbeIO } {
+    match p.source {
+        .Local(_) => false,
+        .Npm { version, .. } => p.npm_update(version),
+        .Git { url, .. } => git_update(p.directory, url),
+    }
+}

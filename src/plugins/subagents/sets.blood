@@ -1,0 +1,132 @@
+namespace pi.agents
+
+priv fn set_data(doc: std.json.Value, name: str) -> Option<std.json.Value> {
+    let sets = doc.get("profileSets") ?? return .None
+    if !valid_set(name) || !sets.is_object() || pi.wire.keys(sets).len() > 32 { return .None }
+    let value = sets.get(name) ?? return .None
+    if !pi.wire.only_keys(value, ["profiles"]) { return .None }
+    let entries = value.get("profiles") ?? return .None
+    if entries.is_object() { .Some(entries) } else { .None }
+}
+
+/// Inspect inactive sets too. Keep untrusted profile and property names out of diagnostics.
+priv fn inspect_sets(doc: std.json.Value, source: str, mut diagnostics: Vec<str>) {
+    let all = doc.get("profileSets") ?? return
+    let names = pi.wire.keys(all)
+    if !all.is_object() || names.len() > 32 { diagnostics.push("$source.profileSets"); return }
+    for i in 0..names.len() {
+        let prefix = "$source.profileSets[$i]"
+        let entry = pi.wire.field(all, names[i])
+        if !valid_set(names[i]) || !pi.wire.only_keys(entry, ["profiles"]) {
+            diagnostics.push(prefix)
+            continue
+        }
+        let values = pi.wire.field(entry, "profiles")
+        if !values.is_object() { diagnostics.push("$prefix.profiles"); continue }
+        let unknown = false
+        for key in pi.wire.keys(values) {
+            if Profile.parse(key).is_none() { unknown = true; continue }
+            if Route.parse(pi.wire.field(values, key)) is .Invalid { diagnostics.push("$prefix.profiles.$key") }
+        }
+        if unknown { diagnostics.push("$prefix.profiles.<unknown>") }
+    }
+}
+
+pub fn Policy.resolve(p: Policy, profile: Profile) -> Resolved {
+    p.routes.get(profile.name()) ?? Resolved { source: "builtin", route: .Candidates([Candidate.builtin(profile)]) }
+}
+
+pub fn Policy.apply_set(mut p: Policy, doc: std.json.Value, name: str, scope: str) -> bool {
+    let entries = set_data(doc, name) ?? return false
+    let valid = true
+    for profile in profiles() {
+        let id = profile.name()
+        let value = entries.get(id) ?? continue
+        let route = Route.parse(value)
+        if route is .Invalid {
+            valid = false
+        }
+        p.routes.insert(id, Resolved { source: scope.clone(), route })
+    }
+    p.label = name.clone()
+    valid
+}
+
+priv fn Policy.default_set(mut p: Policy, doc: std.json.Value, scope: str) {
+    let chosen = doc.get("defaultProfileSet") ?? return
+    let name = chosen.as_str() ?? ""
+    if set_data(doc, name).is_some() {
+        let _ = p.apply_set(doc, name, scope)
+        return
+    }
+    p.issues.push("$scope.defaultProfileSet")
+    for profile in profiles() { p.routes.insert(profile.name(), Resolved { source: scope.clone(), route: .Invalid }) }
+}
+
+pub fn Policy.from_documents(global: std.json.Value, project: std.json.Value, flag: str = "") -> Policy {
+    let p = Policy {}
+    p.settings(global, "global")
+    p.settings(project, "project")
+    if !p.valid { return p }
+    let base = p.clone()
+    p.default_set(global, "global")
+    let global_layer = p.clone()
+    p.default_set(project, "project")
+    let choice = flag.trim()
+    if choice.is_empty() { return p }
+    let name = if choice.starts_with("project:") { choice[8..].clone() }
+        else if choice.starts_with("global:") { choice[7..].clone() } else { choice.clone() }
+    let g = !choice.starts_with("project:") && set_data(global, name).is_some()
+    let local = !choice.starts_with("global:") && set_data(project, name).is_some()
+    if g != local {
+        let selected = if g { base } else { global_layer }
+        let ok = if g { selected.apply_set(global, name, "global") } else { selected.apply_set(project, name, "project") }
+        if ok { return selected }
+    }
+    p.issues.push("Could not use --subagents-profile-set. Check the set name, scope, project trust and routes. Keeping the configured default.")
+    p
+}
+
+pub fn sheet(path: str) -> std.json.Value needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .Null }
+    pi.read_object(path) ?? pi.wire.object([])
+}
+
+pub fn Policy.load(cfg: pi.Config, flag: str) -> Policy needs { std.sys.Fs } {
+    let global = sheet(cfg.paths.global(FILE))
+    let project = if cfg.trusted { sheet(cfg.paths.project(FILE)) } else { std.json.Value.Null }
+    Policy.from_documents(global, project, flag)
+}
+
+test "selector, access and tier policy are strict" {
+    let value = std.json.Value.parse(r#"{"model":"openai-codex/gpt-6.2-sol","effort":"high","context":"auto","writeIntent":"read-only","openaiFastMode":"ultrafast"}"#)?
+    let candidate = Candidate.parse(value) ?? fail pi.problem("candidate refused")
+    assert candidate.access == .ReadOnly && candidate.value().get("writeIntent")? == .Str("read-only")
+    assert Route.parse(std.json.Value.parse(r#"{"model":"parent"}"#)?) is .Invalid
+    for key in ["../provider/model", "bad:name/test", "not a selector", "a/../x", "a/b/", "a//b", "a/.b"] { assert !valid_selector(key) }
+    assert valid_selector("provider/name/family:2@1m")
+    assert pi.wire.value(Isolation.SharedCheckout) == .Str("shared-checkout")
+}
+
+test "routes and custom agents close on invalid project entries without falling through" {
+    let global = std.json.Value.parse(r#"{
+        "version":6,"defaultProfileSet":"A","profileSets":{"A":{"profiles":{"worker":"disabled"}}},
+        "agents":{"audit":{"profile":"reviewer","description":"Review","instructions":"check it"}}
+    }"#)?
+    let local = std.json.Value.parse(r#"{
+        "version":6,"defaultProfileSet":"B","profileSets":{"B":{"profiles":{"explorer":[{"unexpected":true}]}}},
+        "agents":{"audit":{"profile":"missing"}},"writerWorkspaceMode":"other","delegation":"normal",
+        "nesting":{"maxDirectChildren":20.9,"maxActiveRuns":"no","maxDepth":15},"hooks":{"WorktreeCreate":[{"command":[]}]}
+    }"#)?
+    let p = Policy.from_documents(global, local)
+    assert p.valid
+    assert p.hooks.invalid && p.isolation == .Worktree
+    assert p.limits == Limits { max_direct_children: 20, max_active_runs: 1, max_depth: 8 }
+    assert p.invalid_roles.contains("audit") && !p.roles.contains("audit")
+    assert p.resolve(.Worker).route is .Disabled && p.resolve(.Explorer).route is .Invalid
+    let only = Policy.from_documents(global, local, "global:A")
+    assert only.resolve(.Explorer).route is .Candidates(_) && only.label == "A"
+    let bad = Policy.from_documents(global, local, "project:B")
+    assert !bad.issues.is_empty()
+    assert !Policy.from_documents(pi.wire.object([("version", pi.wire.number(5))]), .Null).valid
+}

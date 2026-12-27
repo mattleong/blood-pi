@@ -1,0 +1,135 @@
+namespace pi.background
+
+priv bundle Job = { std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Poll, std.os.Libc, Tasks }
+
+priv fn watch_pipe(input: Reader, mut queue: std.sys.Poller, key: u64)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut queue, input.fd, .{ raw: key }, std.sys.Interest.of(.Readable))?
+}
+
+priv fn receive_pipe(mut input: Reader, ticket: u64, mut queue: std.sys.Poller, mut bytes: std.bytes.Bytes) -> bool
+    needs { Job } fails { std.sys.IoError } {
+    if input.eof { return false }
+    bytes.clear()
+    let count = std.sys.read_fd_within(input.fd, "background task", mut bytes, 0, false) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return false,
+        _ => ?,
+    }
+    input.eof = count == 0
+    if input.eof { std.sys.Poll.deregister(mut queue, input.fd)? }
+    let text = input.decoder.consume(bytes.view_of(), input.eof)
+    Tasks.append(ticket, text, input.stderr)
+    count > 0
+}
+
+priv fn finish(ticket: u64, status: std.sys.Exit, timeout: bool, stopping: bool, mut out: Reader,
+               mut err: Reader, mut queue: std.sys.Poller, mut bytes: std.bytes.Bytes)
+    -> Completion needs { Job } fails { std.sys.IoError } {
+    // Drain already-written data, but a descendant that inherited a pipe
+    // must not hold the finished job open or supply input indefinitely.
+    let until = std.sys.Clock.now() + 20000000
+    while std.sys.Clock.now() < until {
+        let stdout = receive_pipe(mut out, ticket, mut queue, mut bytes)?
+        let stderr = receive_pipe(mut err, ticket, mut queue, mut bytes)?
+        if !stdout && !stderr { break }
+    }
+    let state: State = if timeout { .TimedOut } else if stopping { .Stopped }
+        else if status == .Code(0) { .Exited } else { .Failed }
+    Completion { state, status }
+}
+
+priv fn group_present(pid: u32) -> bool needs { std.sys.ProcSys } {
+    if pid <= 1 { return false }
+    let _ = std.sys.ProcSys.send_signal(-pid.to_i32(), 0) catch { err => return err.code != std.os.ESRCH }
+    true
+}
+
+priv fn run(ticket: u64, process: Process) -> Completion needs { Job } fails { std.sys.IoError } {
+    if Tasks.control(ticket) != .Run { return Completion { state: .Stopped } }
+    let (child, out, err) = spawn(process.command)?
+    let settled = false
+    defer {
+        if settled { let _ = child.close_exit() ?? std.sys.Exit.Unknown }
+        else { child.abort() }
+    }
+    defer close_reader(move out)
+    defer close_reader(move err)
+    let queue = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut queue) ?? ()
+    let wake = queue.waker(.{ raw: 3 })?
+    defer wake.release()
+    watch_pipe(out, mut queue, 1)?
+    watch_pipe(err, mut queue, 2)?
+    let pid = child.pid()
+    let watch = exit_watch(mut queue, pid)
+    defer release_watch(watch)
+    let start = std.sys.Clock.now()
+    Tasks.started(ticket, pid, wake)
+    let bytes = std.bytes.Bytes.with_capacity(16384)
+    let stopping: Option<u64> = .None
+    let timeout = false
+    let leader: Option<std.sys.Exit> = .None
+    let events: Vec<std.sys.PollEvent> = []
+    let limit = if process.timeout is .Some(seconds) && seconds < 1.84e10 { (seconds * 1e9).to_u64() } else { std.u64.MAX }
+    let next_probe = 16000000u64
+    loop {
+        let now = std.sys.Clock.now()
+        let elapsed = now - start
+        let action = Tasks.control(ticket)
+        if stopping.is_none() {
+            // A stop arriving after the exit cannot turn a clean exit into
+            // a cancellation. Until then the leader reserves the group ID.
+            if std.sys.peek_child_exit(pid.to_i32())? is .Some(status) {
+                return finish(ticket, status, false, false, mut out, mut err, mut queue, mut bytes)?
+            }
+            if action != .Run || elapsed >= limit {
+                timeout = action == .Run
+                if timeout { Tasks.stopping(ticket) }
+                stopping = .Some(now)
+                child.close_stdin()
+                if action != .Force && pid > 1 { let _ = std.sys.ProcSys.kill(-pid.to_i32(), 15) }
+            }
+        }
+        let grace = process.grace_ms * 1000000
+        let force = action == .Force || stopping is .Some(since) && now - since >= grace
+        if stopping.is_some() {
+            if leader.is_none() {
+                leader = child.try_wait()?
+                if leader.is_some() && watch is .Some(fd) { std.sys.Poll.deregister(mut queue, fd)? }
+            }
+            if leader is .Some(status) {
+                // A compound command's shell can exit before a descendant
+                // finishes cleanup. Keep draining their pipes for the rest
+                // of the original grace window, and never signal a group
+                // again once the kernel confirms it has disappeared.
+                settled = !group_present(pid)
+                if settled || force { return finish(ticket, status, timeout, true, mut out, mut err, mut queue, mut bytes)? }
+            } else if force {
+                return Completion { state: if timeout { .TimedOut } else { .Stopped }, status: .Signal(9) }
+            }
+        }
+        // EOF wakes us immediately for normal exits. Probe only to catch
+        // inherited pipes and programs that have closed both streams early.
+        let wait = if leader.is_some() { 10000000u64 } else if watch.is_some() { std.u64.MAX } else if out.eof && err.eof { 10000000u64 } else { next_probe }
+        next_probe = std.num.min(500000000, next_probe * 4)
+        if stopping is .Some(since) { wait = std.num.min(wait, grace - (now - since)) }
+        else { wait = std.num.min(wait, limit - elapsed) }
+        let delay: Option<u64> = if wait == std.u64.MAX { .None } else { .Some(wait) }
+        let _ = std.sys.Poll.wait(mut queue, mut events, delay)?
+        for event in events {
+            match event.token.raw {
+                1 => { let _ = receive_pipe(mut out, ticket, mut queue, mut bytes)? },
+                2 => { let _ = receive_pipe(mut err, ticket, mut queue, mut bytes)? },
+                _ => {},
+            }
+        }
+    }
+}
+
+pub fn worker(ticket: u64) needs { std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Poll, Tasks } {
+    let process = Tasks.take(ticket) ?? return
+    let status = provide { std.os.Libc } {
+        run(ticket, process) catch { e => Completion { state: .Failed, error: pi.io_problem(e).message } }
+    }
+    Tasks.finish(ticket, move status)
+}

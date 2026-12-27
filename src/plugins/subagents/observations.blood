@@ -1,0 +1,128 @@
+namespace pi.agents
+
+/// A change to a run is visible only to observers of that run or an
+/// ancestor. Take the bounded snapshot under the supervisor lock. Build
+/// the public tool event and render it after releasing the lock.
+pub struct WaitView {
+    pub cards: Vec<Card> = [],
+    pub version: Vec<(u64, u64)> = [],
+    pub omitted: bool = false,
+}
+
+pub fn Table.snapshot(t: Table, caller: Caller, ids: Vec<str>, version: Vec<(u64, u64)>) -> Option<WaitView> {
+    let selected: Vec<u64> = []
+    let marks: Vec<(u64, u64)> = []
+    for id in ids {
+        let i = t.by_id(caller.root, id) ?? continue
+        let card = t.runs[i].card
+        if !t.ancestor(caller, card.who) { continue }
+        selected.push(i)
+        marks.push((card.who.ticket, card.revision))
+    }
+    let targets = selected.len()
+    if targets == 0 { return .None }
+    let omitted = false
+    for i in 0..t.runs.len() {
+        let card = t.runs[i].card
+        if card.who.root != caller.root || card.who.depth <= caller.depth + 1 || selected.contains(i) { continue }
+        for j in 0..targets {
+            if !t.ancestor(t.runs[selected[j]].card.who, card.who) { continue }
+            if selected.len() >= 12 { omitted = true; break }
+            selected.push(i)
+            marks.push((card.who.ticket, card.revision))
+            break
+        }
+        if omitted { break }
+    }
+    if omitted { marks.push((0, 0)) }
+    if marks == version { return .None }
+    let cards = [t.runs[i].card.clone() for i in selected]
+    .Some(WaitView { cards, version: marks, omitted })
+}
+
+pub struct Observer {
+    next: u64 = 0,
+    version: Vec<(u64, u64)> = [],
+}
+
+/// Observations are not deliverable messages. They carry status, never a
+/// report, and cannot claim or acknowledge a completion.
+pub fn Observer.update(mut observer: Observer, a: pi.Agent, call: str, args: std.json.Value, req: Wait)
+    needs { Supervisor, pi.Interaction, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < observer.next { return }
+    observer.next = now + 100_000_000
+    let seen = Supervisor.snapshot(a.native.caller, req.ids, observer.version) ?? return
+    observer.version = std.mem.take(mut seen.version)
+    let total = req.ids.len()
+    let done: u64 = 0
+    let cards: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    let usage = pi.previews.RunUsage {}
+    for card in seen.cards {
+        let target = req.ids.contains(card.who.id)
+        if target && card.state.finished() { done += 1 }
+        let metadata = card.metadata()
+        usage.add(metadata)
+        cards.push(move metadata)
+        let prefix = if target { "◎ " } else { "  ↳ " }
+        let label = if card.state == .WaitingForParent { "waiting for reply" } else { card.state.name() }
+        let line = "$prefix${pi.tui.line(card.name)} (${card.who.id}) · $label"
+        if !card.progress.open.is_empty() { line.push(" · ${pi.tui.line(card.progress.open[card.progress.open.len() - 1].name)}") }
+        lines.push(move line)
+    }
+    let details = std.json.object()
+    details.push("version", pi.wire.number(2))
+    details.push("action", .Str("await"))
+    details.push("awaitedRunIds", pi.wire.value(req.ids))
+    details.push("awaitUntil", .Str(if req.any { "any_finished" } else { "all_finished" }))
+    details.push("cards", pi.wire.array(move cards))
+    if seen.omitted { details.push("contextOmitted", .Bool(true)) }
+    let label = if req.any { "Waiting for first subagent" } else { "Waiting for subagents" }
+    let summary = "$label · $done/$total"
+    let cost = usage.label()
+    if !cost.is_empty() { summary.push(" · $cost") }
+    summary.push(" · ◎${pi.previews.counted(total, "target")}\n${std.text.join(lines, "\n")}")
+    publish_observation(a, call, "agent_await", args, move summary, details.finish())
+}
+
+priv fn publish_observation(a: pi.Agent, call: str, name: str, args: std.json.Value, move text: str, move details: std.json.Value)
+    needs { pi.Interaction } {
+    let partial = pi.tools.Output.text(move text)
+    partial.details = .Some(move details)
+    a.publish(.ToolExecutionUpdate {
+        tool_call_id: call.clone(), tool_name: name.clone(), args: args.clone(), partial_result: partial,
+    }) ?? ()
+}
+
+pub fn Starts.progress(batch: Starts, a: pi.Agent, call: str, args: std.json.Value, launches: buf<std.json.Value>) needs { pi.Interaction } {
+    let entries = batch.entries.clone()
+    let done = entries.len()
+    let total = launches.len()
+    let pending: Vec<str> = []
+    for i in done..total {
+        let launch = launches[i]
+        let name = launch_label(i, launch)
+        let agent = pi.tui.line(pi.wire.text(launch, "agent")).trim()
+        let profile = pi.tui.line(pi.wire.text(launch, "profile")).trim()
+        if profile.is_empty() { profile = if agent.is_empty() { "missing" } else { "unresolved" } }
+        let entry = std.json.object()
+        entry.push("status", .Str("pending"))
+        entry.push("routeStatus", .Str("resolving"))
+        entry.push("index", pi.wire.number(i))
+        entry.push("name", pi.wire.string(name))
+        entry.push("profile", pi.wire.string(profile))
+        if !agent.is_empty() { entry.push("agent", pi.wire.string(agent)) }
+        pending.push("#${i + 1} $name")
+        entries.push(entry.finish())
+    }
+    let details = std.json.object()
+    details.push("version", pi.wire.number(2))
+    details.push("action", .Str("start"))
+    details.push("startEntries", pi.wire.array(move entries))
+    if !batch.diagnostics.is_empty() { details.push("startFailures", pi.wire.value(batch.diagnostics)) }
+    let message = "Processed $done of $total launches · ${batch.lines.len()} started · ${batch.failures.len()} failed"
+    if !pending.is_empty() { message.push(" · ${pending.len()} pending (${std.text.join(pending, ", ")})") }
+    message.push(".")
+    publish_observation(a, call, "agent_start", args, move message, details.finish())
+}

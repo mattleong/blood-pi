@@ -1,0 +1,157 @@
+namespace pi.mermaid
+
+@derive(Copy, Eq)
+pub enum Head { None, Arrow, Triangle, Circle, Cross, Diamond, OpenDiamond }
+
+pub struct Edge {
+    pub a: u64,
+    pub b: u64,
+    pub tail: Head = .None,
+    pub head: Head = .Arrow,
+    pub dashed: bool = false,
+    pub thick: bool = false,
+    pub text: str = "",
+    pub near: str = "",
+    pub far: str = "",
+}
+
+pub struct Node {
+    pub label: str,
+    pub shape: Shape = .Square,
+    pub attributes: Vec<str> = [],
+    pub methods: Vec<str> = [],
+    pub classes: Vec<str> = [],
+    pub href: str = "",
+    pub group: Option<u64> = .None,
+    pub rect: Box = Box {},
+}
+
+pub struct Group {
+    pub name: str,
+    pub parent: Option<u64> = .None,
+}
+
+pub struct Graph {
+    pub dir: Direction = .Down,
+    pub nodes: Vec<Node> = [],
+    pub keys: Map<str, u64> = Map.new(),
+    pub edges: Vec<Edge> = [],
+    pub defs: Map<str, str> = Map.new(),
+    pub classes: Map<str, str> = Map.new(),
+    pub links: Map<str, str> = Map.new(),
+    pub groups: Vec<Group> = [],
+    pub current: Option<u64> = .None,
+    pub warnings: Vec<str> = [],
+    pub capped: bool = false,
+}
+
+pub fn Graph.node(mut g: Graph, key: str, label: str = "", shape: Shape = .Square) -> u64 {
+    if (try g.keys.get(key)) is .Ok(i) {
+        if !label.is_empty() {
+            g.nodes[i].label = clean(label)
+            g.nodes[i].shape = shape
+        }
+        return i
+    }
+    let i = g.nodes.len()
+    if i >= 128 {
+        if !g.capped { g.warnings.push("diagram truncated: 128 nodes") }
+        g.capped = true
+        return 127
+    }
+    g.keys.insert(key.clone(), i)
+    g.nodes.push(Node { label: clean(if label.is_empty() { key } else { label }), shape, group: g.current })
+    i
+}
+
+pub fn Graph.connect(mut g: Graph, move edge: Edge) {
+    if g.capped { return }
+    if g.edges.len() >= 512 {
+        g.warnings.push("diagram truncated: 512 edges")
+        g.capped = true
+        return
+    }
+    g.edges.push(move edge)
+}
+
+pub fn Graph.group(mut g: Graph, name: str) {
+    if g.groups.len() >= 64 {
+        g.warnings.push("diagram truncated: 64 groups")
+        g.capped = true
+        return
+    }
+    let id = g.groups.len()
+    g.groups.push(Group { name: clean(name), parent: g.current })
+    g.current = .Some(id)
+}
+
+pub fn Graph.end_group(mut g: Graph) {
+    if g.current is .Some(id) { g.current = g.groups[id].parent }
+}
+
+pub fn Graph.directive(mut g: Graph, command: str, arg: str, flow: bool) -> bool {
+    match command {
+        "direction" => g.dir = direction(arg),
+        "classDef" => {
+            let (names, definition) = words(arg)
+            for name in move names.split(",") { g.defs.insert(name.trim(), definition.clone()) }
+        },
+        "class" if flow => {
+            let (ids, name) = words(arg)
+            for key in move ids.split(",") { g.classes.insert(key.trim(), name.clone()) }
+        },
+        "style" => {
+            let (key, css) = words(arg)
+            g.defs.insert("@$key", css)
+            g.classes.insert(key.clone(), "@$key")
+        },
+        "click" | "link" => {
+            let (key, target) = words(arg)
+            let (first, rest) = quoted(target)
+            let url = if first == "href" { quoted(rest).0 } else { first }
+            if url.len() <= 8192 && (url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")) &&
+                pi.tui.line(url) == url { g.links.insert(key, url) }
+        },
+        "linkStyle" | "accTitle:" | "accDescr:" | "title" => {},
+        _ => return false,
+    }
+    true
+}
+
+pub fn Graph.prepare(mut g: Graph) {
+    for (key, i) in move g.keys.entries() {
+        if (try g.links.get(key)) is .Ok(href) { g.nodes[i].href = href }
+        if (try g.classes.get(key)) is .Ok(name) { g.nodes[i].classes.push(name) }
+    }
+    for node in mut g.nodes { node.rect = measured(node) }
+}
+
+priv fn measured(node: Node) -> Box {
+    let w = width(node.label) + 4
+    let h: u64 = 3
+    for s in node.attributes { w = std.num.max(w, width(s) + 4) }
+    for s in node.methods { w = std.num.max(w, width(s) + 4) }
+    if !node.attributes.is_empty() { h += 1 + node.attributes.len() }
+    if !node.methods.is_empty() { h += 1 + node.methods.len() }
+    Box { w, h }
+}
+
+priv fn draw_node(mut c: Canvas, g: Graph, node: Node, depth: pi.tui.Depth, links: bool) {
+    let css = g.defs.get("default") ?? ""
+    for name in node.classes { if (try g.defs.get(name)) is .Ok(value) { css.push(",$value") } }
+    let owner = c.colors.len()
+    c.colors.push(Paint { frame: styling(css, true, depth), label: styling(css, false, depth), href: if links { node.href.clone() } else { "" } })
+    let b = node.rect
+    c.frame(b, node.shape, owner)
+    c.put(b.x + (b.w - width(node.label)) / 2, b.y + 1, node.label, .Label, owner)
+    let y = b.y + 2
+    for section in [node.attributes.clone(), node.methods.clone()] {
+        if section.is_empty() { continue }
+        c.across(b.x, b.right(), y, .Outline, false, node.shape, owner)
+        y += 1
+        for row in section {
+            c.put(b.x + 2, y, row, .Label, owner)
+            y += 1
+        }
+    }
+}

@@ -1,0 +1,190 @@
+namespace pi.agents
+
+priv fn stopped(mut a: pi.Agent) -> bool needs { pi.Interaction, pi.Runtime } {
+    a.poll() ?? return true
+    a.aborted || a.shutting_down || a.tool_deadline > 0 && std.sys.Clock.now() >= a.tool_deadline
+}
+
+pub fn await_runs(mut a: pi.Agent, call: str, args: std.json.Value) -> pi.tools.Outcome
+    needs { pi.Runtime, pi.Interaction } fails { Failure } {
+    let until = pi.wire.text(args, "until", "all_finished")
+    if !(until is "all_finished" | "any_finished") { fail failure("invalid_until", "Use all_finished or any_finished.") }
+    let duration = pi.wire.field(args, "timeoutSeconds").as_f64() ?? 3600.0
+    let seconds: u64 = if duration < 1.0 { 1 } else if duration >= 3600.0 { 3600 } else { duration.to_u64() }
+    let req = Wait { ids: ids(args, "runIds", 12)?, any: until == "any_finished", script: !a.tool_parent.is_empty(), seconds }
+    let caller = a.native.caller.clone()
+    let started = std.sys.Clock.now()
+    Supervisor.claim(caller, req)?
+    defer Supervisor.release(caller, req)
+    let report = !req.script && pi.Interaction.tool_updates()
+    let observer = Observer {}
+    loop {
+        let cancelled = stopped(mut a)
+        let input = !a.steering.is_empty()
+        let timeout = std.sys.Clock.now() - started >= seconds * 1000000000
+        if Supervisor.poll(caller, req, timeout || cancelled || input)? is .Some(observed) {
+            let result = observed.clone()
+            if result.outcome == "timed_out" {
+                if cancelled { result.outcome = "cancelled" }
+                else if input { result.outcome = "user_input" }
+            }
+            return result.result_of(req, pi.milliseconds())
+        }
+        if report { observer.update(a, call, args, req) }
+        Supervisor.wait(10000000)
+    }
+}
+
+/// A batch requests every transition before waiting for acknowledgements.
+/// One common deadline bounds the batch, even for an unresponsive worker.
+priv fn acknowledged(mut a: pi.Agent, move request: Result<Card, Failure>, signal: Signal, until: u64)
+    -> Card needs { pi.Runtime, pi.Interaction } fails { Failure } {
+    let card = match move request { .Ok(c) => c, .Err(e) => fail e }
+    let who = card.who.clone()
+    loop {
+        if signal == .Interrupt && card.state == .Paused || signal == .Stop && card.state.finished() && !card.stopping_family { return card }
+        if stopped(mut a) || std.sys.Clock.now() >= until { break }
+        let .Some(latest) = Supervisor.read(who.root, who.id) else { break }
+        if latest.card.who.ticket != who.ticket || latest.card.who.epoch != who.epoch { break }
+        card = latest.card.clone()
+        if card.stopping_family || card.state is .Pausing | .Stopping | .Running { Supervisor.wait(10000000) }
+        else if card.state != .Paused && !card.state.finished() { break }
+        else if signal == .Interrupt && card.state != .Paused { break }
+    }
+    let action = if signal == .Interrupt { "interrupt" } else { "stop" }
+    fail Failure { code: "${action}_unconfirmed", message: "The worker did not confirm the $action.", disposition: "unconfirmed" }
+}
+
+pub fn lifecycle(mut a: pi.Agent, args: std.json.Value) -> pi.tools.Outcome
+    needs { pi.Runtime, pi.Interaction } fails { Failure } {
+    let caller = a.native.caller.clone()
+    let script = !a.tool_parent.is_empty()
+    let action = pi.wire.text(args, "action")
+    if script && action != "stop" { fail failure("scripted_action_not_supported", "Scripts may only stop a subagent.") }
+    let signal: Signal = match action {
+        "stop" => .Stop, "interrupt" => .Interrupt,
+        _ => fail failure("invalid_action", "Expected stop or interrupt."),
+    }
+    let targets = ids(args, "runIds", 32)?
+    let results: Vec<std.json.Value> = []
+    let cards: Vec<std.json.Value> = []
+    let succeeded: u64 = 0
+    let failures: Vec<std.json.Value> = []
+    let lines: Vec<str> = []
+    let batch: Vec<Result<Card, Failure>> = []
+    for id in targets { batch.push(try Supervisor.control(caller, id, signal)) }
+    let deadline = std.sys.Clock.now() + 5000000000
+    let index: u64 = 0
+    for request in move batch {
+        let id = targets[index]
+        index += 1
+        let card = acknowledged(mut a, move request, signal, deadline) catch {
+            err => {
+                let reason = if err.code == "run_not_found" { failure("SubagentNotFoundError", "Subagent run not found: $id") } else { err }
+                if failures.len() < 12 { failures.push(action_failure(id, reason)) }
+                lines.push("$id [${reason.code}]: ${reason.message}")
+                results.push(pi.wire.object([
+                    ("requestedRunId", pi.wire.string(id)), ("status", .Str("failed")), ("failure", reason.projection()),
+                ]))
+                continue
+            },
+        }
+        let target = card.status(true)
+        succeeded += 1
+        if cards.len() < 12 { cards.push(card.metadata()) }
+        results.push(pi.wire.object([
+            ("requestedRunId", pi.wire.string(id)), ("status", .Str("succeeded")), ("target", target),
+        ]))
+        lines.push("${card.title()} · ${card.state.name()}")
+    }
+    let status = batch_status(targets.len(), succeeded, "succeeded")
+    let details = std.json.object()
+    details.push("action", pi.wire.string(action))
+    details.push("cards", pi.wire.array(move cards))
+    details.push("runCount", pi.wire.number(succeeded))
+    if !failures.is_empty() { details.push("actionFailures", pi.wire.array(move failures)) }
+    let payload = pi.wire.object([("action", pi.wire.string(action)), ("outcome", pi.wire.string(status)), ("results", pi.wire.array(move results))])
+    result("agent_lifecycle", std.text.join(lines, "\n"), details.finish(), move payload, status != "succeeded")
+}
+
+pub fn message(caller: Caller, agent_dir: str, to: str, text: str, limits: Limits, expected: Option<Address> = .None, starting: bool = false)
+    -> Sent needs { pi.Runtime } fails { Failure } {
+    let msg = Letter { to: to.clone(), text: text.clone(), user: expected.is_some(), expected, starting }
+    Supervisor.send(caller, move msg, limits, 0) catch {
+        e => {
+            if e.code != "writer_lease_required" { fail e }
+            let target = Supervisor.read(caller.root, to) ?? fail failure("agent_unavailable", "The run has expired.")
+            if target.card.workspace is .Some(w) { pi.workspace.check_resume(w, target.card.who, agent_dir)? }
+            let ticket = target.card.who.ticket
+            pi.workspace.Writers.enter(caller.root, agent_dir, target.card.cwd, ticket)?
+            errdefer { pi.workspace.Writers.leave(ticket) ?? () }
+            let retry = Letter { to: to.clone(), text: text.clone(), user: expected.is_some(), expected, starting }
+            let sent = Supervisor.send(caller, move retry, limits, ticket)?
+            if sent.wake == 0 { pi.workspace.Writers.leave(ticket)? }
+            sent
+        },
+    }
+}
+
+pub fn send(mut a: pi.Agent, args: std.json.Value, limits: Limits) -> pi.tools.Outcome
+    needs { pi.Runtime, pi.Interaction } fails { Failure } {
+    let to = pi.wire.text(args, "to").trim()
+    let text = pi.wire.text(args, "message")
+    let started = std.sys.Clock.now()
+    let waiting = false
+    let sent = loop {
+        match try message(a.native.caller, a.config.paths.agent, to, text, limits, .None, waiting) {
+            .Ok(sent) => break sent,
+            .Err(err) => {
+                if err.code != "agent_starting" { fail err }
+                if std.sys.Clock.now() - started >= 5000000000 { fail failure("agent_unavailable", "The agent is still starting.") }
+                if stopped(mut a) { fail failure("cancelled", "Message cancelled before delivery.") }
+                waiting = true
+                Supervisor.wait(10000000)
+            },
+        }
+    }
+    if sent.wake != 0 { a.native.agents.watching = true }
+    let info = std.json.object()
+    info.push("version", pi.wire.number(1))
+    info.push("action", .Str("agent_send"))
+    info.push("to", pi.wire.string(to))
+    info.push("name", pi.wire.string(sent.recipient))
+    info.push("disposition", pi.wire.string(sent.kind))
+    if sent.parked { info.push("parked", .Bool(true)) }
+    if !sent.main_state.is_empty() { info.push("mainState", pi.wire.string(sent.main_state)) }
+    let note = match sent.main_state {
+        "idle" => "The main agent was idle. Your message started its turn.",
+        "busy" => "The main agent is busy. Your message waits until this turn ends or the user resumes after an interruption.",
+        "held" => "The main agent is waiting on its user. Your message waits for the dialog to close or the next user prompt.",
+        _ if sent.parked => "$to · guidance parked until an ancestor answers the agent's question.",
+        _ => "$to · ${sent.kind}",
+    }
+    result("agent_send", move note, info.finish(), .Null)
+}
+
+pub fn contact(mut a: pi.Agent, args: std.json.Value) -> pi.tools.Outcome
+    needs { Supervisor } fails { Failure } {
+    let ticket = a.native.caller.ticket
+    let kind = pi.wire.text(args, "kind")
+    let note = pi.wire.text(args, "message")
+    if !(kind is "warning" | "question" | "progress") { fail failure("invalid_contact", "Expected question, warning or progress.") }
+    Supervisor.contact(ticket, kind, note)?
+    let text = "Parent received $kind."
+    if kind == "question" {
+        let answer = Supervisor.answer(ticket) ?? fail failure("cancelled", "Parent question was cancelled.")
+        text = "Parent reply: $answer"
+    }
+    let output = pi.tools.Output.text(move text)
+    output.details = .Some(pi.wire.object([]))
+    pi.tools.Outcome { output, is_error: false }
+}
+
+priv fn action_failure(id: str, failure: Failure) -> std.json.Value {
+    let fields = std.json.object()
+    fields.push("id", .Str(pi.kernel.clipped(id, 256)))
+    fields.push("code", .Str(pi.kernel.clipped(failure.code, 80)))
+    fields.push("message", .Str(failure.diagnostic()))
+    if failure.disposition == "unconfirmed" { fields.push("unconfirmed", .Bool(true)) }
+    fields.finish()
+}

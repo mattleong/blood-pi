@@ -1,0 +1,94 @@
+namespace pi.clipboard
+
+@derive(Copy, Eq)
+pub enum Mode { All, TextOnly }
+
+pub enum Content {
+    Files { paths: Vec<str> },
+    Image { bytes: Vec<u8>, extension: str },
+    Text { text: str },
+    Empty,
+    Error { message: str },
+}
+
+priv fn shell_path(path: str) -> str {
+    for c in path.chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c is '_' | '-' | '.' | '/' | '~' | ':' | '@') { continue }
+        let escaped = path.replace("'", "'\\''")
+        return "'$escaped'"
+    }
+    path.clone()
+}
+
+/// Keep adjacent words separate without adding whitespace on a blank line.
+pub fn insert_paths(mut editor: pi.tui.Editor, paths: Vec<str>) fails { pi.Problem } {
+    if paths.is_empty() { return }
+    let shell = editor.text.starts_with("!")
+    let items: Vec<str> = []
+    for path in paths {
+        for c in path.chars() {
+            if c < 32 || (c >= 127 && c < 160) { fail pi.problem("Clipboard file path contains control characters") }
+        }
+        if !path.starts_with("/") { fail pi.problem("Invalid clipboard file path") }
+        items.push(if shell { shell_path(path) } else { path.clone() })
+    }
+    let i = editor.at
+    let text = ""
+    if i > 0 && !editor.text[std.text.prev_grapheme(editor.text, i)..i].trim().is_empty() { text.push(" ") }
+    text.push(std.text.join(items, if shell { " " } else { "\n" }))
+    if i < editor.text.len() && !editor.text[i..std.text.next_grapheme(editor.text, i)].trim().is_empty() { text.push(" ") }
+    editor.insert(text)
+}
+
+priv fn save(dir: str, bytes: [u8], extension: str) -> str needs { std.sys.Random, std.sys.Fs } fails { pi.Problem } {
+    let path = pi.scratch_path(dir, "blood-pi-clipboard", ".$extension")?
+    let fd = pi.private_file(path) catch { e => fail pi.io_problem(e) }
+    std.sys.Fs.write_all(fd, bytes) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.remove(path) ?? ()
+            fail pi.io_problem(e)
+        },
+    }
+    std.sys.Fs.close(move fd) catch { e => fail pi.io_problem(e) }
+    path
+}
+
+pub fn deliver(move content: Content, mut editor: pi.tui.Editor, dir: str, mode: Mode)
+    needs { std.sys.Random, std.sys.Fs } fails { pi.Problem } {
+    match move content {
+        .Files(paths) => insert_paths(mut editor, paths)?,
+        .Text(text) => {
+            if mode == .TextOnly { editor.paste(text) }
+            else { editor.insert(text.replace("\r\n", "\n").replace("\r", "\n")) }
+        },
+        .Image { bytes, extension } => {
+            let path = save(dir, bytes.view_of(), extension)?
+            editor.insert(path)
+        },
+        .Error(message) => fail pi.problem(message),
+        .Empty => {},
+    }
+}
+
+test "paths take one edit, respect Unicode boundaries and reject control sequences" {
+    let editor = pi.tui.Editor.new()
+    editor.reset("確認:more")
+    editor.at = "確認:".len()
+    insert_paths(mut editor, ["/tmp/My Photos", "/tmp/x.png"])?
+    assert editor.text == "確認: /tmp/My Photos\n/tmp/x.png more"
+    editor.reset(" x")
+    editor.at = 1
+    insert_paths(mut editor, ["/tmp/end"])?
+    assert editor.text == " /tmp/end x"
+    let bad = try insert_paths(mut editor, ["/tmp/a", "/tmp/x\x1b]0;unsafe\x07"])
+    assert bad is .Err(_) && editor.text == " /tmp/end x"
+}
+
+test "shell mode only passes plain absolute paths through unquoted" {
+    let editor = pi.tui.Editor.new()
+    editor.reset("!!catDEST")
+    editor.at = 5
+    insert_paths(mut editor, ["/tmp/Some Photos", "/tmp/$$(touch hacked)", "/tmp/plain.png", "/tmp/it's.md"])?
+    assert editor.text == "!!cat '/tmp/Some Photos' '/tmp/$$(touch hacked)' /tmp/plain.png '/tmp/it'\\''s.md' DEST"
+}

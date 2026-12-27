@@ -1,0 +1,104 @@
+namespace pi.previews
+
+/// Only registrations owned by this executable have semantic renderers.
+/// A replay can describe a registration, but cannot activate it.
+@derive(Copy, Eq)
+pub enum Renderer {
+    Read, Write, Edit, Bash, Grep, Find, List, Program, Search,
+    Mcp, Resources, Templates, Resource,
+    Task, Question, Agent, Image, Session,
+}
+
+@derive(std.Json)
+pub struct Remote {
+    pub server: str,
+    pub tool: str,
+}
+
+pub struct Policy {
+    pub cwd: str = "",
+    pub home: str = "",
+    pub settings: Settings = Settings {},
+    pub plan: pi.plugins.Plan = pi.plugins.Plan.base(.Cosmic),
+    pub aliases: Map<str, Remote> = Map.new(),
+    pub conflicts: Set<str> = Set.new(),
+}
+
+pub fn Policy.for_session(a: pi.Agent) -> Option<Policy> needs { std.sys.Fs, std.sys.Stdio } {
+    let p = Policy.from_config(a.config) ?? return .None
+    if p.plan.has(.CodePreviews) && p.plan.has(.Mcp) { p.register(a.mcp) }
+    .Some(move p)
+}
+
+pub fn Policy.from_config(config: pi.Config) -> Option<Policy> needs { std.sys.Fs, std.sys.Stdio } {
+    let plan = config.plugins
+    let previews = plan.has(.CodePreviews)
+    if !previews && !plan.has(.BackgroundTask) && !plan.has(.AskUser) && !plan.has(.Subagents) &&
+        !plan.has(.BetterOpenAI) && !plan.has(.Intercom) { return .None }
+    let p = Policy { plan, cwd: config.paths.cwd.clone(), home: config.paths.home.clone() }
+    if previews {
+        p.settings = Preferences.load(config).settings
+    }
+    .Some(move p)
+}
+
+pub fn Policy.register(mut p: Policy, pool: pi.mcp.Pool) {
+    p.aliases.clear()
+    p.conflicts.clear()
+    for i in 0..pool.servers.len() {
+        let server = pool.servers[i]
+        pool.tools(i) { table =>
+            for tool in table {
+                if tool.exposure == .Hidden { continue }
+                let alias = tool.declaration.name
+                if p.aliases.contains(alias) { p.conflicts.insert(alias.clone()); continue }
+                p.aliases.insert(alias.clone(), Remote { server: server.name.clone(), tool: tool.name.clone() })
+            }
+        }
+    }
+}
+
+pub fn Policy.resolve(p: Policy, name: str) -> Option<Renderer> {
+    let plan = p.plan
+    let preview = plan.has(.CodePreviews)
+    if plan.tool(name) is .Some(family) {
+        return match family {
+            .Question => .Some(.Question), .Task => .Some(.Task), .Agent => .Some(.Agent),
+            .Image => .Some(.Image), .Session => .Some(.Session),
+            .Resource if preview => match name {
+                "list_mcp_resources" => .Some(.Resources),
+                "list_mcp_resource_templates" => .Some(.Templates),
+                _ => .Some(.Resource),
+            },
+            // A recorded alias can be displayed without loading the server.
+            .Remote if preview && !p.conflicts.contains(name) && pi.mcp.normalized(name) == name => .Some(.Mcp),
+            .Program if preview && p.settings.tools.contains(name) => .Some(.Program),
+            .Search if preview && p.settings.tools.contains(name) => .Some(.Search),
+            _ => .None,
+        }
+    }
+    if !preview || !p.settings.tools.contains(name) { return .None }
+    match name {
+        "bash" => .Some(.Bash), "read" => .Some(.Read), "write" => .Some(.Write), "edit" => .Some(.Edit),
+        "grep" => .Some(.Grep), "find" => .Some(.Find), "ls" => .Some(.List),
+        _ => .None,
+    }
+}
+
+test "presentation is gated independently from declarations" {
+    let p = Policy {}
+    assert p.resolve("codemode") == .Some(.Program)
+    assert p.resolve("mcp__lab__echo") == .Some(.Mcp)
+    assert p.resolve("mcp__bad / tool").is_none()
+    p.aliases.insert("mcp__lab__echo", Remote { server: "lab", tool: "echo" })
+    assert p.resolve("mcp__lab__echo") == .Some(.Mcp)
+    p.conflicts.insert("mcp__lab__echo")
+    assert p.resolve("mcp__lab__echo").is_none()
+    p.settings.tools = ["read"]
+    assert p.resolve("codemode").is_none()
+    assert p.resolve("read") == .Some(.Read)
+    assert p.resolve("background_task") == .Some(.Task)
+    p.plan.set(.CodePreviews, false)
+    assert p.resolve("read").is_none()
+    assert p.resolve("agent_read") == .Some(.Agent)
+}

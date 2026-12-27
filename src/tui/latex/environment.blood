@@ -1,0 +1,134 @@
+namespace pi.tui.latex
+
+priv fn group_name(mut p: Parser) -> str fails { Unsupported } {
+    p.at = skip(p.source, p.at, true)
+    if !eat(mut p, '{') { fail Unsupported {} }
+    let start = p.at
+    while p.at < p.source.len() && (std.text.is_ascii_alpha(p.source.byte(p.at)) || p.source.byte(p.at) == '*') { p.at += 1 }
+    let name = p.source[start..p.at].clone()
+    if name.is_empty() || !eat(mut p, '}') { fail Unsupported {} }
+    name
+}
+
+priv fn environment(mut p: Parser, ctx: Context) -> str fails { Unsupported } {
+    let name = group_name(mut p)?
+    let close = "\\end{$name}"
+    let end = p.at + (p.source[p.at..].find(close) ?? fail Unsupported {})
+    let body = p.source[p.at..end].clone()
+    p.at = end + close.len()
+    if name is "equation" | "equation*" | "displaymath" { return nested(mut p, ctx, move body)? }
+    let paired = name is "alignedat" | "alignat" | "alignat*"
+    if paired || name == "array" {
+        body = body.trim_start()
+        if body.starts_with("{") && (try body.find("}")) is .Ok(i) { body = body[i + 1..].clone() }
+    }
+    let lines = body.split("\\\\")
+    if lines.len() > 256 { fail Unsupported {} }
+    for i in 1..lines.len() {
+        if lines[i].starts_with("[") && (try lines[i].find("]")) is .Ok(last) && !lines[i][..last].contains("\n") {
+            lines[i] = lines[i][last + 1..].clone()
+        }
+    }
+    if paired || name is "aligned" | "align" | "align*" | "gather" | "gathered" | "multline" | "multline*" | "split" {
+        let output: Vec<str> = []
+        for line in lines {
+            let cells = line.split("&")
+            let text = ""
+            for i in 0..cells.len() {
+                if paired && i > 0 && i % 2 == 0 { text.push(" ") }
+                text.push(cells[i])
+            }
+            let result = nested(mut p, ctx, move text)?
+            if !result.is_empty() { output.push(move result) }
+        }
+        return std.text.join(output, "\n")
+    }
+    let grid: Vec<Vec<str>> = []
+    let widths: Vec<u64> = []
+    for line in lines {
+        let row: Vec<str> = []
+        let any = false
+        for cell in line.split("&") {
+            let value = nested(mut p, ctx, cell.clone(), false)?
+            if !value.is_empty() { any = true }
+            row.push(move value)
+        }
+        if !any { continue }
+        if row.len() > 128 { fail Unsupported {} }
+        for i in 0..row.len() {
+            if widths.len() <= i { widths.push(0) }
+            widths[i] = std.num.max(widths[i], width(row[i]))
+        }
+        grid.push(move row)
+    }
+    let total: u64 = 4
+    for cells in widths { total += cells + 3 }
+    if total * grid.len() > MAX_CELLS { fail Unsupported {} }
+    if name is "cases" | "cases*" { return cases(mut p, grid)? }
+    matrix(mut p, name, grid, widths)?
+}
+
+priv fn block_rows(mut p: Parser, move lines: Vec<str>, baseline: u64) -> str fails { Unsupported } {
+    if lines.is_empty() { return "" }
+    if lines.len() == 1 { return lines[0].clone() }
+    let cells = widest(lines)
+    store(mut p, Layout { lines, width: cells, baseline, matrix: true })?
+}
+
+priv fn cases(mut p: Parser, grid: Vec<Vec<str>>) -> str fails { Unsupported } {
+    let values: Vec<str> = []
+    for row in grid {
+        let value = row[0].clone()
+        if value.ends_with(",") { value = value[..value.len() - 1].clone() }
+        values.push(move value)
+    }
+    let middle = grid.len() / 2
+    let widest_value = widest(values)
+    let lines: Vec<str> = []
+    for index in 0..grid.len() {
+        if index == middle && grid.len() % 2 == 0 { lines.push("⎨") }
+        let marker = if index == 0 { "⎧" } else if index + 1 == grid.len() { "⎩" } else { "⎨" }
+        let value = values[index]
+        let line = "$marker $value"
+        if grid[index].len() > 1 && !grid[index][1].is_empty() {
+            let condition = grid[index][1]
+            let i: u64 = 0
+            while i < condition.len() && (std.text.is_ascii_alnum(condition.byte(i)) || condition.byte(i) == '_') { i += 1 }
+            let natural = std.text.lower(condition[..i]) is "if" | "when" | "for" | "otherwise"
+            line.push(std.text.repeat(PAD, widest_value - width(value)))
+            line.push(if natural { " " } else { " if " })
+            line.push(condition)
+        }
+        lines.push(move line)
+    }
+    block_rows(mut p, move lines, middle)?
+}
+
+priv fn matrix(mut p: Parser, name: str, grid: Vec<Vec<str>>, widths: Vec<u64>) -> str fails { Unsupported } {
+    let brackets: [(str, str); 3] = match name {
+        "array" | "matrix" | "smallmatrix" => [("", ""), ("", ""), ("", "")],
+        "pmatrix" => [("⎛", "⎞"), ("⎜", "⎟"), ("⎝", "⎠")],
+        "bmatrix" => [("⎡", "⎤"), ("⎢", "⎥"), ("⎣", "⎦")],
+        "Bmatrix" => [("⎧", "⎫"), ("⎨", "⎬"), ("⎩", "⎭")],
+        "vmatrix" => [("│", "│"), ("│", "│"), ("│", "│")],
+        "Vmatrix" => [("║", "║"), ("║", "║"), ("║", "║")],
+        _ => fail Unsupported {},
+    }
+    let lines: Vec<str> = []
+    for i in 0..grid.len() {
+        let cells = grid[i]
+        let at: u64 = if i == 0 { 0 } else if i + 1 == grid.len() { 2 } else { 1 }
+        let (left, right) = brackets[at]
+        let row = ""
+        if !left.is_empty() { row.push("$left ") }
+        for j in 0..widths.len() {
+            if j != 0 { row.push(" │ ") }
+            let space = widths[j]
+            if j < cells.len() { row.push(cells[j]); space -= width(cells[j]) }
+            row.push(std.text.repeat(PAD, space))
+        }
+        if !right.is_empty() { row.push(" $right") }
+        lines.push(move row)
+    }
+    block_rows(mut p, move lines, 0)?
+}

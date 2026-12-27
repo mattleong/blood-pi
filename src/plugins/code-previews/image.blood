@@ -1,0 +1,107 @@
+namespace pi.previews
+
+pub struct ImageView {
+    pub record: pi.openai.ImageDetails,
+    pub attached: bool,
+    pub format: str,
+    pub saved: str,
+    pub raw: bool,
+}
+
+/// Inspect the first image block once. Do not allocate a second copy of
+/// the attachment or decode it to estimate its byte count.
+pub fn Entry.image_result(mut e: Entry, p: Policy, content: Vec<pi.ai.Block>) {
+    e.image = .None
+    if e.state == .Running { return }
+    let record = pi.openai.ImageDetails.restore(e.details) ?? return
+    if e.state == .Error && record.status != "cancelled" { return }
+    let format = std.text.upper(record.output_format)
+    let attached = for block in content {
+        if block is .Image { data, .. } {
+            let bytes = data.len() * 3 / 4
+            let padding: u64 = if data.ends_with("==") { 2 } else if data.ends_with("=") { 1 } else { 0 }
+            format.push(" · ${pi.plugins.display_bytes(bytes - std.num.min(bytes, padding))}")
+            break true
+        }
+    } else { false }
+    let saved = path_label(p, record.saved_path)
+    let raw = !e.notice && pi.ai.text_content(content) != record.summary()
+    e.image = .Some(std.Box.new(ImageView { attached, format, saved, raw, record }))
+    e.details = .Null
+}
+
+priv const RETRY_IMAGE: str = "Try again. If it fails the same way, rephrase the prompt or wait a few minutes."
+
+priv fn image_error(mut s: Summary, body: str) {
+    let first = first_line(body)
+    if matches(r#"/login openai-codex\b|\bopenai-codex oauth credentials\b|\bcredentials are malformed\b"#, std.text.lower(first)) {
+        s.issue(.Error, "Sign-in required: /login openai-codex")
+        return
+    }
+    if captured(first, r#"^(?:[A-Za-z]*Error: )?Image generation failed: *(.*)$"#) is .Some(c) {
+        let text = c.text(first, 1) ?? ""
+        let reason = pi.plugins.quote(text, 90).line
+        s.issue(.Error, if reason.is_empty() { "OpenAI gave no reason" } else { move reason }, RETRY_IMAGE)
+        return
+    }
+    let reason = pi.plugins.quote(body).line
+    s.issue(.Error, if reason.is_empty() { "Image generation reported an error" } else { move reason })
+}
+
+priv fn image_summary(mut s: Summary, e: Entry, body: str) {
+    let prompt = pi.wire.text(e.args, "prompt")
+    let action = pi.wire.text(e.args, "action", "auto")
+    if e.image is .Some(boxed) {
+        let view = boxed.view()
+        let record = view.record
+        if prompt.is_empty() { prompt = record.prompt.clone() }
+        action = record.action.clone()
+        match record.status {
+            "completed" if view.attached => s.issue(.Info, record.note),
+            "failed" => s.issue(.Error, "OpenAI gave no reason", RETRY_IMAGE),
+            "cancelled" => s.state = .Cancelled,
+            _ => {
+                s.state = .Unconfirmed
+                let message = match record.status {
+                    "completed" => "Image generation finished, but no image is attached",
+                    "in_progress" => "Image generation may still be running",
+                    "incomplete" => "Image generation did not finish",
+                    _ => "Image generation status is unknown",
+                }
+                s.issue(.Warning, message)
+            },
+        }
+        s.field("Image", view.format)
+        if record.image_model.is_empty() { s.detail("via ${record.model}") }
+        else { s.detail("${record.image_model} via ${record.model}") }
+        if !view.saved.is_empty() { s.detail("Saved to ${view.saved}") }
+    } else if e.state == .Error && e.invalid.is_none() { image_error(mut s, body) }
+    else if e.state == .Running && e.details is .Str(stage) && stage is "generating" | "validating" | "saving" { s.fact(stage) }
+    s.action = if e.notice { "OpenAI image" } else { "OpenAI image $action" }
+    s.subject = pi.kernel.prose(std.text.join(std.text.split_whitespace(prompt), " "), 100)
+    if pi.tui.line(s.subject) != prompt { s.authored_text("Prompt", prompt) }
+    if e.args.len() > 1 || !s.issues.is_empty() { s.has_body = true }
+}
+
+pub fn image_options(e: Entry, p: Policy, compact: bool) -> Vec<(str, str)> {
+    let result: Vec<(str, str)> = []
+    for key in pi.wire.keys(e.args) {
+        let title = match key {
+            "prompt" => continue,
+            "action" if compact => continue,
+            "action" => "Action", "images" => "Input image", "model" => "Model",
+            "imageModel" => "Image model", "outputFormat" => "Output format",
+            "save" => "Save", "saveDir" => "Save directory", _ => key.clone(),
+        }
+        let values = pi.wire.field(e.args, key)
+        let items: Vec<std.json.Value> = if values is .List { .. } { pi.wire.items(move values) } else { [move values] }
+        let lines: Vec<str> = []
+        for item in move items {
+            let value = if item is .Str(text) { if key is "images" | "saveDir" { path_label(p, text) } else { text.clone() } }
+                else { item.encode() }
+            lines.push(pi.tui.plain(value))
+        }
+        if !lines.is_empty() { result.push((pi.tui.line(title), std.text.join(lines, "\n"))) }
+    }
+    result
+}

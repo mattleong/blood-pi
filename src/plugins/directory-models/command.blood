@@ -1,0 +1,78 @@
+namespace pi.directory
+
+pub const DESCRIPTION: str = "Model saved for this directory"
+
+pub fn descriptor() -> pi.plugins.Command {
+    pi.plugins.command("directory-models", DESCRIPTION, [
+        pi.plugins.usage("status", "Compare models"),
+        pi.plugins.usage("forget", "Forget saved model"),
+    ])
+}
+
+priv fn read_failure(issue: ReadIssue, file: str) -> str {
+    let kept = "so blood pi kept its current model"
+    let replace = "Pick a model with /model to replace it"
+    match issue {
+        .Invalid => "The saved model for this directory is invalid, $kept\n$replace, or fix $file",
+        .Foreign => "The saved model file for this directory names another directory, $kept\n$replace, or check $file",
+        .Unreadable => "Couldn't read the saved model for this directory, $kept\nCheck that $file is readable",
+    }
+}
+
+pub fn write_failure(loc: Location) -> pi.Problem {
+    pi.problem("Couldn't save the model for this directory\nCheck that you can write to ${loc.shown}")
+}
+
+priv fn notify(message: str, level: str = "info") needs { pi.Interaction } fails { pi.Problem } {
+    pi.Interaction.present(.Notify { message: pi.tui.plain(message), level: level.clone() })?
+}
+
+priv fn forget(a: pi.Agent, loc: Location, directory: str, move prior: Record)
+    needs { std.sys.Fs, pi.Interaction } fails { pi.Problem } {
+    if !(a.options.mode is .Interactive | .Rpc) {
+        return notify("Run /directory-models forget in an interactive session to confirm", "warning")?
+    }
+    let answer = pi.Interaction.question(.Confirm {
+        title: "Forget this directory's saved model?",
+        message: "$directory\n${prior.label()}\nThe current session won't change.",
+    }) catch { _ => return notify("Couldn't confirm removal\nTry /directory-models forget again", "warning")? }
+    if !(answer is .Bool(true)) { return }
+    let removed = loc.commit(.Forget(prior), .None) catch {
+        _ => return notify("Couldn't remove the saved model\nCheck file permissions and links:\n  ${loc.shown}", "warning")?,
+    }
+    if !removed { return notify("The saved model changed. Nothing was removed\nCheck the preference with /directory-models status", "warning")? }
+    notify("Forgot the saved model for $directory\nThe current session is unchanged")?
+}
+
+pub fn command(a: pi.Agent, args: str) needs { std.sys.Fs, pi.Interaction } fails { pi.Problem } {
+    let name = match descriptor().route(args) {
+        .Report { message, level } => return notify(message, level)?,
+        .Run { name: command, args: rest } => {
+            if !rest.is_empty() { return notify("This command takes no arguments: /directory-models $command", "warning")? }
+            command
+        },
+    }
+    let loc = a.native.directory.clone() ?? (Location.resolve(a.config.paths) ?? return notify("Couldn't resolve this directory\nCheck that it still exists, then try again", "warning")?)
+    let directory = pi.tui.clip(pi.tui.display_path(loc.cwd, a.config.paths.home), 240)
+    let selection = current(a, loc)
+    let label = if selection is .Some(value) { value.label() } else { "no model available · thinking ${a.thinking.name()}" }
+    let saved = loc.load() catch {
+        issue => {
+            let issue_text = match issue { .Invalid => "is invalid", .Foreign => "belongs to another directory", .Unreadable => "couldn't be read" }
+            return notify("Saved model file $issue_text\nDirectory: $directory\nCurrent: $label\nCheck the file:\n  ${pi.tui.clip(loc.shown, 240)}", "warning")?
+        },
+    }
+    if name == "forget" {
+        let prior = saved ?? return notify("No model saved for $directory")?
+        return forget(a, loc, directory, move prior)?
+    }
+    if saved is .Some(record) && selection is .Some(live) && record.matches(live) {
+        return notify("Directory: $directory\nCurrent: $label · matches saved")?
+    }
+    let prior = if saved is .Some(record) { record.label() } else { "none" }
+    let report = "Directory: $directory\nSaved: $prior\nCurrent: $label"
+    if saved is .Some(p) && p.invalid {
+        return notify("Saved thinking level is invalid\n$report\nUse /thinking to replace it", "warning")?
+    }
+    notify(report)?
+}

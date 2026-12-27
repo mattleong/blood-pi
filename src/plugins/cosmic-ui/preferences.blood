@@ -1,0 +1,160 @@
+namespace pi.cosmic
+
+pub fn groups() -> Vec<(str, Vec<str>)> {
+    [
+        ("Identity", ["model", "effort", "openai.fast", "subagents", "session"]),
+        ("Workspace", ["location", "branch", "pullRequest", "git", "extensions"]),
+        ("Usage", ["context", "metrics", "openai.usage"]),
+    ]
+}
+
+pub fn label(key: str) -> str {
+    match key {
+        "enabled" => "Custom footer", "density" => "Footer density",
+        "model" => "Model", "effort" => "Thinking level", "location" => "Directory", "openai.fast" => "Fast indicator",
+        "branch" => "Branch", "pullRequest" => "Pull request", "subagents" => "Subagent profiles", "git" => "Git changes",
+        "context" => "Context usage", "session" => "Session", "metrics" => "Tokens and cost", "openai.usage" => "OpenAI usage",
+        "extensions" => "Extension status", _ => key.clone(),
+    }
+}
+
+pub fn Settings.value(s: Settings, key: str) -> str {
+    if key == "density" { return s.density.clone() }
+    if key == "enabled" { return if s.enabled { "on" } else { "off" } }
+    if !s.visible(key) { return "off" }
+    if key == "openai.usage" { "auto" } else { "on" }
+}
+
+pub fn Settings.set(mut s: Settings, key: str, value: str) fails { pi.Problem } {
+    if key == "density" {
+        if !(value is "auto" | "comfortable" | "compact") { fail pi.problem("Footer density must be auto, comfortable or compact.") }
+        s.density = value.clone()
+        return
+    }
+    if key != "enabled" && !ids().contains(key) { fail pi.problem("Unknown footer setting $key.") }
+    let shown = if key == "openai.usage" { "auto" } else { "on" }
+    if value != shown && value != "off" { fail pi.problem("${label(key)} must be $shown or off.") }
+    if key == "enabled" { s.enabled = value == "on"; return }
+    if value == "off" && s.visible(key) { s.hidden.push(key.clone()) }
+    if value != "off" { s.hidden = [entry.clone() for entry in s.hidden if entry != key] }
+}
+
+pub fn Settings.describe(s: Settings, help: bool) -> str {
+    let rows: Vec<str> = ["Cosmic UI settings"]
+    if help { rows.push("/cosmic-ui settings <key> <value>") }
+    rows.push(if help { "enabled on|off" } else { "enabled ${s.value("enabled")}" })
+    rows.push(if help { "density auto|comfortable|compact" } else { "density ${s.density}" })
+    for key in ids() {
+        let value = if help { if key == "openai.usage" { "auto|off" } else { "on|off" } } else { s.value(key) }
+        rows.push("visible:$key $value")
+    }
+    std.text.join(rows, "\n")
+}
+
+pub struct Picker {
+    pub group: str = "",
+    pub key: str = "",
+    pub options: str = "",
+    pub search: bool = false,
+    priv return_to: Option<(str, str)> = .None,
+    priv query: str = "",
+    priv found: str = "",
+    pub warning: str = "",
+}
+
+pub fn Picker.new() -> Picker { Picker {} }
+
+pub fn Picker.filter(mut p: Picker, selected: str) {
+    p.return_to = .Some((p.group.clone(), selected.clone()))
+    p.group = ""
+    p.key = ""
+    p.found = ""
+    p.query = ""
+    p.search = true
+}
+
+priv fn row(s: Settings, key: str) -> pi.tui.Choice {
+    let help = match key {
+        "enabled" => "Use the classic footer when off. Changes save immediately.",
+        "density" => "Preview a density before choosing it. Auto uses compact below 72 columns.",
+        "git" => "Show changes, ahead and behind counts. Off stops status and diff checks.",
+        "pullRequest" => "Show a link to the current pull request. Off stops gh lookups.",
+        "openai.usage" => "Show usage for eligible models. Off stops automatic requests.",
+        "openai.fast" => "Show the indicator while fast mode is active.",
+        _ => "Show this item when available.",
+    }
+    let tags = if key is "enabled" | "density" { key.clone() } else { "visible:$key" }
+    pi.tui.Choice { key: key.clone(), title: label(key), detail: s.value(key), help, tags }
+}
+
+pub fn Picker.menu(p: Picker, s: Settings) -> pi.tui.Menu {
+    let choices: Vec<pi.tui.Choice> = []
+    if !p.options.is_empty() {
+        let values: Vec<str> = if p.options == "density" { ["auto", "comfortable", "compact"] } else { ["auto", "off"] }
+        for val in move values {
+            let current = s.value(p.options) == val
+            choices.push(pi.tui.Choice { title: val.clone(), key: val, checked: .Some(current), help: row(s, p.options).help })
+        }
+    } else {
+        if p.search || p.group.is_empty() { choices.push(row(s, "enabled")); choices.push(row(s, "density")) }
+        for (group, members) in groups() {
+            if p.search || p.group == group {
+                for key in members { choices.push(row(s, key)) }
+            } else if p.group.is_empty() {
+                let names: Vec<str> = []
+                let shown: u64 = 0
+                let all: u64 = 0
+                for member in members {
+                    names.push(label(member))
+                    if member == "openai.usage" { continue }
+                    all += 1
+                    if s.visible(member) { shown += 1 }
+                }
+                let count = "$shown of $all on"
+                if group == "Usage" { count.push(" · OpenAI ${s.value("openai.usage")}") }
+                choices.push(pi.tui.Choice { key: group.clone(), title: "$group ▸", detail: count, help: std.text.join(names, " · ") })
+            }
+        }
+    }
+    let initial = if p.options.is_empty() { p.key.clone() } else { s.value(p.options) }
+    let menu = pi.tui.Menu.new(move choices, "Cosmic UI settings", initial)
+    menu.searchable = p.search || !p.options.is_empty()
+    if p.search { menu.restore(p.query, p.found) }
+    menu.vi = !p.search
+    menu.max_rows = 12
+    menu
+}
+
+pub fn Picker.accept(mut p: Picker, s: Settings, key: str, query: str) -> Option<(str, str)> {
+    if p.search {
+        p.query = query.clone()
+        p.found = key.clone()
+        p.search = false
+        p.group = ""
+        for (group, members) in groups() { if members.contains(key) { p.group = group.clone() } }
+        p.key = key.clone()
+        return .None
+    }
+    if !p.options.is_empty() {
+        p.key = std.mem.take(mut p.options)
+        return .Some((p.key.clone(), key.clone()))
+    }
+    if key is "Identity" | "Workspace" | "Usage" { p.group = key.clone(); p.key = ""; return .None }
+    p.key = key.clone()
+    if key is "density" | "openai.usage" { p.options = key.clone(); return .None }
+    .Some((key.clone(), if s.value(key) == "on" { "off" } else { "on" }))
+}
+
+pub fn Picker.back(mut p: Picker) -> bool {
+    if p.search {
+        p.search = false
+        if p.return_to is .Some(previous) { p.group = previous.0.clone(); p.key = previous.1.clone() }
+        p.return_to = .None
+        p.found = ""
+        p.query = ""
+    } else if !p.options.is_empty() { p.options = "" }
+    else if !p.found.is_empty() { p.search = true }
+    else if !p.group.is_empty() { p.key = std.mem.take(mut p.group) }
+    else { return false }
+    true
+}

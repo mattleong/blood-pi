@@ -1,0 +1,112 @@
+namespace pi
+
+/// Per-request routes. A stored model retains its public id and URL template
+/// even when the provider needs deployment names or tenant-specific paths.
+pub enum Route {
+    Default,
+    Copilot(str),
+    Azure { base: str, deployment: str, version: str },
+    Cloudflare { account: str, gateway: str },
+    Vertex { project: str, location: str },
+}
+
+pub fn Route.resolve(route: Route, model: ai.Model) -> ai.Model {
+    let result = model.clone()
+    match route {
+        .Azure { base, .. } => result.base_url = base.clone(),
+        .Copilot(base) => result.base_url = base.clone(),
+        .Cloudflare { account, gateway } => {
+            result.base_url = model.base_url.replace("{CLOUDFLARE_ACCOUNT_ID}", account)
+                .replace("{CLOUDFLARE_GATEWAY_ID}", gateway)
+        },
+        _ => {},
+    }
+    result
+}
+
+pub fn Route.deployment(route: Route, model: ai.Model) -> str {
+    if route is .Azure { deployment, .. } { deployment.clone() } else { model.id.clone() }
+}
+
+priv fn cloud_option(env: Map<str, str>, label: str) -> str needs { std.sys.Env } {
+    env.get(label) ?? std.sys.Env.var(label) ?? ""
+}
+
+priv fn provider_env(auth: Auth, id: str) -> Map<str, str> {
+    if auth.stored.get_view(id) is .Some(entry) && entry is .ApiKey { env, .. } { return env.clone() }
+    Map.new()
+}
+
+priv fn tenant_segment(id: str) -> bool {
+    if id.is_empty() || id is "." | ".." { return false }
+    for ch in id.chars() {
+        if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch is '_' | '-' | '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cloudflare_route(provider: str, env: Map<str, str>) -> Route needs { std.sys.Env } fails { Problem } {
+    let account = cloud_option(env, "CLOUDFLARE_ACCOUNT_ID")
+    if !tenant_segment(account) { fail problem("Set CLOUDFLARE_ACCOUNT_ID to a valid Cloudflare account ID.") }
+    let gateway = if provider == "cloudflare-ai-gateway" { cloud_option(env, "CLOUDFLARE_GATEWAY_ID") } else { "" }
+    if provider == "cloudflare-ai-gateway" && !tenant_segment(gateway) {
+        fail problem("Set CLOUDFLARE_GATEWAY_ID to a valid Cloudflare AI Gateway ID.")
+    }
+    .Cloudflare { account, gateway }
+}
+
+priv fn azure_base(url: str) -> str fails { Problem } {
+    let text = url.trim()
+    let value = std.url.parse(text) ?? fail problem("Invalid Azure OpenAI base URL.")
+    if !(value.scheme is "http" | "https") || value.host.is_empty() || !value.userinfo.is_empty() {
+        fail problem("Invalid Azure OpenAI base URL.")
+    }
+    let path = value.path.clone()
+    while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+    let managed = value.host.ends_with(".openai.azure.com") || value.host.ends_with(".cognitiveservices.azure.com")
+        || value.host.ends_with(".ai.azure.com")
+    if managed && path is "" | "/openai" | "/openai/v1/responses" { path = "/openai/v1" }
+    "${value.origin()}$path"
+}
+
+priv fn azure_route(model: ai.Model, env: Map<str, str>) -> Route needs { std.sys.Env } fails { Problem } {
+    let url = cloud_option(env, "AZURE_OPENAI_BASE_URL").trim()
+    if url.is_empty() {
+        let resource = cloud_option(env, "AZURE_OPENAI_RESOURCE_NAME").trim()
+        if !resource.is_empty() {
+            if !tenant_segment(resource) { fail problem("Invalid Azure OpenAI resource name.") }
+            url = "https://${resource}.openai.azure.com/openai/v1"
+        } else { url = model.base_url.clone() }
+    }
+    if url.is_empty() {
+        fail problem("Azure OpenAI base URL is required. Set AZURE_OPENAI_BASE_URL or AZURE_OPENAI_RESOURCE_NAME, or pass azureBaseUrl, azureResourceName, or model.baseUrl.")
+    }
+    let version = cloud_option(env, "AZURE_OPENAI_API_VERSION")
+    if version.is_empty() { version = "v1" }
+    let mapping = cloud_option(env, "AZURE_OPENAI_DEPLOYMENT_NAME_MAP")
+    let deployment = model.id.clone()
+    for item in mapping.split(",") {
+        let pair = item.split("=")
+        if pair.len() >= 2 && pair[0].trim() == model.id && !pair[1].trim().is_empty() { deployment = pair[1].trim() }
+    }
+    .Azure { base: azure_base(url)?, deployment, version }
+}
+
+test "Azure endpoint priority and deployment mapping stay outside the saved catalog" {
+    provide { std.sys.Host } {
+        let map: Map<str, str> = Map.new()
+        map.insert("AZURE_OPENAI_BASE_URL", "")
+        map.insert("AZURE_OPENAI_RESOURCE_NAME", "my-tenant")
+        map.insert("AZURE_OPENAI_DEPLOYMENT_NAME_MAP", "unknown=xx, demo=early,invalid, demo = final ")
+        let model = ai.Model { provider: "azure", api: "azure-openai-responses", id: "demo", base_url: "" }
+        let route = azure_route(model, map)?
+        assert route.resolve(model).base_url == "https://my-tenant.openai.azure.com/openai/v1"
+        assert route.deployment(model) == "final" && model.id == "demo"
+        assert azure_base("https://tenant.ai.azure.com/openai/v1/responses?api-version=old")? == "https://tenant.ai.azure.com/openai/v1"
+        assert azure_base("http://localhost:1234/test/openai/")? == "http://localhost:1234/test/openai"
+        map.insert("CLOUDFLARE_ACCOUNT_ID", "x/../other")
+        assert !(try cloudflare_route("cloudflare-workers-ai", map)).is_ok()
+    }
+}

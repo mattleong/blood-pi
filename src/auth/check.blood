@@ -1,0 +1,175 @@
+namespace pi
+
+@derive(Copy, Eq)
+priv enum AuthOperation { Check, Key, Token }
+
+priv struct AuthQuery {
+    pub kind: AuthOperation,
+    pub provider: str = "",
+    pub model: str = "",
+    pub json: bool = false,
+    pub credentials: bool = false,
+    pub refresh: bool = true,
+    pub min_expiry_ms: u64 = 300_000,
+}
+
+priv fn duration_ms(value: str) -> u64 fails { Problem } {
+    let invalid = "--min-expiry must use a duration such as 30m or 1h"
+    let lower = std.text.lower(value)
+    let unit: u64 = if lower.ends_with("ms") { 1 } else if lower.ends_with("s") { 1000 }
+        else if lower.ends_with("m") { 60000 } else if lower.ends_with("h") { 3600000 }
+        else { fail problem(invalid) }
+    let digits = lower.len() - if unit == 1 { 2 } else { 1 }
+    let amount = std.num.parse_u64(lower[..digits]) ?? fail problem(invalid)
+    if amount > 9_007_199_254_740_991 / unit { fail problem(invalid) }
+    amount * unit
+}
+
+priv fn AuthQuery.parse(args: Vec<str>) -> AuthQuery fails { Problem } {
+    let op = args[0]
+    let request = match op {
+        "check" => AuthQuery { kind: .Check },
+        "print-api-key" => AuthQuery { kind: .Key },
+        "print-bearer-token" => AuthQuery { kind: .Token, min_expiry_ms: 1800000 },
+        _ => fail problem("Unknown auth command \"$op\". Use bpi auth --help."),
+    }
+    let i: u64 = 1
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        match flag {
+            "--provider" => request.provider = option_value(args, flag, mut i)?.trim(),
+            "--model" => request.model = option_value(args, flag, mut i)?.trim(),
+            "--json" | "--credentials" | "--no-refresh" if request.kind != .Check =>
+                fail problem("$flag is only supported by auth check"),
+            "--json" => request.json = true,
+            "--credentials" => request.credentials = true,
+            "--no-refresh" => request.refresh = false,
+            "--min-expiry" => {
+                if request.kind != .Token { fail problem("--min-expiry is only supported by print-bearer-token") }
+                request.min_expiry_ms = duration_ms(option_value(args, flag, mut i)?)?
+            },
+            _ => fail problem("Unknown option $flag for \"auth $op\"."),
+        }
+    }
+    if request.model.is_empty() && request.provider.is_empty() {
+        if request.kind == .Check { fail problem("Auth checks require --provider <provider> or --model <model>") }
+        fail problem("Credential printing requires --provider <provider> or --model <model>")
+    }
+    request
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct AuthCheck {
+    pub status: str,
+    pub provider: str,
+    @std.Json(omit_empty) pub reason: str = "",
+    @std.Json(omit_empty) pub auth_type: str = "",
+    @std.Json(omit_empty) pub credentials: str = "",
+}
+
+priv fn auth_target(reg: Registry, q: AuthQuery) -> str fails { Problem } {
+    if q.model.is_empty() { return q.provider.clone() }
+    if (try reg.select(q.model, q.provider)) is .Ok(selection) {
+        return reg.models[selection.index].provider.clone()
+    }
+    if !q.provider.is_empty() && reg.known_provider(q.provider) { return q.provider.clone() }
+    fail problem("Model \"${q.model}\" not found.")
+}
+
+priv fn auth_check(reg: Registry, q: AuthQuery) -> AuthCheck needs { Runtime } fails { Problem } {
+    let provider = auth_target(reg, q)?
+    if !reg.known_provider(provider) {
+        return AuthCheck { provider, status: "not_ready", reason: "provider_not_found" }
+    }
+    if !reg.auth.available(provider) {
+        return AuthCheck { provider, status: "not_ready", reason: "credentials_not_configured" }
+    }
+    let oauth = reg.auth.is_oauth(provider)
+    let credential = if q.refresh || q.credentials {
+        let key = configured_credential(reg.auth, provider, q.refresh, q.min_expiry_ms) catch {
+            UnavailableKey {} => {
+                return AuthCheck { provider, status: "not_ready", reason: "credentials_not_configured" }
+            },
+            e => fail e,
+        }
+        key.secret
+    } else { "" }
+    if q.credentials && (credential.is_empty() || provider == "cloudflare-ai-gateway") {
+        return AuthCheck { provider, status: "not_ready", reason: "credential_not_available" }
+    }
+    AuthCheck {
+        provider, status: "ready", auth_type: if oauth { "oauth" } else { "api_key" },
+        credentials: if q.credentials { credential } else { "" },
+    }
+}
+
+priv fn print_credential(reg: Registry, q: AuthQuery) -> str needs { Runtime } fails { Problem } {
+    let providers: Vec<str> = []
+    if !q.provider.is_empty() {
+        if !reg.known_provider(q.provider) {
+            fail problem("Unknown provider \"${q.provider}\". Use --list-models to see available providers.")
+        }
+        providers.push(auth_target(reg, q)?)
+    } else {
+        let (bare, _) = split_level(q.model)
+        for id in reg.available.items() {
+            if !model_candidates(reg, bare, .{ provider: std.text.lower(id) }).is_empty() { providers.push(id.clone()) }
+        }
+        if providers.is_empty() { fail problem("Model \"${q.model}\" not found. Use --list-models to see available models.") }
+    }
+    let found: Vec<str> = []
+    let secret = ""
+    for id in providers {
+        let oauth = reg.auth.is_oauth(id)
+        if oauth != (q.kind == .Token) {
+            if q.provider.is_empty() { continue }
+            if oauth { fail problem("Provider \"$id\" is configured with OAuth, not an API key") }
+            fail problem("Provider \"$id\" is not configured with an OAuth bearer token")
+        }
+        if !reg.auth.available(id) { continue }
+        let key = reg.auth.resolve(id, true, q.min_expiry_ms)?
+        if key.secret.is_empty() || id == "cloudflare-ai-gateway" { continue }
+        secret = key.secret
+        found.push(id.clone())
+    }
+    if found.is_empty() {
+        let kind = if q.kind == .Key { "API key" } else { "OAuth bearer token" }
+        fail problem("No usable $kind is configured")
+    }
+    if found.len() > 1 {
+        found.sort()
+        fail problem("Multiple configured providers matched (${std.text.join(found, ", ")}). Specify --provider.")
+    }
+    secret
+}
+
+priv fn auth_query(paths: Paths, args: Vec<str>) -> u8 needs { Runtime } fails { Problem } {
+    let q = AuthQuery.parse(args) catch {
+        e => {
+            std.sys.Stdio.eprintln("Error: ${e.message}")
+            return if args[0] == "check" { 2 } else { 1 }
+        },
+    }
+    if q.kind != .Check {
+        let secret = print_credential(Registry.load(paths)?, q)?
+        output("$secret\n")?
+        return 0
+    }
+    let result = try { auth_check(Registry.load(paths)?, q)? } catch { Problem { .. } => AuthCheck {
+        status: "invalid", provider: if q.provider.is_empty() { q.model.clone() } else { q.provider.clone() },
+        reason: "invalid_state",
+    } }
+    let text = if q.json { std.json.encode(result) } else if result.credentials.is_empty() { result.status } else { result.credentials }
+    output("$text\n")?
+    match result.status { "ready" => 0, "not_ready" => 1, _ => 2 }
+}
+
+test "minimum validity accepts explicit duration units" {
+    assert duration_ms("30m")? == 1800000
+    assert duration_ms("1H")? == 3600000
+    assert duration_ms("100ms")? == 100
+    assert !(try duration_ms("-1s")).is_ok()
+    assert !(try duration_ms("10")).is_ok()
+}

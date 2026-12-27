@@ -1,0 +1,163 @@
+namespace pi
+
+/// Model-only actions cannot cross the guest boundary, even in "only" mode.
+priv fn scriptable(a: Agent, name: str) -> bool {
+    match a.config.plugins.tool(name) {
+        .Some(.Program | .Search) => false,
+        .Some(.Question) => name != "ask_user",
+        .Some(.Session) => name != "session_send",
+        .Some(.Agent) => agent_script(a, name),
+        _ => true,
+    }
+}
+
+priv fn exposure_of(a: Agent, name: str) -> mcp.Exposure {
+    if name.starts_with("mcp__") && a.mcp.lookup(name) is .Some(pair) {
+        return a.mcp.exposure(pair)
+    }
+    if mcp.resource_tool(name) { return a.mcp.resource_exposure() }
+    if name == "agent_profiles" && a.native.agents.policy.is_some() { return .Codemode }
+    .Direct
+}
+
+priv fn hidden_in_script_mode(a: Agent, name: str) -> bool {
+    a.code_only() && scriptable(a, name) && exposure_of(a, name) == .Direct
+}
+
+priv fn script_declaration(a: Agent, tool: ai.Tool) -> ai.Tool {
+    let copy = tool.clone()
+    if tool.name.starts_with("mcp__") && a.mcp.lookup(tool.name) is .Some(pair) {
+        a.mcp.tools(pair.0) { table =>
+            if table[pair.1].output_schema is .Some(schema) {
+                copy.output_schema = .Some(codemode.server_output(schema))
+            }
+        }
+    }
+    copy
+}
+
+pub fn Agent.script_catalog(a: Agent) -> codemode.Catalog {
+    a.active.items.with { active => script_catalog(a, active) }
+}
+
+priv fn script_catalog(a: Agent, active: Vec<ai.Tool>) -> codemode.Catalog {
+    let catalog = codemode.Catalog {}
+    let seen: Set<str> = Set.new()
+    // ALL_TOOLS follows registration order, even when the selection lists
+    // the built-ins in a different order.
+    let order: Vec<u64> = []
+    for name in ["read", "bash", "powershell", "edit", "write", "grep", "find", "ls"] {
+        if active.find_index({ item => item.name == name }) is .Some(i) { order.push(i) }
+    }
+    for i in 0..active.len() {
+        if tools.Builtin.parse(active[i].name).is_none() { order.push(i) }
+    }
+    for i in order {
+        let item = active[i]
+        if !scriptable(a, item.name) || !seen.insert(item.name.clone()) { continue }
+        let tool = script_declaration(a, item)
+        let guidelines = a.library.guidelines.get(item.name) ?? []
+        if guidelines.is_empty() {
+            match item.name {
+                "read" => guidelines.push("Use read to examine files instead of cat or sed."),
+                "bash" | "powershell" => guidelines.push("You can inspect PI_* environment variables for current model and session details."),
+                "edit" => {
+                    guidelines.push("Use edit for targeted changes. Batch changes to one file in a single call.")
+                    guidelines.push("Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.")
+                },
+                "write" => guidelines.push("Use write only for new files or complete rewrites."),
+                _ => {},
+            }
+        }
+        if !guidelines.is_empty() { tool.description.push("\n\n- ${std.text.join(guidelines, "\n- ")}") }
+        catalog.tools.push(mcp.Searchable { exposure: exposure_of(a, item.name), tool })
+    }
+    for server in a.mcp.servers {
+        if !server.config.enabled { continue }
+        if !(server.state is .Connected | .Connecting) { continue }
+        if server.state == .Connecting && !server.config.has_exposure(.Codemode) && !server.config.has_exposure(.Deferred) { continue }
+        let ns = codemode.Namespace {
+            name: "mcp__${mcp.normalized(server.name)}", description: kernel.clipped(server.summary(), 250),
+            alias: server.name.clone(), instructions: server.instructions.clone(), pending: server.state == .Connecting,
+        }
+        catalog.spaces.push(move ns)
+    }
+    for item in move a.searchable(false) {
+        if !scriptable(a, item.tool.name) || !seen.insert(item.tool.name.clone()) { continue }
+        if item.tool.name.starts_with("mcp__") { item.tool = script_declaration(a, item.tool) }
+        catalog.tools.push(move item)
+    }
+    if a.native.agents.policy.is_some() && (catalog.tools.find_index { row => row.tool.name.starts_with("agent_") }).is_some() {
+        catalog.spaces.push(agents.namespace_info(a.native.caller.child()))
+    }
+    catalog
+}
+
+pub fn Agent.code_only(a: Agent) -> bool {
+    a.config.effective.codemode.mode == "only" && enabled(a, "codemode")
+}
+
+/// The list sent to providers may differ from the set a script can invoke.
+/// A script never receives a callable reference to itself.
+pub fn Agent.model_tools(a: Agent, record: bool = false) -> Vec<ai.Tool> {
+    a.active.items.with { active => project_declarations(a, active, record) }
+}
+
+priv fn project_declarations(a: Agent, active: Vec<ai.Tool>, record: bool) -> Vec<ai.Tool> {
+    if !enabled(a, "codemode") { return active.clone() }
+    let list: Vec<ai.Tool> = []
+    let only = a.code_only()
+    for item in active {
+        if !record && only && hidden_in_script_mode(a, item.name) { continue }
+        let tool = item.clone()
+        if item.name == "codemode" {
+            tool.description = item.description.replace("{docs_root}", a.library.docs_root)
+        } else if !only && scriptable(a, item.name) { tool.description.push(codemode.annotation(script_declaration(a, item))) }
+        list.push(move tool)
+    }
+    list
+}
+
+/// Persist the executable tool set for resume, then project it down to the
+/// declarations visible to the provider, including mid-turn system updates.
+pub fn Agent.project_tools(a: Agent, mut transcript: ai.Transcript) {
+    if !a.code_only() { return }
+    let hidden: Set<str> = Set.new()
+    for name in move a.active.names() {
+        if hidden_in_script_mode(a, name) { let _ = hidden.insert(move name) }
+    }
+    for update in mut transcript.updates {
+        update.1.tools_added.retain { item => !hidden.contains(item.name) }
+        update.1.tools_removed.retain { item => !hidden.contains(item.name) }
+    }
+}
+
+priv fn script_model(registry: Registry, id: u64, name: str, args: Vec<std.json.Value>) -> codemode.Reply fails { Problem } {
+    let kind = model_kind(args, name == "models.getModelOfType")?
+    let provider = (args.get(1) ?? .Null).as_str() ?? ""
+    let target = (args.get(2) ?? .Null).as_str() ?? ""
+    let models: Vec<std.json.Value> = []
+    for model in registry.models {
+        if model.kind != kind || !provider.is_empty() && model.provider != provider { continue }
+        if name == "models.getModelOfType" {
+            if model.id != target { continue }
+            return codemode.Reply.json(id, wire.without(model.describe(), "headers"))
+        }
+        if name == "models.getAvailableOfType" && !registry.available.contains(model.provider) { continue }
+        models.push(wire.without(model.describe(), "headers"))
+    }
+    if name == "models.getModelOfType" { return codemode.Reply { id } }
+    codemode.Reply.json(id, wire.array(move models))
+}
+
+priv fn script_global(mut a: Agent, mut catalog: codemode.Catalog, id: u64, name: str, json: str)
+    -> codemode.Reply needs { Runtime, Interaction } fails { Problem } {
+    let args = std.json.decode<Vec<std.json.Value>>(json) ?? fail problem("Invalid arguments to $name().")
+    if name.starts_with("models.") { a.registry.materialize()?; return script_model(a.registry, id, name, args)? }
+    if (catalog.spaces.find_index { item => item.pending }).is_some() {
+        a.connections()?
+        for space in catalog.discovery_targets(name, args) { a.connections(.Server, space)? }
+        catalog = a.script_catalog()
+    }
+    catalog.describe(id, name, args)?
+}

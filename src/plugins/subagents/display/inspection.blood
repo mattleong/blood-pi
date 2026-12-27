@@ -1,0 +1,156 @@
+namespace pi.previews
+
+@derive(std.Json)
+priv struct ReadNotice { severity: str, message: str, detail: str = "" }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ReadAgent {
+    id: str,
+    name: str,
+    state: str,
+    source: str = "",
+    text_status: str,
+    text: str = "",
+    text_cut: bool = false,
+    notes: Vec<str> = [],
+    facts: Vec<str> = [],
+    issues: Vec<ReadNotice> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Inspection { agents: Vec<ReadAgent>, missing_ids: Vec<str> }
+
+priv fn ReadAgent.analyze(a: ReadAgent, mut s: Summary) {
+    for issue in a.issues {
+        let state = match issue.severity {
+            "warning" => State.Warning, "attention" => State.Attention, "error" => State.Info, _ => State.Info,
+        }
+        if state == .Attention { s.state = .Attention }
+        s.issue(state, issue.message, issue.detail)
+    }
+    for i in 0..a.facts.len() {
+        if i == 0 { s.record("${a.name}: ${a.facts[i]}") }
+        else { s.record("  ${a.facts[i]}") }
+    }
+}
+
+priv fn ReadAgent.show(a: ReadAgent, mut p: AgentPanel, when: Visibility, many: bool, reports: bool) {
+    let expanded = when != .Preview
+    let show = !a.text.is_empty() && (a.source != "question" || expanded && !pi.plugins.quote(a.text).detail.is_empty())
+    let level: u64 = if many && expanded { 1 } else { 0 }
+    let indent = if when == .Named { 0 } else { level + 1 }
+    if when == .Named {
+        if show {
+            let label = match a.source {
+                "error" => "Error", "report" => "Report", "question" => "Question", _ => "Message",
+            }
+            p.row(label, "accent", when)
+        }
+    } else {
+        let tag = if a.source == "report" && (!expanded || !reports) { "report" }
+            else if a.source == "error" && a.state != "failed" { "failure" } else { "" }
+        p.row(snapshot_name(a.state, a.name, tag), snapshot_role(a.state), when, level, true)
+    }
+    if show { p.words(a.text, when, level + 1) }
+    for note in a.notes { p.row(note, "muted", when, indent, true) }
+    if a.text.is_empty() && a.notes.is_empty() {
+        p.row(if a.source == "report" { "Report saved to a file" } else { "No message yet" }, "muted", when, indent)
+    }
+    if a.text_cut && show { p.row("Shown up to its display limit", "dim", when, indent) }
+}
+
+priv fn read_request(ids: Vec<str>) -> str {
+    if ids.is_empty() { "list agents" } else if ids.len() == 1 { "read agent" } else { "read ${ids.len()} agents" }
+}
+
+priv fn inspect_runs(mut s: Summary, e: Entry) -> bool {
+    let .Some(.List { items }) = e.details.get_view("agents") else { return false }
+    if items.len() > 64 { return false }
+    let data = std.json.decode<Inspection>(e.details.encode()) ?? return false
+    let total = data.agents.len()
+    if data.missing_ids.len() > 64 || data.agents.any({ a => a.notes.len() > 3 || a.facts.len() > 10 ||
+        a.issues.len() > 6 || pi.kernel.units(a.text) > 16384 }) { return false }
+    if total > 0 && data.agents.all({ a => a.text_status == "text" && a.text.is_empty() }) { return false }
+    let ids = agent_ids(e.args, "agentIds")
+    let p = AgentPanel { title: read_request(ids) }
+    s.action = "inspect agents"
+    s.state = .Info
+    let extra: Vec<str> = []
+    for id in ids {
+        if data.missing_ids.contains(id) || data.agents.any({ agent => agent.id == id }) { continue }
+        extra.push(id.clone())
+    }
+    if !extra.is_empty() { p.row("Requested ${std.text.join(extra, ", ")}", "dim", .Expanded, 0, true) }
+    let states: Vec<pi.agents.StateCount> = []
+    let reports = !data.agents.any({ a => a.source != "report" })
+    if total > 1 { p.row(if reports { "Reports" } else { "Agents" }, "accent", .Expanded) }
+    for item in data.agents {
+        add_state(mut states, item.state)
+        item.analyze(mut s)
+        item.show(mut p, .Preview, total > 1, reports)
+        if total == 1 { item.show(mut p, .Named, false, reports) }
+        item.show(mut p, if total == 1 { .Unnamed } else { .Expanded }, total > 1, reports)
+    }
+    if total == 1 {
+        s.subject = data.agents[0].name.clone()
+        s.fact(run_label(data.agents[0].state))
+    } else if total > 1 {
+        s.subject = short_names([item.name.clone() for item in data.agents])
+        s.fact(counted_states(states))
+    } else { s.fact("0 agents") }
+    let n = data.missing_ids.len()
+    if n != 0 {
+        let message = if n == 1 { "A requested agent isn't in this session" } else { "$n requested agents aren't in this session" }
+        s.issue(.Warning, message, "Not found: ${std.text.join(data.missing_ids, ", ")}")
+    }
+    s.set_panel(move p)
+    true
+}
+
+priv fn list_runs(mut s: Summary, e: Entry) -> bool {
+    let data = e.details
+    let total = pi.wire.count(data, "agentCount")
+    let .Some(.List { items }) = data.get_view("entries") else { return false }
+    let .Some(.List { items: stats }) = data.get_view("states") else { return false }
+    if items.len() > 64 || stats.len() > 12 || items.len() > total { return false }
+    let p = AgentPanel { title: "list agents", disclosed: total > 0 }
+    s.action = "inspect agents"
+    s.state = .Info
+    if total == 0 { s.fact("no agents") }
+    else if data.get_view("only") is .Some(only) { s.subject = pi.wire.text(only, "name") }
+    else { s.fact(counted(total, "agent")) }
+    for i in 0..stats.len() {
+        let state = pi.wire.text(stats[i], "state")
+        if state == "waiting_for_parent" { s.state = .Attention }
+        if !s.subject.is_empty() { s.fact(run_label(state)) }
+        else if stats.len() > 1 { s.fact("${pi.wire.count(stats[i], "count")} ${run_label(state)}") }
+    }
+    if items.len() > 0 { p.row("Agents", "accent", .Expanded) }
+    let shown = if items.len() > 11 { 10 } else { items.len() }
+    for i in 0..items.len() {
+        let item = items[i]
+        let name = pi.wire.text(item, "name")
+        let state = pi.wire.text(item, "state")
+        let level = std.num.min(8, std.num.max(1, pi.wire.count(item, "depth"))) - 1
+        let line = snapshot_name(state, name, pi.wire.text(item, "status"))
+        let task = pi.wire.text(item, "task")
+        if !task.is_empty() { line.push(" · $task") }
+        if i < shown { p.row(line, snapshot_role(state), .Preview, level) }
+        p.row(line, snapshot_role(state), .Expanded, level + 1, true)
+        let facts = pi.wire.text(item, "facts")
+        if pi.wire.text(item, "kind") != "main" && !facts.is_empty() { s.record("$name: $facts") }
+    }
+    if shown < total { p.row("▸ ${counted(total - shown, "more agent")}", "dim", .Preview) }
+    if items.len() < total { p.row("… ${counted(total - items.len(), "more agent")}", "dim", .Expanded) }
+    s.set_panel(move p)
+    true
+}
+
+priv fn inspect_panel(mut s: Summary, e: Entry) -> bool {
+    if pi.wire.text(e.details, "action") != "agent_read" || pi.wire.count(e.details, "version") != 1 { return false }
+    match pi.wire.text(e.details, "view") {
+        "list" => list_runs(mut s, e), "read" => inspect_runs(mut s, e), _ => false,
+    }
+}

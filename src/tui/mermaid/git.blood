@@ -1,0 +1,125 @@
+namespace pi.mermaid
+
+priv struct Branch {
+    priv name: str,
+    priv base: Option<u64> = .None,
+    priv tip: Option<u64> = .None,
+    priv used: bool = false,
+}
+
+priv struct Commit {
+    priv lane: u64,
+    priv label: str,
+    priv tag: str,
+    priv merge: Option<u64>,
+}
+
+priv fn attrs(args: str) -> (str, str) {
+    let rest = args.clone()
+    let name = ""
+    let tag = ""
+    while rest.contains(":") {
+        let (field, after) = divide(rest, ":")
+        let (value, remaining) = quoted(after)
+        if field == "id" { name = value }
+        else if field == "tag" { tag = value }
+        rest = remaining
+    }
+    (name, tag)
+}
+
+priv fn join_lanes(live: Vec<bool>, parent: u64, branch: u64, opening: bool) -> str {
+    let first = std.num.min(parent, branch)
+    let last = std.num.max(parent, branch)
+    let line = ""
+    for i in 0..live.len() {
+        if i > 0 { line.push(if i > first && i <= last { "─" } else { " " }) }
+        if i == parent {
+            let forward = i == first
+            if !live[parent] && !opening { line.push(if forward { "┌" } else { "┐" }) }
+            else { line.push(if forward { "├" } else { "┤" }) }
+        } else if i == branch {
+            if opening && live[branch] { line.push(if i == first { "├" } else { "┤" }) }
+            else if opening { line.push(if i == first { "┌" } else { "┐" }) }
+            else { line.push(if i == first { "└" } else { "┘" }) }
+        } else if i > first && i < last { line.push(if live[i] { "┼" } else { "─" }) }
+        else { line.push(if live[i] { "│" } else { " " }) }
+    }
+    line.trim_end()
+}
+
+priv fn git_graph(source: Vec<str>, theme: pi.tui.Theme) -> Option<Art> {
+    let art = Art {}
+    let branches: Vec<Branch> = [Branch { name: "main" }]
+    let commits: Vec<Commit> = []
+    let current: u64 = 0
+    let next_id: u64 = 0
+    for i in 1..source.len() {
+        if commits.len() >= 512 || branches.len() >= 128 {
+            art.warnings.push("diagram truncated: git graph size cap reached")
+            break
+        }
+        let line = source[i].trim()
+        let (cmd, args) = words(line)
+        let (name, tail) = quoted(args)
+        let op = std.text.lower(cmd)
+        let branch = branches.find_index { b => b.name == name }
+        let merge: Option<u64> = .None
+        match op {
+            "branch" => {
+                let base = if branches[current].tip.is_some() { branches[current].tip } else { branches[current].base }
+                if base.is_none() || name.is_empty() || branch.is_some() { art.warnings.push(problem(line)); continue }
+                current = branches.len()
+                branches.push(Branch { name, base })
+                continue
+            },
+            "checkout" | "switch" => {
+                if branch is .Some(id) { current = id }
+                else { art.warnings.push(problem(line)) }
+                continue
+            },
+            "merge" => {
+                if branch.is_none() || branch == .Some(current) { art.warnings.push(problem(line)); continue }
+                if branch is .Some(id) { branches[id].used = true }
+                merge = branch
+            },
+            "cherry-pick" | "commit" => {},
+            _ => { art.warnings.push(problem(line)); continue },
+        }
+        let (label, tag) = attrs(if merge.is_some() { tail } else { args })
+        if label.is_empty() && merge.is_none() { label = "c$next_id"; next_id += 1 }
+        else if op == "cherry-pick" { label = "⟲ $label" }
+        branches[current].tip = .Some(commits.len())
+        branches[current].used = true
+        commits.push(Commit { lane: current, label, tag, merge })
+    }
+    if commits.is_empty() { return .None }
+    let live = [false for _ in branches]
+    for j in 0..commits.len() {
+        let i = commits.len() - j - 1
+        let commit = commits[i]
+        live[commit.lane] = true
+        let graph = ""
+        for lane in 0..live.len() {
+            graph.push(if lane == commit.lane { "● " } else if live[lane] { "│ " } else { "  " })
+        }
+        let notes: Vec<str> = []
+        if !commit.label.is_empty() { notes.push(theme.paint("text", commit.label)) }
+        if branches[commit.lane].tip == .Some(i) { notes.push("(${branches[commit.lane].name})") }
+        if !commit.tag.is_empty() { notes.push("[${commit.tag}]") }
+        if commit.merge is .Some(id) { notes.push("⇐ ${branches[id].name}") }
+        art.row("${theme.paint("accent", graph)}${std.text.join(notes, " ")}")
+        if commit.merge is .Some(id) {
+            art.row(theme.paint("accent", join_lanes(live, commit.lane, id, true)))
+            live[id] = true
+        }
+        if i == 0 { continue }
+        for k in 1..branches.len() {
+            let lane = branches.len() - k
+            if branches[lane].base != .Some(i - 1) || !branches[lane].used { continue }
+            art.row(theme.paint("accent", join_lanes(live, commits[i - 1].lane, lane, false)))
+            live[lane] = false
+        }
+    }
+    .Some(art)
+}

@@ -1,0 +1,136 @@
+namespace pi.agents
+
+priv fn targets(input: std.json.Value) -> std.json.Value {
+    let .Some(.List { items }) = input.get_view("agentIds") else { return input.clone() }
+    let ids: Vec<std.json.Value> = []
+    for i in 0..items.len() {
+        if items[i].is_null() || items[i] is .Str(s) && s.trim().is_empty() { continue }
+        ids.push(items[i].clone())
+    }
+    if ids.is_empty() { return pi.wire.without(input, "agentIds") }
+    pi.wire.overlay(input, pi.wire.object([("agentIds", pi.wire.array(move ids))]))
+}
+
+pub fn prepare(tool: pi.ai.Tool, input: std.json.Value) -> std.json.Value fails { pi.Problem } {
+    let received = if tool.name == "agent_read" { targets(input) } else { input.clone() }
+    let checked = pi.plugins.arguments(tool, received)
+    let args = pi.plugins.validate(tool.name, move checked, input.len() == 0)?
+    if tool.name == "agent_read" && pi.wire.flag(args, "verbose") && args.get_view("agentIds").is_none() {
+        fail pi.problem("[verbose_without_agents] Name agents in agentIds for verbose status cards or omit verbose to list all agents.")
+    }
+    args
+}
+
+/// Accept a strict subset of the built-in declarations without constructing
+/// a validator. Leave coercion, optional placeholders, role overrides and
+/// diagnostics to prepare(). Byte limits conservatively bound text units.
+priv fn ready_text(obj: std.json.Value, key: str, max: u64) -> bool {
+    obj.get_view(key) is .Some(.Str(value)) && value.len() <= max && !value.trim().is_empty()
+}
+
+priv fn ready_launch(item: std.json.Value) -> bool {
+    let .Object { keys, .. } = item else { return false }
+    if !ready_text(item, "task", 131072) || !(item.get_view("profile") is .Some(.Str(p)) && Profile.parse(p).is_some()) {
+        return false
+    }
+    let count: u64 = 2
+    if item.get_view("context") is .Some(mode) {
+        if !(mode is .Str(value) && value is "fresh" | "fork" | "auto") { return false }
+        count += 1
+    }
+    if item.get_view("name").is_some() {
+        if !ready_text(item, "name", 131072) { return false }
+        count += 1
+    }
+    keys.len() == count
+}
+
+priv fn ready_targets(args: std.json.Value, max: u64) -> bool {
+    let .Some(.List { items }) = args.get_view("runIds") else { return false }
+    if items.len() < 1 || items.len() > max { return false }
+    for i in 0..items.len() {
+        let .Str(s) = items[i] else { return false }
+        if s.len() > 1024 || s.trim().is_empty() { return false }
+    }
+    true
+}
+
+pub fn direct_arguments(name: str, args: std.json.Value) -> bool {
+    let .Object { keys, .. } = args else { return false }
+    match name {
+        "agent_start" => {
+            if keys.len() != 1 { return false }
+            let .Some(.List { items }) = args.get_view("agents") else { return false }
+            if items.len() < 1 || items.len() > 32 { return false }
+            for i in 0..items.len() { if !ready_launch(items[i]) { return false } }
+            true
+        },
+        "agent_send" => keys.len() == 2 && ready_text(args, "message", 131072) && ready_text(args, "to", 1024),
+        "agent_lifecycle" => keys.len() == 2 && args.get_view("action") is .Some(.Str(action)) &&
+            action is "stop" | "interrupt" && ready_targets(args, 32),
+        "agent_contact_parent" => keys.len() == 2 && args.get_view("kind") is .Some(.Str(kind)) &&
+            kind is "progress" | "question" | "warning" && ready_text(args, "message", 65536),
+        "agent_await" => keys.len() == 1 && ready_targets(args, 12),
+        _ => false,
+    }
+}
+
+test "blank targets mean all agents and duplicate trimmed targets mean one" {
+    let args = std.json.Value.parse(r#"{"agentIds":[null,"","  "," a ","a"," b"]}"#)?
+    assert ids(targets(args), "agentIds", 12)? == ["a", "b"]
+    let empty = targets(std.json.Value.parse(r#"{"agentIds":[null," "],"verbose":true}"#)?)
+    assert empty.get_view("agentIds").is_none() && pi.wire.flag(empty, "verbose")
+}
+
+test "native argument checks preserve the validated shape of any accepted command" {
+    let tools = declarations()
+    tools.push(contact_tool())
+    for (name, text) in [
+        ("agent_start", r#"{"agents":[{"profile":"explorer","context":"fresh","task":"read me"},{"name":"Sample","profile":"worker","task":"run tests"}]}"#),
+        ("agent_send", r#"{"to":" child ","message":"  🐈  "}"#),
+        ("agent_lifecycle", r#"{"action":"stop","runIds":["c","d"]}"#),
+        ("agent_lifecycle", r#"{"action":"interrupt","runIds":["d"]}"#),
+        ("agent_contact_parent", r#"{"kind":"question","message":"Proceed?"}"#),
+        ("agent_await", r#"{"runIds":["c"]}"#),
+    ] {
+        let input = std.json.Value.parse(text)?
+        let index = tools.find_index { tool => tool.name == name } ?? fail pi.problem("Missing $name")
+        assert direct_arguments(name, input)
+        assert prepare(tools[index], input)? == input
+        assert !direct_arguments(name, pi.wire.overlay(input, pi.wire.object([("extra", .Null)])))
+    }
+    for (name, text) in [
+        ("agent_start", r#"{"agents":[{"profile":"explorer","task":" "}]}"#),
+        ("agent_start", r#"{"agents":[{"profile":"worker","context":"other","task":"x"}]}"#),
+        ("agent_start", r#"{"agents":[{"profile":"worker","model":{"model":"parent"},"task":"x"}]}"#),
+        ("agent_start", r#"{"agents":[{"profile":"explorer","task":"hello","name":""}]}"#),
+        ("agent_send", r#"{"to":"main","message":" "}"#),
+        ("agent_lifecycle", r#"{"action":"stop","runIds":[]}"#),
+        ("agent_lifecycle", r#"{"action":"stop","runIds":["ok"," "]}"#),
+        ("agent_lifecycle", r#"{"action":"pause","runIds":["c"]}"#),
+        ("agent_contact_parent", r#"{"kind":"warning","message":null}"#),
+        ("agent_await", r#"{"runIds":["c"],"timeoutSeconds":"1"}"#),
+    ] {
+        assert !direct_arguments(name, std.json.Value.parse(text)?)
+    }
+}
+
+test "child launch schemas remove root overrides at every depth" {
+    let policy = Policy {}
+    let parent = declarations()
+    let child = start_schema(parent[0], policy, true)
+    let grandchild = start_schema(child, policy, true)
+    assert child.parameters == grandchild.parameters
+    let basic = std.json.Value.parse(r#"{"agents":[{"profile":"planner","task":"Plan."}]}"#)?
+    let role = std.json.Value.parse(r#"{"agents":[{"agent":"research","task":"Read."}]}"#)?
+    assert prepare(child, basic)? == basic && prepare(child, role)? == role
+    for raw in [
+        r#"{"agents":[{"profile":"worker","task":"Write.","isolation":"worktree"}]}"#,
+        r#"{"agents":[{"profile":"planner","task":"Plan.","model":{"model":"parent"}}]}"#,
+    ] {
+        let args = std.json.Value.parse(raw)?
+        assert (try prepare(parent[0], args)).is_ok()
+        assert (try prepare(child, args)).is_err()
+        assert (try prepare(grandchild, args)).is_err()
+    }
+}

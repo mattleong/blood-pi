@@ -1,0 +1,123 @@
+namespace pi.llama
+
+pub struct Hub { priv token: str }
+
+pub fn Hub.discover(home: str) -> Hub needs { std.sys.Env, std.sys.Fs } {
+    let token = (std.sys.Env.var("HF_TOKEN") ?? "").trim()
+    if !token.is_empty() { return Hub { token } }
+    let paths: Vec<str> = []
+    if std.sys.Env.var("HF_TOKEN_PATH") is .Some(file) { paths.push(file.clone()) }
+    if std.sys.Env.var("HF_HOME") is .Some(dir) { paths.push("$dir/token") }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(dir) { paths.push("$dir/huggingface/token") }
+    paths.push("$home/.cache/huggingface/token")
+    for path in paths {
+        if path.is_empty() { continue }
+        let key = pi.read_text(path) ?? continue
+        if !key.trim().is_empty() { return Hub { token: key.trim() } }
+    }
+    Hub { token: "" }
+}
+
+priv fn Hub.request(hub: Hub, path: str) -> std.json.Value needs { Network } fails { pi.Problem } {
+    let req = pi.http.Request { url: "https://huggingface.co/api/models$path", timeout_ms: 15_000 }
+    if !hub.token.is_empty() { req.header("Authorization", "Bearer ${hub.token}") }
+    let reply = pi.http.fetch(req)?
+    if reply.head.status == 429 {
+        let delay = std.num.parse_u64(reply.head.header("retry-after")) ?? 0
+        for item in reply.head.header("ratelimit").split(";") {
+            if delay == 0 && item.starts_with("t=") { delay = std.num.parse_u64(item[2..]) ?? 0 }
+        }
+        let suffix = if delay == 0 { "" } else { ", retry in ${delay}s" }
+        fail pi.problem("Hugging Face rate limit reached$suffix")
+    }
+    reply.json()?
+}
+
+pub struct Repository {
+    pub id: str,
+    pub downloads: u64,
+}
+
+pub fn Hub.search(hub: Hub, query: str) -> Vec<Repository> needs { Network } fails { pi.Problem } {
+    let path = "?search="
+    std.enc.push_percent(mut path, query, .Form)
+    let data = hub.request("$path&filter=gguf&sort=downloads&direction=-1&limit=20")?
+    if !(data is .List { .. }) { fail pi.problem("Hugging Face returned invalid search results") }
+    let found: Vec<Repository> = []
+    for row in move pi.wire.items(move data) {
+        let id = pi.wire.text(row, "id")
+        if !id.is_empty() { found.push(Repository { id, downloads: pi.wire.count(row, "downloads") }) }
+    }
+    found
+}
+
+pub struct Quantization {
+    pub name: str,
+    pub size: Option<u64>,
+}
+
+pub struct Details {
+    pub id: str,
+    pub gated: str,
+    pub quantizations: Vec<Quantization>,
+}
+
+priv fn parse_details(id: str, data: std.json.Value) -> Details fails { pi.Problem } {
+    if !(data is .Object { .. }) { fail pi.problem("Hugging Face returned invalid model details") }
+    let pattern = r#"(?:^|[-_.])((?:UD-)?(?:IQ[0-9](?:_[A-Z0-9]+)+|Q[0-9](?:_[A-Z0-9]+)+|BF16|F16|F32|MXFP[0-9](?:_[A-Z0-9]+)*))(?:-[0-9]{5}-OF-[0-9]{5})?\.GGUF$"#
+    let matcher = regex.Matcher.compile(pattern, .{}) ?? fail pi.problem("Invalid quantization pattern.")
+    let sizes: Map<str, Option<u64>> = Map.new()
+    for file in pi.wire.items(pi.wire.field(data, "siblings")) {
+        let filename = std.text.upper(std.path.file_name(pi.wire.text(file, "rfilename")) ?? continue)
+        if filename.starts_with("MMPROJ") { continue }
+        let capture = matcher.captures(filename) ?? continue
+        let name = capture.text(filename, 1) ?? continue
+        let previous = sizes.get(name) ?? .Some(0)
+        let total: Option<u64> = .None
+        if previous is .Some(size) && pi.wire.field(file, "size").as_u64() is .Some(bytes) {
+            if bytes <= 9_007_199_254_740_991 - size { total = .Some(size + bytes) }
+        }
+        sizes.insert(move name, total)
+    }
+    let quantizations = [Quantization { name: name.clone(), size: sizes.get(name) ?? .None } for name in sizes.keys_view()]
+    quantizations.sort_by_key { q => (q.name != "Q4_K_M", q.size ?? 9_007_199_254_740_991, q.name.clone()) }
+    Details { id: pi.wire.text(data, "id", id), gated: pi.wire.text(data, "gated"), quantizations }
+}
+
+pub fn Hub.details(hub: Hub, id: str) -> Details needs { Network } fails { pi.Problem } {
+    let path = ""
+    for part in id.split("/") {
+        if part.is_empty() || part is "." | ".." { fail pi.problem("Invalid Hugging Face repository.") }
+        path.push("/")
+        std.enc.push_percent(mut path, part, .Component)
+    }
+    parse_details(id, hub.request("$path?blobs=true")?)?
+}
+
+pub fn format_bytes(size: u64) -> str {
+    if size < 1024 { return "$size B" }
+    let value = size.to_f64()
+    let unit = ""
+    for name in ["KiB", "MiB", "GiB", "TiB"] {
+        unit = name.clone()
+        value /= 1024.0
+        if value < 1024.0 { break }
+    }
+    "${std.text.fmt_f64_fixed(value, if value >= 10.0 { 1 } else { 2 })} $unit"
+}
+
+test "GGUF shard sizes, incomplete downloads, projection exclusion and Q4 recommendation" {
+    let metadata = std.json.Value.parse(r#"{"id":"org/model","gated":"manual","siblings":[
+        {"rfilename":"layer/model.Q4_K_M-00001-of-00002.gguf","size":7168},
+        {"rfilename":"layer/model.Q4_K_M-00002-of-00002.GGUF","size":1024},
+        {"rfilename":"mmproj-model.Q4_K_M.gguf","size":65536},
+        {"rfilename":"model-ud-iq2_xxs.gguf"},{"rfilename":"model.f16.gguf","size":512}
+    ]}"#)?
+    let options = parse_details("other", metadata)?
+    assert options.id == "org/model" && options.gated == "manual"
+    let rows = options.quantizations
+    assert rows.len() == 3
+    assert rows[0].name == "Q4_K_M" && format_bytes(rows[0].size ?? 0) == "8.00 KiB"
+    assert rows[1].name == "F16"
+    assert rows[2].name == "UD-IQ2_XXS" && rows[2].size.is_none()
+}

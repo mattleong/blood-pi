@@ -1,0 +1,212 @@
+"""Tree operations on a real terminal with a deterministic local provider."""
+
+import json
+import os
+import time
+import unittest
+
+from cli import Harness
+from fixtures.viewer import WHEN, transcript
+import terminal
+
+
+class TreeTests(Harness):
+    terminal = terminal.TerminalTests.terminal
+
+    def setUp(self):
+        super().setUp()
+        self.source = self.cwd / "tree.jsonl"
+        self.sessions = ("--approve", "--session", str(self.source))
+        rows = transcript(self.source, self.cwd)
+        self.branch = next(e for e in rows if e["type"] == "label")["targetId"]
+        self.before = next(e for e in rows if e["id"] == self.branch)["parentId"]
+        rows.append(dict(type="context_edit", id="a00a010a", parentId=rows[-1]["id"],
+                         targetId=self.branch, replacement={"content": "replacement only"}, timestamp=WHEN))
+        self.write(rows)
+        self.rows = rows
+
+    def write(self, rows):
+        self.source.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+    def read(self):
+        return [json.loads(s) for s in self.source.read_text().splitlines()]
+
+    def tree(self, tty, text="accepted design"):
+        tty.send("/tree\r")
+        tty.wait("Session tree")
+        tty.send(text + "\r")
+        tty.wait("Summarize branch?")
+
+    def test_focus_context_edits_and_files(self):
+        with self.terminal(*self.sessions, ready="Reference image", rows=55) as tty:
+            self.tree(tty)
+            tty.send("\x1b[B\x1b[B\r")
+            tty.wait("Custom summarization instructions")
+            tty.send("remember io\r")
+            tty.wait("Navigated to selected point")
+            tty.wait("Show the **selected approach**.")
+            tty.send("\x03")
+        self.assertEqual(len(self.requests), 1)
+        body = self.requests[0][2]
+        prompt = json.dumps(body["messages"], ensure_ascii=False)
+        self.assertNotIn("tools", body)
+        self.assertIn("Additional focus: remember io", prompt)
+        self.assertIn("replacement only", prompt)
+        self.assertIn("notes.md", prompt)
+        for hidden in ("[Tool result]", "Line 1: use a bounded buffer", "Review the two alternatives.",
+                       "Rejected branch", "Show the **selected approach**."):
+            self.assertNotIn(hidden, prompt)
+        rows = self.read()
+        summary = rows[-1]
+        self.assertEqual(summary["parentId"], self.before)
+        self.assertEqual(summary["type"], "branch_summary")
+        self.assertEqual(summary["fromId"], rows[-2]["id"])
+        self.assertEqual(summary["usage"]["totalTokens"], 109)
+        self.assertEqual(summary["details"], {"readFiles": ["notes.md"], "modifiedFiles": []})
+        self.assertIn("Done ✓", summary["summary"])
+
+    def test_decline_prompt_and_cancel_summary(self):
+        self.pause = True
+        with self.terminal(*self.sessions, ready="Reference image", rows=48) as tty:
+            self.tree(tty)
+            tty.send("\x1b")
+            tty.wait("Session tree")
+            tty.send("\r")
+            tty.wait("Summarize branch?")
+            tty.send("\x1b[B\r")
+            tty.wait("Summarizing branch")
+            self.assertTrue(self.request_started.wait(1))
+            tty.send("\x1b")
+            tty.wait("Session tree")
+            tty.send("\x1b")
+            tty.wait("Branch summarization cancelled")
+            self.release.set()
+        self.assertFalse(any(e["type"] == "branch_summary" for e in self.read()))
+
+    def test_incomplete_summary_keeps_original_branch(self):
+        self.finish = "length"
+        with self.terminal(*self.sessions, ready="Reference image", rows=45) as tty:
+            self.tree(tty)
+            tty.send("\x1b[B\r")
+            tty.wait("Branch summarization failed")
+            self.finish = "stop"
+            tty.send("still here?\r")
+            tty.wait("Done ✓")
+        self.assertFalse(any(e["type"] == "branch_summary" for e in self.read()))
+        self.assertIn("Reference image", json.dumps(self.requests[-1][2]["messages"]))
+
+    def test_draft_is_preserved(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.session.tree": ["ctrl+y"]}))
+        with self.terminal(*self.sessions, ready="Reference image") as tty:
+            tty.send("draft in progress\x19")
+            tty.wait("Session tree")
+            tty.send("user: rejected\r")
+            tty.wait("Summarize branch?")
+            tty.send("\r")
+            tty.wait("Navigated to selected point")
+            tty.send("\r")
+            tty.wait("Done ✓")
+        history = self.requests[-1][2]["messages"]
+        self.assertIn("draft in progress", json.dumps(history[-1]))
+        self.assertNotIn("Rejected branch", json.dumps(history))
+
+    def test_clipboard_is_full_text_and_does_not_leak_thinking(self):
+        clipboard = self.dir / "pbcopy"
+        clipboard.write_text('#!/bin/sh\ncat > "$HOME/copied"\n')
+        clipboard.chmod(0o700)
+        (self.dir / "wl-copy").symlink_to(clipboard)
+        self.env["WAYLAND_DISPLAY"] = "fixture"
+        self.env["PATH"] = str(self.dir) + os.pathsep + self.env["PATH"]
+        selection = next(e for e in self.rows if e.get("message", {}).get("role") == "assistant")
+        text = selection["message"]["content"][1]["text"] + " 甲乙\n" * 1000
+        selection["message"]["content"][1]["text"] = text
+        self.write(self.rows)
+        with self.terminal(*self.sessions, ready="Reference image", columns=57, rows=46) as tty:
+            tty.send("/tree\r")
+            tty.wait("Session tree")
+            tty.send("historical choice\x18")
+            tty.wait("Copied to clipboard")
+            self.assertEqual((self.home / "copied").read_text(), text)
+            tty.send("\x1b")
+            tty.wait("Reference image")
+            tty.send("\x1b")
+            tty.wait("\x1b[43;1H\x1b[?7h")
+
+    def test_incoming_response_is_saved_while_the_user_edits_a_summary_prompt(self):
+        self.pause = True
+        with self.terminal(*self.sessions, ready="Reference image", rows=55) as tty:
+            tty.send("background answer\r")
+            self.assertTrue(self.request_started.wait(2))
+            self.tree(tty)
+            tty.send("\x1b[B\x1b[B\r")
+            tty.wait("Custom summarization instructions")
+            tty.send("keep focus")
+            self.release.set()
+            tty.wait("Done ✓")
+            # A text delta can render before the terminal usage frame arrives.
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and "Done ✓" not in self.source.read_text():
+                time.sleep(0.01)
+            self.assertIn("Done ✓", json.dumps(self.read()[-1], ensure_ascii=False))
+            tty.send("\r")
+            tty.wait("Navigated to selected point")
+            tty.send("\x03")
+        self.assertEqual(len(self.requests), 2)
+        summary = json.dumps(self.requests[-1][2]["messages"], ensure_ascii=False)
+        self.assertIn("Additional focus: keep focus", summary)
+        self.assertIn("background answer", summary)
+        self.assertIn("Done ✓", summary)
+        self.assertEqual(self.read()[-1]["type"], "branch_summary")
+
+    def test_compaction_can_finish_while_summary_choice_is_open(self):
+        self.pause = True
+        self.settings({"compaction": {"keepRecentTokens": 1}})
+        with self.terminal(*self.sessions, ready="Reference image", rows=55) as tty:
+            tty.send("/compact\r")
+            self.assertTrue(self.request_started.wait(2))
+            self.tree(tty)
+            self.release.set()
+            tty.wait("Context compacted.")
+            self.assertEqual(self.read()[-1]["type"], "compaction")
+            tty.send("\r")
+            tty.wait("Navigated to selected point")
+            tty.send("\x03")
+        self.assertEqual(len(self.requests), 1)
+
+    def test_confirmation_during_compaction_leaves_the_leaf_alone(self):
+        self.pause = True
+        self.settings({"compaction": {"keepRecentTokens": 1}})
+        with self.terminal(*self.sessions, ready="Reference image", rows=55) as tty:
+            tty.send("/compact\r")
+            self.assertTrue(self.request_started.wait(2))
+            self.tree(tty)
+            tty.send("\r")
+            tty.wait("Wait for the current compaction")
+            self.release.set()
+            tty.wait("Context compacted.")
+        saved = self.read()
+        self.assertEqual(saved[-1]["type"], "compaction")
+        self.assertEqual(saved[-1]["parentId"], saved[-2]["id"])
+
+    def test_selection_interrupts_and_drains_running_turn_before_next_keystroke(self):
+        self.pause = True
+        self.settings({"branchSummary": {"skipPrompt": True}})
+        with self.terminal(*self.sessions, ready="Reference image") as tty:
+            tty.send("pending turn\r")
+            self.assertTrue(self.request_started.wait(2))
+            tty.send("/tree\r")
+            tty.wait("Session tree")
+            self.pause = False
+            tty.send("user: rejected\r\x03new answer\r")
+            tty.wait("Navigated to selected point")
+            tty.wait("Done ✓")
+            self.release.set()
+        self.assertEqual(len(self.requests), 2)
+        messages = json.dumps(self.requests[-1][2]["messages"])
+        self.assertIn("new answer", messages)
+        self.assertNotIn("pending turn", messages)
+        self.assertNotIn("Rejected branch", messages)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

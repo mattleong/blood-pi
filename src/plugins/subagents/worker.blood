@@ -1,0 +1,106 @@
+namespace pi
+
+pub layer Interaction.Child(ticket: u64): Interaction needs { agents.Supervisor } {
+    fn tool_updates() -> bool { false }
+    fn replay_events() -> bool { false }
+    fn emit(event: Event) {
+        if event is .MessageUpdate { .. } | .MessageEnd(_) | .TurnEnd { .. } | .TurnStart | .ToolExecutionStart { .. } |
+            .ToolExecutionEnd { .. } | .CompactionStart { .. } | .SummarizationRetryScheduled { .. } | .AutoRetryStart { .. } {
+            agents.Supervisor.observe(ticket, event)
+        }
+    }
+    fn poll(mut agent: Agent) {
+        if agents.Supervisor.signal(ticket) != .Continue {
+            agent.aborted = true
+            agent.shutting_down = true
+        }
+    }
+    fn present(_action: ui.Action) {}
+}
+
+/// A child already owns a dedicated task. Its provider needs no event
+/// pump for the root editor, and can report deltas straight to the
+/// supervising session while observing that session's cancellation.
+pub layer Progress.Child(ticket: u64): Progress needs { agents.Supervisor } {
+    fn send(move update: Update) {
+        if move update is .Assistant { usage, delta } {
+            agents.Supervisor.observe(ticket, .MessageUpdate { usage, assistant_message_event: delta })
+        }
+    }
+
+    fn cancelled() -> bool { agents.Supervisor.signal(ticket) != .Continue }
+}
+
+priv fn run_assignment(mut agent: Agent, move prompt: Prompt) -> agents.Report
+    needs { Runtime, Interaction } fails { Problem, agents.AssignmentError } {
+    let ticket = agent.native.caller.ticket
+    if agents.Supervisor.signal(ticket) != .Continue { return agents.Report {} }
+    if agent.native.agents.workspace is .Some(b) && agent.native.caller.epoch > 1 {
+        let base = agent.config.paths.global(workspace.ROOT)
+        let lock = workspace.operation_lock(base, b.workspace_id) catch { err => fail problem(err.message) }
+        defer std.sys.Fs.close_quiet(move lock)
+        let s = workspace.Space.read(base, b.workspace_id, b.root) catch { err => fail problem(err.message) }
+        if s.record.run_id != agent.native.caller.id || s.record.session != agent.native.caller.root ||
+            s.record.status.done() || s.record.status == .Integrating { fail problem("The writer no longer owns the workspace.") }
+        workspace.reopen(mut s, agent.native.caller) catch { err => fail problem(err.message) }
+        agent.native.agents.workspace = .Some(s.binding())
+    }
+    let result = agent.submit(move prompt)?
+    let reminded = false
+    loop {
+        if agent.aborted || result.stop_reason is .Error | .Aborted { break }
+        if !reminded && task_reminder(agent) is .Some(reminder) {
+            reminded = true
+            result = submit_batch(mut agent, [move reminder])?
+            continue
+        }
+        if agents.Supervisor.seal(ticket) { break }
+        let prompts = collect_notices(mut agent)?
+        if prompts.is_empty() { break }
+        result = submit_batch(mut agent, move prompts)?
+    }
+    let answer = agents.final_report(result)?
+    let report = archive_report(agent, answer, false)
+    if agent.native.agents.workspace.is_some() && agents.Supervisor.signal(ticket) == .Continue {
+        agent.stop_tasks(agent.session.header.id)
+        inspect_assignment(mut agent) catch {
+            err => { agents.Supervisor.contact(ticket, "system", "Worktree inspection: ${err.message}") catch { e => std.sys.Stdio.eprintln(e.message) } },
+        }
+    }
+    report
+}
+
+priv fn inspect_assignment(mut a: Agent) needs { Runtime } fails { agents.Failure } {
+    let b = a.native.agents.workspace.clone() ?? return
+    let policy = a.native.agents.policy ?? return
+    let base = a.config.paths.global(workspace.ROOT)
+    let lock = workspace.operation_lock(base, b.workspace_id)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let s = workspace.Space.read(base, b.workspace_id, b.root)?
+    for card in agents.Supervisor.cards(a.native.caller.root) {
+        if card.who.ticket != a.native.caller.ticket && !card.state.finished() && workspace.overlaps(s.worker(), card.cwd) { return }
+    }
+    s.inspect(workspace.Git.at(b.root)?, policy.hooks)?
+    a.native.agents.workspace = .Some(s.binding())
+}
+
+pub fn agent_worker(ticket: u64) needs { kernel.Services } {
+    let .Some(job) = agents.Supervisor.take(ticket) else { return }
+    let agents.Incoming { agent, prompt, env } = move job
+    let error: Option<agents.AssignmentError> = .None
+    let report = provide { std.sys.Env.Fixed(move env), Interaction.Child(ticket) } {
+        run_assignment(mut agent, move prompt) catch {
+            Problem { message } => { error = .Some(agents.AssignmentError.plain(message)); agents.Report {} },
+            agents.AssignmentError { message, display } => { error = .Some(agents.AssignmentError { message, display }); agents.Report {} },
+        }
+    }
+    agent.stop_tasks(agent.session.header.id)
+    ws.Sessions.forget(agent.session.header.id)
+    if agent.native.caller.access == .Writer {
+        workspace.Writers.leave(ticket) catch { e => error = .Some(agents.AssignmentError.plain("Writer cleanup: ${e.message}")) }
+    }
+    if error is .Some(fault) && agents.Supervisor.signal(ticket) == .Continue {
+        report = archive_report(agent, fault.message, true)
+    }
+    agents.Supervisor.settle(ticket, move agent, error, move report)
+}

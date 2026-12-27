@@ -1,0 +1,66 @@
+namespace pi
+
+/// Interpret each scope independently. An old project setting can override
+/// a modern global setting, while modern keys within a scope take priority.
+priv fn migrate_settings(move raw: std.json.Value) -> std.json.Value {
+    let changed = std.json.object()
+    let edits = false
+    if raw.get_view("steeringMode").is_none() && raw.get_view("queueMode") is .Some(queue) {
+        changed.push("steeringMode", queue)
+        edits = true
+    }
+    if raw.get_view("transport").is_none() && wire.field(raw, "websockets") is .Bool(ws) {
+        changed.push("transport", .Str(if ws { "websocket" } else { "sse" }))
+        edits = true
+    }
+    if wire.field(raw, "showCacheMissNotices") is .Bool(show) {
+        let flags = wire.object([
+            ("cacheMisses", .Bool(show)), ("cacheWarming", .Bool(show)),
+            ("compactionCosts", .Bool(show)), ("reasoningDrops", .Bool(show)),
+        ])
+        changed.push("notices", wire.overlay(flags, wire.field(raw, "notices")))
+        edits = true
+    }
+    if raw.get_view("skills") is .Some(skills) && skills.is_object() {
+        if raw.get_view("enableSkillCommands").is_none() && skills.get_view("enableSkillCommands") is .Some(enabled) {
+            changed.push("enableSkillCommands", enabled)
+        }
+        let directories = wire.field(skills, "customDirectories")
+        if directories is .List { items } && items.len() > 0 { changed.push("skills", directories) }
+        raw = wire.without(raw, "skills")
+        edits = true
+    }
+    if raw.get_view("retry") is .Some(retry) && retry.get_view("maxDelayMs") is .Some(delay) &&
+        delay.as_u64().is_some() {
+        let policy = wire.field(retry, "provider")
+        if wire.field(policy, "maxRetryDelayMs") is .Null {
+            let provider = wire.overlay(policy, wire.object([("maxRetryDelayMs", delay.to_owned())]))
+            changed.push("retry", wire.overlay(retry, wire.object([("provider", provider)])))
+            edits = true
+        }
+    }
+    if edits { wire.overlay(raw, changed.finish()) } else { raw }
+}
+
+test "legacy aliases resolve before overlay and current keys win in one file" {
+    let raw = migrate_settings(std.json.Value.parse(r#"{
+        "queueMode":"all", "websockets":false, "showCacheMissNotices":true,
+        "notices":{"cacheWarming":false},
+        "retry":{"maxDelayMs":1209},
+        "skills":{"enableSkillCommands":false,"customDirectories":["extra"]}
+    }"#)?)
+    let global = std.json.decode<Settings>(raw.encode())?
+    assert global.transport == "sse" && global.steering_mode == .All
+    assert !global.enable_skill_commands && global.skills == ["extra"]
+    assert global.notices.get("compactionCosts")? && !global.notices.get("cacheWarming")?
+    assert global.retry.provider.max_retry_delay_ms == 1209
+    let local = migrate_settings(std.json.Value.parse(r#"{
+        "websockets":true, "queueMode":"all", "steeringMode":"one-at-a-time",
+        "retry":{"maxDelayMs":43,"provider":{"maxRetryDelayMs":42}},
+        "enableSkillCommands":true, "skills":{"enableSkillCommands":false}
+    }"#)?)
+    let merged = std.json.decode<Settings>(merge_settings(raw, local).encode())?
+    assert merged.transport == "websocket" && merged.steering_mode == .OneAtATime
+    assert merged.enable_skill_commands && merged.skills == ["extra"]
+    assert merged.retry.provider.max_retry_delay_ms == 42
+}

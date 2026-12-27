@@ -1,0 +1,153 @@
+namespace pi
+
+/// Describe a script argument by shape. Never echo a prompt, image or key
+/// in a model-validation error.
+priv fn script_shape(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Str(_) => "a string",
+        .Bool(_) => "a boolean",
+        .List { items } => if items.len() == 0 { "an empty array" } else { "an array" },
+        .Object { keys, .. } => {
+            if keys.len() == 0 { return "{}" }
+            let names = [keys.get(i).clone() for i in 0..std.num.min(6, keys.len())]
+            if keys.len() > 6 { names.push("...") }
+            "{ ${std.text.join(names, ", ")} }"
+        },
+        _ => "a number",
+    }
+}
+
+priv fn property_shape(v: std.json.Value, key: str) -> str {
+    script_shape(v.get_view(key) ?? return "undefined")
+}
+
+priv fn argument_shape(args: Vec<std.json.Value>, i: u64) -> str {
+    if i < args.len() { script_shape(args[i]) } else { "undefined" }
+}
+
+priv fn model_kind(args: Vec<std.json.Value>, lookup: bool) -> ai.ModelKind fails { Problem } {
+    if lookup && (args.len() < 3 || !(args[1] is .Str(_)) || !(args[2] is .Str(_))) {
+        let shapes = [script_shape(a) for a in args]
+        let hint = "The provider and the id are separate arguments, for example models.getModelOfType(\"classifier\", \"typesafe\", \"jev-latest\")."
+        fail problem("models.getModelOfType(type, provider, id) expects three strings, got (${std.text.join(shapes, ", ")}). $hint")
+    }
+    let kind = match args.get(0) ?? .Null {
+        .Str("chat") => ai.ModelKind.Chat,
+        .Str("classifier") => ai.ModelKind.Classifier,
+        .Str("image") => ai.ModelKind.Image,
+        _ => {
+            let value = if args.is_empty() { "undefined" } else { args[0].encode() }
+            fail problem("Unknown model type $value. Use \"chat\", \"image\", or \"classifier\".")
+        },
+    }
+    if !lookup && args.len() > 1 && !(args[1] is .Null | .Str(_)) { fail problem("provider must be a string") }
+    kind
+}
+
+priv const CLASSIFIER_SHAPE: str = r#"{ state: { ... }, images?: [{ type: "image", data: <base64>, mimeType }], questions: { <id>: { type: "choice", instructions, criteria: { <label>: <meaning> } } | { type: "score", instructions, criteria: [<lowest level>, ..., <highest level>] } | { type: "bool", instructions, criteria: { true: <meaning>, false: <meaning> } } } }"#
+priv const IMAGES_SHAPE: str = r#"{ input: [{ type: "text", text: <prompt> }, ...optional { type: "image", data: <base64>, mimeType } references] }"#
+
+@derive(Copy)
+priv enum ModelArgument { Classification, Generation, ImageOptions }
+
+priv fn invalid_argument(what: ModelArgument, message: str, root: str) -> Problem {
+    let link = "$root/docs/codemode.md"
+    match what {
+        .Classification => problem("models.classify() $message. Expected context: $CLASSIFIER_SHAPE. See \"Classify\" in $link."),
+        .Generation => problem("models.generateImages() $message. Expected context: $IMAGES_SHAPE. See \"Generate images\" in $link."),
+        .ImageOptions => problem("models.generateImages() $message. Expected options: { aspectRatio?, size? }. See \"Generate images\" in $link."),
+    }
+}
+
+priv fn script_image_options(raw: std.json.Value, session: str, root: str) -> ai.ImagesOptions fails { Problem } {
+    let options = ai.ImagesOptions { session_id: session.clone() }
+    if raw == .Null { return options }
+    if !raw.is_object() {
+        fail invalid_argument(.ImageOptions, "expects an options object as its third argument, got ${script_shape(raw)}", root)
+    }
+    for key in wire.keys(raw) {
+        if !(key is "size" | "aspectRatio") { fail invalid_argument(.ImageOptions, "does not accept options.$key", root) }
+    }
+    for key in ["aspectRatio", "size"] {
+        let option = raw.get_view(key) ?? continue
+        let text = (option.as_str() ?? "").trim()
+        if text.is_empty() {
+            fail invalid_argument(.ImageOptions, "options.$key must be a non-empty string, got ${script_shape(option)}", root)
+        }
+        if key == "size" { options.size = text.clone() } else { options.aspect_ratio = text.clone() }
+    }
+    options
+}
+
+priv fn model_blocks(raw: std.json.Value, classifier: bool, root: str) -> Vec<ai.Block> fails { Problem } {
+    let key = if classifier { "images" } else { "input" }
+    let entries = raw.get_view(key)
+    if classifier && entries.is_none() { return [] }
+    let blocks: Vec<ai.Block> = []
+    if entries is .Some(.List { items }) && (classifier || items.len() > 0) {
+        for i in 0..items.len() {
+            let block = items.get(i)
+            if wire.text(block, "type") == "image" {
+                if block.get_view("data") is .Some(.Str(data)) && block.get_view("mimeType") is .Some(.Str(mime)) {
+                    blocks.push(.Image { data: data.clone(), mime_type: mime.clone() })
+                    continue
+                }
+            } else if !classifier && wire.text(block, "type") == "text" && block.get_view("text") is .Some(.Str(text)) {
+                blocks.push(.Text { text: text.clone(), text_signature: wire.text(block, "textSignature") })
+                continue
+            }
+            if classifier { fail invalid_argument(.Classification, "context.images[$i] must be an image block, got ${script_shape(block)}", root) }
+            fail invalid_argument(.Generation, "context.input[$i] must be a text or image block, got ${script_shape(block)}", root)
+        }
+        return blocks
+    }
+    let value = property_shape(raw, key)
+    if classifier { fail invalid_argument(.Classification, "context.images must be an array, got $value", root) }
+    fail invalid_argument(.Generation, "context.input must be a non-empty array of blocks, got $value", root)
+}
+
+priv fn script_question(raw: std.json.Value, id: str, root: str) -> ai.Question fails { Problem } {
+    let at = "context.questions.$id"
+    if !raw.is_object() { fail invalid_argument(.Classification, "$at must be a question object, got ${script_shape(raw)}", root) }
+    if !(raw.get_view("instructions") is .Some(.Str(_))) { fail invalid_argument(.Classification, "$at.instructions must be a string", root) }
+    // Decode into the same tagged variants that adapters receive. Errors
+    // refer to the caller's question ID and the expected criteria for its type.
+    if (try std.json.decode<ai.Question>(raw.encode())) is .Ok(question) {
+        let valid = match question {
+            .Choice { criteria, .. } => !criteria.is_empty(),
+            .Score { criteria, .. } => !criteria.is_empty(),
+            .Bool { criteria, .. } => criteria.contains("true") && criteria.contains("false"),
+        }
+        if valid { return question }
+    }
+    let detail = match wire.text(raw, "type") {
+        "choice" => "$at is a \"choice\" question, so criteria must map each label to its meaning",
+        "score" => "$at is a \"score\" question, so criteria must list the levels as strings, lowest first",
+        "bool" => "$at is a \"bool\" question, so criteria must be { true: string, false: string }",
+        _ => {
+            let value = if raw.get_view("type") is .Some(kind) { kind.encode() } else { "undefined" }
+            "$at.type must be \"choice\", \"score\", or \"bool\", got $value"
+        },
+    }
+    fail invalid_argument(.Classification, detail, root)
+}
+
+priv fn classifier_input(raw: std.json.Value, root: str) -> ai.ClassifierContext fails { Problem } {
+    let state = wire.field(raw, "state")
+    if !state.is_object() {
+        fail invalid_argument(.Classification, "context.state must be an object, got ${property_shape(raw, "state")}", root)
+    }
+    let images = model_blocks(raw, true, root)?
+    let questions: Map<str, ai.Question> = Map.new()
+    if raw.get_view("questions") is .Some(.Object { keys, values }) && keys.len() > 0 {
+        for i in 0..keys.len() {
+            let id = keys.get(i)
+            questions.insert(id.clone(), script_question(values.get(i), id, root)?)
+        }
+    } else {
+        let shape = property_shape(raw, "questions")
+        fail invalid_argument(.Classification, "context.questions must map question IDs to questions, got $shape", root)
+    }
+    ai.ClassifierContext { state, images, questions }
+}

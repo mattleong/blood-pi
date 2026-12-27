@@ -1,0 +1,79 @@
+namespace pi.workspace
+
+priv const INCLUDE_LIMIT: u64 = 67108864
+
+priv fn patterns(text: str) -> Vec<str> fails { pi.agents.Failure } {
+    let result: Vec<str> = []
+    let invalid = error("workspace_include", "Use up to 64 patterns of at most 1024 characters in .worktreeinclude.")
+    for raw in text.lines() {
+        let n = raw.len()
+        if n > 0 && raw.byte(n - 1) == '\r' { n -= 1 }
+        while n > 0 && raw.byte(n - 1) == ' ' && (n < 2 || raw.byte(n - 2) != '\\') { n -= 1 }
+        if n == 0 || raw.starts_with("#") { continue }
+        let item = raw[..n]
+        if result.len() >= 64 || std.text.char_count(item) > 1024 { fail invalid }
+        for i in 0..n { if item.byte(i) < 32 || item.byte(i) == 127 { fail invalid } }
+        result.push(item.clone())
+    }
+    result
+}
+
+priv fn eligible(root: str, path: str, remaining: u64) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { pi.agents.Failure } {
+    real_parents(root, path)?
+    let info = std.sys.Fs.lstat(std.path.join(root, path)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        err => fail io(err),
+    }
+    if info.kind != .File { return .None }
+    if info.len > remaining { fail error("workspace_include_limit", ".worktreeinclude matches more than 64 MiB.") }
+    .Some(info)
+}
+
+pub fn includes(g: Git, baseline: str) -> Vec<str> needs { IO } fails { pi.agents.Failure } {
+    let file = std.path.join(g.root, ".worktreeinclude")
+    let input = std.sys.Fs.read_regular_bounded_nofollow(file, 65536) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return [],
+        e => fail error("workspace_include", "Cannot read .worktreeinclude (regular file, at most 64 KiB). ${e.kind.message()}"),
+    }
+    let filters = patterns(input.into_str() ?? fail error("workspace_include", "Expected UTF-8 patterns."))?
+    if filters.is_empty() { return [] }
+    let command: Vec<str> = ["ls-files", "--others", "--ignored", "-z"]
+    for filter in filters { command.push("--exclude=$filter") }
+    let matched = g.fields(move command)?
+    let existing: Set<str> = Set.new()
+    for name in move g.fields(["ls-tree", "-rz", "--name-only", baseline.clone()])? {
+        let _ = existing.insert(move name)
+    }
+    let result: Vec<str> = []
+    let remaining = INCLUDE_LIMIT
+    for path in move matched {
+        if existing.contains(path) || path.ends_with("/") { continue }
+        let info = eligible(g.root, path, remaining)? ?? continue
+        if result.len() == 256 { fail error("workspace_include_limit", ".worktreeinclude matches more than 256 regular files.") }
+        remaining -= info.len
+        result.push(move path)
+    }
+    result
+}
+
+pub fn copy_included(source: str, target: str, paths: Vec<str>) needs { std.sys.Fs } fails { pi.agents.Failure } {
+    let remaining = INCLUDE_LIMIT
+    for path in paths {
+        let info = eligible(source, path, remaining)? ?? continue
+        real_parents(target, path)?
+        let dest = std.path.join(target, path)
+        if (try std.sys.Fs.lstat(dest)).is_ok() { continue }
+        let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(source, path), remaining) catch { e => fail io(e) }
+        remaining -= data.len()
+        pi.ensure_parent(dest) catch { e => fail io(e) }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(dest), .CreateNew, info.mode.to_u32() & 0o777) catch { e => fail io(e) }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data.view_of()) catch { e => fail io(e) }
+    }
+}
+
+test "local file patterns retain escaped trailing spaces" {
+    let list = patterns("# skip\n.env   \r\na\\ \n")?
+    assert list.len() == 2 && list[0] == ".env" && list[1] == "a\\ "
+    assert (try patterns("x\0y")) is .Err(_)
+}

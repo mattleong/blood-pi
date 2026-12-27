@@ -1,0 +1,103 @@
+namespace pi
+
+priv fn sign_in_url(text: str) -> bool {
+    mcp.trusted_url(text)
+}
+
+priv fn offer_url(url: str, open: bool, code: str = "", manual: bool = false)
+    needs { Login, std.sys.Env, std.sys.Fs, std.sys.Process } fails { Problem } {
+    if !sign_in_url(url) { fail problem("Invalid authorization URL.") }
+    let launch = Login.authorize(LoginPage { url: url.clone(), code: code.clone(), manual })?
+    if launch && open { let _ = open_login_page(url) }
+}
+
+priv fn open_login_page(url: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    for name in ["open", "xdg-open"] {
+        let path = std.sys.which(name, .BinaryOnly) ?? continue
+        let cmd = std.sys.command(path)
+        cmd.args = [url.clone()]
+        cmd.timeout_ns = 3000000000
+        let result = std.sys.Process.run(cmd) ?? continue
+        if result.status == .Code(0) { return true }
+    }
+    false
+}
+
+priv fn await_login(until: u64) needs { std.sys.Clock, Login } fails { Problem } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return }
+        let _ = Login.reply()?
+        std.sys.Clock.sleep(std.time.millis(std.num.min(50, (until - now) / 1000000 + 1).to_i64()))
+    }
+}
+
+priv fn device_login(client: OAuthClient, browser: bool) -> std.json.Value needs { Runtime, Login } fails { Problem } {
+    let codex = client.provider == "openai-codex"
+    let fields: Vec<(str, str)> = [("client_id", client.client_id.clone())]
+    if !codex && !client.scopes.is_empty() { fields.push(("scope", client.scopes.clone())) }
+    if client.provider == "xai" { fields.push(("referrer", "pi")) }
+    let info = auth_payload(auth_http(oauth_post(client, client.device, move fields))?)?
+    let code = required_field(info, "user_code")?
+    for c in code.chars() { if c < 32 || c > 126 { fail problem("Invalid device code.") } }
+    let device = required_field(info, if codex { "device_auth_id" } else { "device_code" })?
+    let url = if codex { "https://auth.openai.com/codex/device" } else {
+        wire.text(info, "verification_uri_complete", wire.text(info, "verification_uri", wire.text(info, "verification_url")))
+    }
+    offer_url(url, browser, code)?
+    let limit = std.num.min(3600, wire.count(info, "expires_in", 900))
+    let deadline = std.sys.Clock.now() + 1000000000 * limit
+    let parsed = std.num.parse_u64(wire.text(info, "interval")) ?? 5
+    let interval = std.num.min(300, std.num.max(1, wire.count(info, "interval", parsed)))
+    loop {
+        await_login(std.num.min(deadline, std.sys.Clock.now() + interval * 1000000000))?
+        if std.sys.Clock.now() >= deadline { fail problem("Device flow timed out.") }
+        let request = if codex {
+            http.Request.json("https://auth.openai.com/api/accounts/deviceauth/token",
+                wire.object([("device_auth_id", wire.string(device)), ("user_code", wire.string(code))]))
+        } else {
+            form_request(client.token, [
+                ("grant_type", DEVICE_GRANT.clone()), ("client_id", client.client_id.clone()), ("device_code", device.clone()),
+            ])
+        }
+        let response = auth_http(move request)?
+        if codex && response.head.status is 403 | 404 { continue }
+        let reply = std.json.Value.parse(response.body) ?? fail problem("Invalid device authorization response.")
+        let reason = wire.text(reply, "error", wire.text(wire.field(reply, "error"), "code"))
+        match reason {
+            "authorization_pending" => continue,
+            "slow_down" => { interval = std.num.min(300, interval + 5); continue },
+            "access_denied" | "authorization_declined" => fail problem("Device authorization denied."),
+            "expired_token" | "code_expired" => fail problem("Device flow timed out."),
+            "" if response.head.success() => {},
+            _ => fail problem("Device authorization failed (HTTP ${response.head.status})."),
+        }
+        if codex {
+            let grant = Authorization {
+                verifier: required_field(reply, "code_verifier")?,
+                redirect: "https://auth.openai.com/deviceauth/callback",
+            }
+            return exchange_code(client, required_field(reply, "authorization_code")?, grant)?
+        }
+        return token_result(client, reply)?
+    }
+}
+
+priv fn oauth_login(id: str, browser: bool, gateway: str) -> std.json.Value needs { Runtime, Login } fails { Problem } {
+    let client = oauth_client(id, gateway)?
+    if client.provider == "github-copilot" {
+        client.enterprise = enterprise_domain(Login.ask("GitHub Enterprise URL/domain (blank for github.com)", false)?)?
+        if !client.enterprise.is_empty() {
+            client.device = "https://${client.enterprise}/login/device/code"
+            client.token = "https://${client.enterprise}/login/oauth/access_token"
+        }
+    }
+    if !client.device.is_empty() && (!browser || client.authorize.is_empty() && client.provider != "radius") {
+        return device_login(client, browser)?
+    }
+    if client.provider == "radius" {
+        let config = auth_payload(auth_http(http.Request { url: "${client.gateway}/v1/oauth" })?)?
+        client.authorize = required_field(config, "authorizationEndpoint")?
+    }
+    browser_login(move client, browser)?
+}

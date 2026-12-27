@@ -1,0 +1,173 @@
+namespace pi.previews
+
+priv fn path_label(p: Policy, path: str) -> str {
+    if !p.cwd.is_empty() {
+        if path == p.cwd { return "." }
+        if path.starts_with("${p.cwd}/") { return path[p.cwd.len() + 1..].clone() }
+    }
+    if !p.home.is_empty() && path.starts_with("${p.home}/") { return "~${path[p.home.len()..]}" }
+    path.clone()
+}
+
+priv fn read_range(args: std.json.Value) -> str {
+    let limit = numeric_arg(args, "limit") ?? 0
+    let start = read_start(args)
+    if start > 9007199254740991 { return "" }
+    if limit > 0 && limit - 1 <= 9007199254740991 - start { return ":$start-${start + limit - 1}" }
+    if numeric_arg(args, "offset").is_some() { ":$start" } else { "" }
+}
+
+priv fn matches_count(text: str) -> str {
+    if text.trim() == "No matches found" { return "0 matching lines" }
+    let hit = regex.Matcher.compile(r#"^.+:[1-9]\d*: "#, .{}) ?? return ""
+    let context = regex.Matcher.compile(r#"^.+-[1-9]\d*- "#, .{}) ?? return ""
+    let count: u64 = 0
+    for line in text.lines() {
+        if line == "--" { continue }
+        let yes = regex.is_match(hit, line)
+        if yes == regex.is_match(context, line) { return "" }
+        if yes { count += 1 }
+    }
+    if count == 0 { "" } else { counted(count, "matching line") }
+}
+
+priv fn listing_count(e: Entry, body: str) -> str {
+    if e.state != .Ok || reported_limit(e) != 0 || pi.wire.flag(e.details, "linesTruncated") ||
+        pi.wire.flag(pi.wire.field(e.details, "truncation"), "truncated") { return "" }
+    if e.renderer == .Grep { return matches_count(body) }
+    let text = body.trim_end()
+    if text == "(empty directory)" { return "empty" }
+    if text == "No files found matching pattern" { return "0 matches" }
+    let count: u64 = 0
+    let notice = false
+    for row in text.lines() {
+        let entry = row.trim()
+        if entry.is_empty() { continue }
+        notice = entry.starts_with("[") && entry.ends_with("]")
+        count += 1
+    }
+    if count == 0 || notice { return "" }
+    let n = pi.grouped_count(count)
+    if e.renderer == .List { return if count == 1 { "1 entry" } else { "$n entries" } }
+    if count == 1 { "1 match" } else { "$n matches" }
+}
+
+priv fn search_label(e: Entry, file: str, detailed: bool) -> str {
+    let pattern = pi.wire.text(e.args, "pattern")
+    if pattern.is_empty() && e.renderer == .Find { pattern = "*" }
+    if e.renderer == .Grep && detailed && !pattern.is_empty() {
+        pattern = if pi.wire.flag(e.args, "literal") { "\"$pattern\"" } else { "/$pattern/" }
+    }
+    let location = if file.is_empty() { "." } else { file.clone() }
+    "$pattern in $location"
+}
+
+priv fn path_facts(mut s: Summary, e: Entry, text: str) {
+    let args = e.args
+    let file = if e.file.is_empty() { pi.wire.text(args, "file_path", pi.wire.text(args, "path")) } else { e.file.clone() }
+    s.subject = file.clone()
+    s.narrow = std.path.file_name(file) ?? ""
+    match e.renderer {
+        .Read => {
+            let range = read_range(args)
+            s.subject.push(range)
+            if !s.narrow.is_empty() { s.narrow.push(range) }
+            if range.is_empty() && e.state == .Ok && e.text_only &&
+                !pi.wire.flag(pi.wire.field(e.details, "truncation"), "truncated") && e.details.get_view("imageUnsupportedByModel").is_none() {
+                s.fact(counted(lines_of(text), "line"))
+                s.has_body = true
+            }
+        },
+        .Write => {
+            if e.state == .Ok {
+                match e.comparison {
+                    .Unknown => s.issue(.Info, "Diff unavailable: previous contents unknown"),
+                    .Unavailable(reason) => s.issue(.Info, "Diff unavailable", "Diff skipped: $reason"),
+                    .Limit(reason) => {
+                        s.fact(if reason == "complex rewrite" { "diff skipped: complexity" } else { "diff skipped: size" })
+                        s.has_body = true
+                    },
+                    .Compared => {
+                        if e.diff is .Some(diff) {
+                            if diff.is_empty() { s.fact("no changes") }
+                            else { s.fact(changes(diff)) }
+                        }
+                    },
+                    .New => {},
+                }
+            }
+        },
+        .Edit => {
+            if e.state == .Ok && e.diff is .Some(diff) { s.fact(changes(diff)) }
+            else if e.state == .Ok {
+                let n = if args.get_view("edits") is .Some(.List { items }) { items.len() } else { 1 }
+                s.fact(counted(n, "edit"))
+                s.issue(.Info, "Diff unavailable")
+            } else if e.state == .Running && e.diff is .Some(diff) { s.fact(changes(diff)) }
+        },
+        .Grep | .Find | .List => {
+            if e.renderer == .List {
+                s.action = "list"
+                if file.is_empty() { s.subject = "." }
+            } else {
+                if e.renderer == .Grep { s.action = "search" }
+                s.subject = search_label(e, file, false)
+                s.narrow = pi.wire.text(args, "pattern")
+            }
+            s.fact(e.counter)
+            if e.renderer == .Grep {
+                s.field("Glob", pi.wire.text(args, "glob"))
+                let n = numeric_arg(args, "context") ?? 0
+                if n > 0 { s.field("Context", "$n") }
+                if pi.wire.flag(args, "ignoreCase") { s.field("Ignore case", "yes") }
+                if pi.wire.flag(args, "literal") { s.field("Literal", "yes") }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Tool calls saved before Pi's schema coercion can still contain numeric
+/// strings. Project those with the same bounds as their validated form.
+pub fn numeric_arg(args: std.json.Value, key: str) -> Option<u64> {
+    let value = args.get_view(key) ?? return .None
+    let number = if value is .Str(raw) { std.num.parse_f64(raw.trim()) ?? return .None }
+        else { value.as_f64() ?? return .None }
+    if !number.is_finite() || number < 0.0 || number > 9007199254740991.0 { return .None }
+    if key != "offset" && number != number.floor() { return .None }
+    .Some(number.floor().to_u64())
+}
+
+pub fn read_start(args: std.json.Value) -> u64 { std.num.max(1, numeric_arg(args, "offset") ?? 1) }
+
+priv fn preview_labels(mut s: Summary, e: Entry) {
+    if e.invalid.is_some() { return }
+    match e.renderer {
+        .Bash | .Read | .Image | .Program | .Search | .Session => s.facts.clear(),
+        .Task => { s.facts.clear(); notice_fact(mut s, e) },
+        .Mcp | .Resource | .Resources | .Templates => preview_remote(mut s, e),
+        .Grep | .Find | .List => {
+            s.facts.clear()
+            if e.renderer == .Grep {
+                s.subject = pi.tui.line(search_label(e, e.file, true))
+                let glob = pi.wire.text(e.args, "glob")
+                if !glob.is_empty() { s.fact(glob); s.fields = [pair.clone() for pair in s.fields if pair.0 != "Glob"] }
+            }
+            if numeric_arg(e.args, "limit") is .Some(limit) { s.fact("limit $limit") }
+        },
+        .Write => {
+            s.facts.clear()
+            if e.args.get_view("content") is .Some(.Str(code)) {
+                s.fact(pi.plugins.display_bytes(code.len()))
+                s.fact(counted(lines_of(code), "line"))
+            }
+        },
+        .Edit => {
+            let n = if e.diff is .Some(diff) { Delta.read(diff).hunks }
+                else if e.args.get_view("edits") is .Some(.List { items }) { items.len() } else { 1 }
+            if e.state == .Ok && e.diff.is_none() { s.facts = ["no diff"] }
+            else if n > 0 { s.facts.insert(0, counted(n, "hunk")) ?? return }
+        },
+        _ => {},
+    }
+}

@@ -1,0 +1,157 @@
+namespace pi
+
+priv fn image_hints(mut library: Library) {
+    library.snippets.insert("openai_image", "Generate or edit raster images via OpenAI Codex subscription auth.")
+    library.guidelines.insert("openai_image", [r##"In codemode, show the image with image(result.image) and pass only metadata to text(), console, return, or store(): the image's base64 data floods the context."##])
+}
+
+priv fn openai_model(a: Agent) -> str {
+    if a.selected is .Some(i) { a.registry.models[i].key() } else { "no model" }
+}
+
+priv fn openai_speed(mut a: Agent, speed: openai.Tier) -> str needs { Runtime } fails { Problem } {
+    let before = a.native.openai.images()
+    let config = openai.save(a.config, "desiredActive", .Some(speed.value()))?
+    if speed != a.native.openai.speed { ws.Sessions.forget(a.session.header.id) }
+    a.native.openai.speed = speed
+    a.native.openai.settings = .Some(config)
+    if before != a.native.openai.images() { a.rebuild_tools()? }
+    speed.status(openai_model(a))
+}
+
+priv fn openai_setting(mut a: Agent, key: str, raw: str) -> str needs { Runtime } fails { Problem } {
+    if key == "fast.enabled" { return openai_speed(mut a, openai.Tier.input(raw)?)? }
+    let fields = openai.preferences()
+    let index = fields.find_index { f => f.key == key } ?? fail problem("Unknown OpenAI setting $key. See /openai settings help.")
+    let field = fields[index]
+    let value = field.parse(raw)?
+    if key == "image.defaultModel" && value is .Some(.Str(id)) && (id.len() > 256 || tui.line(id) != id) {
+        fail problem("Expected a valid image fallback model.")
+    }
+    let before = a.native.openai.images()
+    let config = openai.save(a.config, key, value)?
+    let label = field.show(openai.get(config.document(a.native.openai.speed), key))
+    a.native.openai.settings = .Some(config)
+    if before != a.native.openai.images() { a.rebuild_tools()? }
+    "Saved ${field.label} · $label"
+}
+
+priv fn openai_text(mut a: Agent, args: str) -> str needs { Runtime, Interaction } fails { Problem } {
+    let (cmd, rest) = split_word(args)
+    if cmd is "fast" | "ultrafast" {
+        let mode: openai.Tier = if cmd == "fast" { .Priority } else { .Ultrafast }
+        let next = if a.native.openai.speed == mode { openai.Tier.Normal } else { mode }
+        return openai_speed(mut a, next)?
+    }
+    if cmd == "image" {
+        if rest.is_empty() { fail problem("Usage: /openai image <prompt>") }
+        let result = image_tool(mut a, "", wire.object([("prompt", .Str(rest))]))?
+        let emitted: Vec<ai.Message> = []
+        save_message(mut a, mut emitted, .Custom {
+            custom_type: "openai-image", content: result.output.content, display: true,
+            details: result.output.details, timestamp: milliseconds(),
+        })?
+        return "Image generated."
+    }
+    if cmd == "settings" {
+        if rest is "" | "status" | "help" {
+            let model = openai_model(a)
+            let text = a.native.openai.show(model, rest == "help")
+            if rest != "help" { text.push("\n\n${openai.diagnostics(a, model)}") }
+            return text
+        }
+        let (key, value) = split_word(rest)
+        return openai_setting(mut a, key, value)?
+    }
+    "/openai fast | ultrafast | usage | image <prompt> | settings"
+}
+
+priv fn image_tool(mut a: Agent, id: str, args: std.json.Value) -> tools.Outcome
+    needs { Runtime, Interaction } fails { Problem } {
+    let settings = a.native.openai.settings.clone() ?? fail problem("Better OpenAI is disabled.")
+    let deadline = openai.Deadline.start(settings.image.timeout_ms)
+    let p = openai.ImageParams.resolve(args, settings.image, openai_model(a))?
+    let account = openai.Account.read(a.registry.auth)?
+    let paths = a.config.paths.clone()
+    let target: openai.ImageTarget = if id.is_empty() { .Command(a.native.widgets.issue()) } else { .Tool(id.clone()) }
+    let events = std.sync.Channel.new<Update>(16)
+    defer events.release()
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let result = scope {
+        let task = fork {
+            provide { Progress.Pipe(events.sink(), cancel.share()) } {
+                try openai.create(target, p, account, paths, deadline)
+            }
+        }
+        let sent = try pump(mut a, events, cancel, args)
+        let result = task.join_ok()
+        (sent, result)
+    }
+    if target is .Command(ticket) && a.native.widgets.update(openai.IMAGE_WIDGET, ticket, "") is .Some(clear) {
+        Interaction.present(clear)?
+    }
+    result.0?
+    if a.aborted || a.shutting_down { fail problem("Image request was aborted.") }
+    result.1?
+}
+
+priv fn openai_command(mut a: Agent, args: str) needs { Runtime, Interaction } fails { Problem } {
+    let (cmd, _) = split_word(args)
+    let owns_phase = a.phase == .Idle && cmd is "image" | "usage"
+    if owns_phase {
+        a.aborted = false
+        a.phase = .Executing
+    }
+    let result = try run_openai_command(mut a, args)
+    if owns_phase { a.phase = .Idle }
+    result?
+}
+
+priv fn run_openai_command(mut a: Agent, args: str) needs { Runtime, Interaction } fails { Problem } {
+    let (cmd, _) = split_word(args)
+    if cmd != "usage" {
+        let message = openai_text(mut a, args)?
+        Interaction.present(.Notify { message })?
+        return
+    }
+    let config = a.native.openai.settings ?? return
+    sync_credentials(mut a.registry.auth)?
+    if !openai.eligible(a, config.usage) {
+        Interaction.present(.Notify { message: "Switch to an OpenAI subscription model to see usage" })?
+        return
+    }
+    let model = openai_model(a)
+    let auth = a.registry.auth.clone()
+    let env = std.sys.Env.snapshot()
+    let events = std.sync.Channel.new<Update>(1)
+    defer events.release()
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    let value = scope {
+        let task = fork {
+            provide { std.sys.Env.Fixed(env.clone()), Progress.Pipe(events.sink(), cancel.share()) } {
+                openai.usage(auth)
+            }
+        }
+        let sent = try pump(mut a, events, cancel, .Null)
+        let result = task.join_ok()
+        sent?
+        result
+    }
+    if a.aborted || a.shutting_down { fail problem("Usage request was aborted.") }
+    let (message, level) = match value {
+        .Current { sample, .. } => (sample.details(milliseconds()), "info"),
+        .Unavailable { reason, .. } => ("Usage unavailable: $reason", "warning"),
+    }
+    if openai_model(a) != model { return }
+    openai.Subscriptions.manual(model, move value)
+    Interaction.present(.Notify { message, level })?
+}
+
+pub fn Panel.quota(mut p: Panel) {
+    p.footer.custom.quotas.clear()
+    if p.quota_meter.quota is .Some(quota) { p.footer.custom.quotas.push(quota.clone()) }
+    p.footer_width = 0
+    p.dirty = true
+}

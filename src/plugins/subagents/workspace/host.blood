@@ -1,0 +1,91 @@
+namespace pi
+
+priv fn revise_agent(mut a: Agent, policy: agents.Policy, s: workspace.Space, op: workspace.Operation, mut d: workspace.Details)
+    -> str needs { Runtime, Interaction } fails { agents.Failure } {
+    let branch = agents.Branch { saved: a.session.file.is_some() }
+    let record = s.record
+    let role = if record.role.is_empty() { ("profile", record.profile.name()) } else { ("agent", record.role.clone()) }
+    let launch = wire.object([
+        (role.0, .Str(role.1)), ("task", wire.string(op.message)), ("context", .Str("fresh")), ("isolation", .Str("worktree")),
+    ])
+    let card = launch_child(mut a, policy, mut branch, launch, .Some(s.clone()), op.rebase)?
+    d.successor_run_id = card.who.id.clone()
+    if op.rebase { d.rebased = .Some(true); d.conflict_count = .Some(card.conflicts) }
+    a.native.agents.started = true
+    a.native.agents.watching = true
+    if card.workspace is .Some(info) { agents.Supervisor.update_workspace(info) }
+    "Revision assigned to ${card.who.id} in workspace ${record.workspace_id}. Conflicts: ${card.conflicts}. Review the new proposal after it settles."
+}
+
+priv fn ensure_idle(s: workspace.Space, root: str) needs { agents.Supervisor, workspace.Writers } fails { agents.Failure } {
+    let busy = agents.failure("workspace_process_unsettled", "Wait for all work in this checkout to finish first.")
+    if workspace.Writers.busy(s.dir) { fail busy }
+    for c in move agents.Supervisor.cards(root) {
+        if c.state.finished() { continue }
+        if c.who.id == s.record.run_id || !c.cwd.is_empty() && workspace.overlaps(s.dir, c.cwd) { fail busy }
+    }
+}
+
+priv fn workspace_action(mut a: Agent, policy: agents.Policy, args: std.json.Value)
+    -> tools.Outcome needs { Runtime, Interaction } fails { agents.Failure } {
+    if a.native.caller.child() || !a.tool_parent.is_empty() {
+        fail agents.failure("workspace_unauthorized", "Only the main model can operate on worktrees.")
+    }
+    let op = workspace.Operation.parse(args)?
+    if op.action == "list" { return workspace.list(a.config.paths, a.native.caller)? }
+    let g = workspace.Git.repository(a.config.paths.cwd)?
+    let base = a.config.paths.global(workspace.ROOT)
+    workspace.private_dir(base)?
+    let operation = workspace.operation_lock(base, op.workspace_id)?
+    defer std.sys.Fs.close_quiet(move operation)
+    let s = workspace.Space.read(base, op.workspace_id, g.root)?
+    if op.action != "discard" && (s.record.status.done() || s.record.status is .Creating | .Integrating) {
+        fail agents.failure("workspace_finished", "This workspace can only be discarded.")
+    }
+    ensure_idle(s, a.native.caller.root)?
+    let guard: Option<workspace.Lock> = if op.action == "revise" { .None } else { s.guard_worker(a.config.paths.agent)? }
+    defer { if guard is .Some(lock) { lock.release() ?? () } }
+    s.ensure_owner(a.native.caller.root)?
+    let d = workspace.Details { operation: op.action.clone(), workspace_id: op.workspace_id.clone() }
+    if agents.Supervisor.read(a.native.caller.root, s.record.run_id) is .Some(receipt) {
+        d.writer_name = kernel.clipped(receipt.card.name, 80)
+    }
+    if op.action == "revise" {
+        s.verify(g)?
+        let msg = revise_agent(mut a, policy, s, op, mut d)?
+        return d.output(move msg)
+    }
+    let job = workspace.Job.Manage { space: s, git: g, agent_dir: a.config.paths.agent.clone(), operation: op, details: d }
+    let answer = workspace_task(mut a, move job, policy.hooks)?
+    let .Complete { binding, result } = move answer else { fail workspace_mismatch() }
+    agents.Supervisor.update_workspace(binding)
+    result
+}
+
+priv fn workspace_mismatch() -> agents.Failure { agents.failure("workspace_internal", "Unexpected workspace response.") }
+
+priv fn workspace_task(mut a: Agent, move job: workspace.Job, hooks: agents.Hooks)
+    -> workspace.Answer needs { Runtime, Interaction } fails { agents.Failure } {
+    let env = std.sys.Env.snapshot()
+    let events = std.sync.Channel.new<Update>(1)
+    defer events.release()
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    scope {
+        let task = fork {
+            provide { std.sys.Env.Fixed(env.clone()), Progress.Pipe(events.sink(), cancel.share()) } { try job.perform(hooks) }
+        }
+        let sent = try pump(mut a, events, cancel, .Null)
+        let response = task.join_ok()
+        let result = response?
+        if sent is .Err(err) {
+            match result {
+                .Created(tree) => workspace.abandon(tree, hooks),
+                .Rebased { space, undo } => undo.restore(space) catch { e => std.sys.Stdio.eprintln(e.message) },
+                .Complete { binding, .. } => agents.Supervisor.update_workspace(binding),
+            }
+            fail agents.failure("workspace_interrupted", err.message)
+        }
+        result
+    }
+}

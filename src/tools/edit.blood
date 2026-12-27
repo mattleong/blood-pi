@@ -1,0 +1,90 @@
+namespace pi.tools
+
+@derive(std.Json)
+pub struct Write {
+    pub path: str,
+    pub content: str,
+}
+
+/// Opening the destination in place preserves existing permissions and hard links.
+priv fn replace_contents(path: str, contents: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    std.sys.Fs.write_all(file, contents) catch {
+        err => {
+            std.sys.Fs.close_quiet(move file)
+            fail err
+        },
+    }
+    std.sys.Fs.close(move file)?
+}
+
+pub fn write(paths: pi.Paths, args: Write) -> Output needs { std.sys.Fs } fails { pi.Problem } {
+    require_path(args.path)?
+    let path = paths.resolve(args.path)
+    pi.ensure_parent(path) catch { e => fail pi.io_problem(e) }
+    replace_contents(path, args.content) catch {
+        std.sys.IoError { kind: .IsDir, .. } => fail pi.problem("EISDIR: illegal operation on a directory, open '$path'"),
+        e => fail pi.io_problem(e),
+    }
+    Output.text("Successfully wrote to ${args.path}")
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Replacement {
+    pub old_text: str,
+    pub new_text: str,
+}
+
+@derive(std.Json)
+pub struct Edit {
+    pub path: str,
+    pub edits: Vec<Replacement>,
+}
+
+pub fn Edit.prepare(input: std.json.Value) -> Edit fails { pi.Problem } {
+    let path = pi.wire.text(input, "path")
+    let raw = pi.wire.field(input, "edits")
+    if raw is .Str(s) {
+        raw = std.json.Value.parse(s) ?? fail pi.problem("Expected a JSON array of edits.")
+    }
+    let edits: Vec<Replacement> = match raw {
+        .Null => [],
+        .Object { .. } => [decode<Replacement>("edit", raw)?],
+        _ => decode<Vec<Replacement>>("edit", raw)?,
+    }
+    if input.get_view("oldText").is_some() && input.get_view("newText").is_some() {
+        edits.push(decode<Replacement>("edit", input)?)
+    }
+    if edits.is_empty() { fail pi.problem("Edit tool input is invalid. edits must contain at least one replacement.") }
+    Edit { path, edits }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct EditDiff {
+    pub diff: str,
+    pub patch: str,
+    pub first_changed_line: u64,
+}
+
+pub fn edit(paths: pi.Paths, args: Edit) -> Output needs { std.sys.Fs, pi.Progress } fails { pi.Problem } {
+    check_cancel()?
+    let candidate = locate(paths, args.path, .Edit)?
+    let path = candidate.path
+    if candidate.kind == .Dir { fail pi.problem("EISDIR: illegal operation on a directory, read") }
+    let bytes = std.sys.Fs.read(path) catch { e => fail pi.io_problem(e) }
+    check_cancel()?
+    let raw = std.text.from_utf8_lossy(bytes.view_of())
+    let bom = if raw.starts_with("﻿") { "﻿" } else { "" }
+    let base = raw[bom.len()..].clone()
+    let updated = args.apply(base, .Some(candidate.spelling.clone()))?
+    let details = edit_diff(candidate.spelling, lf(base), lf(updated))
+    let final_text = "$bom$updated"
+    check_cancel()?
+    replace_contents(path, final_text) catch { e => fail pi.io_problem(e) }
+    Output {
+        details: .Some(pi.wire.value(details)),
+        ..Output.text("Successfully replaced ${args.edits.len()} block(s) in ${candidate.spelling}.")
+    }
+}

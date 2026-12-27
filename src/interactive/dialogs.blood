@@ -1,0 +1,116 @@
+namespace pi
+
+/// Bind the hint at the same point as the input handler so a reloaded
+/// keymap cannot leave the picker advertising an inactive shortcut.
+priv fn binding_hints(keys: tui.Bindings, actions: Vec<(str, str)>) -> str {
+    let hints: Vec<str> = []
+    for (action, description) in actions {
+        if action.is_empty() { hints.push(description.clone()); continue }
+        let label = shortcut(keys, action)
+        if !label.is_empty() { hints.push("${key_text(label)} $description") }
+    }
+    std.text.join(hints, " · ")
+}
+
+pub fn Panel.choose(mut p: Panel, move menu: tui.Menu) -> tui.Decision needs { tui.Console } fails { Problem } {
+    loop {
+        let decision = p.step_menu(mut menu)?
+        if !(decision is .Pending) { return decision }
+    }
+}
+
+pub fn Panel.step_menu(mut p: Panel, mut menu: tui.Menu, wait: u64 = 100) -> tui.Decision needs { tui.Console } fails { Problem } {
+    if p.exiting { return .Cancel }
+    let size = p.tty.size()
+    if menu.dirty || size != p.size {
+        if menu.hint.is_empty() && !menu.instructions.is_empty() {
+            menu.hint = binding_hints(p.keys, menu.instructions)
+        }
+        let rows = menu.rows(p.theme, size)
+        p.modal(.{ rows, cursor: .{ y: 1 } })?
+        menu.dirty = false
+    }
+    let input = p.read(wait)? ?? return .Pending
+    menu.dirty = true
+    menu.handle(input, p.keys, size.columns)
+}
+
+priv struct TextEntry {
+    title: str,
+    field: tui.Editor,
+    masked: bool,
+    dirty: bool = true,
+}
+
+priv fn text_entry(title: str, initial: str = "", masked: bool = false) -> TextEntry {
+    let field = tui.Editor.new()
+    field.reset(initial)
+    TextEntry { title: title.clone(), field, masked }
+}
+
+priv fn step_entry(mut entry: TextEntry, mut p: Panel, wait: u64) -> tui.Decision
+    needs { tui.Console } fails { Problem } {
+    if p.exiting { return .Cancel }
+    let size = p.tty.size()
+    if entry.dirty || size != p.size {
+        let columns = size.columns
+        let line = p.theme.paint("border", std.text.repeat("─", columns))
+        let rows: Vec<str> = [line.clone(), p.theme.paint("accent", tui.clip(tui.line(entry.title), columns)), ""]
+        let field = entry.field.render(columns, std.num.max(1, size.rows / 2), .{ hardware: p.hardware, masked: entry.masked })
+        let cursor = field.cursor
+        cursor.y += rows.len()
+        rows.append_move(move field.rows)
+        rows.push("")
+        let hint = binding_hints(p.keys, [("tui.input.submit", "to confirm"), ("tui.select.cancel", "to cancel")])
+        rows.push(p.theme.paint("dim", tui.clip(hint, columns)))
+        rows.push(line)
+        p.modal(.{ rows, cursor })?
+        entry.dirty = false
+    }
+    let input = p.read(wait)? ?? return .Pending
+    let key = input.name()
+    if key == "eof" || p.keys.matches("tui.select.cancel", key) { return .Cancel }
+    if p.keys.matches("tui.input.submit", key) { return .Accept { key: entry.field.value() } }
+    entry.dirty = entry.field.handle(input, p.keys, size.columns)
+    .Pending
+}
+
+pub fn Panel.ask(mut p: Panel, title: str, initial: str, masked: bool) -> Option<str>
+    needs { tui.Console } fails { Problem } {
+    let entry = text_entry(title, initial, masked)
+    loop {
+        match step_entry(mut entry, mut p, 100)? {
+            .Pending => {},
+            .Accept { key, .. } => return .Some(key),
+            _ => return .None,
+        }
+    }
+}
+
+pub fn Panel.question(mut p: Panel, query: ui.Query) -> std.json.Value needs { tui.Console } fails { Problem } {
+    match query {
+        .Confirm { title, .. } => p.tty.program.block(.Permission, title),
+        .Input { title, .. } | .Editor { title, .. } | .Select { title, .. } => p.tty.program.block(.Question, title),
+        .GetEditorText => return .Str(p.editor.value()),
+    }
+    defer p.tty.program.unblock()
+    match query {
+        .GetEditorText => .Str(p.editor.value()),
+        .Input { title, placeholder } => {
+            let label = if placeholder.is_empty() { title.clone() } else { "$title ($placeholder)" }
+            wire.value(p.ask(label, "", false)?)
+        },
+        .Editor { title, prefill } => wire.value(p.ask(title, prefill, false)?),
+        .Confirm { title, message } => {
+            let menu = tui.Menu.new([tui.Choice.item("yes", "Yes"), tui.Choice.item("no", "No")], "$title  $message")
+            menu.searchable = false
+            let answer = p.choose(move menu)?
+            .Bool(answer is .Accept { key: "yes", .. })
+        },
+        .Select { title, options } => {
+            let choices = [tui.Choice.item(s, s) for s in options]
+            if p.choose(tui.Menu.new(move choices, title))? is .Accept { key, .. } { return .Str(key.clone()) }
+            .Null
+        },
+    }
+}

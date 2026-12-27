@@ -1,0 +1,139 @@
+namespace pi
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct McpGrant {
+    pub server_url: str,
+    @std.Json(omit_empty) pub client_information: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub tokens: Option<std.json.Value> = .None,
+    @std.Json(omit_empty) pub tokens_expire_at: Option<u64> = .None,
+    @std.Json(omit_empty) pub discovery: Option<McpDiscovery> = .None,
+}
+
+priv fn mcp_url(server: mcp.Server) -> std.url.Url fails { Problem } {
+    if !server.config.supports_oauth() { fail problem("${server.name} does not use MCP OAuth.") }
+    std.url.parse(server.config.url) ?? fail problem("Invalid server URL.")
+}
+
+priv fn grant_key(name: str, url: std.url.Url) -> str { "mcp__${mcp.normalized(name)}|${url.href()}" }
+
+priv fn read_grant(doc: std.json.Value, name: str, url: std.url.Url) -> McpGrant {
+    let canonical = url.href()
+    let empty = McpGrant { server_url: canonical.clone() }
+    let item = doc.get(grant_key(name, url)) ?? doc.get(canonical) ?? return empty
+    let grant = std.json.decode<McpGrant>(item.encode()) ?? return empty
+    let parsed = std.url.parse(grant.server_url) ?? return empty
+    if parsed.href() == canonical { grant } else { empty }
+}
+
+/// Remember which sign-in was refused, without retaining an extra copy of
+/// the credential. A login from a different process can unblock this session.
+pub fn grant_revision(server: mcp.Server) -> str needs { std.sys.Fs } {
+    let url = mcp_url(server) ?? return ""
+    let doc = read_object(server.auth_file) ?? return ""
+    let tokens = read_grant(doc, server.name, url).tokens ?? return ""
+    std.enc.hex_32(std.crypto.sha256(tokens.encode()))
+}
+
+priv fn write_grant(file: str, doc: std.json.Value, name: str, url: std.url.Url, grant: Option<McpGrant>)
+    needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let key = grant_key(name, url)
+    let states = wire.without(wire.without(doc, url.href()), key)
+    if grant is .Some(record) { states = wire.overlay(states, wire.object([(key, wire.value(record))])) }
+    replace_secret(file, states)?
+}
+
+priv fn save_grant(file: str, name: str, url: std.url.Url, grant: Option<McpGrant>)
+    needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    ensure_parent(file) catch { e => fail io_problem(e) }
+    try {
+        std.sys.Fs.with_lock("$file.blood-lock", .Exclusive) {
+            write_grant(file, read_object(file)?, name, url, grant)?
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail problem("$path: ${kind.message()}"),
+        _ => ?,
+    }
+}
+
+pub fn mcp_client(options: std.json.Value) -> Option<std.json.Value>
+    needs { std.sys.Env, std.sys.Process } fails { Problem } {
+    let id = wire.text(options, "clientId")
+    if id.is_empty() { return .None }
+    let secret = mcp.env_value(wire.text(options, "clientSecret"), "MCP client secret")?
+    .Some(wire.object([("client_id", .Str(id)), ("client_secret", .Str(secret))]))
+}
+
+priv fn auth_method(info: std.json.Value, metadata: std.json.Value) -> str {
+    let supported = wire.items(wire.field(metadata, "token_endpoint_auth_methods_supported"))
+    let hint = wire.text(info, "token_endpoint_auth_method")
+    if hint is "client_secret_basic" | "client_secret_post" | "none"
+        && (supported.is_empty() || supported.contains(wire.string(hint))) { return hint }
+    if wire.text(info, "client_secret").is_empty() { return "none" }
+    if supported.is_empty() || supported.contains(.Str("client_secret_basic")) { return "client_secret_basic" }
+    if supported.contains(.Str("client_secret_post")) || !supported.contains(.Str("none")) { return "client_secret_post" }
+    "none"
+}
+
+pub fn McpGrant.exchange(mut grant: McpGrant, info: std.json.Value, move fields: Vec<(str, str)>)
+    -> str needs { pi.http.Routing, std.sys.Clock, std.sys.Process } fails { Problem } {
+    let d = grant.discovery.clone() ?? fail problem("Missing MCP authorization metadata.")
+    let endpoint = d.endpoint("token_endpoint", "token")?
+    if d.resource_metadata is .Some(meta) {
+        let server = std.url.parse(grant.server_url) ?? fail problem("Invalid server URL.")
+        fields.push(("resource", mcp_resource(meta, server)?))
+    }
+    let id = required_field(info, "client_id")?
+    let secret = wire.text(info, "client_secret")
+    let method = auth_method(info, d.metadata())
+    if method != "client_secret_basic" { fields.push(("client_id", id.clone())) }
+    if method != "none" && secret.is_empty() { fail problem("MCP authorization requires a client secret.") }
+    if method == "client_secret_post" { fields.push(("client_secret", secret.clone())) }
+    let req = form_request(endpoint, move fields)
+    if method == "client_secret_basic" {
+        let auth = std.enc.base64_str("$id:$secret", .Standard)
+        req.header("Authorization", "Basic $auth")
+    }
+    let tokens = auth_payload(auth_http(move req)?)?
+    let access = required_field(tokens, "access_token")?
+    if std.text.lower(wire.text(tokens, "token_type", "bearer")) != "bearer" { fail problem("Unsupported MCP token type.") }
+    if tokens.get_view("refresh_token").is_none() && grant.tokens is .Some(previous) {
+        let refresh = wire.text(previous, "refresh_token")
+        if !refresh.is_empty() { tokens = wire.overlay(tokens, wire.object([("refresh_token", .Str(refresh))])) }
+    }
+    grant.tokens_expire_at = if tokens.get_view("expires_in").is_some() { .Some(expiry(wire.count(tokens, "expires_in"), 0)?) } else { .None }
+    grant.tokens = .Some(move tokens)
+    access
+}
+
+/// Refresh inside the same critical section that reloads and replaces the
+/// record. Another Pi process may already have spent its refresh token.
+pub fn mcp_token(server: mcp.Server, rejected: str = "") -> str
+    needs { pi.http.Routing, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Problem } {
+    let file = server.auth_file
+    if !server.config.supports_oauth() || !(std.sys.Fs.exists(file) ?? false) { return "" }
+    let url = mcp_url(server)?
+    try {
+        std.sys.Fs.with_lock("$file.blood-lock", .Exclusive) {
+            let doc = read_object(file)?
+            let state = read_grant(doc, server.name, url)
+            let .Some(tokens) = state.tokens else { return "" }
+            let access = wire.text(tokens, "access_token")
+            let expired = state.tokens_expire_at is .Some(ts) && ts <= milliseconds() + 30000
+            if expired || !rejected.is_empty() && rejected == "Bearer $access" {
+                let refresh = wire.text(tokens, "refresh_token")
+                if refresh.is_empty() { return "" }
+                let client = server.oauth_client.clone() ?? state.client_information.clone()
+                    ?? fail problem("Sign in with /mcp login ${server.name}.")
+                access = state.exchange(client, [("grant_type", "refresh_token"), ("refresh_token", move refresh)])?
+                write_grant(file, doc, server.name, url, .Some(state))?
+            } else if doc.get_view(url.href()).is_some() {
+                write_grant(file, doc, server.name, url, .Some(state))?
+            }
+            access
+        }?
+    } catch {
+        std.sys.IoError { kind, path } => fail problem("$path: ${kind.message()}"),
+        _ => ?,
+    }
+}

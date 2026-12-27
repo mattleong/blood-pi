@@ -1,0 +1,205 @@
+namespace pi.previews
+
+/// A worktree response surrounds the display payload with model instructions.
+/// Slice only an explicitly bounded receipt and ignore legacy or malformed
+/// spans. The positions are UTF-16 units before terminal sanitization.
+pub fn worktree_body(details: std.json.Value, text: str) -> str {
+    if pi.wire.text(details, "action") != "workspace" || pi.wire.count(details, "version") != 1 { return "" }
+    let span = pi.wire.field(details, "displayContent")
+    let start = pi.wire.count(span, "offset", std.u64.MAX)
+    let length = pi.wire.count(span, "length")
+    if length == 0 || start > text.len() || length > text.len() - start { return "" }
+    let end = start + length
+    let at: u64 = 0
+    let output = ""
+    for ch in text.chars() {
+        if at == end { return output }
+        let width: u64 = if ch > 65535 { 2 } else { 1 }
+        if at < start && at + width > start || at + width > end { return "" }
+        if at >= start { output.push_char(ch) }
+        at += width
+    }
+    if at == end { output } else { "" }
+}
+
+priv fn valid_workspace(d: pi.workspace.Details) -> bool {
+    let total = d.workspace_count
+    if total is .Some(n) && (d.listed_count ?? 0) > n { return false }
+    if (d.adoptable_count ?? 0) > (total ?? 0) { return false }
+    if d.unavailable_count.is_some() && (d.operation != "list" || (d.unavailable_count ?? 0) > (total ?? 0)) { return false }
+    if d.operation == "list" { return true }
+    if d.workspace_id.is_empty() { return false }
+    if d.operation is "discard" | "revise" { return true }
+    if d.revision_id.is_empty() { return false }
+    if d.operation == "review" {
+        let count = d.total_chars ?? return false
+        let start = d.offset ?? return false
+        if d.next_offset is .Some(next) { return next > start && next <= count }
+        return start <= count
+    }
+    if d.preparation_id.is_empty() { return false }
+    d.operation == "prepare" || d.operation == "apply" && d.changed_path_count.is_some() && d.testing is "untested" | "parent-tested"
+}
+
+priv fn workspace_listing(mut s: Summary, d: pi.workspace.Details, home: str) {
+    s.state = .Info
+    let lost = d.unavailable_count ?? 0
+    let adopt = d.adoptable_count ?? 0
+    if d.workspace_count is .Some(total) && d.listed_count is .Some(listed) {
+        if total == 0 { s.fact("No worktrees") }
+        else if listed < total { s.fact("$listed of ${counted(total, "worktree")}") }
+        else { s.fact(counted(total, "worktree")) }
+    } else { s.fact("worktree metadata") }
+    if lost > 0 {
+        s.fact("$lost unreadable")
+        s.issue(.Warning, "Some worktree records are unreadable; ownership and cleanup are unknown",
+            "Incomplete worktree metadata: some recovery records are missing, invalid, or unreadable. Their ownership, source identity, and cleanup are unknown; manual recovery is required.")
+    }
+    if adopt > 0 {
+        s.fact("$adopt adoptable")
+        let text = if adopt == 1 { "A worktree from an ended session can be adopted" }
+            else { "$adopt worktrees from ended sessions can be adopted" }
+        s.issue(.Info, text, "They belong to sessions that have ended; this session can take one over or discard it.")
+    }
+    for i in 0..std.num.min(d.entries.len(), 32) {
+        let item = d.entries[i]
+        let text = "${pi.wire.text(item, "workspaceId")}: ${pi.wire.text(item, "status")}"
+        let orphan = pi.wire.text(item, "orphan")
+        if orphan == "adoptable" { text.push(" · adoptable") }
+        else if orphan == "discard-only" { text.push(" · discard only") }
+        let revision = pi.wire.text(item, "revisionId")
+        if !revision.is_empty() { text.push(" · revision $revision") }
+        let cwd = pi.wire.text(item, "sourceCwd")
+        if !cwd.is_empty() { text.push(" · ${pi.tui.display_path(cwd, home)}") }
+        s.record(text)
+    }
+}
+
+priv fn workspace_warnings(mut s: Summary, d: pi.workspace.Details) {
+    for i in 0..std.num.min(12, d.warnings.len()) {
+        s.issue(.Warning, d.warnings[i].message, d.warnings[i].detail)
+    }
+}
+
+priv fn workspace_status(mut s: Summary, d: pi.workspace.Details, home: str) {
+    match d.operation {
+        "list" => workspace_listing(mut s, d, home),
+        "review" => {
+            s.state = .Info
+            let start = d.offset ?? 0
+            if d.next_offset is .Some(end) {
+                let position = if start == 0 { "first" } else { "next" }
+                s.fact("$position review page, more to read")
+                s.issue(.Info, "More review pages to read", "This page ends at character $end of ${d.total_chars ?? 0}.")
+            } else { s.fact(if start == 0 { "whole review" } else { "last review page" }) }
+        },
+        "prepare" => {
+            s.fact("ready to test")
+            s.issue(.Info, "Prepared a combined tree for testing", "It combines the proposal with the current edits.")
+            workspace_warnings(mut s, d)
+        },
+        "apply" => {
+            s.fact("${counted(d.changed_path_count ?? 0, "file")} applied")
+            workspace_warnings(mut s, d)
+            if d.testing == "parent-tested" {
+                s.fact("tested")
+                s.issue(.Info, "Applied the tested preparation", "The combined tree was prepared and tested before it was applied.")
+            } else {
+                s.fact("untested")
+                s.issue(.Info, "The change wasn't tested", "It was prepared and applied in one step, without running tests.")
+            }
+        },
+        "revise" => {
+            s.issue(.Info, "The writer is revising its proposal", "A new run makes the next revision; earlier reviews and preparations no longer apply.")
+            if d.rebased ?? false {
+                let n = d.conflict_count ?? 0
+                if n == 0 { s.fact("rebased") }
+                else {
+                    s.fact("rebased with ${counted(n, "conflict")}")
+                    let label = if n == 1 { "One file has" } else { "$n files have" }
+                    s.issue(.Warning, "$label merge conflicts for the writer to resolve",
+                        "The rebase rebuilt the writer's tree from current parent files and reapplied its changes; these files kept conflict markers. The writer was asked to resolve them first.")
+                }
+            }
+            s.fact("revision requested")
+        },
+        "discard" => s.fact("discarded"),
+        _ => {},
+    }
+}
+
+priv fn workspace_summary(mut s: Summary, e: Entry, text: str, home: str) {
+    let op = pi.tui.line(pi.wire.text(e.args, "action"))
+    if !(op is "list" | "review" | "prepare" | "apply" | "revise" | "discard") { op = "" }
+    let title = if op.is_empty() { "writer worktree" } else { "writer worktree $op" }
+    let p = AgentPanel { title }
+    s.action = match op { "list" => "worktree inspect", "" => "worktree", _ => "worktree $op" }
+    if e.state == .Error {
+        rejected_agent(mut s, e.details, text, op, "the proposed changes")
+        let id = pi.wire.text(e.args, "workspaceId")
+        if !id.is_empty() { s.record("Requested worktree $id") }
+        s.set_panel(move p)
+        return
+    }
+    if e.state == .Ok {
+        if pi.wire.count(e.details, "version") == 1 && pi.wire.text(e.details, "action") == "workspace" &&
+            (try std.json.decode<pi.workspace.Details>(e.details.encode())) is .Ok(data) &&
+            data.operation == op && valid_workspace(data) {
+            s.subject = data.writer_name.clone()
+            workspace_status(mut s, data, home)
+            let summary = std.text.join(s.facts, " · ")
+            p.row(summary, "muted", .Preview)
+            if s.issues.is_empty() { s.observation = capitalize_label(summary) }
+            if !data.workspace_id.is_empty() { s.record("Worktree ${data.workspace_id}") }
+            if !data.revision_id.is_empty() { s.record("Revision ${data.revision_id}") }
+            if !data.preparation_id.is_empty() { s.record("Preparation ${data.preparation_id}") }
+            if !data.prepared_cwd.is_empty() { s.record("Test cwd: ${pi.tui.display_path(data.prepared_cwd, home)}") }
+            else if op == "prepare" { s.record(text) }
+            if !data.successor_run_id.is_empty() { s.record("Revised by run ${data.successor_run_id}") }
+        } else {
+            s.state = .Unconfirmed
+            s.issue(.Warning, "The worktree result could not be verified")
+        }
+    }
+    if op == "revise" {
+        let message = pi.wire.text(e.args, "message")
+        if !message.is_empty() {
+            p.row("Message", "accent", .Expanded)
+            p.words(message, .Expanded)
+        }
+        if pi.wire.flag(e.args, "rebase") { p.row("Requested rebase", "muted", .Expanded) }
+    }
+    s.set_panel(move p)
+}
+
+test "worktree display spans retain unicode and exclude instructions and partial characters" {
+    let d = std.json.Value.parse(r#"{"version":1,"action":"workspace","displayContent":{"offset":5,"length":6}}"#)?
+    assert worktree_body(d, "hide 🧪test private") == "🧪test"
+    assert worktree_body(d, "hide🧪test private") == ""
+    assert worktree_body(.Null, "private") == ""
+}
+
+/// The second half of a compound receipt often carries the decision the
+/// caller needs next. Choose the whole label, then a shorter equivalent.
+pub fn Summary.fit_worktree(mut s: Summary, cells: u64, time: str) {
+    if s.facts.is_empty() { return }
+    let target = if s.subject.is_empty() { 0 } else { pi.tui.width(s.subject) + 1 }
+    let reserved = pi.tui.width(s.action) + 8 + target + (if time.is_empty() { 0 } else { pi.tui.width(time) + 3 })
+    let room = cells - std.num.min(cells, reserved)
+    let label = std.text.join(s.facts, " · ")
+    if pi.tui.width(label) <= room { return }
+    let short: Vec<str> = []
+    if s.action == "worktree review" {
+        if label.ends_with("more to read") {
+            short.push(label.replace("review page", "page"))
+            short.push("more to read")
+        } else if label == "last review page" { short.push("last page") }
+    } else if s.action == "worktree revise" {
+        if label.starts_with("rebased") { short.push("rebased · revision requested") }
+        short.push("revision requested")
+    } else if s.action == "worktree apply" { short.push(s.facts[s.facts.len() - 1].clone()) }
+    s.facts.clear()
+    for candidate in short {
+        if pi.tui.width(candidate) <= room { s.fact(candidate); return }
+    }
+}

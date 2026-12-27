@@ -1,0 +1,70 @@
+namespace pi.clipboard
+
+/// One editor owns a paste. A new request or session invalidates an old
+/// reply even if the system process is still finishing.
+priv struct Slot {
+    generation: u64 = 0,
+    pending: Vec<Query> = [],
+    completed: Option<Content> = .None,
+}
+
+pub shareable service Reader {
+    fn start(move plan: Vec<Query>) -> u64
+    fn take(ticket: u64) -> Vec<Query>
+    fn publish(ticket: u64, move content: Content)
+    fn poll(ticket: u64) -> Option<Content>
+    fn cancel(ticket: u64)
+    fn stale(ticket: u64) -> bool
+}
+
+priv fn release(move slot: std.sync.Mutex<Slot>) { let _ = std.sync.Mutex.into_inner(move slot) }
+
+pub layer Reader.Local: Reader needs { pi.kernel.Dispatcher } {
+    let slot: std.sync.Mutex<Slot> = std.sync.Mutex.new<Slot>(Slot {})
+    defer release(move slot)
+    fn start(move plan: Vec<Query>) -> u64 {
+        let ticket = slot.with { mut state =>
+            state.generation += 1
+            state.pending = move plan
+            state.completed = .None
+            state.generation
+        }
+        pi.kernel.Dispatcher.schedule(.Clipboard(ticket))
+        ticket
+    }
+    fn take(ticket: u64) -> Vec<Query> {
+        slot.with { mut state =>
+            if state.generation == ticket { std.mem.take(mut state.pending) } else { [] }
+        }
+    }
+    fn publish(ticket: u64, move content: Content) {
+        slot.with { mut state =>
+            if state.generation == ticket { state.completed = .Some(move content) }
+        }
+        pi.kernel.Dispatcher.notify()
+    }
+    fn poll(ticket: u64) -> Option<Content> {
+        slot.with { mut state =>
+            if state.generation != ticket { return .Some(.Empty) }
+            std.mem.take(mut state.completed)
+        }
+    }
+    fn stale(ticket: u64) -> bool { slot.with { mut state => state.generation != ticket } }
+    fn cancel(ticket: u64) {
+        slot.with { mut state =>
+            if state.generation == ticket { state = Slot { generation: ticket + 1 } }
+        }
+    }
+}
+
+priv layer Request(ticket: u64): pi.Progress needs { Reader } {
+    fn send(move _update: pi.Update) {}
+    fn cancelled() -> bool { Reader.stale(ticket) }
+}
+
+pub fn worker(ticket: u64) needs { Reader, std.sys.Process, std.sys.Clock } {
+    let value = provide { Request(ticket) } {
+        read(Reader.take(ticket)) catch { e => Content.Error(e.message.clone()) }
+    }
+    Reader.publish(ticket, move value)
+}

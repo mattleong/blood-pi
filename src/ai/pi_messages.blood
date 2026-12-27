@@ -1,0 +1,83 @@
+namespace pi.ai
+
+/// The Pi protocol retains the system entries and tool changes at their
+/// original positions. Consumers with one system prompt use Transcript.system.
+pub fn Transcript.ordered(t: Transcript) -> Vec<Message> {
+    let rows: Vec<Message> = []
+    if t.updates.is_empty() && (!t.system.is_empty() || !t.tools.is_empty()) {
+        rows.push(.System(System { content: t.system.clone(), tools_added: t.tools.clone(), timestamp: 0 }))
+    }
+    let next: u64 = 0
+    for i in 0..t.messages.len() + 1 {
+        while next < t.updates.len() && t.updates[next].0 <= i {
+            rows.push(.System(t.updates[next].1.clone()))
+            next += 1
+        }
+        if i < t.messages.len() { rows.push(t.messages[i].clone()) }
+    }
+    rows
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GatewayOptions {
+    @std.Json(omit_empty) session_id: str,
+    @std.Json(omit_empty) reasoning: Option<Thinking>,
+    @std.Json(omit_empty) max_tokens: Option<u64>,
+    @std.Json(omit_empty) temperature: Option<f64>,
+    @std.Json(omit_empty) cache_retention: Option<CacheRetention>,
+}
+
+pub fn pi_messages_request(m: Model, t: Transcript, key: pi.Credential) -> pi.http.Request fails { pi.Problem } {
+    if key.secret.is_empty() { fail pi.problem("No API key provided for provider \"${m.provider}\"") }
+    let options = GatewayOptions {
+        session_id: t.session_id.clone(), max_tokens: t.max_tokens, temperature: t.temperature,
+        reasoning: if t.level == .Off { .None } else { .Some(t.level) },
+        cache_retention: if t.cache_retention == .Short { .None } else { .Some(t.cache_retention) },
+    }
+    let context = pi.wire.object([("messages", pi.wire.value(t.ordered()))])
+    let payload = pi.wire.object([
+        ("model", pi.wire.string(m.id)), ("context", context), ("options", pi.wire.value(options)),
+    ])
+    m.request(m.endpoint("/messages"), move payload, key, t)
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct GatewayEnd {
+    reason: Stop,
+    response_id: str = "",
+    response_model: str = "",
+    provider_thinking_level: str = "",
+    usage: Usage = Usage {},
+    error_message: str = "",
+    rewrite: Option<std.json.Value> = .None,
+}
+
+pub fn pi_messages_event(mut s: Stream, data: std.json.Value) -> bool
+    needs { pi.Progress, std.sys.Clock } fails { pi.Problem } {
+    match pi.wire.text(data, "type") {
+        "start" => { s.start(); true },
+        "done" | "error" => {
+            let result = std.json.decode<GatewayEnd>(data.encode()) catch { e => fail pi.problem(e.format()) }
+            s.stop(result.reason)
+            s.message.response_id = move result.response_id
+            s.message.response_model = move result.response_model
+            s.message.provider_thinking_level = move result.provider_thinking_level
+            s.message.usage = move result.usage
+            s.message.error_message = move result.error_message
+            if result.rewrite is .Some(impact) {
+                s.message.diagnostics.push(pi.wire.object([
+                    ("type", .Str("pi_messages_rewrite")), ("timestamp", pi.wire.number(pi.milliseconds())),
+                    ("details", impact.clone()),
+                ]))
+            }
+            false
+        },
+        _ => {
+            let delta = std.json.decode<Delta>(data.encode()) catch { e => fail pi.problem(e.format()) }
+            s.apply(move delta)?
+            true
+        },
+    }
+}

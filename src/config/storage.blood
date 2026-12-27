@@ -1,0 +1,52 @@
+namespace pi
+
+/// Pi's FileAuthStorageBackend uses proper-lockfile, including for the
+/// model store. The canonical file's sibling .lock directory is the mutex.
+/// A linear handle ties its lifetime to one read/modify/write operation.
+priv linear struct StoreLock {
+    file: str,
+    directory: str,
+    owner: std.sys.Stat,
+}
+
+priv fn unlock_store(move guard: StoreLock) needs { std.sys.Fs } {
+    let StoreLock { directory, owner, .. } = move guard
+    let current = std.sys.Fs.lstat(directory) ?? return
+    if current.kind == .Dir && current.file_id() == owner.file_id() {
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(directory)) ?? ()
+    }
+}
+
+priv fn lock_store(path: str) -> StoreLock needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    provide { Progress.Quiet } { wait_for_store(path, 30000)? }
+}
+
+priv fn wait_for_store(path: str, timeout_ms: u64) -> StoreLock
+    needs { std.sys.Fs, std.sys.Clock, Progress } fails { Problem } {
+    let target = std.sys.Fs.resolve(path) catch { e => fail io_problem(e) }
+    ensure_parent(target) catch { e => fail io_problem(e) }
+    let directory = "$target.lock"
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let backoff: i64 = 4
+    loop {
+        if Progress.cancelled() { fail problem("Waiting for Pi's lock was cancelled.") }
+        match try std.sys.Fs.create_dir_mode(directory, 0o700) {
+            .Ok(_) => {
+                let owner = std.sys.Fs.lstat(directory) catch { e => fail io_problem(e) }
+                return StoreLock { file: target, directory, owner }
+            },
+            .Err(std.sys.IoError { kind: .Exists, .. }) => {},
+            .Err(e) => fail io_problem(e),
+        }
+        if std.sys.Clock.now() >= deadline { fail problem("Timed out waiting for Pi's lock on $path.") }
+        if (try std.sys.Fs.lstat(directory)) is .Ok(stat) {
+            if stat.kind != .Dir { fail problem("Unexpected lock file at $directory.") }
+            if stat.modified.ns < std.sys.Clock.wall().ns - 30_000_000_000 {
+                // Only an empty directory qualifies. Never recurse or follow a link.
+                if (try std.sys.Fs.remove_os(std.path.OsPath.from_str(directory))).is_ok() { continue }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(backoff))
+        backoff = std.num.min(128, backoff * 2)
+    }
+}

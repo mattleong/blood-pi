@@ -1,0 +1,125 @@
+namespace pi
+
+priv fn launch_child(mut a: Agent, policy: agents.Policy, mut branch: agents.Branch, raw: std.json.Value, existing: Option<workspace.Space> = .None, rebase: bool = false)
+    -> agents.Card needs { Runtime, Interaction } fails { agents.Failure } {
+    let parent = a.native.caller.clone()
+    let req = agents.Request.parse(raw, policy, parent)?
+    let scripted = !a.tool_parent.is_empty()
+    let choice = agents.plan(a, mut branch, req, policy, parent)?
+    admit_child(mut a, policy, req, choice, scripted, existing, rebase) catch {
+        err => {
+            err.selected = .Some(agents.ResolvedStart { profile: req.profile, choice })
+            fail err
+        },
+    }
+}
+
+/// A denial after route selection still identifies the candidate on the
+/// saved card. Admission never retries a call already issued to a provider.
+priv fn admit_child(mut a: Agent, policy: agents.Policy, req: agents.Request, picked: agents.RouteChoice, scripted: bool,
+                     existing: Option<workspace.Space>, rebase: bool) -> agents.Card needs { Runtime, Interaction } fails { agents.Failure } {
+    let parent = a.native.caller.clone()
+    agents.guard(picked.access, parent, scripted)?
+    let choice = picked.clone()
+    if parent.child() {
+        if req.isolation == .Some(.Worktree) { fail agents.failure("workspace_nested_writer_unsupported", "Only the main agent may start worktree writers.") }
+        choice.isolation = .SharedCheckout
+    }
+    let unique = uuid() catch { err => fail agents.failure("id_unavailable", err.message) }
+    let id = "agent-${unique[0..8]}${unique[9..11]}"
+    let child = agents.Caller {
+        id, parent: parent.id.clone(), root: parent.root.clone(), epoch: 1,
+        depth: parent.depth + 1, scripted: scripted || parent.scripted, access: choice.access,
+    }
+    let card = agents.Card {
+        who: child, name: req.name.clone(), started: milliseconds(), profile: req.profile, role: req.role.clone(),
+        choice: choice.clone(), task: req.task.clone(),
+    }
+    if policy.host == "rex" && a.options.mode == .Interactive && std.sys.Env.var_non_empty("REX_BLOCK").is_some() &&
+        (choice.access == .Writer || !choice.model.starts_with("llama.cpp/")) {
+        card.pane.state = .Available
+    }
+    let who = agents.Supervisor.reserve(parent, policy.limits, move card)?
+    errdefer agents.Supervisor.abandon(who.ticket)
+    let space: Option<workspace.Space> = if existing.is_some() { existing.clone() }
+        else if choice.isolation == .Worktree {
+            let job = workspace.Job.Create { paths: a.config.paths.clone(), who: who.clone(), request: req.clone() }
+            let answer = workspace_task(mut a, move job, policy.hooks)?
+            let .Created(tree) = move answer else { fail workspace_mismatch() }
+            .Some(move tree)
+        }
+        else { .None }
+    errdefer { if existing.is_none() && space is .Some(tree) { workspace.abandon(tree, policy.hooks) } }
+    if a.shutting_down || a.aborted { fail agents.failure("start_cancelled", "Launch cancelled.") }
+    let cwd = if space is .Some(tree) { tree.cwd() } else { a.config.paths.cwd.clone() }
+    if choice.access == .Writer { workspace.Writers.enter(parent.root, a.config.paths.agent, cwd, who.ticket)? }
+    errdefer { if choice.access == .Writer { workspace.Writers.leave(who.ticket) ?? () } }
+    let job = build_child(mut a, who, policy, req, choice, cwd) catch { err => fail agents.failure("start_failed", err.message) }
+    let host: Option<agents.Parent> = if !a.native.agents.started && !parent.child() {
+        .Some(agents.Parent { latest: a.session.latest_reply(), busy: a.phase != .Idle })
+    } else { .None }
+    if space is .Some(tree) {
+        let active = tree.clone()
+        let undo: Option<workspace.Rebuild> = .None
+        errdefer {
+            if existing.is_some() { tree.recover(undo) catch { err => std.sys.Stdio.eprintln(err.message) } }
+        }
+        let binding = {
+            errdefer job.release()
+            if rebase {
+                let change = workspace.Job.Rebase { space: active, run_id: who.id.clone() }
+                let answer = workspace_task(mut a, move change, policy.hooks)?
+                let .Rebased { space: next, undo: rebuilt } = move answer else { fail workspace_mismatch() }
+                active = move next
+                if !rebuilt.conflicts.is_empty() {
+                    let files = std.text.join(rebuilt.conflicts, "\n")
+                    job.prompt.text.push("\n\nResolve these merge conflicts before continuing. Conflict markers may remain in the following files:\n$files")
+                }
+                undo = .Some(move rebuilt)
+            }
+            if a.shutting_down || a.aborted { fail agents.failure("start_cancelled", "Launch cancelled.") }
+            if existing.is_some() { workspace.reopen(mut active, who)? }
+            active.binding()
+        }
+        job.agent.native.agents.workspace = .Some(move binding)
+        let card = agents.Supervisor.issue(who.ticket, move job, move host)?
+        if undo is .Some(change) { card.conflicts = change.conflicts.len() }
+        return card
+    }
+    agents.Supervisor.issue(who.ticket, move job, move host)?
+}
+
+priv fn agent_start(mut a: Agent, policy: agents.Policy, call: str, args: std.json.Value)
+    -> tools.Outcome needs { Runtime, Interaction } fails { agents.Failure } {
+    if !wire.only_keys(args, ["agents"]) { fail agents.failure("invalid_start", "Pass only the agents array.") }
+    let .Some(.List { items: launches }) = args.get_view("agents") else {
+        fail agents.failure("invalid_start", "Expected 1 to 32 launch requests.")
+    }
+    if launches.len() == 0 || launches.len() > 32 { fail agents.failure("invalid_start", "Expected 1 to 32 launch requests.") }
+    let branch = agents.Branch { saved: a.session.file.is_some() || a.native.caller.child() }
+    let enabled = a.native.agents.worktrees
+    let batch = agents.Starts {}
+    let report = a.tool_parent.is_empty() && Interaction.tool_updates()
+    for i in 0..launches.len() {
+        a.poll() catch { err => fail agents.failure("start_cancelled", err.message) }
+        if a.shutting_down || a.aborted {
+            batch.failed(i, launches[i], agents.failure("start_cancelled", "Launch cancelled."))
+        } else {
+            match move try launch_child(mut a, policy, mut branch, launches[i]) {
+                .Err(err) => batch.failed(i, launches[i], err),
+                .Ok(card) => {
+                    a.native.agents.started = true
+                    a.native.agents.watching = true
+                    if card.workspace.is_some() { a.native.agents.worktrees = true }
+                    batch.started(i, launches[i], card)
+                },
+            }
+        }
+        if report { batch.progress(a, call, args, launches) }
+    }
+    if !enabled && a.native.agents.worktrees {
+        a.rebuild_tools() catch { err => fail agents.failure("workspace_tool_unavailable", err.message) }
+    }
+    let slots = agents.Supervisor.slots(a.native.caller)
+    batch.outcome(slots, policy.limits)
+}

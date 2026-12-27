@@ -1,0 +1,86 @@
+namespace pi.tools
+
+/// Generate display rows and patch hunks from one edit script. Computing
+/// a second script for the patch can align repeated lines differently.
+priv struct Hunk {
+    priv body: str = "",
+    priv removed: u64 = 0,
+    priv added: u64 = 0,
+    priv before: u64 = 0,
+    priv after: u64 = 0,
+}
+
+priv fn Hunk.add(mut hunk: Hunk, run: diff.Edit, index: u64, marker: str, line: str, missing_newline: bool) {
+    if hunk.body.is_empty() {
+        hunk.before = run.a_start + index
+        hunk.after = run.b_start + index
+    }
+    hunk.body.push(marker)
+    hunk.body.push(line)
+    hunk.body.push("\n")
+    if missing_newline { hunk.body.push("\\ No newline at end of file\n") }
+    if run.op != .Insert { hunk.removed += 1 }
+    if run.op != .Delete { hunk.added += 1 }
+}
+
+priv fn Hunk.flush(mut hunk: Hunk, mut patch: str) {
+    if hunk.body.is_empty() { return }
+    let a = if hunk.removed == 0 { hunk.before } else { hunk.before + 1 }
+    let b = if hunk.added == 0 { hunk.after } else { hunk.after + 1 }
+    patch.push("@@ -$a,${hunk.removed} +$b,${hunk.added} @@\n")
+    patch.push(hunk.body)
+    hunk.body.clear()
+    hunk.removed = 0
+    hunk.added = 0
+}
+
+priv fn render_changes(path: str, before: str, after: str, context: u64, unified: bool) -> EditDiff {
+    let old = before.split("\n")
+    let new = after.split("\n")
+    let width = "${std.num.max(old.len(), new.len())}".len()
+    let rows: Vec<str> = []
+    let patch = if unified { "--- $path\n+++ $path\n" } else { "" }
+    let hunk = Hunk {}
+    let first: u64 = 0
+    let runs = diff.diff_lines(before, after)
+    for i in 0..runs.len() {
+        let run = runs[i]
+        let (marker, start, count) = match run.op {
+            .Equal => (" ", run.a_start, run.a_len),
+            .Delete => ("-", run.a_start, run.a_len),
+            .Insert => ("+", run.b_start, run.b_len),
+        }
+        if run.op != .Equal && first == 0 { first = run.b_start + 1 }
+        let skipped = false
+        for j in 0..count {
+            if run.op == .Equal && (i == 0 || j >= context) && (i + 1 == runs.len() || count - j > context) {
+                if !skipped {
+                    rows.push(" ${std.text.repeat(" ", width)} ...")
+                    hunk.flush(mut patch)
+                    skipped = true
+                }
+                continue
+            }
+            let row = marker.clone()
+            let n = start + j
+            std.text.push_u64_pad_start(mut row, n + 1, width, std.text.Char(' '))
+            row.push(" ")
+            let added = run.op == .Insert
+            let line = if added { new[n] } else { old[n] }
+            row.push(line)
+            if unified { hunk.add(run, j, marker, line, n + 1 == if added { new.len() } else { old.len() }) }
+            rows.push(move row)
+        }
+    }
+    hunk.flush(mut patch)
+    EditDiff { diff: std.text.join(rows, "\n"), patch, first_changed_line: first }
+}
+
+pub fn change_lines(before: str, after: str, context: u64) -> (str, u64) {
+    let output = render_changes("", before, after, context, false)
+    (output.diff, output.first_changed_line)
+}
+
+pub fn edit_diff(path: str, before: str, after: str, context: u64 = 4) -> EditDiff {
+    render_changes(path, before, after, context, true)
+}

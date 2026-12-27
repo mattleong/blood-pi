@@ -1,0 +1,174 @@
+namespace pi
+
+priv const PREAMBLE: str = "You are a coding assistant running inside blood pi, a coding agent harness. Help users inspect files, run commands, and modify code."
+
+priv fn documentation(dir: str) -> str {
+    let text = r#"blood pi documentation (read only when asked about this harness):
+- Main documentation: {dir}/README.md
+- Additional docs: {dir}/docs
+- Examples: {dir}/examples
+- See docs/cosmic.md for the native tools, docs/tui.md for themes and keybindings, docs/configuration.md for providers, resources, and environment variables, docs/sdk.md for SDK integrations, docs/mcp.md for MCP and docs/codemode.md for the scripting environment.
+- Before implementing harness changes, read the relevant docs and examples in full, following related cross-references."#
+    text.replace("{dir}", dir)
+}
+
+priv fn snippet(name: str) -> str {
+    match name {
+        "read" => "Read file contents",
+        "bash" => "Execute bash commands (ls, grep, find, etc.)",
+        "edit" => "Make precise file edits with exact text replacement, including multiple disjoint edits in one call",
+        "write" => "Create or overwrite files",
+        "powershell" => "Execute PowerShell commands",
+        "grep" => "Search file contents for patterns (respects .gitignore)",
+        "find" => "Find files by glob pattern (respects .gitignore)",
+        "ls" => "List directory contents",
+        _ => "",
+    }
+}
+
+priv fn rules(names: Vec<str>, library: Library) -> str {
+    let rows: Vec<str> = []
+    if !names.contains("grep") && !names.contains("find") && !names.contains("ls") {
+        if names.contains("powershell") {
+            let shell = if names.contains("bash") { "bash or PowerShell" } else { "PowerShell" }
+            rows.push("- Use $shell for file operations like listing, searching, and finding files")
+        } else if names.contains("bash") { rows.push("- Use bash for file operations like ls, rg, find") }
+    }
+    for name in names {
+        if library.guidelines.get_view(name) is .Some(lines) {
+            for i in 0..lines.len() {
+                let line = lines[i]
+                if !rows.contains("- $line") { rows.push("- $line") }
+            }
+            continue
+        }
+        match name {
+            "read" => rows.push("- Use read to examine files instead of cat or sed."),
+            "bash" | "powershell" => {
+                let line = "- You can inspect PI_* environment variables for current model and session details."
+                if !rows.contains(line) { rows.push(line) }
+            },
+            "edit" => {
+                rows.push("- Use edit for targeted changes. Batch changes to one file in a single call.")
+                rows.push("- Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.")
+            },
+            "write" => rows.push("- Use write only for new files or complete rewrites."),
+            _ => {},
+        }
+    }
+    rows.push("- Be concise in your responses")
+    rows.push("- Show file paths clearly when working with files")
+    std.text.join(rows, "\n")
+}
+
+priv fn skill_xml(text: str) -> str { escape_html(text).replace("&#39;", "&apos;") }
+
+priv fn skills_prompt(entries: Vec<Resource>, names: Vec<str>, indirect: bool) -> str {
+    let reader = if names.contains("read") { "Use the read tool to load" }
+        else if names.contains("bash") { "Use bash to load" }
+        else if indirect { "Load" }
+        else { return "" }
+    let rows: Vec<str> = [
+        "The following skills provide specialized instructions for specific tasks.",
+        "$reader a skill's file when the task matches its description.",
+        "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.",
+        "", "<available_skills>",
+    ]
+    for skill in entries {
+        if skill.kind != .Skill || skill.hidden { continue }
+        rows.push("  <skill>")
+        rows.push("    <name>${skill_xml(skill.name)}</name>")
+        rows.push("    <description>${skill_xml(skill.description)}</description>")
+        rows.push("    <location>${skill_xml(skill.path)}</location>")
+        rows.push("  </skill>")
+    }
+    if rows.len() == 5 { return "" }
+    rows.push("</available_skills>")
+    std.text.join(rows, "\n")
+}
+
+priv fn section(mut system: ai.System, name: str, content: str) {
+    if content.is_empty() { return }
+    let value = if name == "preamble" { content.clone() } else { "<$name>\n$content\n</$name>" }
+    system.sections.insert(name.clone(), .Some(value))
+}
+
+pub fn Library.system(library: Library, cwd: str, model: ai.Model, active: Vec<ai.Tool>, timestamp: u64, indirect: bool = false) -> ai.System {
+    let names = [tool.name.clone() for tool in active]
+    let system = prompt_sections(library, cwd, model, names, timestamp, indirect)
+    system.tools_added = active.clone()
+    system
+}
+
+priv fn prompt_sections(library: Library, cwd: str, model: ai.Model, names: Vec<str>, timestamp: u64, indirect: bool) -> ai.System {
+    let system = ai.System { timestamp }
+    if !library.custom_prompt.is_empty() { section(mut system, "preamble", library.custom_prompt) }
+    else {
+        section(mut system, "preamble", PREAMBLE)
+        let bullets: Vec<str> = []
+        for name in names {
+            let description = library.snippets.get(name) ?? snippet(name)
+            if !description.is_empty() { bullets.push("- $name: $description") }
+        }
+        let list = if bullets.is_empty() { "(none)" } else { std.text.join(bullets, "\n") }
+        section(mut system, "tools", "$list\n\nAdditional tools may be available.")
+        section(mut system, "rules", rules(names, library))
+        section(mut system, "docs", documentation(library.docs_root))
+    }
+    section(mut system, "addendum", std.text.join(library.append, "\n\n"))
+    if !library.project_context.is_empty() {
+        let blocks: Vec<str> = ["Project-specific instructions and guidelines:"]
+        for (path, content) in library.project_context {
+            blocks.push("<project_instructions path=\"$path\">\n$content\n</project_instructions>")
+        }
+        section(mut system, "project_context", std.text.join(blocks, "\n\n"))
+    }
+    section(mut system, "skills", skills_prompt(library.entries, names, indirect))
+    let detail = if model.name == model.id { "provider: ${model.provider}" } else { "id: ${model.id}, provider: ${model.provider}" }
+    section(mut system, "model", "You are powered by the model ${model.name} ($detail).")
+    section(mut system, "cwd", cwd.replace("\\", "/"))
+    system
+}
+
+/// Output validation and script namespaces are local execution details.
+/// The transcript records the interface visible to the model.
+priv fn same_declaration(left: ai.Tool, right: ai.Tool) -> bool {
+    left.name == right.name && left.description == right.description && left.parameters == right.parameters &&
+        left.constrained_sampling == right.constrained_sampling
+}
+
+priv fn tool_delta(mut update: ai.System, previous: Vec<ai.Tool>, move current: Vec<ai.Tool>) {
+    if previous == current { return }
+    for tool in mut current {
+        tool.scope = ""
+        tool.output_schema = .None
+    }
+    if previous.is_empty() { update.tools_added = move current; return }
+    let next = ai.tool_positions(current)
+    for tool in previous {
+        if next.get_view(tool.name) is .Some(i) && same_declaration(tool, current[i]) { continue }
+        update.tools_removed.push(ai.ToolReference { name: tool.name.clone() })
+    }
+    let before = ai.tool_positions(previous)
+    for tool in move current {
+        if before.get_view(tool.name) is .Some(i) && same_declaration(previous[i], tool) { continue }
+        update.tools_added.push(move tool)
+    }
+}
+
+/// Tool schemas change independently of the stable prompt sections. Only
+/// changed tools need to live on past this turn's system update.
+pub fn system_update(old: ai.System, target: ai.System, move declarations: Option<Vec<ai.Tool>> = .None) -> Option<ai.System> {
+    let tools = move declarations ?? target.tools_added.clone()
+    let update = ai.System { timestamp: target.timestamp }
+    for key in old.sections.keys_view() {
+        if !target.sections.contains(key) { update.sections.insert(key.clone(), .None) }
+    }
+    for key in target.sections.keys_view() {
+        let value = target.sections.get(key) ?? continue
+        if (old.sections.get(key) ?? .None) != value { update.sections.insert(key.clone(), value) }
+    }
+    tool_delta(mut update, old.tools_added, move tools)
+    if update.sections.is_empty() && update.tools_added.is_empty() && update.tools_removed.is_empty() { return .None }
+    .Some(update)
+}

@@ -1,0 +1,144 @@
+namespace pi.tools
+
+priv fn is_plain(name: str) -> bool {
+    for i in 0..name.len() { if name.byte(i) >= 128 { return false } }
+    true
+}
+
+/// Compare case-folded names with punctuation before numbers, and accents
+/// after the base letters. Keep the original string as the display name.
+priv fn filename_key(name: str, parts: Forms) -> str {
+    let folded = std.text.lower(name)
+    let text = if is_plain(folded) { move folded } else { decompose(folded, parts) }
+    let key = ""
+    let marks = ""
+    let punctuation = r##" _-,;:!?.'"()[]{}@*/\&#%`^+<=>|~$"##
+    for c in text.chars() {
+        if c >= 0x300 && c <= 0x36f {
+            marks.push_char(c)
+        } else if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') {
+            key.push_char(c)
+        } else if c < 128 {
+            let order = std.bytes.find_byte(punctuation, 0, punctuation.len(), c.to_u8())
+            key.push_char(std.text.Char(order.to_u32() + 1))
+        } else if c == 'æ' { key.push("ae") }
+        else if c == 'œ' { key.push("oe") }
+        else if c == 'ß' { key.push("ss") }
+        else if c == 'ø' { key.push("o") }
+        else { key.push_char(c) }
+    }
+    key.push("\0")
+    key.push(marks)
+    key
+}
+
+priv fn regular_spaces(name: str) -> str {
+    let result = ""
+    for c in name.chars() {
+        if (c >= 0x2000 && c <= 0x200a) || c is 0xa0 | 0x202f | 0x205f | 0x3000 {
+            result.push(" ")
+        } else { result.push_char(c) }
+    }
+    result
+}
+
+priv fn screenshot_name(name: str) -> str {
+    let result = ""
+    let start: u64 = 0
+    for i in 0..name.len() {
+        if i + 3 < name.len() && name.byte(i) == ' ' && name.byte(i + 1) is 'A' | 'a' | 'P' | 'p'
+            && name.byte(i + 2) is 'm' | 'M' && name.byte(i + 3) == '.' {
+            result.push(name[start..i])
+            result.push(" ")
+            start = i + 1
+        }
+    }
+    result.push(name[start..])
+    result
+}
+
+priv fn alternatives(name: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let parts = if is_plain(name) { Forms {} } else { canonical_forms() }
+    for form in [name.clone(), regular_spaces(name)] {
+        let unicode = decompose(form, parts)
+        for text in [form.clone(), screenshot_name(form), unicode.clone(), form.replace("'", "’"), unicode.replace("'", "’")] {
+            if text != name && !result.contains(text) { result.push(text.clone()) }
+        }
+    }
+    result
+}
+
+priv struct Found {
+    priv path: str,
+    priv spelling: str,
+    priv kind: std.sys.FileKind,
+}
+
+priv fn target_kind(path: str, kind: std.sys.FileKind) -> std.sys.FileKind needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind == .Symlink { return std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind }
+    kind
+}
+
+priv fn lookup_error(tool: Builtin, path: str, name: str, kind: std.sys.IoKind) -> pi.Problem {
+    let (code, reason) = match kind {
+        .NotFound => ("ENOENT", "no such file or directory"),
+        .NotDir => ("ENOTDIR", "not a directory"),
+        .Denied => ("EACCES", "permission denied"),
+        _ => ("EIO", kind.message()),
+    }
+    if tool == .Edit { return pi.problem("Could not edit file: $name. Error code: $code.") }
+    if tool == .Read { return pi.problem("$code: $reason, access '$path'") }
+    if kind == .NotFound && tool == .Find {
+        return pi.problem("[fd error]: Search path '$path' is not a directory.\n[fd error]: No valid search paths given.")
+    }
+    if kind == .NotFound { return pi.problem("Path not found: $path") }
+    pi.problem("Could not check $path: $code: $reason, lstat '$path'")
+}
+
+/// A broken symlink still owns its spelling. Only a missing directory entry
+/// permits a second spelling, especially when looking up an edit destination.
+priv fn locate(paths: pi.Paths, spelling: str, tool: Builtin) -> Found needs { std.sys.Fs } fails { pi.Problem } {
+    require_path(spelling)?
+    let target = paths.resolve(spelling)
+    let name = spelling.clone()
+    let path = target.clone()
+    let entry = std.sys.Fs.stat(target) catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let original = if spelling.starts_with("file://") { target.clone() } else { spelling.clone() }
+            for form in alternatives(original) {
+                let trial = paths.resolve(form)
+                let stat = std.sys.Fs.stat(trial) catch {
+                    std.sys.IoError { kind: .NotFound, .. } => continue,
+                    e => fail lookup_error(tool, trial, form, e.kind),
+                }
+                path = trial
+                name = form.clone()
+                break stat
+            } else { fail lookup_error(tool, target, spelling, .NotFound) }
+        },
+        e => fail lookup_error(tool, target, spelling, e.kind),
+    }
+    let kind = target_kind(path, entry.kind) catch { e => fail lookup_error(tool, path, name, e.kind) }
+    Found { path, spelling: name, kind }
+}
+
+/// Match regular read resolution before a resumed session can move the cwd.
+pub fn attachment_path(paths: pi.Paths, spelling: str) -> str needs { std.sys.Fs } fails { pi.Problem } {
+    let found = locate(paths, spelling, .Read) ?? fail pi.problem("File not found: ${paths.resolve(spelling)}")
+    if found.kind == .Dir { fail pi.problem("Could not read file ${found.path}: EISDIR: illegal operation on a directory, read") }
+    found.path
+}
+
+/// Reserve every name that an edit might resolve to before a parallel
+/// batch starts. A preceding write may create a previously absent candidate.
+pub fn edit_paths(paths: pi.Paths, name: str) -> Vec<str> {
+    let primary = paths.resolve(name)
+    let found: Vec<str> = [primary.clone()]
+    let source = if name.starts_with("file://") { primary } else { name }
+    for alternate in alternatives(source) {
+        let path = paths.resolve(alternate)
+        if !found.contains(path) { found.push(move path) }
+    }
+    found
+}

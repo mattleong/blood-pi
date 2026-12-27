@@ -1,0 +1,127 @@
+namespace pi.activity
+
+/// The usable width is measured after the two frame rails and padding.
+/// A short phone gets one pane. A tall phone keeps both in view.
+@derive(Copy, Eq)
+pub enum Arrangement { Columns, Stacked, Single }
+
+pub fn arrangement(size: pi.tui.Size) -> Arrangement {
+    if size.columns >= 100 { .Columns }
+    else if size.columns >= 60 || size.rows >= 30 { .Stacked }
+    else { .Single }
+}
+
+priv fn contained(line: str, cells: u64) -> str {
+    let plain = pi.tui.plain(line)
+    let used = pi.tui.width(plain)
+    if used > cells { return pi.tui.clip(plain, cells) }
+    "$line${std.text.repeat(" ", cells - used)}"
+}
+
+priv fn cap(theme: pi.tui.Theme, left: str, right: str, columns: u64, title: str = "") -> str {
+    let cells = remaining(columns, 2)
+    let label = if title.is_empty() { "" } else { pi.tui.clip(" $title ", cells) }
+    let rule = std.text.repeat("─", remaining(cells, pi.tui.width(label)))
+    "${theme.paint("border", left)}${theme.paint("accent", label)}${theme.paint("border", "$rule$right")}"
+}
+
+priv fn block(theme: pi.tui.Theme, line: str, cells: u64) -> str {
+    let rail = theme.paint("border", "│")
+    "$rail ${contained(line, cells)} $rail"
+}
+
+priv fn Manager.headline(m: Manager) -> str {
+    let count = m.tree.counts.total
+    let total = if count == 1 { "1 item" } else { "$count items" }
+    let label = "Activity · $total"
+    if !m.filter.text.is_empty() {
+        label.push(" · ${m.tree.matches} matches · ${pi.tui.line(m.filter.text)}")
+    }
+    if !m.selection.focus.is_empty() { label.push(" · focused") }
+    for fact in m.tree.counts.attention() { label.push(" · $fact") }
+    label
+}
+
+priv fn Manager.panes(mut m: Manager, theme: pi.tui.Theme, size: pi.tui.Size, available: u64,
+                      now: u64, mut rows: Vec<str>) {
+    let cells = size.columns - 4
+    let layout = arrangement(size)
+    m.single = layout == .Single
+    let wide = layout == .Columns
+    let stacked = layout == .Stacked && available >= 6
+    let show_list = wide || stacked || !m.details
+    let show_detail = wide || stacked || m.details
+    let left = if wide { std.num.min(76, cells * 45 / 100) } else { cells }
+    let right = if wide { cells - left - 3 } else { cells }
+    let space = remaining(available, if stacked { 3 } else { 1 })
+    let top = if stacked { std.num.min(space * 2 / 5, std.num.max(3, m.tree.rows.len() * 2)) }
+        else if show_list { space } else { 0 }
+    let bottom = if stacked { space - top } else if show_detail { space } else { 0 }
+    m.page = std.num.max(1, if m.details { bottom } else { top })
+    let list = list_rows(m, theme, left, top, now)
+    let preview = if bottom > 0 { detail_rows(m, theme, right, now) } else { [] }
+    m.max_scroll = remaining(preview.len(), bottom)
+    m.offset = if m.following { m.max_scroll } else { std.num.min(m.offset, m.max_scroll) }
+    let separator = theme.paint(if m.details { "accent" } else { "border" }, " │ ")
+    let heading = theme.paint(if m.details { "muted" } else { "accent" }, "Items")
+    let label = if m.details { "Details" } else { "Preview" }
+    if m.following && m.inspect() is .Some(i) && m.tree.items[i].can_follow() { label.push(" · following") }
+    if m.max_scroll > 0 && m.inspect() is .Some(i) && !m.tree.items[i].state.live() {
+        label.push(" · ${m.tree.items[i].state.label()}")
+    }
+    if m.max_scroll > 0 { label.push(" · ${m.offset + 1}–${m.offset + bottom}/${preview.len()}") }
+    let detail_heading = theme.paint(if m.details { "accent" } else { "muted" }, pi.tui.clip(label, right))
+    if wide {
+        rows.push(block(theme, "${contained(heading, left)}$separator$detail_heading", cells))
+    } else if show_list { rows.push(block(theme, heading, cells)) }
+    for i in 0..top {
+        let line = list.get(i) ?? ""
+        if wide {
+            let body = preview.get(m.offset + i) ?? ""
+            rows.push(block(theme, "${contained(line, left)}$separator$body", cells))
+        } else { rows.push(block(theme, line, cells)) }
+    }
+    if stacked { rows.push(cap(theme, "├", "┤", size.columns)) }
+    if !wide && show_detail {
+        rows.push(block(theme, detail_heading, cells))
+        for i in 0..bottom { rows.push(block(theme, preview.get(m.offset + i) ?? "", cells)) }
+    }
+    if bottom > 0 && m.inspect() is .Some(index) && m.tree.items[index].state == .Failed {
+        let _ = m.selection.seen.insert(m.tree.items[index].inspection())
+    }
+}
+
+pub fn Manager.frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui.Size, now: u64) -> pi.tui.Frame {
+    let width = size.columns
+    let height = size.rows
+    if width == 0 || height == 0 { return pi.tui.Frame { rows: [] } }
+    if width < 12 || height < 6 {
+        let rows = list_rows(m, theme, width, height - 1, now)
+        let title = if m.pending.is_some() { hint(m) } else { m.headline() }
+        rows.insert(0, pi.tui.clip(title, width)) ?? ()
+        return pi.tui.Frame { rows }
+    }
+    let cells = width - 4
+    let bar = if m.help { "↑↓ Scroll · Esc Back · q Close" } else { hint(m) }
+    let hints: Vec<str> = []
+    for span in pi.tui.wrap_ranges(bar, cells) {
+        hints.push(theme.paint(if m.pending.is_some() { "warning" } else { "muted" }, bar[span.start..span.end].clone()))
+        if hints.len() >= std.num.max(1, height / 4) { break }
+    }
+    let space = height - hints.len() - 3
+    let rows: Vec<str> = [cap(theme, "╭", "╮", width, m.headline())]
+    if m.help {
+        let help = help_rows(m, cells)
+        m.help_limit = remaining(help.len(), space)
+        m.help_offset = std.num.min(m.help_offset, m.help_limit)
+        for i in 0..space { rows.push(block(theme, help.get(m.help_offset + i) ?? "", cells)) }
+    } else if m.tree.rows.is_empty() {
+        let label = if m.filter.text.is_empty() { "No session activity." } else { "No matches. Press Esc to clear the filter." }
+        rows.push(block(theme, theme.paint("muted", label), cells))
+        while rows.len() < space + 1 { rows.push(block(theme, "", cells)) }
+    } else { m.panes(theme, size, space, now, mut rows) }
+    rows.push(cap(theme, "├", "┤", width))
+    for line in hints { rows.push(block(theme, line, cells)) }
+    rows.push(cap(theme, "╰", "╯", width))
+    pi.tui.Frame { rows }
+}

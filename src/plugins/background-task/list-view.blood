@@ -1,0 +1,130 @@
+namespace pi.previews
+
+pub fn empty_tasks(filter: str, stopping: bool) -> str {
+    if stopping || filter == "active" { return "no active tasks" }
+    if filter == "completed" { return "no completed tasks" }
+    "no tasks"
+}
+
+priv fn list_summary(mut s: Summary, tasks: Vec<pi.background.Snapshot>, home: str, stopping: bool, filter: str) {
+    if tasks.is_empty() {
+        s.state = .Info
+        s.fact(empty_tasks(filter, stopping))
+        s.observation = capitalize_label(empty_tasks(filter, stopping))
+        s.has_body = !s.fields.is_empty()
+        return
+    }
+    let states: Vec<pi.background.State> = [.Starting, .Running, .Stopping, .Exited, .Failed, .Stopped, .TimedOut]
+    let facts: Vec<str> = []
+    let problem = false
+    for state in states {
+        let count: u64 = 0
+        for task in tasks { if task.state == state { count += 1 } }
+        if count == 0 { continue }
+        if state is .Stopping | .Failed | .TimedOut { problem = true }
+        facts.push("$count ${task_label(state)}")
+    }
+    if facts.len() == 1 && !problem { s.fact(counted(tasks.len(), "task")) }
+    else { s.facts = move facts }
+    let outcomes: Vec<State> = []
+    let names: Vec<str> = []
+    for task in tasks {
+        let name = task_name(task.name, task.command)
+        names.push(pi.kernel.clipped(name, 40))
+        s.records.push("$name: ${process_details(task, home)}")
+        let state = process_state(task)
+        outcomes.push(if stopping && state == .Cancelled { .Ok } else { state })
+    }
+    let order: Vec<State> = [.Error, .Unconfirmed, .Warning, .Cancelled, .Info]
+    for state in order {
+        if outcomes.contains(state) {
+            s.state = if stopping || state == .Cancelled { state } else { .Info }
+            break
+        }
+    }
+    if !stopping { return }
+    for i in 0..tasks.len() {
+        let row = process_summary(tasks[i])
+        if row.issues.is_empty() { continue }
+        let name = names[i].clone()
+        let seen: u64 = 0
+        let total: u64 = 0
+        for j in 0..names.len() {
+            if names[j] == name {
+                total += 1
+                if j <= i { seen += 1 }
+            }
+        }
+        if total > 1 { name.push(" ($seen)") }
+        for issue in row.issues { s.issue(issue.state, "$name: ${issue.message}", issue.detail) }
+    }
+}
+
+priv fn request_fields(mut s: Summary, args: std.json.Value, op: str, home: str) {
+    let directory = pi.wire.text(args, "cwd")
+    if !directory.is_empty() { s.field("Directory", process_dir(directory, home)) }
+    if args.get_view("timeoutSeconds") is .Some(value) && value.as_f64() is .Some(seconds) {
+        s.field("Time limit", if seconds <= 0.0 { "none" } else { display_seconds(seconds) })
+    }
+    match pi.wire.text(args, "notify") {
+        "exit" => s.field("Notify", "when it finishes"),
+        "failure" => s.field("Notify", "if it fails or times out"),
+        _ => {},
+    }
+    if op == "list" && pi.wire.text(args, "state") == "all" { s.field("Showing", "all tasks") }
+    if op == "wait" {
+        let target = if pi.wire.text(args, "until") == "exit" { "the task to exit" } else { wait_label(wait_texts(args), false) }
+        s.field("Wait for", if target.is_empty() && pi.wire.text(args, "until") == "output" { "output" } else { target })
+    }
+    if args.get_view("tailLines") is .Some(tail) && tail.as_u64() is .Some(n) {
+        s.field("Newest lines", if n == 0 { "default" } else { "$n" })
+    }
+    if args.get_view("afterCursor") is .Some(offset) && offset.as_u64() is .Some(n) { s.field("After cursor", "$n") }
+    if args.get_view("waitSeconds") is .Some(value) && value.as_f64() is .Some(seconds) {
+        s.field("Wait up to", if seconds <= 0.0 { "no wait" } else { display_seconds(seconds) })
+    }
+    if pi.wire.flag(args, "force") { s.field("Force", "immediate termination") }
+}
+
+priv fn task_summary(mut s: Summary, e: Entry, home: str) {
+    let a = e.args
+    let op = pi.wire.text(a, "action")
+    s.action = if e.notice { "task" } else { "task ${op.replace("_", " ")}".trim() }
+    let filter = pi.wire.text(a, "state")
+    let directory = !pi.wire.text(a, "cwd").is_empty()
+    if op == "start" {
+        let command = pi.plugins.redact(pi.wire.text(a, "command"))
+        s.subject = task_name(pi.wire.text(a, "name"), command)
+        if command != s.subject { s.field("Command", command) }
+    } else if op == "list" && filter is "active" | "completed" { s.subject = filter.clone() }
+    else if op == "wait" {
+        let target = if pi.wire.text(a, "until") == "exit" { "exit" } else { wait_label(wait_texts(a), true) }
+        if !target.is_empty() { s.subject = "for $target" }
+    }
+    request_fields(mut s, a, op, home)
+    let .Some(boxed) = e.task else {
+        if e.state == .Ok { s.state = .Unconfirmed }
+        s.detail(pi.wire.text(a, "id"))
+        s.has_body = !e.notice
+        return
+    }
+    s.has_body = true
+    match boxed.view() {
+        .Rejected(fault) => {
+            task_failure(mut s, fault, e.details, home, directory)
+            if pi.wire.text(e.details, "taskId").is_empty() { s.detail(pi.wire.text(a, "id")) }
+        },
+        .Notice(event) => {
+            one_task(mut s, event.task, home, "notice", false, false)
+            if event.tail.is_empty() { s.field("Output", "none") }
+        },
+        .Result(result) => match result {
+            .Start { snapshot } | .Status { snapshot } => one_task(mut s, snapshot, home, op, false, directory),
+            .Stop { snapshot, already_finished } => one_task(mut s, snapshot, home, op, already_finished, false),
+            .List { tasks } | .StopAll { tasks } => list_summary(mut s, tasks, home, op == "stop_all", filter),
+            .Logs { task, logs, truncation } => logs_summary(mut s, task, logs, truncation),
+            .Wait { wait, applied_wait_seconds } => wait_summary(mut s, wait, applied_wait_seconds, a, home),
+            .Clear { removed } => { s.fact("$removed removed"); s.has_body = false },
+        },
+    }
+}

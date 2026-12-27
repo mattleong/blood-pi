@@ -1,0 +1,125 @@
+namespace pi.workspace
+
+pub fn git_patch(g: Git, base: str, revision: str) -> Vec<u8> needs { std.sys.Process } fails { pi.agents.Failure } {
+    g.bytes(["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", "--no-renames", "--no-color",
+        "--src-prefix=a/", "--dst-prefix=b/", base.clone(), revision.clone(), "--"])?
+}
+
+priv fn verify_submodules(g: Git, from: str, to: str) needs { std.sys.Process } fails { pi.agents.Failure } {
+    let raw = g.fields(["diff-tree", "--no-commit-id", "-r", "-z", "--no-renames", from.clone(), to.clone(), "--"])?
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i].starts_with(":160000 ") || raw[i].contains(" 160000 ") {
+            fail error("workspace_submodule", "Proposals cannot change a submodule entry.")
+        }
+        i += 2
+    }
+}
+
+pub fn Space.freeze(mut s: Space, g: Git, expected: str = "") -> Revision needs { IO } fails { pi.agents.Failure } {
+    if s.record.status == .Integrating || s.record.status.done() {
+        fail error("workspace_finished", "The workspace is already finished or requires rollback.")
+    }
+    let stale = error("workspace_revision_stale", "The requested revision is stale. Review the current proposal.")
+    if s.record.revision is .Some(old) {
+        if !expected.is_empty() && expected != old.revision_id { fail stale }
+        return old.clone()
+    }
+    if !expected.is_empty() { fail stale }
+    s.verify(g)?
+    let snapshot = capture(s.worker(), s.dir, true, s.record.included_paths)?
+    let base = s.record.baseline
+    verify_submodules(g, base, snapshot.tree)?
+    let paths = difference(g, base, snapshot.tree)?
+    let commit = g.commit(snapshot.tree, base, s.record.workspace_id, .Revision)?
+    let patch = git_patch(g, base, commit)?
+    std.sys.Fs.write_atomic("${s.dir}/revision.diff", patch.view_of()) catch { e => fail io(e) }
+    let revision = Revision { revision_id: commit.clone(), tree: snapshot.tree, commit, paths, dropped: snapshot.dropped }
+    s.record.revision = .Some(revision.clone())
+    s.record.status = .Frozen
+    s.write()?
+    revision
+}
+
+pub fn Space.inspect(mut s: Space, g: Git, hooks: pi.agents.Hooks) needs { IO } fails { pi.agents.Failure } {
+    if s.record.status != .Open { return }
+    let snap = capture(s.worker(), s.dir, true, s.record.included_paths)?
+    let paths = difference(g, s.record.baseline, snap.tree)?
+    if paths.is_empty() && snap.dropped.is_empty() {
+        s.discard(g, true, hooks)?
+    } else {
+        s.record.diff_stat = counts(g, s.record.baseline, snap.tree)
+        s.record.changed_file_count = paths.len()
+        s.record.uncaptured_file_count = snap.dropped.len()
+        s.record.status = .Proposal
+        s.write()?
+    }
+}
+
+pub fn Space.validate_worker(s: Space, g: Git, revision: Revision) needs { IO } fails { pi.agents.Failure } {
+    s.verify(g)?
+    let now = capture(s.worker(), s.dir, true, s.record.included_paths)?
+    if now.tree != revision.tree || now.dropped != revision.dropped {
+        fail error("workspace_worker_changed", "The worker changed after review. Revise it and review a new revision.")
+    }
+}
+
+pub fn verify_flags(g: Git, paths: Vec<str>) needs { std.sys.Process } fails { pi.agents.Failure } {
+    let touched: Set<str> = Set.new()
+    for name in paths { let _ = touched.insert(name.clone()) }
+    for row in move g.fields(["ls-files", "-v", "-z"])? {
+        if row.len() < 3 { continue }
+        let tag = row.byte(0)
+        if tag != 'S' && !(tag >= 'a' && tag <= 'z') { continue }
+        let path = row[2..]
+        if touched.contains(path) { fail error("workspace_local_override", "$path is marked skip-worktree or assume-unchanged.") }
+    }
+}
+
+priv fn apply_patch(s: Space, g: Git, parent: str, revision: Revision) -> str needs { IO } fails { pi.agents.Failure } {
+    let index = "${s.dir}/index-${uuid()?}"
+    defer cleanup_index(index)
+    let scratch = Git { scratch: index.clone(), ..g.clone() }
+    let _ = scratch.run(["read-tree", parent.clone()])?
+    let file = "${s.dir}/revision.diff"
+    let patch = std.sys.Fs.read_regular_bounded_nofollow(file, MAX_PATCH) catch { e => fail io(e) }
+    let expected = git_patch(g, s.record.baseline, revision.commit)?
+    if patch.view_of() != expected.view_of() { fail error("workspace_revision_stale", "The saved patch changed after review.") }
+    if !patch.is_empty() {
+        let _ = scratch.run(["apply", "--cached", "--binary", "--whitespace=nowarn", file], "workspace_conflict")?
+    }
+    scratch.oid(["write-tree"])?
+}
+
+pub fn Space.prepare(mut s: Space, g: Git, rev: Revision, hooks: pi.agents.Hooks, testing: bool)
+    -> Preparation needs { IO, pi.Progress } fails { pi.agents.Failure } {
+    s.validate_worker(g, rev)?
+    verify_flags(g, rev.paths)?
+    let head = g.oid(["rev-parse", "--verify", "HEAD"])?
+    let parent = capture(g.root, s.dir, false, [])?
+    let tested = apply_patch(s, g, parent.tree, rev)?
+    let paths = difference(g, parent.tree, tested)?
+    let id = uuid()?
+    let commit = g.commit(tested, head, s.record.workspace_id, .Prepared)?
+    let tree = s.tree(id)
+    g.checkout(tree, commit)?
+    errdefer { s.remove_tree(g, tree, hooks) ?? () }
+    let original = identity(tree)?
+    copy_included(g.root, tree, s.record.included_paths)?
+    if testing {
+        s.hook(hooks, true, .Prepare, tree)?
+    }
+    if identity(tree)? != original || !same_repo(g, tree) {
+        fail error("workspace_prepared_changed", "The test checkout was replaced during setup.")
+    }
+    let actual = capture(tree, s.dir, true, s.record.included_paths)?
+    if tested != actual.tree { fail error("workspace_hook_changed", "Setup changed the prepared tree.") }
+    let ready = Preparation { identity: original, id, head, base: parent.tree, index: parent.index_tree, tested, commit, paths, for_testing: testing }
+    checkpoint()?
+    let old = s.record.preparation.clone()
+    s.record.preparation = .Some(ready.clone())
+    s.record.status = .Prepared
+    s.write()?
+    if old is .Some(previous) { s.remove_tree(g, s.tree(previous.id), hooks) ?? () }
+    ready
+}

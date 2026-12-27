@@ -1,0 +1,50 @@
+namespace pi
+
+priv fn request_checkpoint(mut a: Agent, model: ai.Model, context: Context, checkpoint: Option<u64>, instructions: str)
+    -> openai.CompactResult needs { Runtime, Interaction } fails { Problem } {
+    let key = a.registry.auth.for_model(model)?
+    let transcript = openai.project(a, model, context, checkpoint, key)
+    a.project_context(mut transcript)
+    let req = openai.compact_request(model, transcript, key, instructions)?
+    let omitted = openai.omitted_entries(a.session, checkpoint)
+    let events = std.sync.Channel.new<Update>(1)
+    defer events.release()
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel)
+    scope {
+        let task = fork {
+            provide { Progress.Pipe(events.sink(), cancel.share()) } {
+                try openai.compact(req, model, omitted)
+            }
+        }
+        let sent = try pump(mut a, events, cancel, .Null)
+        let result = task.join_ok()
+        sent?
+        result?
+    }
+}
+
+priv fn native_compaction(mut a: Agent, model: ai.Model, context: Context, checkpoint: Option<u64>,
+                          instructions: str, tokens: u64) -> Option<CompactionResult> needs { Runtime, Interaction } fails { Problem } {
+    let .Some(settings) = a.native.openai.settings else { return .None }
+    if !settings.compact || !openai.eligible_model(model) || a.native.caller.depth > 0 { return .None }
+    if checkpoint is .Some(index) && !openai.compatible(a.session, index, model) { return .None }
+    let anchor = a.session.leaf.clone() ?? return .None
+    if a.session.entries[a.session.index(anchor)?].record is .Compaction { .. } { return .None }
+    let result = try request_checkpoint(mut a, model, context, checkpoint, instructions)
+    if a.aborted || a.shutting_down { fail problem("Compaction cancelled") }
+    let .Ok(value) = move result else { return .None }
+    let output = value.usage.output
+    let usage = Option.Some(value.usage)
+    let details = Option.Some(value.details)
+    let system = a.session.prior_system()
+    system.timestamp = milliseconds()
+    let after = (system.render().len() + 3) / 4 + output
+    let _ = a.session.append(.Compaction {
+        summary: openai.SUMMARY, first_kept_entry_id: anchor.clone(), tokens_before: tokens,
+        system_message: .Some(.System(system)), usage: usage.clone(), details: details.clone(), from_hook: .Some(true),
+    })?
+    .Some(CompactionResult {
+        summary: openai.SUMMARY, first_kept_entry_id: anchor, tokens_before: tokens, estimated_tokens_after: after, usage, details,
+    })
+}

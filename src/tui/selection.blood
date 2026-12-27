@@ -1,0 +1,120 @@
+namespace pi.tui
+
+@derive(Copy, Eq)
+priv enum Unit { Character, Word, Line }
+
+@derive(Copy, Eq)
+priv enum CharacterClass { Letter, Space, Symbol }
+
+priv fn character_class(text: str, index: u64) -> CharacterClass {
+    let c = std.text.Char(std.text.scalar_at(text, index))
+    if std.text.is_whitespace(c) { return .Space }
+    if std.text.is_alphanumeric(c) || text.byte(index) is '/' | '-' | '+' | '\\' | '~' | '_' | '.' { return .Letter }
+    .Symbol
+}
+
+/// Convert a pointer cell to an interval, expanding either half of a wide
+/// character to the full glyph. The last cell of a drag is included.
+priv fn selection_span(text: str, point: Position, unit: Unit) -> Range {
+    let start = fit(text, point.column)
+    let end = if start < text.len() { std.text.next_grapheme(text, start) } else { start }
+    if unit == .Line {
+        start = 0
+        end = text.len()
+    } else if unit == .Word && start < text.len() {
+        let kind = character_class(text, start)
+        if kind != .Symbol {
+            while start > 0 {
+                let before = std.text.prev_grapheme(text, start)
+                if character_class(text, before) != kind { break }
+                start = before
+            }
+            while end < text.len() && character_class(text, end) == kind { end = std.text.next_grapheme(text, end) }
+        }
+    }
+    Range {
+        start: .{ row: point.row, column: std.text.str_width_range(text, 0, start) },
+        end: .{ row: point.row, column: std.text.str_width_range(text, 0, end) },
+    }
+}
+
+priv struct Selection {
+    selected: Option<Range> = .None,
+    dragging: bool = false,
+    unit: Unit = .Character,
+    point: Position = .{ row: 0, column: 0 },
+    origin: Option<Range> = .None,
+    last: u64 = 0,
+}
+
+priv fn Selection.begin(mut s: Selection, text: str, point: Position, now: u64) {
+    let same = s.origin.is_some() && s.point == point && now - s.last <= 500_000_000
+    s.unit = if !same { .Character } else {
+        match s.unit { .Character => .Word, .Word => .Line, .Line => .Character }
+    }
+    s.point = point
+    s.last = now
+    s.dragging = true
+    s.origin = .Some(selection_span(text, point, s.unit))
+    s.selected = if s.unit == .Character { .None } else { s.origin }
+}
+
+priv fn Selection.extend(mut s: Selection, text: str, point: Position) {
+    let anchor = s.origin ?? return
+    if s.unit == .Character && s.point == point { s.selected = .None; return }
+    let target = selection_span(text, point, s.unit)
+    s.selected = .Some(Range {
+        start: std.num.min(anchor.start, target.start),
+        end: std.num.max(anchor.end, target.end),
+    })
+}
+
+pub fn Viewport.selection(v: Viewport, chat: Chat) -> Option<str> {
+    let area = v.selection.selected ?? return .None
+    let lines: Vec<str> = []
+    for r in area.start.row..std.num.min(v.total, area.end.row + 1) {
+        let text = plain(v.row(chat, r))
+        let start = if r == area.start.row { area.start.column } else { 0 }
+        let end = if r == area.end.row { area.end.column } else { v.columns }
+        lines.push(cells(text, start, end).trim_end())
+    }
+    let copied = std.text.join(lines, "\n")
+    if copied.is_empty() { .None } else { .Some(copied) }
+}
+
+pub fn Viewport.clear_selection(mut v: Viewport) {
+    v.selection = Selection {}
+}
+
+priv fn select_cells(mut v: Viewport, event: Mouse, chat: Chat, now: u64, copy: bool) -> Option<str> {
+    if v.total == 0 || v.height == 0 || v.columns == 0 { return .None }
+    let row = std.num.min(v.total - 1, v.top + std.num.min(v.height - 1, event.y))
+    let point = Position { row, column: std.num.min(v.columns - 1, event.x) }
+    let text = plain(v.row(chat, row))
+    match event.button {
+        .Left if event.y < v.height => v.selection.begin(text, point, now),
+        .Drag | .Release if v.selection.dragging => {
+            v.selection.extend(text, point)
+            if event.button == .Release {
+                v.selection.dragging = false
+                if copy { return v.selection(chat) }
+            }
+        },
+        _ => {},
+    }
+    .None
+}
+
+test "double click selects terminal paths and dragging back includes a wide glyph" {
+    let s = Selection {}
+    let p = Position { row: 1, column: 9 }
+    let text = "🍐 in ~/src/my-file.blood file"
+    s.begin(text, p, 1)
+    s.begin(text, p, 2)
+    let path = s.selected ?? fail pi.problem("no selection")
+    assert cells(text, path.start.column, path.end.column) == "~/src/my-file.blood"
+    s.begin(text, .{ row: 1, column: 3 }, 5)
+    s.extend(text, .{ row: 1, column: 1 })
+    let drag = s.selected ?? fail pi.problem("no drag")
+    assert cells(text, drag.start.column, drag.end.column) == "🍐 i"
+}

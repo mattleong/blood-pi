@@ -1,0 +1,61 @@
+namespace pi
+
+pub fn Agent.searchable(a: Agent, only_deferred: bool) -> Vec<mcp.Searchable> {
+    let list: Vec<mcp.Searchable> = []
+    if a.native.agents.policy.is_some() && plugin_selected(a.options.tools, "agent_profiles", true) &&
+        !a.native.caller.child() && (!only_deferred || !enabled(a, "agent_profiles")) {
+        list.push(mcp.Searchable { tool: agents.profile_tool(), exposure: .Codemode })
+    }
+    for i in 0..a.mcp.servers.len() {
+        let server = a.mcp.servers[i]
+        if server.state != .Connected { continue }
+        a.mcp.tools(i) { table =>
+            for item in table {
+                let name = item.declaration.name
+                if !a.native.agents.filter.keeps(name) || !permits_mcp(a.options.tools, name) { continue }
+                if item.exposure == .Hidden || item.exposure == .Direct { continue }
+                if only_deferred && (enabled(a, name) || !mcp.valid_fields(item.declaration.parameters)) { continue }
+                list.push(mcp.Searchable { tool: item.declaration.clone(), summary: server.summary(), exposure: item.exposure })
+            }
+        }
+    }
+    let resources = a.mcp.resource_exposure()
+    if resources is .Codemode | .Deferred {
+        for tool in move mcp.resources() {
+            if permits_mcp(a.options.tools, tool.name) &&
+                a.native.agents.filter.keeps(tool.name) && (!only_deferred || !enabled(a, tool.name)) {
+                list.push(mcp.Searchable { tool, exposure: resources })
+            }
+        }
+    }
+    list
+}
+
+priv fn tool_search(mut a: Agent, args: std.json.Value) -> tools.Outcome needs { Runtime, Interaction } fails { Problem } {
+    a.connections(.All)?
+    let query = wire.text(args, "query").trim()
+    if query.is_empty() { fail problem("query must not be empty") }
+    let limit = if args.get_view("limit").is_some() { wire.count(args, "limit") } else { 8 }
+    if limit == 0 { fail problem("limit must be a positive integer") }
+    let matches = mcp.rank(a.searchable(true), query, limit)
+    let count = matches.len()
+    let noun = if count == 1 { "tool" } else { "tools" }
+    let text = if count == 0 { "No matching tools found." } else { "Loaded $count $noun. They are available from your next call:" }
+    let names: Vec<str> = []
+    let expanded = if matches.is_empty() { [] } else { a.active.list() }
+    for tool in move matches {
+        let first = tool.description.trim().split("\n").get(0) ?? ""
+        text.push("\n- ${tool.name}: $first")
+        names.push(tool.name.clone())
+        let _ = a.mcp.loaded.insert(tool.name.clone())
+        if std.mem.take(mut a.loadout) is .Some(edited) {
+            add_tool(mut edited, tool.name)
+            a.loadout = .Some(move edited)
+        }
+        expanded.push(move tool)
+    }
+    if !expanded.is_empty() { a.active.replace(move expanded) }
+    let output = tools.Output.text(move text)
+    output.details = .Some(wire.object([("loaded", wire.value(names))]))
+    tools.Outcome { output }
+}

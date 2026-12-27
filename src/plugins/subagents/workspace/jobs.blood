@@ -1,0 +1,87 @@
+namespace pi.workspace
+
+/// Blocking Git calls and external setup run on a task. Agent/session state
+/// remains with the caller. The workspace and its leases outlive the join.
+pub enum Job {
+    Create { paths: pi.Paths, who: pi.agents.Caller, request: pi.agents.Request },
+    Rebase { space: Space, run_id: str },
+    Manage { space: Space, git: Git, agent_dir: str, operation: Operation, details: Details },
+}
+
+pub enum Answer {
+    Created(Space),
+    Rebased { space: Space, undo: Rebuild },
+    Complete { binding: Binding, result: pi.tools.Outcome },
+}
+
+pub fn Job.perform(job: Job, hooks: pi.agents.Hooks)
+    -> Answer needs { IO, Writers, pi.Progress } fails { pi.agents.Failure } {
+    checkpoint()?
+    match job {
+        .Create { paths, who, request } => {
+            let lease = Writers.ownership(paths.global(ROOT), who.root)?
+            .Created(create(paths, who, request, hooks, lease)?)
+        },
+        .Rebase { space, run_id } => {
+            let tree = space.clone()
+            let undo = tree.rebase(hooks, run_id)?
+            .Rebased { space: tree, undo }
+        },
+        .Manage { space, git, agent_dir, operation, details } =>
+            manage(space.clone(), git, agent_dir, hooks, operation, details.clone())?,
+    }
+}
+
+priv fn manage(move s: Space, g: Git, agent_dir: str, hooks: pi.agents.Hooks, op: Operation, move d: Details)
+    -> Answer needs { IO, Writers, pi.Progress } fails { pi.agents.Failure } {
+    let msg = ""
+    match op.action {
+        "discard" => {
+            if s.record.status == .Integrating {
+                let outcome = s.integrate(g, agent_dir, hooks, true)?
+                d.cleanup(outcome)
+                msg = "Rolled back the interrupted integration. "
+            } else { s.user_discard(g, hooks)? }
+            msg.push("Discarded workspace ${op.workspace_id}.")
+        },
+        _ => {
+            let revision = s.freeze(g, op.revision_id)?
+            d.revision_id = revision.revision_id.clone()
+            checkpoint()?
+            match op.action {
+                "review" => msg = s.review(g, revision, mut d, op.offset)?,
+                "prepare" => {
+                    let p = s.prepare(g, revision, hooks, true)?
+                    msg = d.prepared(s, revision, p)
+                },
+                "apply" => {
+                    let p = s.record.preparation.clone() ?? s.prepare(g, revision, hooks, false)?
+                    checkpoint()?
+                    let outcome = s.integrate(g, agent_dir, hooks, false)?
+                    msg = d.applied(s, revision, p, outcome)
+                },
+                _ => fail error("workspace_arguments", "Unexpected workspace action."),
+            }
+        },
+    }
+    .Complete { binding: s.binding(), result: d.output(move msg) }
+}
+
+/// Run removable hooks before committing a discard. Cancelling this stage
+/// leaves the record and all checkouts available for a later attempt.
+pub fn Space.user_discard(mut s: Space, g: Git, hooks: pi.agents.Hooks)
+    needs { IO, pi.Progress } fails { pi.agents.Failure } {
+    for row in move (std.sys.Fs.list(s.dir) catch { e => fail io(e) }) {
+        let worker = row.name == "worker"
+        if !worker && !(row.name.starts_with("prepare-") && valid_id(row.name[8..])) { continue }
+        let tree = "${s.dir}/${row.name}"
+        if !same_repo(g, tree) { fail error("workspace_path", "A working copy has been replaced.") }
+        if worker { s.verify(g)? }
+        let original = identity(tree)?
+        s.verify_preparation(tree, original)?
+        s.hook(hooks, false, if worker { .Worker } else { .Prepare }, tree)?
+        if identity(tree)? != original { fail error("workspace_path", "The checkout changed during removal.") }
+    }
+    checkpoint()?
+    s.discard(g, false, pi.agents.Hooks {})?
+}

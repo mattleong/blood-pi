@@ -1,0 +1,95 @@
+namespace pi
+
+priv struct CacheSource {
+    model: ai.Model,
+    transcript: ai.Transcript,
+    anchor: str,
+}
+
+pub struct Warmer {
+    source: Option<std.Box<CacheSource>> = .None,
+    started: u64 = 0,
+    next: u64 = 0,
+    margin: u64 = 0,
+    delay: u64 = 0,
+    ticket: u64 = 0,
+    decision: Option<ai.CacheDecision> = .None,
+    reason: str = "waiting for first request",
+}
+
+pub fn Warmer.stop(mut w: Warmer, reason: str, decision: Option<ai.CacheDecision> = .None) needs { CacheWork } {
+    if w.ticket != 0 { CacheWork.cancel(w.ticket) }
+    w = Warmer { reason: reason.clone(), decision }
+}
+
+pub fn Warmer.active(w: Warmer) -> bool { w.source.is_some() }
+
+@derive(Copy, Eq)
+priv enum CacheEvent { Request, Settled, RepeatActive, RepeatIdle }
+
+priv fn plan_refresh(mut w: Warmer, now: u64, tokens: u64, event: CacheEvent) needs { CacheWork } {
+    let idle = event is .Settled | .RepeatIdle
+    let .Some(saved) = w.source else { return }
+    let decision = saved.view().model.cache_decision(tokens, idle)
+    if event != .Settled { w.next = now + w.delay }
+    let expires = w.started + if idle { 1_800_000 } else { 3_600_000 }
+    if w.next > expires || now >= expires {
+        w.stop(if idle { "30-minute idle safety limit reached" } else { "one-hour safety limit reached" })
+        return
+    }
+    w.decision = .Some(decision)
+}
+
+priv fn last_prompt(session: Session) -> u64 {
+    let cursor = session.leaf.clone()
+    while cursor is .Some(id) {
+        let index = session.index(id) ?? break
+        let entry = session.entries[index]
+        if entry.record is .Message(.Assistant(a)) { return a.usage.prompt_tokens() }
+        cursor = entry.parent_id.clone()
+    }
+    0
+}
+
+priv fn begin_warming(mut a: Agent, model: ai.Model, t: ai.Transcript) needs { std.sys.Clock, CacheWork } {
+    if a.warmer.active() { a.warmer.stop("inactive") }
+    if a.config.global.cache_warming == "off" { a.warmer.reason = "cache warming disabled"; return }
+    if !model.replayable(t) { a.warmer.reason = "request cannot be replayed safely"; return }
+    if t.cache_retention == .None { a.warmer.reason = "request disabled prompt caching"; return }
+    let ttl = model.cache_ttl(t.cache_retention) ?? 0
+    let delay = ai.refresh_delay(ttl) ?? { a.warmer.reason = "cache lifetime unavailable"; return }
+    let transcript = ai.Transcript { max_tokens: .Some(1), ..t.clone() }
+    transcript.retry.max_retries = 0
+    let source = CacheSource { model: model.clone(), transcript, anchor: a.session.leaf.clone() ?? "" }
+    let now = milliseconds()
+    let tokens = last_prompt(a.session)
+    a.warmer = Warmer {
+        source: .Some(std.Box.new(move source)), started: now, delay,
+        margin: (ttl - delay) / 2,
+    }
+    plan_refresh(mut a.warmer, now, tokens, .Request)
+}
+
+priv fn settle_warming(mut a: Agent) needs { std.sys.Clock, CacheWork } {
+    if !a.warmer.active() { return }
+    if a.config.global.cache_warming != "idle" || a.native.caller.child() {
+        a.warmer.stop("agent run settled")
+        return
+    }
+    plan_refresh(mut a.warmer, milliseconds(), last_prompt(a.session), .Settled)
+}
+
+priv fn matches_prefix(a: Agent, source: CacheSource) -> bool {
+    let index = a.selected ?? return false
+    let current = a.registry.models[index]
+    if source.model.provider != current.provider || source.model.id != current.id ||
+        source.transcript.session_id != a.session.header.id { return false }
+    let cursor = a.session.leaf.clone()
+    while cursor is .Some(id) {
+        if id == source.anchor { return true }
+        let entry = a.session.entries[a.session.index(id) ?? return false]
+        if entry.record is .Compaction { .. } | .BranchSummary { .. } | .ContextEdit { .. } { return false }
+        cursor = entry.parent_id.clone()
+    }
+    source.anchor.is_empty()
+}

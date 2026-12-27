@@ -1,0 +1,103 @@
+namespace pi
+
+priv fn agent_user_message(mut a: Agent, id: str, text: str, address: agents.Address) -> str needs { Runtime } fails { Problem } {
+    let limits = if a.native.agents.policy is .Some(active) { active.limits } else { fail problem("Subagents are unavailable.") }
+    let sent = agents.message(a.native.caller, a.config.paths.agent, id, text, limits, .Some(address)) catch { err => fail problem(err.message) }
+    a.native.agents.watching = true
+    "$id · ${sent.kind}"
+}
+
+priv fn agent_signal(a: Agent, id: str, signal: agents.Signal) -> str needs { agents.Supervisor } fails { Problem } {
+    let c = agents.Supervisor.control(a.native.caller, id, signal) catch { e => fail problem(e.message) }
+    if c.stopping_family { "${c.name} · stopping descendants" } else { "${c.name} · ${c.state.name()}" }
+}
+
+priv fn agent_conversation(mut a: Agent, target: activity.Target) -> agents.Viewer needs { Runtime } fails { Problem } {
+    let found = agents.Supervisor.page(target.owner, target.id, 0, 0) catch { err => fail problem(err.message) }
+    let page = move found ?? fail problem("Run not found.")
+    let view = agents.Viewer { card: page.card.clone(), home: a.config.paths.home.clone() }
+    let settings = a.config.effective
+    view.configure(settings.terminal, settings.markdown, settings.hide_thinking_block, settings.output_pad)
+    view.chat.policy = previews.Policy.for_session(a)
+    view.update(move page)
+    if a.native.agents.drafts.remove(target.id) is .Some(draft) {
+        view.editor.reset(draft.text)
+        view.destination = .Some(draft.address)
+    }
+    view
+}
+
+priv fn save_agent_draft(mut a: Agent, view: agents.Viewer) {
+    if !view.editor.text.is_empty() {
+        let address = view.destination ?? view.card.address
+        a.native.agents.drafts.insert(view.card.id.clone(), agents.Draft { text: view.editor.value(), address })
+    }
+}
+
+/// Take at most one action before handing control back to the event pump.
+/// A model stream and nested tools keep advancing while the user types.
+priv fn step_conversation(mut a: Agent, mut manager: activity.Manager, wait: u64) needs { Runtime, Display } fails { Problem } {
+    let active = std.mem.take(mut manager.conversation) ?? return
+    let view = active.take()
+    let id = view.card.id.clone()
+    let update = agents.Supervisor.page(view.card.root, id, view.received, view.card.revision) catch {
+        err => { save_agent_draft(mut a, view); manager.message = err.message; return }
+    }
+    if move update is .Some(next) { view.update(move next) }
+    match Display.conversation(mut view, wait)? {
+        .Close | .Hide => {
+            save_agent_draft(mut a, view)
+            manager.loaded = ""
+            manager.refresh_at = 0
+            return
+        },
+        .Continue => {},
+        .Send(text) => {
+            match try agent_user_message(mut a, id, text, view.card.address) {
+                .Ok(label) => { view.info = label; view.editor.reset(); view.viewport.follow = true },
+                .Err(err) => view.info = err.message,
+            }
+        },
+        .Interrupt => view.info = agent_signal(a, id, .Interrupt) catch { err => err.message },
+    }
+    manager.conversation = .Some(std.Box.new(move view))
+}
+
+priv fn agent_activity(mut a: Agent, mut manager: activity.Manager, target: activity.Target) -> str needs { Runtime, Display } fails { Problem } {
+    let c = agents.Supervisor.read(target.owner, target.id) ?? return "The agent is no longer available."
+    let id = target.id
+    match target.action.key {
+        "p" => rex.toggle(mut a, c.card)?,
+        "o" => { manager.conversation = .Some(std.Box.new(agent_conversation(mut a, target)?)); "" },
+        "x" => agent_signal(a, id, .Stop)?,
+        "i" => agent_signal(a, id, .Interrupt)?,
+        "e" => {
+            let name = Display.ask("Rename $id", c.card.name, false)? ?? return ""
+            agents.Supervisor.rename(target.owner, id, name) catch { err => fail problem(err.message) }
+            "Renamed $id."
+        },
+        "m" | "u" => {
+            let address = c.card.address()
+            if target.action.key == "u" && !c.card.resumable() || target.action.key == "m" && !c.card.state.receives() {
+                return "The agent changed. Select the current action."
+            }
+            let heading = if !c.card.question.is_empty() { "Reply to $id · ${c.card.question}" }
+                else { "${target.action.label} ${c.card.name}" }
+            let initial = ""
+            if a.native.agents.drafts.get_view(id) is .Some(draft) {
+                initial = draft.text.clone()
+                if address != draft.address { heading = "Agent changed. Review draft · $heading" }
+            }
+            let message = Display.ask(heading, initial, false)? ?? return ""
+            let sent = agent_user_message(mut a, id, message, address) catch {
+                err => {
+                    a.native.agents.drafts.insert(id.clone(), agents.Draft { text: message.clone(), address })
+                    fail err
+                }
+            }
+            let _ = a.native.agents.drafts.remove(id)
+            sent
+        },
+        _ => "That action is no longer available.",
+    }
+}

@@ -1,0 +1,185 @@
+namespace pi.workspace
+
+pub const ROOT: str = "subagent-worktrees"
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum State { Creating, Open, Proposal, Frozen, Prepared, Integrating, Applied, Discarded, AutoDiscarded }
+
+pub fn State.done(s: State) -> bool { s is .Applied | .Discarded | .AutoDiscarded }
+
+pub fn State.label(s: State) -> str {
+    match s {
+        .Creating => "creating", .Open => "open", .Proposal => "proposal", .Frozen => "frozen", .Prepared => "prepared",
+        .Integrating => "integrating", .Applied => "applied", .Discarded => "discarded", .AutoDiscarded => "auto-discarded",
+    }
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Revision {
+    pub revision_id: str,
+    pub tree: str,
+    pub commit: str,
+    pub paths: Vec<str>,
+    pub dropped: Vec<str> = [],
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Preparation {
+    pub id: str,
+    pub head: str,
+    pub base: str,
+    pub index: str,
+    pub tested: str,
+    pub commit: str,
+    pub paths: Vec<str>,
+    pub for_testing: bool,
+    pub identity: str = "",
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Record {
+    pub bpi_version: u64 = 1,
+    pub workspace_id: str,
+    pub run_id: str,
+    pub session: str,
+    pub owner_lease: str = "",
+    pub pid: u64,
+    pub source_root: str,
+    pub source_cwd: str,
+    pub source_identity: str = "",
+    pub cwd_identity: str = "",
+    pub profile: pi.agents.Profile,
+    pub role: str = "",
+    pub status: State = .Creating,
+    @std.Json(omit_empty) pub disposition: str = "",
+    pub baseline: str,
+    pub included_paths: Vec<str> = [],
+    pub worker_identity: str = "",
+    pub worker_cwd_identity: str = "",
+    pub revision: Option<Revision> = .None,
+    pub preparation: Option<Preparation> = .None,
+    @std.Json(omit_empty) pub diff_stat: Option<Counts> = .None,
+    pub changed_file_count: u64 = 0,
+    pub uncaptured_file_count: u64 = 0,
+    pub changed_at: u64 = 0,
+    pub epoch: u64 = 1,
+}
+
+pub struct Space {
+    pub dir: str,
+    pub record: Record,
+}
+
+pub fn Space.worker(s: Space) -> str { "${s.dir}/worker" }
+
+pub fn Space.tree(s: Space, id: str) -> str { "${s.dir}/prepare-$id" }
+
+pub fn Space.cwd(s: Space) -> str {
+    let rec = s.record
+    let rest = rec.source_cwd[rec.source_root.len()..]
+    "${s.worker()}$rest"
+}
+
+pub fn Space.write(mut s: Space) needs { IO } fails { pi.agents.Failure } {
+    s.record.changed_at = pi.milliseconds()
+    save("${s.dir}/record.json", std.json.encode(s.record))?
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        let byte = id.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if byte != '-' { return false }
+        } else if !(byte >= 'a' && byte <= 'f' || byte >= '0' && byte <= '9') { return false }
+    }
+    true
+}
+
+priv fn valid_paths(paths: Vec<str>) -> bool {
+    for path in paths { if !safe(path) { return false } }
+    true
+}
+
+priv fn Record.valid(r: Record, id: str) -> bool {
+    if r.bpi_version != 1 || r.workspace_id != id || !oid(r.baseline) || r.pid == 0 || !valid_paths(r.included_paths) { return false }
+    if !r.owner_lease.is_empty() && !valid_id(r.owner_lease) { return false }
+    if r.source_root == "/" || !r.source_root.starts_with("/") || r.source_root.ends_with("/") { return false }
+    if r.source_cwd != r.source_root {
+        if !r.source_cwd.starts_with("${r.source_root}/") || !safe(r.source_cwd[r.source_root.len() + 1..]) { return false }
+    }
+    if (r.status is .Frozen | .Prepared | .Integrating | .Applied) && r.revision.is_none() { return false }
+    if (r.status is .Prepared | .Integrating | .Applied) && r.preparation.is_none() { return false }
+    if r.revision is .Some(v) {
+        if !(oid(v.revision_id) || valid_id(v.revision_id)) || !oid(v.tree) || !oid(v.commit) || !valid_paths(v.paths) || !valid_paths(v.dropped) { return false }
+    }
+    if r.preparation is .Some(p) {
+        if !valid_id(p.id) || !oid(p.head) || !oid(p.base) || !oid(p.index) || !oid(p.tested) || !oid(p.commit) || !valid_paths(p.paths) { return false }
+    }
+    true
+}
+
+pub fn Space.load(base: str, id: str) -> Space needs { std.sys.Fs } fails { pi.agents.Failure } {
+    let invalid = error("workspace_not_found", "Unknown or invalid workspace in this checkout.")
+    if !valid_id(id) { fail invalid }
+    let dir = "$base/$id"
+    let st = std.sys.Fs.lstat(dir) ?? fail invalid
+    if st.kind != .Dir || st.mode & 0o077 != 0 { fail invalid }
+    let data = std.sys.Fs.read_regular_bounded_nofollow("$dir/record.json", 8388608) ?? fail invalid
+    let record = std.json.decode<Record>(data.into_str() ?? fail invalid) ?? fail invalid
+    if !record.valid(id) { fail invalid }
+    Space { dir, record }
+}
+
+pub fn Space.read(base: str, id: str, root: str) -> Space needs { std.sys.Fs } fails { pi.agents.Failure } {
+    let s = Space.load(base, id)?
+    if s.record.source_root != root { fail error("workspace_not_found", "Unknown workspace in this checkout.") }
+    s.verify_source()?
+    s
+}
+
+pub fn Space.verify_source(s: Space) needs { std.sys.Fs } fails { pi.agents.Failure } {
+    let r = s.record
+    if (identity(r.source_root) ?? "") != r.source_identity || r.source_identity.is_empty() ||
+       (identity(r.source_cwd) ?? "") != r.cwd_identity || r.cwd_identity.is_empty() {
+        fail error("workspace_source_changed", "The original checkout or working directory is missing or has been replaced.")
+    }
+}
+
+/// Lock the workspace directory itself. Closing the descriptor, including
+/// on process exit, releases the operation. Separate proposals can run
+/// setup hooks concurrently without serializing the entire checkout.
+pub fn operation_lock(base: str, id: str) -> std.os.Fd from {} needs { std.sys.Fs } fails { pi.agents.Failure } {
+    let invalid = error("workspace_not_found", "Unknown or invalid workspace.")
+    if !valid_id(id) { fail invalid }
+    let path = "$base/$id"
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail invalid
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail invalid
+    if st.kind != .Dir || st.mode & 0o077 != 0 { fail invalid }
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail error("workspace_operation_in_progress", "Another operation is using this worktree."),
+        e => fail io(e),
+    }
+    if (std.sys.Fs.lstat(path) ?? fail invalid).file_id() != st.file_id() { fail invalid }
+    move fd
+}
+
+pub fn Space.owned(s: Space, session: str) -> bool needs { Writers } {
+    s.record.session == session && Writers.owns(session, s.record.owner_lease)
+}
+
+pub fn Space.ensure_owner(mut s: Space, session: str) needs { IO, Writers } fails { pi.agents.Failure } {
+    if !s.owned(session) {
+        if s.owner_active() { fail error("workspace_owner_unavailable", "Another session owns this workspace.") }
+        let base = std.path.parent(s.dir) ?? fail error("workspace_path", "No workspace store.")
+        s.record.owner_lease = Writers.ownership(base, session)?
+        s.record.session = session.clone()
+        s.record.pid = std.sys.Process.pid().to_u64()
+        s.write()?
+    }
+}

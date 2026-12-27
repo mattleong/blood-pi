@@ -1,0 +1,187 @@
+namespace pi.agents
+
+/// Compute usage once per batch, only when a candidate could use it.
+/// A fresh launch must never walk the conversation.
+@derive(Copy)
+pub struct Branch {
+    pub saved: bool,
+    pub usage: Option<pi.ContextUsage> = .None,
+}
+
+priv fn Branch.mode(mut b: Branch, a: pi.Agent, profile: Profile, candidate: Candidate, index: u64)
+    -> History needs { Supervisor } fails { Failure } {
+    let h = candidate.context
+    let automatic = h == .Auto && profile != .Oracle
+    if h == .Fresh || automatic && (profile is .Explorer | .Reviewer || a.selected != .Some(index)) {
+        return .Fresh
+    }
+    if !b.saved {
+        if automatic { return .Fresh }
+        fail failure("fork_context_unavailable", "Copying this conversation needs a saved session with at least one message.")
+    }
+    let window = a.registry.models[index].context_window
+    let usage = b.usage ?? {
+        a.fork_usage(window) catch { e => fail failure("fork_context_unavailable", e.message) }
+    }
+    b.usage = .Some(usage)
+    if usage.tokens is .Some(tokens) && window > 0 {
+        if tokens.to_f64() <= window.to_f64() * 0.8 { return .Fork }
+        if automatic { return .Fresh }
+        fail failure("fork_context_too_large", "blood pi model ${a.registry.models[index].key()} has a $window-token window, too small for the $tokens-token conversation a fork inherits.")
+    }
+    if automatic { return .Fresh }
+    .Fork
+}
+
+pub fn effort_error(model: pi.ai.Model, level: pi.ai.Thinking) -> str {
+    let levels = [value.name() for value in model.levels()]
+    let list = if levels.is_empty() { "it has no effort levels" } else { "it supports ${std.text.join(levels, ", ")}" }
+    "blood pi model ${model.key()} doesn't support effort ${level.name()} ($list)."
+}
+
+pub fn tier_error(key: str, tier: pi.openai.Tier) -> str {
+    let label = if tier == .Ultrafast { "ultrafast" } else { "fast mode" }
+    "blood pi model $key does not support $label."
+}
+
+priv fn unavailable(r: Request, skipped: Vec<Skipped>, cause: Failure, mixed: bool) -> Failure {
+    let profile = r.profile.name()
+    let subject = launch_subject(r.role, r.profile)
+    if !mixed && cause.code.starts_with("fork_context_") {
+        let reason = if cause.code == "fork_context_unavailable" { "Forking needs a saved session with at least one message." }
+            else { "It is too large for every candidate's context window." }
+        let text = "$subject can't fork this conversation\n\n$reason"
+        return guided(cause.code, text, "$text Start it again with context: \"fresh\" and a task that carries what it needs.")
+    }
+    if r.model is .Some(entry) {
+        let route = if r.role.is_empty() { "profile $profile" } else { "agent ${r.role}" }
+        let label = if entry.effort.is_empty() { entry.model.clone() } else { "${entry.model}:${entry.effort}" }
+        let message = "Model override $label is unavailable\n\nAn override never falls back to the profile route."
+        let model = "$message [${cause.code}] ${cause.message} Fix the override, or omit it to use $route's route."
+        return guided("model_override_unavailable", "$message ${cause.message}", model)
+    }
+    let reasons = [item.reason.clone() for item in skipped]
+    failure("profile_no_eligible_model", "$subject has no eligible candidate. ${std.text.join(reasons, " ")}")
+}
+
+priv fn choose(a: pi.Agent, mut branch: Branch, r: Request, p: Policy, candidate: Candidate)
+    -> RouteChoice needs { Supervisor } fails { Failure } {
+    let index = resolve_model(a, candidate.model)?
+    let m = a.registry.models[index]
+    let key = m.key()
+    if !a.registry.available.contains(m.provider) { fail failure("pi_model_unauthenticated", "Model is unavailable or unauthenticated: $key") }
+    let effort = candidate.effort ?? m.clamp(r.profile.level())
+    if !m.supports(effort) { fail failure("pi_effort_unsupported", effort_error(m, effort)) }
+    if !candidate.speed.allowed(key) { fail failure("fast_mode_unsupported", tier_error(key, candidate.speed)) }
+    let mode = branch.mode(a, r.profile, candidate, index)?
+    let isolation = if candidate.access == .Writer { r.isolation ?? p.isolation } else { Isolation.SharedCheckout }
+    RouteChoice { source: "", index, effort, model: key, speed: candidate.speed, mode, access: candidate.access, isolation }
+}
+
+priv fn after_candidate(items: Vec<Candidate>, index: u64) -> str {
+    if index + 1 >= items.len() { return "" }
+    let c = items[index + 1]
+    if c.effort is .Some(level) { "${c.model}:${level.name()}" } else { c.model.clone() }
+}
+
+/// When an override names a candidate from the configured route, keep its
+/// successor as advice only. The override never starts another model.
+priv fn override_next(p: Policy, profile: Profile, requested: Override) -> str {
+    let route = p.resolve(profile)
+    let .Candidates(list) = route.route else { return "" }
+    let first: Option<u64> = .None
+    for i in 0..list.len() {
+        let c = list[i]
+        if c.model != requested.model { continue }
+        if first.is_none() { first = .Some(i) }
+        if c.effort == pi.ai.Thinking.parse(requested.effort) { return after_candidate(list, i) }
+    }
+    if requested.effort.is_empty() && first is .Some(i) { return after_candidate(list, i) }
+    ""
+}
+
+priv fn launch_subject(role: str, profile: Profile) -> str {
+    if role.is_empty() { "Profile ${profile.name()}" } else { "Agent $role (profile ${profile.name()})" }
+}
+
+/// Report constraints applied while selecting a route separately from
+/// warnings raised by the running child or its supervisor.
+priv fn Request.read_only_note(r: Request, p: Policy) -> str fails { Failure } {
+    if r.isolation.is_none() && r.role.is_empty() { return "" }
+    let subject = launch_subject(r.role, r.profile)
+    if r.isolation == .Some(.Worktree) {
+        let rule = "A read-only run can't be isolated in a worktree."
+        if r.role_isolation {
+            let line = "$subject sets worktree isolation but resolved read-only.\n\n$rule Set the agent's writeIntent to writer, or remove its isolation."
+            fail failure("isolation_requires_writer", line)
+        }
+        let line = "$subject resolved read-only, so it can't run in a worktree.\n\n$rule"
+        fail guided("isolation_requires_writer", line, "$line Use profile worker or a writer agent, or omit isolation.")
+    }
+    let notes: Vec<str> = []
+    if r.isolation == .Some(.SharedCheckout) {
+        let origin = if r.role_isolation { "the agent's " } else { "" }
+        notes.push("Ignored ${origin}isolation: $subject resolved read-only and shares the checkout.")
+    }
+    if p.roles.get_view(r.role) is .Some(role) && role.tools.allow is .Some(requested) {
+        let withheld: Vec<str> = []
+        for tool in requested {
+            if tool is "edit" | "write" && !withheld.contains(tool) { withheld.push(tool.clone()) }
+        }
+        if !withheld.is_empty() {
+            let list = std.text.join(withheld, ", ")
+            notes.push("Withheld the agent's $list: $subject resolved read-only, so it doesn't get blood pi's edit and write tools.")
+        }
+    }
+    std.text.join(notes, " ")
+}
+
+/// Policy violations on the first eligible model are terminal, even if a
+/// later model in the route would be read-only.
+pub fn plan(a: pi.Agent, mut branch: Branch, r: Request, p: Policy, caller: Caller)
+    -> RouteChoice needs { Supervisor } fails { Failure } {
+    if caller.depth >= p.limits.max_depth { fail failure("nesting_depth_limit", "The subagent nesting limit was reached.") }
+    let (source, candidates) = r.candidates(p)?
+    let skipped: Vec<Skipped> = []
+    let last = Failure { code: "", message: "" }
+    let mixed = false
+    for i in 0..candidates.len() {
+        let candidate = candidates[i]
+        let choice = choose(a, mut branch, r, p, candidate) catch {
+            err => {
+                let effort = if candidate.effort is .Some(level) { level.name() } else { "default" }
+                let route = Override { model: candidate.model.clone(), effort }
+                skipped.push(Skipped { candidate: route, reason: pi.kernel.clipped(err.message, 1024), code: err.code.clone() })
+                if !last.code.is_empty() && last.code != err.code { mixed = true }
+                last = err
+                continue
+            },
+        }
+        if choice.access == .ReadOnly { choice.warning = r.read_only_note(p)? }
+        choice.candidate = i
+        choice.source = source
+        choice.parent_model = candidate.model == "parent"
+        choice.model_override = r.model.clone()
+        choice.skipped = skipped
+        if !caller.child() {
+            choice.next = if r.model is .Some(entry) { override_next(p, r.profile, entry) } else { after_candidate(candidates, i) }
+        }
+        return choice
+    }
+    fail unavailable(r, skipped, last, mixed)
+}
+
+test "launch overrides obey caller identity and role defaults" {
+    let document = std.json.Value.parse(r#"{"version":6,"agents":{"scan":{"description":"Audit","profile":"reviewer","instructions":"audit","context":"fresh","effort":"low","writeIntent":"read-only"}}}"#)?
+    let p = Policy.from_documents(document, .Null)
+    let raw = std.json.Value.parse(r#"{"task":"test","agent":"scan","model":{"model":"parent"},"context":"auto"}"#)?
+    let r = Request.parse(raw, p, Caller {})?
+    let (source, candidates) = r.candidates(p)?
+    assert source == "override" && candidates[0].effort == .Some(.Low) && candidates[0].context == .Auto
+    let child = Caller { depth: 1, access: .ReadOnly }
+    assert (try Request.parse(raw, p, child)) is .Err(_)
+    assert (try guard(.Writer, child, false)) is .Err(_)
+    assert (try guard(.Writer, Caller { scripted: true }, false)) is .Err(_)
+    assert (try guard(.Writer, Caller {}, true)) is .Err(_)
+    guard(.ReadOnly, child, true)?
+}

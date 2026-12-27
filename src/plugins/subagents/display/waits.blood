@@ -1,0 +1,231 @@
+namespace pi.previews
+
+priv fn wait_messages(mut s: Summary, record: std.json.Value) {
+    let count = pi.wire.count(record, "count")
+    let .Some(.List { items }) = record.get_view("senders") else { return }
+    if count == 0 || items.len() == 0 { return }
+    let from: Vec<str> = []
+    let sender = ""
+    for i in 0..std.num.min(items.len(), 32) {
+        let id = pi.wire.text(items[i], "id")
+        let name = pi.wire.text(items[i], "name")
+        from.push(if name == id { id.clone() } else { "$id ($name)" })
+        if i == 0 { sender = if name != id { name.clone() } else if id == "main" { "the main agent" } else { "an agent" } }
+    }
+    let ended = pi.wire.flag(record, "endedWait")
+    let what = if count == 1 { "an agent message" } else { "$count agent messages" }
+    let text = "$what from ${std.text.join(from, ", ")}."
+    let short = if count == 1 { "a message from $sender" } else { what.clone() }
+    if ended {
+        if s.state == .Ok { s.state = .Info }
+        s.issue(.Info, "Stopped waiting to read $short; subagents keep running", "The wait ended for $text")
+    } else {
+        let title = if count == 1 { "A message from $sender" } else { what.clone() }
+        s.issue(.Info, "$title arrived with these results", "These results also note $text")
+    }
+}
+
+priv fn wait_outcome(mut s: Summary, data: std.json.Value) {
+    if pi.wire.flag(data, "contextOmitted") {
+        s.issue(.Info, "Descendant subagents are shown for context only", "This wait summarizes the subagents it was asked about.")
+    }
+    let cancelled = pi.wire.flag(data, "cancelled")
+    let seconds = pi.wire.count(data, "timedOutSeconds")
+    if cancelled && pi.wire.flag(data, "endedByUserInput") {
+        if s.state == .Ok { s.state = .Info }
+        s.issue(.Info, "Stopped waiting to read your message; subagents keep running")
+    } else if cancelled && seconds > 0 {
+        s.state = .Warning
+        s.issue(.Warning, "Stopped waiting after ${seconds}s; subagents keep running")
+    } else if data.get_view("agentMessages") is .Some(record) {
+        wait_messages(mut s, record)
+    } else if cancelled {
+        s.state = .Cancelled
+        let line = "Waiting was cancelled; subagents were not stopped"
+        let detail = ""
+        if pi.wire.text(data, "cancellationCleanup") == "unconfirmed" {
+            line.push(" and wait cleanup is unconfirmed")
+            detail = "The wait's claims on completions may remain until their cleanup is confirmed, so a new wait may briefly conflict with them."
+        }
+        s.issue(.Warning, line, detail)
+    }
+}
+
+priv struct WaitSummary {
+    ids: Vec<str>,
+    names: Vec<str> = [],
+    known: Vec<str> = [],
+    states: Vec<pi.agents.StateCount> = [],
+    first: str = "",
+    ended: u64 = std.u64.MAX,
+    usage: RunUsage = RunUsage {},
+    other: u64 = 0,
+    changes: u64 = 0,
+    any: bool,
+    live: bool,
+}
+
+priv fn WaitSummary.observe(mut w: WaitSummary, card: std.json.Value) {
+    let id = pi.wire.text(card, "id")
+    let name = pi.wire.text(card, "name")
+    let state = pi.wire.text(card, "state")
+    w.usage.add(card)
+    if !w.ids.contains(id) { w.other += 1; return }
+    w.known.push(id.clone())
+    w.names.push(if w.ids.contains(name) { "" } else { name.clone() })
+    add_state(mut w.states, state)
+    if w.any && !w.live && state is "completed" | "stopped" | "failed" {
+        let ended = pi.wire.count(card, "endedAt", std.u64.MAX)
+        if w.first.is_empty() || ended < w.ended {
+            w.ended = ended
+            w.first = "$name ${run_label(state)} first"
+        }
+    }
+    if card.get_view("workspaceOutcome") is .Some(o) && pi.wire.text(o, "status") == "proposal" { w.changes += 1 }
+}
+
+priv fn WaitSummary.count(w: WaitSummary, state: str) -> u64 {
+    for item in w.states { if item.state == state { return item.count } }
+    0
+}
+
+priv fn WaitSummary.counters(w: WaitSummary, compact: bool, usage: bool) -> str {
+    let total = w.ids.len()
+    let shown: Vec<str> = []
+    if !w.first.is_empty() { shown.push(w.first.clone()) }
+    let single = total == 1 && w.names.len() == 1
+    if !single && !compact { shown.push("${w.count("completed")}/$total finished") }
+    if !single || w.live {
+        for state in ["starting", "running", "waiting_for_parent", "paused", "stopping", "failed", "stopped"] {
+            if compact && state is "failed" | "stopped" { continue }
+            let n = w.count(state)
+            if n > 0 { shown.push("$n ${run_label(state)}") }
+        }
+    }
+    if usage {
+        let sum = w.usage.label()
+        if !sum.is_empty() { shown.push(move sum) }
+    }
+    if w.other > 0 { shown.push(counted(w.other, "descendant")) }
+    std.text.join(shown, " · ")
+}
+
+priv fn WaitSummary.heading(w: WaitSummary, mut s: Summary) {
+    let total = w.ids.len()
+    if w.known.len() == total {
+        let order: Vec<str> = []
+        for id in w.ids {
+            let index = w.known.find_index({ key => key == id }) ?? continue
+            order.push(w.names[index].clone())
+        }
+        s.subject = short_names(order)
+    } else {
+        s.state = .Unconfirmed
+        s.issue(.Warning, "Some requested subagents have no available status")
+    }
+    if !w.live && s.state == .Ok {
+        if w.count("stopping") != 0 { s.state = .Unconfirmed }
+        else if w.count("waiting_for_parent") != 0 { s.state = .Attention }
+        else if w.count("stopped") != 0 { s.state = .Cancelled }
+        else if w.count("paused") != 0 { s.state = .Info; s.paused = true }
+    }
+    if total != 1 || s.subject.is_empty() {
+        let other = w.count("failed") + w.count("stopped")
+        let complete = w.count("completed")
+        if w.live && other > 0 { s.fact("${complete + other}/$total ended") }
+        else { s.fact("$complete/$total finished") }
+        for key in ["failed", "stopped"] {
+            let n = w.count(key)
+            if n != 0 { s.fact("$n $key") }
+        }
+    }
+    if w.changes > 0 { s.fact(if total == 1 { "ready to apply" } else { "${w.changes} ready to apply" }) }
+}
+
+priv fn WaitSummary.body(w: WaitSummary, mut p: AgentPanel) {
+    p.row(w.counters(false, true), "muted", .Preview)
+    p.row(w.counters(false, false), "muted", .Unnamed, 0, true)
+    p.row(w.counters(true, false), "muted", .Named, 0, true)
+    let all = w.count("completed") == w.names.len()
+    if !w.names.is_empty() { p.row(if all { counted_title(w.names.len()) } else { "Subagents" }, "accent", .Expanded) }
+}
+
+priv fn counted_title(n: u64) -> str { if n == 1 { "Report" } else { "Reports" } }
+
+pub fn AgentPanel.requested(mut p: AgentPanel, ids: Vec<str>, known: Vec<str>, args: std.json.Value, wait: bool) {
+    let parts: Vec<str> = []
+    let missing = [id.clone() for id in ids if !known.contains(id)]
+    if !missing.is_empty() { parts.push("Requested ${std.text.join(missing, ", ")}") }
+    if wait && pi.wire.text(args, "until") == "any_finished" {
+        parts.push(if parts.is_empty() { "Until the first finishes" } else { "until the first finishes" })
+    }
+    if wait && numeric_arg(args, "timeoutSeconds") is .Some(n) {
+        parts.push(if parts.is_empty() { "Timeout ${n}s" } else { "timeout ${n}s" })
+    }
+    p.row(std.text.join(parts, " · "), "dim", .Expanded, 0, true)
+}
+
+priv fn omitted_runs(mut s: Summary, mut p: AgentPanel, data: std.json.Value) {
+    if !pi.wire.flag(data, "contentOmitted") { return }
+    p.row("Some of this result was too long to keep for display", "dim")
+    if pi.wire.flag(data, "reportsOnlyOmitted") { return }
+    s.state = .Unconfirmed
+    s.issue(.Warning, "Some subagent details are unavailable in this view", "This view is bounded, so some details were left out.")
+}
+
+priv fn wait_panel(mut s: Summary, e: Entry, home: str) -> bool {
+    let data = e.details
+    if pi.wire.text(data, "action") != "await" || pi.wire.count(data, "version") != 2 { return false }
+    let .Some(.List { items }) = data.get_view("cards") else { return false }
+    let ids = agent_ids(data, "awaitedRunIds")
+    if items.len() > 64 || ids.is_empty() { return false }
+    let any = pi.wire.text(data, "awaitUntil") == "any_finished"
+    let live = e.state == .Running
+    let w = WaitSummary { ids, any, live }
+    for i in 0..items.len() { w.observe(items[i]) }
+    s.action = "await agent"
+    let verb = if live { "waiting" } else { "waited" }
+    let p = AgentPanel { title: if any { "$verb for first subagent" } else { "$verb for subagents" } }
+    p.requested(agent_ids(e.args, "runIds"), w.known, e.args, true)
+    w.heading(mut s)
+    wait_outcome(mut s, data)
+    if live {
+        let totals = w.counters(true, true)
+        if !totals.is_empty() { p.row(totals) }
+        for i in 0..items.len() {
+            let card = items[i]
+            let target = w.ids.contains(pi.wire.text(card, "id"))
+            let state = pi.wire.text(card, "state")
+            let tool = pi.wire.text(card, "currentTool")
+            let name = pi.wire.text(card, "name")
+            let prefix = if target { "◎ " } else { "  ↳ " }
+            let line = snapshot_name(state, name, tool)
+            p.row("$prefix$line", snapshot_role(state))
+            let progress = pi.wire.text(card, "progress")
+            if !progress.is_empty() { p.row(progress, "dim", .Expanded, 1, true) }
+        }
+        if pi.wire.flag(data, "contextOmitted") { p.row("Some descendants are not shown", "dim") }
+        s.set_panel(move p)
+        return true
+    }
+    w.body(mut p)
+    let usage = w.usage.label()
+    if items.len() > 1 && !usage.is_empty() { s.record("Total: $usage") }
+    for i in 0..items.len() {
+        let card = items[i]
+        let target = w.ids.contains(pi.wire.text(card, "id"))
+        s.run_alerts(card, if target { .Wait } else { .Context })
+        s.run_evidence(card, e.recorded_at, home, target)
+        if target { p.run_card(card) }
+    }
+    if !live && w.ids.len() == 1 && !s.subject.is_empty() {
+        let state = w.states[0].state
+        if !(state == "completed" && s.state == .Ok && !s.issues.any({ i => i.state == .Warning }) ||
+            state == "failed" || state == "paused" && s.paused || state == "stopped" && s.state == .Cancelled) {
+            s.fact(run_label(state))
+        }
+    }
+    omitted_runs(mut s, mut p, data)
+    s.set_panel(move p)
+    true
+}

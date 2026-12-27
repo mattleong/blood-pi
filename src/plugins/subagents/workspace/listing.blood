@@ -1,0 +1,92 @@
+namespace pi.workspace
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct Entry {
+    workspace_id: str,
+    status: str,
+    @std.Json(omit_empty) owner_id: str = "",
+    @std.Json(omit_empty) cwd: str = "",
+    @std.Json(omit_empty) source_cwd: str = "",
+    @std.Json(omit_empty) revision_id: str = "",
+    @std.Json(omit_empty) preparation_id: str = "",
+    @std.Json(omit_empty) orphan: str = "",
+}
+
+priv fn Entry.compact(e: Entry) -> std.json.Value {
+    let row = std.json.object()
+    row.push("workspaceId", pi.wire.string(e.workspace_id))
+    row.push("status", pi.wire.string(e.status))
+    if !e.revision_id.is_empty() { row.push("revisionId", pi.wire.string(e.revision_id)) }
+    if !e.source_cwd.is_empty() && pi.kernel.units(e.source_cwd) <= 1024 { row.push("sourceCwd", pi.wire.string(e.source_cwd)) }
+    if !e.orphan.is_empty() { row.push("orphan", pi.wire.string(e.orphan)) }
+    row.finish()
+}
+
+priv fn Space.entry(s: Space, caller: pi.agents.Caller) -> Entry needs { Writers, std.sys.Process, std.sys.Fs } {
+    let r = s.record
+    let state = if r.status is .Open | .Proposal { "active" } else { r.status.label() }
+    let row = Entry {
+        workspace_id: r.workspace_id.clone(), status: state, owner_id: r.run_id.clone(),
+        cwd: s.cwd(), source_cwd: r.source_cwd.clone(),
+    }
+    if r.revision is .Some(revision) { row.revision_id = revision.revision_id.clone() }
+    if r.preparation is .Some(p) { row.preparation_id = p.id.clone() }
+    if !s.owned(caller.root) && !s.owner_active() {
+        row.orphan = if r.status is .Creating | .Integrating { "discard-only" } else { "adoptable" }
+    }
+    row
+}
+
+priv fn registry(paths: pi.Paths, caller: pi.agents.Caller) -> Vec<Entry> needs { IO, Writers } fails { pi.agents.Failure } {
+    let base = paths.global(ROOT)
+    if !(std.sys.Fs.exists(base) ?? true) { return [] }
+    private_dir(base)?
+    let root = Git.repository(paths.cwd)?.root
+    let ids: Vec<str> = []
+    for row in move (std.sys.Fs.list(base) catch { e => fail io(e) }) {
+        if valid_id(row.name) { ids.push(move row.name) }
+    }
+    ids.sort()
+    let entries: Vec<Entry> = []
+    for id in ids {
+        if (try Space.load(base, id)) is .Ok(s) {
+            if s.record.source_root != root || s.record.status.done() { continue }
+            if (try s.verify_source()).is_ok() { entries.push(s.entry(caller)); continue }
+        }
+        // Incomplete artifacts reveal only the directory ID. A partially
+        // decoded record is never a source of authority for a removal.
+        entries.push(Entry { workspace_id: id.clone(), status: "unavailable" })
+    }
+    entries
+}
+
+pub fn list(paths: pi.Paths, caller: pi.agents.Caller) -> pi.tools.Outcome needs { IO, Writers } fails { pi.agents.Failure } {
+    let entries = registry(paths, caller)?
+    let d = Details { operation: "list", workspace_count: .Some(entries.len()) }
+    let lines: Vec<str> = []
+    let remaining: u64 = 32000
+    let unavailable: u64 = 0
+    let adoptable: u64 = 0
+    let orphans: u64 = 0
+    for row in entries {
+        if row.status == "unavailable" { unavailable += 1 }
+        if !row.orphan.is_empty() { orphans += 1 }
+        if row.orphan == "adoptable" { adoptable += 1 }
+        if remaining == 0 { continue }
+        let line = std.json.encode(row)
+        let size = pi.kernel.units(line) + 1
+        if size > remaining { remaining = 0; continue }
+        remaining -= size
+        lines.push(move line)
+        if d.entries.len() < 32 { d.entries.push(row.compact()) }
+    }
+    let omitted = entries.len() - lines.len()
+    d.listed_count = .Some(lines.len())
+    d.unavailable_count = .Some(unavailable)
+    if adoptable > 0 { d.adoptable_count = .Some(adoptable) }
+    if unavailable > 0 { lines.push("Incomplete worktree metadata. Recovery requires manual inspection of the unavailable records.") }
+    lines.push(if omitted == 0 { "End of worktree list." } else { "$omitted more worktrees did not fit in this list." })
+    if orphans > 0 { lines.push("Review an adoptable worktree to take ownership. Discard-only entries need cleanup or rollback.") }
+    d.output(std.text.join(lines, "\n"))
+}

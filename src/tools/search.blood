@@ -1,0 +1,311 @@
+namespace pi.tools
+
+@derive(std.Json)
+pub struct List {
+    pub path: str = ".",
+    pub limit: f64 = 500.0,
+}
+
+@derive(std.Json)
+pub struct Find {
+    pub pattern: str,
+    pub path: str = ".",
+    pub limit: f64 = 1000.0,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Grep {
+    pub pattern: str,
+    pub path: str = ".",
+    pub glob: str = "",
+    pub ignore_case: bool = false,
+    pub literal: bool = false,
+    pub context: f64 = 0.0,
+    pub limit: f64 = 100.0,
+}
+
+/// Count all selected rows, retaining only whole rows that fit.
+priv struct Rows {
+    priv text: str = "",
+    priv lines: u64 = 0,
+    priv kept: u64 = 0,
+    priv bytes: u64 = 0,
+    priv clipped: bool = false,
+    priv more: bool = false,
+    priv limit: u64,
+}
+
+priv fn Rows.add(mut rows: Rows, text: str) {
+    if rows.lines > 0 { rows.bytes += 1 }
+    rows.lines += 1
+    rows.bytes += text.len()
+    if rows.bytes <= MAX_BYTES {
+        if rows.kept > 0 { rows.text.push("\n") }
+        rows.text.push(text)
+        rows.kept += 1
+    }
+}
+
+priv fn Rows.finish(move rows: Rows, tool: Builtin) -> Output {
+    let (empty, units, limit_field) = match tool {
+        .Find => ("No files found matching pattern", "results", "resultLimitReached"),
+        .Grep => ("No matches found", "matches", "matchLimitReached"),
+        _ => ("(empty directory)", "entries", "entryLimitReached"),
+    }
+    if rows.lines == 0 { return Output.text(empty) }
+    let notices: Vec<str> = []
+    let fields: Vec<(str, std.json.Value)> = []
+    if rows.more {
+        let suffix = if tool == .Ls { "" } else { ", or refine pattern" }
+        let doubled = std.num.min(rows.limit, std.u64.MAX / 2) * 2
+        notices.push("${rows.limit} $units limit reached. Use limit=$doubled for more$suffix")
+        fields.push((limit_field, pi.wire.number(rows.limit)))
+    }
+    if rows.bytes > MAX_BYTES {
+        notices.push("50.0KB limit reached")
+        fields.push(("truncation", pi.wire.value(Truncation {
+            content: rows.text.clone(), truncated: true, truncated_by: .Some("bytes"),
+            total_lines: rows.lines, total_bytes: rows.bytes, output_lines: rows.kept,
+            output_bytes: rows.text.len(), max_lines: 9007199254740991,
+            first_line_exceeds_limit: rows.kept == 0,
+        })))
+    }
+    if rows.clipped {
+        notices.push("Some lines truncated to 500 chars. Use read tool to see full lines")
+        fields.push(("linesTruncated", .Bool(true)))
+    }
+    if notices.is_empty() { return Output.text(move rows.text) }
+    rows.text.push("\n\n[${std.text.join(notices, ". ")}]")
+    Output { details: .Some(pi.wire.object(move fields)), ..Output.text(move rows.text) }
+}
+
+priv fn search_size(value: f64, minimum: f64 = 1.0) -> u64 {
+    value.floor().max(minimum).min(9007199254740991.0).to_u64()
+}
+
+priv fn directory(paths: pi.Paths, name: str, tool: Builtin) -> str needs { std.sys.Fs } fails { pi.Problem } {
+    let entry = locate(paths, if name.is_empty() { "." } else { name }, tool)?
+    if entry.kind == .Dir { return entry.path }
+    if tool == .Find { fail lookup_error(tool, entry.path, name, .NotFound) }
+    fail pi.problem("Not a directory: ${entry.path}")
+}
+
+priv fn check_cancel() needs { pi.Progress } fails { pi.Problem } {
+    if pi.Progress.cancelled() { fail pi.problem("Operation aborted") }
+}
+
+pub fn ls(paths: pi.Paths, args: List) -> Output needs { std.sys.Fs, pi.Progress } fails { pi.Problem } {
+    check_cancel()?
+    let dir = directory(paths, args.path, .Ls)?
+    let entries = std.sys.Fs.list(dir) catch { e => fail pi.io_problem(e) }
+    let plain = for entry in entries { if !is_plain(entry.name) { break false } } else { true }
+    let parts = if plain { Forms {} } else { canonical_forms() }
+    entries.sort_by_key { item => filename_key(item.name, parts) }
+    let rows = Rows { limit: search_size(args.limit) }
+    for entry in entries {
+        check_cancel()?
+        if rows.lines >= rows.limit { rows.more = true; break }
+        let kind = target_kind(std.path.join(dir, entry.name), entry.kind) ?? continue
+        if kind == .Dir { rows.add("${entry.name}/") } else { rows.add(entry.name) }
+    }
+    rows.finish(.Ls)
+}
+
+priv fn tree(root: str, find: bool, max_depth: u64 = 0) -> walk.Walk {
+    walk.Walk.new(walk.Options {
+        roots: [root.clone()], hidden: true, no_ignore: false, max_depth,
+        gitignore: if find { .Always } else { .RepoOnly },
+        excludes: [], enter_git: true,
+    })
+}
+
+priv struct PathFilter {
+    priv glob: pi.Glob,
+    priv names: bool,
+    priv absolute: bool,
+    priv negative: bool,
+}
+
+priv fn PathFilter.new(pattern: str, find: bool) -> PathFilter fails { pi.Problem } {
+    let negative = !find && pattern.starts_with("!")
+    let at: u64 = if negative { 1 } else { 0 }
+    while pattern[at..].starts_with("./") { at += 2 }
+    let value = pattern[at..].clone()
+    if !find { validate_grep_glob(value)? }
+    let insensitive = find && value == std.text.lower(value)
+    let glob = pi.Glob.compile(value, .{ paths: true, insensitive })?
+    PathFilter { glob, names: !value.contains("/"), absolute: value.starts_with("/"), negative }
+}
+
+priv fn PathFilter.accepts(f: PathFilter, name: str, path: str, relative: str) -> bool {
+    let matched = if f.names { f.glob.matches(name) }
+        else if f.absolute { f.glob.matches(path) }
+        else { f.glob.matches(relative) }
+    if !f.negative { return matched }
+    if matched { return false }
+    let dir = std.path.parent(relative) ?? return true
+    while !dir.is_empty() && dir != "." {
+        if f.names {
+            if f.glob.matches(std.path.file_name(dir) ?? "") { return false }
+        } else if f.glob.matches(dir) { return false }
+        dir = std.path.parent(dir) ?? break
+    }
+    true
+}
+
+pub fn find(paths: pi.Paths, args: Find) -> Output needs { std.sys.Fs, pi.Progress } fails { pi.Problem } {
+    check_cancel()?
+    let dir = directory(paths, args.path, .Find)?
+    let filter = PathFilter.new(args.pattern, true)?
+    let walker = tree(dir, true)
+    let rows = Rows { limit: search_size(args.limit) }
+    while walker.next() is .Some(entry) {
+        check_cancel()?
+        if !filter.accepts(entry.name, entry.path, entry.rel) { continue }
+        if rows.lines >= rows.limit { rows.more = true; break }
+        if entry.kind == .Dir { rows.add("${entry.rel}/") } else { rows.add(entry.rel) }
+    }
+    rows.finish(.Find)
+}
+
+priv fn literal_pattern(pattern: str) -> str {
+    let expression = ""
+    for c in pattern.chars() {
+        if c is '^' | '$' | '.' | '?' | '+' | '*' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | '\\' {
+            expression.push("\\")
+        }
+        std.text.push_char(mut expression, std.text.Char(c))
+    }
+    expression
+}
+
+priv struct Search {
+    priv matcher: regex.Matcher,
+    priv context: u64,
+    priv count: u64 = 0,
+    priv rows: Rows,
+}
+
+priv fn clip(data: str, start: u64, stop: u64) -> str {
+    let raw = data[start..stop]
+    let end = if raw.ends_with("\r") { raw.len() - 1 } else { raw.len() }
+    let line = raw[..end]
+    if line.len() <= 500 { return line.clone() }
+    let units: u64 = 0
+    let value = ""
+    for c in line.chars() {
+        units += if c > 0xffff { 2 } else { 1 }
+        if units > 500 { value.push("... [truncated]"); break }
+        std.text.push_char(mut value, std.text.Char(c))
+    }
+    value
+}
+
+priv fn Search.row(mut search: Search, file: str, n: u64, text: str, matched: bool) {
+    if text.ends_with("... [truncated]") { search.rows.clipped = true }
+    if matched { search.rows.add("$file:$n: $text") } else { search.rows.add("$file-$n- $text") }
+}
+
+priv struct Window {
+    priv pending: std.VecDeque<(u64, str)> = std.VecDeque.new(),
+    priv trailing: u64 = 0,
+    priv number: u64 = 0,
+}
+
+/// Results only prove a limit was reached if there is one extra match.
+/// Additional matches in the final trailing window become context.
+priv fn Search.line(mut search: Search, mut window: Window, file: str, data: str, start: u64, end: u64) -> bool {
+    let raw = data[start..end]
+    window.number += 1
+    let n = window.number
+    let matches = regex.is_match(search.matcher, raw)
+    if matches && search.count < search.rows.limit {
+        search.count += 1
+        while window.pending.pop_front() is .Some(pair) {
+            let (number, text) = pair
+            search.row(file, number, text, false)
+        }
+        search.row(file, n, clip(data, start, end), true)
+        window.trailing = search.context
+    } else {
+        if matches { search.rows.more = true }
+        if window.trailing > 0 {
+            search.row(file, n, clip(data, start, end), false)
+            window.trailing -= 1
+        } else if search.context > 0 && search.count < search.rows.limit {
+            if window.pending.len() >= search.context { let _ = window.pending.pop_front() }
+            window.pending.push_back((n, clip(data, start, end)))
+        }
+    }
+    !search.rows.more || window.trailing > 0
+}
+
+priv fn Search.scan(mut search: Search, path: str, relative: str, explicit: bool = false)
+    needs { std.sys.Fs, pi.Progress } fails { pi.Problem } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    let input = InputBlock {}
+    let window = Window {}
+    while next_block(mut input, fd, explicit)? is .Some(data) {
+        let start: u64 = 0
+        while start < data.len() {
+            let end = std.bytes.find_byte(data, start, data.len(), '\n')
+            if !search.line(mut window, relative, data, start, end) { return }
+            start = end + 1
+        }
+    }
+}
+
+/// A positive grep glob overrides file-level ignore rules, but a hidden
+/// parent excluded by .gitignore must still prune the whole subtree.
+priv fn Search.include(mut search: Search, dir: str, prefix: str, filter: PathFilter)
+    needs { std.sys.Fs, pi.Progress } fails { pi.Problem } {
+    let entries = std.sys.Fs.list(dir) ?? return
+    for item in entries {
+        check_cancel()?
+        if item.kind != .File { continue }
+        let rel = if prefix.is_empty() { item.name.clone() } else { "$prefix/${item.name}" }
+        let path = std.path.join(dir, item.name)
+        if !filter.accepts(item.name, path, rel) { continue }
+        search.scan(path, rel)?
+        if search.rows.more { return }
+    }
+}
+
+pub fn grep(paths: pi.Paths, args: Grep) -> Output needs { std.sys.Fs, pi.Progress } fails { pi.Problem } {
+    check_cancel()?
+    let stat = locate(paths, if args.path.is_empty() { "." } else { args.path }, .Grep)?
+    let root = stat.path
+    let filter = PathFilter.new(if args.glob.is_empty() { "*" } else { args.glob }, false)?
+    let matcher = search_pattern(args)?
+    let rows = Rows { limit: search_size(args.limit) }
+    let search = Search { matcher, context: search_size(args.context, 0.0), rows }
+    if stat.kind == .File {
+        search.scan(root, std.path.file_name(root) ?? args.path.clone(), true)?
+    } else if stat.kind == .Dir {
+        let positive = !args.glob.is_empty() && !filter.negative
+        if positive { search.include(root, "", filter)? }
+        else {
+            // Prefer hits in the named directory. Results within a concurrent
+            // rg traversal do not have a stable order, so break ties by path.
+            let local = tree(root, false, 1)
+            while !search.rows.more && local.next() is .Some(entry) {
+                check_cancel()?
+                if entry.kind == .File && filter.accepts(entry.name, entry.path, entry.rel) {
+                    search.scan(entry.path, entry.rel)?
+                }
+            }
+        }
+        let walker = tree(root, false)
+        while !search.rows.more && walker.next() is .Some(entry) {
+            check_cancel()?
+            if positive {
+                if entry.kind == .Dir { search.include(entry.path, entry.rel, filter)? }
+            } else if entry.kind == .File && entry.depth > 1 && filter.accepts(entry.name, entry.path, entry.rel) {
+                search.scan(entry.path, entry.rel)?
+            }
+        }
+    } else { fail pi.problem("Not a file or directory: $root") }
+    search.rows.finish(.Grep)
+}

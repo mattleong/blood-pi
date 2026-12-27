@@ -1,0 +1,257 @@
+namespace pi.tools
+
+@derive(std.Json)
+pub struct Bash {
+    pub command: str,
+    pub timeout: Option<f64> = .None,
+}
+
+priv fn Bash.deadline(b: Bash) -> u64 fails { pi.Problem } {
+    let seconds = b.timeout ?? return 0
+    if !seconds.is_finite() || seconds <= 0.0 {
+        fail pi.problem("Invalid timeout: must be a finite number of seconds")
+    }
+    if seconds > 2147483.647 { fail pi.problem("Invalid timeout: maximum is 2147483.647 seconds") }
+    std.num.max(1, (seconds * 1000.0).to_u64()) * 1_000_000
+}
+
+@derive(std.Json)
+pub struct ShellContent {
+    pub output: str,
+    pub truncated: bool,
+    @std.Json(omit_empty) pub full_output_path: str = "",
+    @std.Json(omit_empty) pub full_output_error: str = "",
+    pub exit_code: i32,
+    pub wall_time_seconds: f64,
+}
+
+pub struct Outcome {
+    pub output: Output,
+    /// Private, transient display evidence. Never enters provider or session data.
+    pub overwrite: Option<pi.previews.WriteReview> = .None,
+    pub nested_calls: Option<std.json.Value> = .None,
+    pub is_error: bool = false,
+}
+
+pub fn Outcome.error(message: str) -> Outcome {
+    let output = Output { details: .Some(pi.wire.object([])), ..Output.text(message.clone()) }
+    Outcome { output, is_error: true }
+}
+
+pub struct Execution {
+    pub message: pi.ai.Shell,
+    pub result: Outcome,
+}
+
+priv struct Running {
+    priv reader: pi.Reader,
+    priv exited: Option<(std.sys.Exit, u64)> = .None,
+    priv grace: u64 = 0,
+    priv checked: u64 = 0,
+    priv release_pipes: bool = false,
+    priv output: Capture = Capture.new(),
+    priv updated: u64 = 0,
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv call_id: str,
+}
+
+/// Observe the shell separately from its pipes. Descendants can inherit
+/// stdout. Keep draining while data arrives and give them the same 100 ms
+/// idle grace as Pi after the shell exits.
+priv fn Running.read(mut run: Running, mut child: std.sys.IoChild) -> pi.ProcessState
+    needs { std.sys.Clock, pi.Progress } fails { pi.Problem } {
+    let now = std.sys.Clock.now()
+    if run.exited.is_none() && now - run.checked >= 5_000_000 {
+        run.checked = now
+        if (child.try_wait() catch { e => fail pi.io_problem(e) }) is .Some(exit) {
+            run.exited = .Some((exit, now - run.reader.started))
+            run.grace = now
+        }
+    }
+    let state = run.reader.next(mut child)?
+    if state == .Running && run.exited is .Some(pair) {
+        let stamp = std.sys.Clock.now()
+        if run.reader.bytes.len() > 0 { run.grace = stamp }
+        else if stamp - run.grace >= 100_000_000 {
+            let (exit, _) = pair
+            run.release_pipes = true
+            return .Ended(exit)
+        }
+    }
+    state
+}
+
+priv fn shell_code(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code(code) => code.to_i32(),
+        .Signal(signal) => 128 + signal.to_i32(),
+        .Unknown => 1,
+    }
+}
+
+/// Return Running once to switch from the in-memory prefix to the spill file.
+priv fn Running.drain(mut run: Running, mut child: std.sys.IoChild, file: Option<view std.os.Fd>)
+    -> pi.ProcessState needs { std.sys.Clock, std.sys.Fs, pi.Progress } fails { pi.Problem } {
+    loop {
+        let state = run.read(mut child)?
+        if state != .Running { return state }
+        if run.reader.bytes.len() == 0 { continue }
+        let chunk = run.reader.bytes.view_of()
+        run.output.push(chunk)
+        if run.call_id.is_empty() {
+            run.pending.push_bytes(chunk)
+            let stop = pi.kernel.complete_prefix(run.pending.view_of())
+            if stop > 0 {
+                pi.Progress.send(.Shell { chunk: std.text.from_utf8_lossy(run.pending.view_range(0, stop)) })
+                run.pending.consume(stop)
+            }
+        } else if std.sys.Clock.now() - run.updated >= 100_000_000 && pi.kernel.complete_prefix(run.output.tail.view_of()) == run.output.tail.len() {
+            pi.Progress.send(.Tool { id: run.call_id.clone(), name: "bash", partial: run.output.report(false, "") })
+            run.updated = std.sys.Clock.now()
+        }
+        if !run.output.error.is_empty() { continue }
+        if file is .Some(fd) {
+            std.sys.Fs.write_all(fd, chunk) catch { e => run.output.error = pi.io_problem(e).message }
+        } else if run.output.truncated() { return .Running }
+    }
+}
+
+priv fn Running.collect(mut run: Running, mut child: std.sys.IoChild, temp_dir: str)
+    -> pi.ProcessState needs { std.sys.Clock, std.sys.Fs, std.sys.Random, pi.Progress } fails { pi.Problem } {
+    let state = run.drain(mut child, .None)?
+    if state != .Running { return state }
+    let path = pi.scratch_path(temp_dir, "blood-pi-bash", ".log")?
+    let fd = pi.private_file(path) catch {
+        err => {
+            run.output.error = pi.io_problem(err).message
+            return run.drain(mut child, .None)?
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, run.output.prefix.view_of()) catch { e => run.output.error = pi.io_problem(e).message }
+    run.output.path = path
+    run.drain(mut child, .Some(fd))?
+}
+
+priv fn Running.finish(run: Running, command: Bash, state: pi.ProcessState) -> Execution needs { std.sys.Clock } {
+    let capture = run.output
+    let elapsed = (std.sys.Clock.now() - run.reader.started).to_f64() / 1_000_000_000.0
+    let code: Option<i32> = match state {
+        .Ended(exit) => .Some(shell_code(exit)),
+        _ => .None,
+    }
+    let message = pi.ai.Shell {
+        command: command.command.clone(), output: capture.snapshot().content, exit_code: code,
+        cancelled: state == .Aborted, truncated: capture.truncated(), full_output_path: capture.path.clone(),
+        full_output_error: capture.error.clone(), timestamp: pi.milliseconds(),
+    }
+    let output = capture.report(true, if code.is_some() { "(no output)" } else { "" })
+    let status = match state {
+        .Aborted => "Command aborted",
+        .TimedOut => {
+            let status = "Command timed out after ${command.timeout ?? 0.0} seconds"
+            if run.exited is .Some(pair) {
+                let (exit, ns) = pair
+                if ns < run.reader.timeout_ns {
+                    let duration = (ns.to_f64() / 100_000_000.0).round() / 10.0
+                    status.push(". The shell exited with code ${shell_code(exit)} after $duration seconds, but background processes it started kept writing output until the timeout.")
+                }
+            }
+            status
+        },
+        .Ended(.Code(0)) => "",
+        .Ended(exit) => "Command exited with code ${shell_code(exit)}",
+        .Running => "Command terminated without an exit code",
+    }
+    if code is .Some(exit) {
+        let truncated = capture.total > STRUCTURED_LIMIT
+        let prefix = capture.prefix.view_of()
+        let end = if truncated { pi.kernel.complete_prefix(prefix) } else { prefix.len() }
+        let result = ShellContent {
+            output: std.text.from_utf8_lossy(prefix[..end]), truncated,
+            full_output_path: if truncated { capture.path.clone() } else { "" },
+            full_output_error: if truncated { capture.error.clone() } else { "" },
+            exit_code: exit, wall_time_seconds: (elapsed * 10.0).round() / 10.0,
+        }
+        output.structured_content = .Some(pi.wire.value(result))
+    }
+    if !status.is_empty() {
+        let text = pi.ai.text_content(output.content)
+        if !text.is_empty() { text.push("\n\n") }
+        text.push(status)
+        output.content = [pi.ai.Block.text(move text)]
+    }
+    Execution { message, result: Outcome { output, is_error: !status.is_empty() } }
+}
+
+pub fn bash(config: pi.Config, command: Bash, call_id: str = "", environment: Option<Vec<str>> = .None) -> Execution
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, pi.Progress } fails { pi.Problem } {
+    let timeout_ns = command.deadline()?
+    if pi.Progress.cancelled() { fail pi.problem("Command aborted") }
+    let shell = config.effective.shell_path
+    let prefix = config.effective.shell_command_prefix
+    let cmd = std.sys.command(if shell.is_empty() { "/bin/bash" } else { shell })
+    let script = if prefix.is_empty() { command.command.clone() } else { "$prefix\n${command.command}" }
+    cmd.args = ["-c", script]
+    cmd.cwd = config.paths.cwd.clone()
+    cmd.env = environment.clone()
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .MergeStdout
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail pi.io_problem(e) }
+    let reader = pi.Reader.start(timeout_ns)
+    child.close_stdin()
+    let run = Running { reader, call_id: call_id.clone() }
+    if !call_id.is_empty() {
+        pi.Progress.send(.Tool { id: call_id.clone(), name: "bash", partial: Output { content: [] } })
+    }
+    let state = run.collect(mut child, config.temp_dir) catch {
+        e => {
+            child.abort()
+            fail e
+        },
+    }
+    if run.release_pipes {
+        // try_wait already reaped the direct child. A consuming close would
+        // wait on the descendant's descriptors a second time.
+        let released = child.detach()
+        match move released {
+            .Ok(_) => {},
+            .Err(error) => {
+                let std.sys.IoDetachError { child: owned, error: cause } = move error
+                owned.abort()
+                fail pi.io_problem(cause)
+            },
+        }
+    } else { pi.finish_child(move child, state)? }
+    if !run.pending.is_empty() { pi.Progress.send(.Shell { chunk: std.text.from_utf8_lossy(run.pending.view_of()) }) }
+    run.finish(command, state)
+}
+
+pub fn Builtin.execute(tool: Builtin, config: pi.Config, args: std.json.Value, call_id: str, environment: Option<Vec<str>> = .None, preview: pi.previews.WritePolicy = .Off, limits: image.Limits = default_image_limits()) -> Outcome
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, pi.Progress } fails { pi.Problem } {
+    if pi.Progress.cancelled() { fail pi.problem("Operation aborted") }
+    let output = match tool {
+        .Read => read(config.paths, decode<Read>("read", args)?, config.effective.images, limits)?,
+        .Bash => return bash(config, decode<Bash>("bash", args)?, call_id, environment)?.result,
+        // Pi exposes the schema on every platform. On Unix even an installed
+        // pwsh binary is never executed by the Windows-specific tool.
+        .Powershell => fail pi.problem("The powershell tool is only available on Windows."),
+        .Write => {
+            let input = decode<Write>("write", args)?
+            let prior: Option<pi.previews.Snapshot> = if preview != .Off { .Some(pi.previews.before_write(config.paths, input)) } else { .None }
+            if pi.Progress.cancelled() { fail pi.problem("Operation aborted") }
+            let applied = write(config.paths, input)?
+            let overwrite: Option<pi.previews.WriteReview> = .None
+            if move prior is .Some(snapshot) {
+                applied.details = .Some(snapshot.redacted())
+                overwrite = .Some(snapshot.review(input.content, preview == .Scan))
+            }
+            return Outcome { output: applied, overwrite }
+        },
+        .Edit => edit(config.paths, Edit.prepare(args)?)?,
+        .Grep => grep(config.paths, decode<Grep>("grep", args)?)?,
+        .Find => find(config.paths, decode<Find>("find", args)?)?,
+        .Ls => ls(config.paths, decode<List>("ls", args)?)?,
+    }
+    Outcome { output }
+}

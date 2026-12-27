@@ -1,0 +1,296 @@
+namespace pi.ai
+
+/// A provider uses its own block identifiers. Pi indexes blocks by the order
+/// they first appeared, including interleaved calls from parallel tool selection.
+pub struct Stream {
+    pub message: Assistant,
+    pub properties: Map<str, str> = Map.new(),
+    priv indices: Map<str, u64> = Map.new(),
+    priv drafts: Vec<Draft> = [],
+    priv finish_seen: bool = false,
+    priv started: bool = false,
+    priv silent: bool = false,
+}
+
+priv struct Draft {
+    priv arguments: str = "",
+    priv raw: Option<RawInput> = .None,
+    priv closed: bool = false,
+}
+
+pub fn Stream.begin(model: Model, level: Thinking, timestamp: u64, silent: bool = false) -> Stream {
+    Stream { message: Assistant.begin(model, level, timestamp), silent }
+}
+
+/// An accepted stream starts with a pending message. Errors before
+/// acceptance start with the final message, including its failure details.
+pub fn Stream.start(mut s: Stream) needs { pi.Progress } {
+    if s.started { return }
+    s.started = true
+    if s.silent { return }
+    let pending = s.message.clone()
+    pending.thinking_level = .None
+    pi.Progress.send(.AssistantStart(pending))
+}
+
+priv fn Stream.emit(s: Stream, move delta: Delta) needs { pi.Progress } {
+    if !s.silent { pi.Progress.send(.Assistant { usage: s.message.usage.clone(), delta }) }
+}
+
+pub fn Stream.index(s: Stream, key: str) -> Option<u64> { s.indices.lookup(key) }
+
+priv fn Stream.add(mut s: Stream, key: str, move block: Block) -> u64 needs { pi.Progress } {
+    s.start()
+    let i = s.message.content.len()
+    match block {
+        .Text { .. } => s.emit(.TextStart { content_index: i }),
+        .Thinking { .. } => s.emit(.ThinkingStart { content_index: i }),
+        .ToolCall { id, name, scope, .. } => s.emit(.ToolcallStart {
+            content_index: i, id: id.clone(), tool_name: name.clone(), scope: scope.clone(),
+        }),
+        .Image { .. } => {},
+    }
+    s.indices.insert(key.clone(), i)
+    s.message.content.push(move block)
+    s.drafts.push(Draft {})
+    i
+}
+
+pub fn Stream.text(mut s: Stream, key: str, chunk: str, start: bool = false) needs { pi.Progress } {
+    if chunk.is_empty() && !start { return }
+    let index = s.index(key) ?? s.add(key, .Text { text: "" })
+    if s.drafts[index].closed || chunk.is_empty() { return }
+    let old = std.mem.replace(mut s.message.content[index], Block.text(""))
+    s.message.content[index] = match move old {
+        .Text { text, text_signature } => {
+            text.push(chunk)
+            s.emit(.TextDelta { content_index: index, delta: chunk.clone() })
+            .Text { text, text_signature }
+        },
+        other => other,
+    }
+}
+
+pub fn Stream.thinking(mut s: Stream, key: str, chunk: str, start: bool = false) needs { pi.Progress } {
+    if chunk.is_empty() && !start { return }
+    let index = s.index(key) ?? s.add(key, .Thinking { thinking: "" })
+    if s.drafts[index].closed || chunk.is_empty() { return }
+    let old = std.mem.replace(mut s.message.content[index], Block.text(""))
+    s.message.content[index] = match move old {
+        .Thinking { thinking, thinking_signature, redacted } => {
+            thinking.push(chunk)
+            s.emit(.ThinkingDelta { content_index: index, delta: chunk.clone() })
+            .Thinking { thinking, thinking_signature, redacted }
+        },
+        other => other,
+    }
+}
+
+pub fn Stream.signature(mut s: Stream, key: str, value: str, hidden: bool = false) {
+    let i = s.index(key) ?? return
+    let old = std.mem.replace(mut s.message.content[i], Block.text(""))
+    s.message.content[i] = match move old {
+        .Text { text, text_signature } => {
+            text_signature.push(value)
+            .Text { text, text_signature }
+        },
+        .Thinking { thinking, thinking_signature, redacted } => {
+            thinking_signature.push(value)
+            if hidden { redacted = .Some(true) }
+            .Thinking { thinking, thinking_signature, redacted }
+        },
+        .ToolCall { id, name, arguments, thought_signature, scope } => {
+            thought_signature.push(value)
+            .ToolCall { id, name, arguments, thought_signature, scope }
+        },
+        other => other,
+    }
+}
+
+pub struct CallDelta {
+    pub id: str = "",
+    pub name: str = "",
+    pub chunk: str = "",
+    pub scope: str = "",
+    pub emit_empty: bool = false,
+}
+
+pub fn Stream.call(mut s: Stream, key: str, change: CallDelta) needs { pi.Progress } {
+    let CallDelta { id, name, chunk, scope, emit_empty } = change
+    let i = s.index(key) ?? s.add(key, .ToolCall {
+        id: id.clone(), name: name.clone(), arguments: pi.wire.object([]), scope: scope.clone(),
+    })
+    if s.drafts[i].closed { return }
+    if s.message.content[i] is .ToolCall { id: initial, name: tool, .. } && (initial.is_empty() || tool.is_empty()) {
+        let source = if initial.is_empty() { id.clone() } else { initial.clone() }
+        let label = if tool.is_empty() { name.clone() } else { tool.clone() }
+        s.message.content[i] = .ToolCall { id: source, name: label, arguments: pi.wire.object([]), scope: scope.clone() }
+    }
+    if !chunk.is_empty() || emit_empty {
+        s.drafts[i].arguments.push(chunk)
+        s.emit(.ToolcallDelta { content_index: i, delta: chunk.clone() })
+    }
+}
+
+pub fn Stream.close_at(mut s: Stream, i: u64) needs { pi.Progress } {
+    if i >= s.drafts.len() || s.drafts[i].closed { return }
+    if s.drafts[i].raw.is_some() {
+        let fragment = close_raw(mut s.drafts[i])
+        s.emit_fragment(i, fragment)
+    }
+    s.drafts[i].closed = true
+    let delta: Delta = match s.message.content[i] {
+        .Text { text, .. } => .TextEnd { content_index: i, content: text.clone() },
+        .Thinking { thinking, .. } => .ThinkingEnd { content_index: i, content: thinking.clone() },
+        .ToolCall { id, name, thought_signature, scope, .. } => {
+            let raw = s.drafts[i].arguments
+            let arguments = if raw.trim().is_empty() { pi.wire.object([]) } else { std.json.Value.parse(raw) ?? .Null }
+            s.message.content[i] = .ToolCall { id: id.clone(), name: name.clone(), arguments, thought_signature: thought_signature.clone(), scope: scope.clone() }
+            .ToolcallEnd { content_index: i, tool_call: s.message.content[i].clone() }
+        },
+        .Image { .. } => return,
+    }
+    s.emit(move delta)
+}
+
+pub fn Stream.close(mut s: Stream, key: str) needs { pi.Progress } {
+    if s.index(key) is .Some(i) { s.close_at(i) }
+}
+
+pub fn Stream.stop(mut s: Stream, reason: Stop, raw: str = "") {
+    s.message.stop_reason = reason
+    s.message.raw_stop_reason = raw.clone()
+    s.finish_seen = true
+}
+
+pub fn Stream.error(mut s: Stream, error: str) {
+    s.stop(if error == "Request was aborted." { .Aborted } else { .Error })
+    s.message.error_message = error.clone()
+}
+
+pub fn Stream.finish(move s: Stream, require_finish: bool = true) -> Assistant needs { pi.Progress } {
+    if pi.Progress.cancelled() { s.error("Request was aborted.") }
+    if !s.finish_seen {
+        if s.message.api is "openai-responses" | "azure-openai-responses" | "openai-codex-responses" {
+            s.error("OpenAI Responses stream ended before a terminal response event")
+        } else if require_finish { s.error("Stream ended without a finish reason") }
+        else { s.stop(if s.message.has_calls() { .ToolUse } else { .Stop }) }
+    }
+    if s.message.stop_reason == .Stop && s.message.has_calls() { s.message.stop_reason = .ToolUse }
+    if s.message.stop_reason != .Aborted && s.message.stop_reason != .Error {
+        for i in 0..s.drafts.len() { s.close_at(i) }
+    }
+    s.message
+}
+
+pub fn Stream.response(mut stream: Stream, model: Model, id: str, response_model: str) {
+    if !id.is_empty() { stream.message.response_id = id.clone() }
+    if !response_model.is_empty() && response_model != model.id {
+        stream.message.response_model = response_model.clone()
+    }
+}
+
+priv fn subtract(total: u64, n: u64) -> u64 { if total < n { 0 } else { total - n } }
+
+priv fn provider_error(value: std.json.Value) -> pi.Problem {
+    let source = value.get("error") ?? value.clone()
+    let fallback = source.as_str() ?? source.encode()
+    pi.problem(pi.wire.text(source, "message", fallback))
+}
+
+test "interleaved deltas keep original block order and tool call identity" {
+    provide { pi.Progress.Quiet } {
+        let model = Model { provider: "lab", id: "demo", base_url: "", api: "demo" }
+        let s = Stream.begin(model, .Off, 123)
+        s.thinking("a", "think")
+        s.signature("a", "stamp")
+        s.text("b", "hi")
+        s.call("c", .{ id: "call-1", name: "read", chunk: "{\"path\":" })
+        s.call("d", .{ id: "call-2", name: "ls", chunk: "{}" })
+        s.call("c", .{ chunk: "\"abc\"}" })
+        s.text("b", "!")
+        s.stop(.ToolUse)
+        let msg = s.finish()
+        assert msg.content.len() == 4
+        assert msg.content[0] is .Thinking { thinking: "think", thinking_signature: "stamp", .. }
+        assert msg.content[1] is .Text { text: "hi!", .. }
+        assert msg.content[2] is .ToolCall { id: "call-1", arguments, .. } && pi.wire.text(arguments, "path") == "abc"
+    }
+}
+
+/// Some APIs repeat a full argument string after sending deltas. A final
+/// snapshot is authoritative and only the missing suffix is a new event.
+pub fn Stream.arguments(mut s: Stream, key: str, final_json: str) needs { pi.Progress } {
+    let i = s.index(key) ?? return
+    if s.drafts[i].closed || final_json.is_empty() { return }
+    let n = s.drafts[i].arguments.len()
+    if final_json.starts_with(s.drafts[i].arguments) && final_json.len() > n {
+        s.emit(.ToolcallDelta { content_index: i, delta: final_json[n..].clone() })
+    }
+    s.drafts[i].arguments = final_json.clone()
+}
+
+pub fn Stream.closed(s: Stream, key: str) -> bool {
+    if s.index(key) is .Some(i) { return s.drafts[i].closed }
+    false
+}
+
+/// Apply Pi's typed wire deltas. Block end events contain an authoritative
+/// snapshot, which may include a signature absent from the streamed text.
+pub fn Stream.apply(mut s: Stream, move change: Delta) needs { pi.Progress } fails { pi.Problem } {
+    let index = match change {
+        .TextStart { content_index } | .TextDelta { content_index, .. } | .TextEnd { content_index, .. } |
+        .ThinkingStart { content_index } | .ThinkingDelta { content_index, .. } | .ThinkingEnd { content_index, .. } |
+        .ToolcallStart { content_index, .. } | .ToolcallDelta { content_index, .. } | .ToolcallEnd { content_index, .. } => content_index,
+    }
+    let start = change is .TextStart { .. } | .ThinkingStart { .. } | .ToolcallStart { .. }
+    let n = s.message.content.len()
+    if start && index != n || !start && index >= n {
+        let kind = pi.wire.text(pi.wire.value(change), "type")
+        fail pi.problem("Invalid contentIndex $index in pi-messages $kind event")
+    }
+    let key = "pi.$index"
+    let final: Option<Block> = .None
+    match change {
+        .TextStart { .. } => s.text(key, "", true),
+        .ThinkingStart { .. } => s.thinking(key, "", true),
+        .ToolcallStart { id, tool_name, scope, .. } => s.call(key, .{ id: id.clone(), name: tool_name.clone(), scope: scope.clone() }),
+        .TextDelta { delta, .. } => s.text(key, delta),
+        .ThinkingDelta { delta, .. } => s.thinking(key, delta),
+        .ToolcallDelta { delta, .. } => s.call(key, .{ chunk: delta.clone() }),
+        .TextEnd { content, content_signature, .. } => {
+            final = .Some(.Text { text: content.clone(), text_signature: content_signature.clone() })
+        },
+        .ThinkingEnd { content, content_signature, redacted, .. } => {
+            final = .Some(.Thinking { thinking: content.clone(), thinking_signature: content_signature.clone(), redacted })
+        },
+        .ToolcallEnd { tool_call, .. } => final = .Some(tool_call.clone()),
+    }
+    if final is .Some(block) {
+        s.drafts[index].closed = true
+        s.message.content[index] = block.clone()
+        s.emit(move change)
+    }
+}
+
+priv fn Stream.emit_fragment(mut s: Stream, i: u64, fragment: str) needs { pi.Progress } {
+    if fragment.is_empty() { return }
+    s.drafts[i].arguments.push(fragment)
+    s.emit(.ToolcallDelta { content_index: i, delta: fragment.clone() })
+}
+
+priv fn close_raw(mut draft: Draft) -> str {
+    let input = std.mem.replace(mut draft.raw, .None) ?? return ""
+    input.append("", true) ?? ""
+}
+
+pub fn Stream.custom(mut s: Stream, key: str, chunk: str, done: bool = false)
+    needs { pi.Progress } fails { pi.Problem } {
+    let i = s.index(key) ?? return
+    if s.drafts[i].closed { return }
+    let .ToolCall { name, .. } = s.message.content[i] else { return }
+    let raw = std.mem.replace(mut s.drafts[i].raw, .None) ?? RawInput { property: s.properties.get(name) ?? "input" }
+    let fragment = raw.append(chunk, done)?
+    s.drafts[i].raw = .Some(move raw)
+    s.emit_fragment(i, fragment)
+}

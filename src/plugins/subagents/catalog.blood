@@ -1,0 +1,106 @@
+namespace pi.agents
+
+/// Prefer exact spelling. A case-insensitive collision needs a more
+/// specific selector, never an implicit dependency on catalog ordering.
+priv fn lookup(models: Vec<pi.ai.Model>, selector: str, allowed: Option<view Set<str>> = .None) -> u64 fails { Failure } {
+    let slash = selector.find("/") ?? selector.len()
+    let provider = if slash < selector.len() { selector[..slash].clone() } else { "" }
+    let id = if slash < selector.len() { selector[slash + 1..].clone() } else { selector.clone() }
+    let exact: Vec<u64> = []
+    let folded: Vec<u64> = []
+    for i in 0..models.len() {
+        let m = models[i]
+        if m.kind != .Chat || !std.text.eq_ignore_ascii_case(m.id, id) { continue }
+        if allowed is .Some(keys) && !keys.contains(m.provider) { continue }
+        if !provider.is_empty() && !std.text.eq_ignore_ascii_case(m.provider, provider) { continue }
+        if m.id == id && (provider.is_empty() || provider == m.provider) { exact.push(i) }
+        else { folded.push(i) }
+    }
+    let matches = if exact.is_empty() { folded } else { exact }
+    if matches.len() == 1 { return matches[0] }
+    if matches.is_empty() {
+        let near: Vec<str> = []
+        let lower = std.text.lower(selector)
+        let bare = lower.clone()
+        for part in lower.split("/") { bare = part.clone() }
+        if !bare.is_empty() {
+            for model in models {
+                if model.kind != .Chat || allowed is .Some(keys) && !keys.contains(model.provider) { continue }
+                let key = model.key()
+                let folded = std.text.lower(key)
+                if folded.contains(lower) || folded.contains(bare) || bare.contains(folded) { near.push(move key) }
+            }
+        }
+        near.sort()
+        let labels = [near[i].clone() for i in 0..std.num.min(6, near.len())]
+        let hint = if labels.is_empty() { "" } else { "; close matches: ${std.text.join(labels, ", ")}" }
+        fail failure("pi_model_unknown", "blood pi doesn't know this model or isn't signed in to its provider$hint.")
+    }
+    let names = [models[i].key() for i in matches]
+    names.sort()
+    fail failure("pi_model_ambiguous", "This model name matches several blood pi models: ${pi.kernel.clipped(std.text.join(names, ", "), 512)}.")
+}
+
+pub fn resolve_model(a: pi.Agent, selector: str) -> u64 fails { Failure } {
+    if selector == "parent" { return a.selected ?? fail failure("parent_model_missing", "No active parent model is available.") }
+    if a.selected is .Some(i) && a.registry.models[i].key() == selector { return i }
+    lookup(a.registry.models, selector.trim(), .Some(a.registry.available))?
+}
+
+pub struct Capabilities {
+    pub key: str,
+    pub efforts: Vec<pi.ai.Thinking>,
+}
+
+pub fn capabilities(a: pi.Agent, selector: str) -> Option<Capabilities> {
+    let i = resolve_model(a, selector) ?? return .None
+    let m = a.registry.models[i]
+    if !a.registry.available.contains(m.provider) { return .None }
+    .Some(Capabilities { key: m.key(), efforts: m.levels() })
+}
+
+pub fn Capabilities.speeds(c: Capabilities) -> Vec<str> {
+    let available: Vec<str> = ["normal"]
+    if pi.openai.Tier.Priority.allowed(c.key) { available.push("fast") }
+    if pi.openai.Tier.Ultrafast.allowed(c.key) { available.push("ultrafast") }
+    available
+}
+
+/// Changing the selected model is an explicit edit. Loading an unavailable
+/// saved model, by itself, must leave the original tier and effort intact.
+pub fn Candidate.change_model(mut c: Candidate, move selector: str, caps: Option<Capabilities>) -> str {
+    let notices: Vec<str> = []
+    if caps is .Some(model) && c.effort is .Some(level) && !model.efforts.contains(level) {
+        c.effort = .None
+        notices.push("${model.key} does not support ${level.name()} effort. Using the profile default.")
+    }
+    let key = if caps is .Some(model) { model.key.clone() } else { selector.clone() }
+    if !c.speed.allowed(key) {
+        let name = if c.speed == .Priority { "Fast mode" } else { "Ultrafast mode" }
+        c.speed = .Normal
+        notices.push("$name turned off. It is unavailable for $key.")
+    }
+    c.model = selector
+    std.text.join(notices, " ")
+}
+
+test "case folding keeps exact selector spelling and reports collisions" {
+    let first = pi.ai.Model { provider: "p", id: "Model", api: "", base_url: "" }
+    let models: Vec<pi.ai.Model> = [first.clone(), pi.ai.Model { id: "model", ..first }]
+    assert lookup(models, "p/Model")? == 0
+    assert lookup(models, "model")? == 1
+    let .Err(error) = try lookup(models, "P/MODEL") else { assert false; return }
+    assert error.code == "pi_model_ambiguous" && error.message.contains("p/Model, p/model")
+    assert lookup([models[1].clone()], "P/MODEL")? == 0
+}
+
+test "a model change reconciles effort and fast mode with the actual parent" {
+    let sol = Capabilities { key: "openai-codex/gpt-6.2-sol", efforts: [.High, .XHigh] }
+    let fast_only = Capabilities { key: "openai-codex/gpt-5.6-sol", efforts: [.High] }
+    let c = Candidate { model: sol.key.clone(), effort: .Some(.XHigh), speed: .Ultrafast, access: .ReadOnly }
+    assert sol.speeds() == ["normal", "fast", "ultrafast"]
+    assert fast_only.speeds() == ["normal", "fast"]
+    let note = c.change_model("parent", .Some(fast_only))
+    assert c.effort.is_none() && c.speed == .Normal && c.model == "parent"
+    assert note.contains("profile default") && note.contains("Ultrafast mode turned off")
+}

@@ -1,0 +1,63 @@
+namespace pi
+
+priv fn task_notice(move event: background.Reading) -> Prompt {
+    let task = event.snapshot
+    task.name = pi.plugins.redact(tui.line(task.name))
+    task.command = pi.plugins.redact(tui.line(task.command))
+    task.cwd = pi.plugins.redact(tui.line(task.cwd))
+    task.error = pi.plugins.redact(tui.line(task.error))
+    let label = if task.name.is_empty() { task.id.clone() } else { "${std.json.encode(task.name)} (${task.id})" }
+    let status = match task.state {
+        .Exited => "exited with code 0",
+        .Failed if !task.error.is_empty() && task.pid.is_none() => "couldn't start: ${task.error}",
+        .Failed if !task.error.is_empty() => "failed: ${task.error}",
+        .Failed if task.exit_code.is_some() => "failed with exit code ${task.exit_code ?? 1}",
+        .Failed => "was killed by ${task.signal}",
+        .TimedOut => "timed out and was stopped",
+        .Stopped => "was stopped by the user",
+        _ => task.state.name(),
+    }
+    let duration = plugins.display_duration(std.num.max(task.started_at, task.ended_at ?? 0) - task.started_at)
+    let content = "Background task $label $status after $duration.\nCommand: ${background.limit(task.command, 300)}"
+    if !task.failure_cause.is_empty() { content.push("\nCause: ${task.failure_cause}") }
+    let tail = if event.page is .Some(page) { page.output.trim_end() } else { "" }
+    let details = std.json.object()
+    details.push("task", task.details())
+    details.push("tail", wire.string(tail))
+    if tail.is_empty() { content.push("\nIt printed no output.") } else {
+        content.push("\nRecent output:\n$tail")
+    }
+    if event.retained { content.push("\nFor more output, call background_task with action \"logs\" and id \"${task.id}\".") }
+    else { content.push("\nIts record was already cleared, so no more output can be read.") }
+    notification("pi-background-task-finished", background.limit(content, 8000), .Some(details.finish()))
+}
+
+priv fn task_notices(mut a: Agent, mut results: Vec<Prompt>) needs { background.Tasks } {
+    // Check liveness first. A completion racing this call either appears
+    // in the same drain or keeps the owner subscribed for the next poll.
+    if background.Tasks.active(a.session.header.id) == 0 { a.native.tasks.jobs = .Retained }
+    for event in move background.Tasks.notices(a.session.header.id) {
+        results.push(task_notice(move event))
+    }
+}
+
+/// A parent's report contains only the child's final reply. Give a child
+/// one chance to finish or stop any commands its return would interrupt.
+priv fn task_reminder(a: Agent) -> Option<Prompt> needs { background.Tasks } {
+    if !a.native.tasks.watching() { return .None }
+    let labels: Vec<str> = []
+    let count: u64 = 0
+    for task in move background.Tasks.list(a.session.header.id, "active", false) {
+        if task.state == .Stopping { continue }
+        count += 1
+        if count > 8 { continue }
+        let label = pi.plugins.redact(tui.line(task.name))
+        labels.push(if label.is_empty() { task.id.clone() } else { "${std.json.encode(label)} (${task.id})" })
+    }
+    if count == 0 { return .None }
+    if count > 8 { labels.push("${count - 8} more") }
+    let names = std.text.join(labels, ", ")
+    let noun = if count == 1 { "task" } else { "tasks" }
+    let text = "Your run is about to end, which stops $count background $noun still running: $names. No notice can reach you after it ends. Wait for any task whose result your report needs and stop the rest, then reply with your complete final report, because your parent receives only your last message."
+    .Some(notification("pi-background-task-run-end-reminder", move text, .None, false))
+}

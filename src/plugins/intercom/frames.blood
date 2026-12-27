@@ -1,0 +1,86 @@
+namespace pi.intercom
+
+/// Effect RPC is the boundary with upstream pi-intercom. After decoding
+/// one request the entire host side uses typed Blood messages.
+priv fn success(id: std.json.Value, move value: std.json.Value) -> std.json.Value {
+    pi.wire.object([
+        ("_tag", .Str("Exit")), ("requestId", id.clone()),
+        ("exit", pi.wire.object([("_tag", .Str("Success")), ("value", move value)])),
+    ])
+}
+
+priv fn failure(id: std.json.Value, refusal: Option<Refusal>) -> std.json.Value {
+    let error = if refusal is .Some(code) {
+        pi.wire.object([("_tag", .Str("IntercomRefused")), ("code", pi.wire.value(code))])
+    } else { pi.wire.object([("_tag", .Str("IntercomUnauthorized"))]) }
+    let cause = pi.wire.object([("_tag", .Str("Fail")), ("error", move error)])
+    pi.wire.object([
+        ("_tag", .Str("Exit")), ("requestId", id.clone()),
+        ("exit", pi.wire.object([("_tag", .Str("Failure")), ("cause", pi.wire.array([move cause]))])),
+    ])
+}
+
+priv fn respond(id: std.json.Value, move reply: Reply) -> std.json.Value {
+    match move reply {
+        .Description { sender, state } => success(id, pi.wire.overlay(pi.wire.value(sender), pi.wire.object([("state", pi.wire.value(state))]))),
+        .Delivered(disposition) => success(id, pi.wire.object([("disposition", pi.wire.value(disposition))])),
+        .Last(message) => success(id, pi.wire.value(message)),
+        .Refused(code) => failure(id, .Some(code)),
+    }
+}
+
+priv enum Handshake { Begin, Challenge { client: str, server: str }, Confirmed, Rejected }
+
+priv fn handle_frame(mut session: Handshake, ticket: u64, token: str, frame: std.json.Value) -> Option<std.json.Value> needs { std.sys.Random, Hub } {
+    if pi.wire.text(frame, "_tag") != "Request" { return .None }
+    let id = pi.wire.field(frame, "id")
+    if !(id is .Str(_)) && id.as_u64().is_none() { return .None }
+    let name = pi.wire.text(frame, "tag")
+    let args = pi.wire.field(frame, "payload")
+    if session is .Begin && name == "Hello" {
+        let client = pi.wire.text(args, "nonce")
+        if !hex(client, 64) { return .None }
+        let server = random(32) ?? return .None
+        let proof = prove(token, .Server, client, server)
+        let result = pi.wire.object([("nonce", pi.wire.string(server)), ("proof", .Str(move proof))])
+        session = .Challenge { client, server }
+        return .Some(success(id, move result))
+    }
+    if session is .Challenge { client, server } && name == "Authenticate" &&
+        verified(token, .Client, client, server, pi.wire.text(args, "proof")) {
+        session = .Confirmed
+        return .Some(success(id, .Null))
+    }
+    if !(session is .Confirmed) || name == "Hello" || name == "Authenticate" {
+        session = .Rejected
+        return .Some(failure(id, .None))
+    }
+    let request: Request = match name {
+        "Describe" => .Describe,
+        "ReadLast" => .ReadLast,
+        "Deliver" => {
+            let message = std.json.decode<Inbound>(args.encode()) ?? return .None
+            if !message.valid() { return .None }
+            .Deliver(move message)
+        },
+        _ => return .None,
+    }
+    .Some(respond(id, Hub.accept(ticket, move request)))
+}
+
+priv fn encode(frame: std.json.Value) -> std.bytes.Bytes {
+    let data = std.bytes.Bytes.new()
+    data.push_str(frame.encode())
+    data.push_byte('\n')
+    data
+}
+
+priv fn decode_line(mut data: std.bytes.Bytes) -> Option<std.json.Value> fails { std.Malformed } {
+    let end = std.bytes.find_byte(data.view_of(), 0, data.len(), '\n')
+    if end > MAX_FRAME { fail std.Malformed { at: end } }
+    if end == data.len() { return .None }
+    let text = std.text.from_utf8_slice(data.view_of()[..end]) ?? fail std.Malformed { at: end }
+    let frame = std.json.Value.parse(text) ?? fail std.Malformed { at: end }
+    data.consume(end + 1)
+    .Some(move frame)
+}

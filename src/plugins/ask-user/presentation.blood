@@ -1,0 +1,202 @@
+namespace pi.previews
+
+priv fn offered_label(args: std.json.Value, key: str, label: str) -> bool {
+    let .Some(.List { items }) = args.get_view("questions") else { return false }
+    if items.len() > 6 { return false }
+    for i in 0..items.len() {
+        if pi.wire.text(items[i], "key") != key { continue }
+        let .Some(.List { items: choices }) = items[i].get_view("choices") else { return false }
+        if choices.len() > 6 { return false }
+        for j in 0..choices.len() {
+            if pi.wire.text(choices[j], "label") == label { return true }
+        }
+    }
+    false
+}
+
+priv fn inline_answer(a: pi.ask.Reply, e: Entry) -> str {
+    if !a.single || a.note is .Some(note) && !note.trim().is_empty() { return "" }
+    if a.labels && !e.notice && !offered_label(e.args, a.key, a.value) { return "" }
+    let text = pi.tui.strip_controls(a.value).trim()
+    if pi.tui.width(text) > 24 || text.contains("·") { return "" }
+    for c in text.chars() {
+        if c < 32 || c >= 127 && c < 160 || c == 0x2028 || c == 0x2029 { return "" }
+    }
+    text
+}
+
+priv fn queued_issue(mut s: Summary) {
+    s.issue(.Info, "Queued until earlier questionnaires close", "Queued questionnaires open automatically in order.")
+}
+
+priv fn hidden_issue(mut s: Summary, n: u64 = 0) {
+    let subject = if n == 0 { "Hidden" } else { "${counted(n, "questionnaire")} hidden" }
+    s.issue(.Attention, "$subject; /ask-user to resume")
+}
+
+priv fn progress(mut s: Summary, e: Entry, report: pi.ask.Transcript) {
+    match pi.wire.text(e.details, "questionnaire") {
+        "queued" => { s.state = .Queued; queued_issue(mut s) },
+        "hidden" => { s.state = .Attention; s.fact("hidden"); hidden_issue(mut s) },
+        "open" | "opening" => { s.state = .Attention; s.fact("needs your input") },
+        _ => if !report.titles.is_empty() { s.fact(counted(report.titles.len(), "question")) },
+    }
+}
+
+priv fn receipt_summary(mut s: Summary, t: pi.ask.Transcript) {
+    let inspecting = t.control == "status"
+    let failures = t.count(.Failed)
+    let hidden = t.count(.Hidden)
+    let queued = t.count(.Queued)
+    if failures > 0 && !inspecting {
+        s.state = .Error
+        s.issue(.Error, if t.listing { "${counted(failures, "questionnaire")} failed without an answer" } else { "No answer was recorded" })
+    } else if t.count(.Waiting) != 0 || hidden != 0 { s.state = .Attention }
+    else if queued != 0 { s.state = .Queued }
+    else if inspecting { s.state = .Info }
+    else if !t.receipts.is_empty() && t.count(.Cancelled) == t.receipts.len() { s.state = .Cancelled }
+
+    let undelivered: u64 = 0
+    let has_answers = false
+    for row in t.receipts {
+        if row.delivery == .Failed && row.state is .Answered | .Cancelled {
+            undelivered += 1
+            if row.state == .Answered { has_answers = true }
+        }
+        s.records.push(row.details(t.listing))
+    }
+    if undelivered > 0 {
+        let text = if undelivered > 1 { "Automatic delivery failed for $undelivered saved questionnaire results" }
+            else if has_answers { "Answers were saved, but automatic delivery failed" }
+            else { "The cancellation was saved, but automatic delivery failed" }
+        s.issue(.Warning, text, "The saved result stays available to the agent.")
+    }
+    if hidden > 0 { hidden_issue(mut s, if t.listing { hidden } else { 0 }) }
+    if queued > 0 { queued_issue(mut s) }
+    let n = t.receipts.len()
+    if t.listing {
+        if n > 0 && (t.count(.Cancelled) == n || t.count(.Answered) == n) { s.fact(counted(n, "questionnaire")) }
+        else { s.facts = t.counts() }
+    } else if t.answers.is_empty() {
+        let state = t.receipts[0].state
+        if state != .Queued && (inspecting || !(state is .Cancelled | .Failed)) { s.fact(state.word()) }
+    }
+}
+
+priv fn question_summary(mut s: Summary, e: Entry, body: str) {
+    let t = pi.ask.Transcript.restore(e.name, e.args, e.details, e.notice)
+    s.conversation = true
+    s.subject = pi.ask.caption(t.titles)
+    s.action = if e.notice { "answers" } else if !t.control.is_empty() { "question ${t.control}" } else { tool_title(e.name) }
+    if e.notice && s.subject.is_empty() { s.subject = "questionnaire" }
+    s.has_body = !t.listing || !t.receipts.is_empty()
+    if e.state == .Running { progress(mut s, e, t) }
+    else if e.state == .Error && !t.cancelled {
+        if e.invalid.is_none() {
+            let failure = pi.plugins.quote(body, 120, true).line
+            if failure.is_empty() { failure = first_line(body) }
+            s.issue(.Error, failure)
+        }
+    } else if !t.decoded {
+        s.state = .Unconfirmed
+        if s.subject.is_empty() && t.control.is_empty() { s.has_body = false }
+    } else {
+        if e.notice {
+            let id = pi.wire.text(e.details, "requestId")
+            let delivery = pi.wire.text(e.details, "deliveryId")
+            s.detail("$id · delivery ID $delivery")
+        }
+        if e.name != "ask_user" && !e.notice { receipt_summary(mut s, t) }
+        else if t.cancelled { s.state = .Cancelled }
+        if !t.answers.is_empty() {
+            let fact = if t.answers.len() == 1 { inline_answer(t.answers[0], e) } else { "" }
+            s.inline_answer = !fact.is_empty()
+            s.fact(if s.inline_answer { fact } else { counted(t.answers.len(), "answer") })
+        }
+    }
+    if !t.decoded && !t.control.is_empty() {
+        s.detail(pi.wire.text(e.args, "requestId", "All retained questionnaires"))
+    }
+    s.question = .Some(std.Box.new(move t))
+}
+
+pub fn Summary.question_heading(mut s: Summary, e: Entry) -> str {
+    let report = s.question ?? return "ask user"
+    let t = report.view()
+    s.facts.clear()
+    if e.notice {
+        if !t.answers.is_empty() { s.fact(counted(t.answers.len(), "answer")) }
+        return "answers"
+    }
+    if e.name == "ask_user_async_control" {
+        s.subject = t.control.clone()
+        return "questionnaire"
+    }
+    "ask user"
+}
+
+test "only offered, single, unannotated answers can replace the heading count" {
+    let e = Entry { renderer: .Question, name: "ask_user", state: .Ok,
+        args: std.json.Value.parse(r#"{"questions":[{"key":"branch","title":"Branch","choices":[{"label":"Main"}]}]}"#)?,
+        details: std.json.Value.parse(r#"{"outcome":"submitted","answers":[{"key":"branch","kind":"choices","labels":["Main"]}]}"#)?,
+    }
+    let shown = e.summary("")
+    assert shown.facts == ["Main"] && shown.inline_answer && shown.subject == "Branch"
+    e.details = std.json.Value.parse(r#"{"outcome":"submitted","answers":[{"key":"branch","kind":"choices","labels":["forged"]}]}"#)?
+    assert e.summary("").facts == ["1 answer"]
+    for text in ["Too long to put in a single heading", "line\nbreak", "label · fake"] {
+        e.details = pi.wire.value(pi.ask.Outcome { outcome: "submitted", answers: [
+            pi.ask.Answer { key: "branch", kind: .Text, text: text.clone() },
+        ] })
+        assert e.summary("").facts == ["1 answer"]
+    }
+    e.details = std.json.Value.parse(r#"{"outcome":"submitted","answers":[{"key":"branch","kind":"text","text":"Main","note":"later"}]}"#)?
+    assert e.summary("").facts == ["1 answer"]
+}
+
+test "async receipts preserve queue pressure, hidden guidance, delivery warnings and cancellation" {
+    let e = Entry { renderer: .Question, name: "ask_user_async_control", state: .Ok,
+        args: std.json.Value.parse(r#"{"action":"status"}"#)?,
+        details: std.json.Value.parse(r#"{"requests":[{"requestId":"one","deliveryId":"one-answer","status":"pending","presentation":"queued","delivery":"pending"},{"requestId":"two","deliveryId":"two-answer","status":"pending","presentation":"hidden","delivery":"pending"}]}"#)?,
+    }
+    let list = e.summary("")
+    assert list.state == .Attention && list.facts == ["1 hidden", "1 queued"]
+    assert list.issues.len() == 2 && list.issues[0].message.contains("/ask-user")
+    e.args = std.json.Value.parse(r#"{"action":"await","requestId":"test"}"#)?
+    e.details = std.json.Value.parse(r#"{"requests":[{"requestId":"test","deliveryId":"test-answer","status":"cancelled","delivery":"failed","outcome":{"outcome":"cancelled"}}]}"#)?
+    let cancelled = e.summary("")
+    assert cancelled.state == .Cancelled && cancelled.issues[0].message.contains("automatic delivery failed")
+    e.details = std.json.Value.parse(r#"{"requests":[{"requestId":"test","deliveryId":"test-answer","status":"failed","delivery":"none"}]}"#)?
+    let failed = e.summary("")
+    assert failed.state == .Error && failed.issues[0].message == "No answer was recorded"
+    e.details = std.json.Value.parse(r#"{"requests":[{"requestId":"test","deliveryId":"test-answer","status":"submitted","delivery":"sent","outcome":{"outcome":"cancelled"}}]}"#)?
+    let invalid = e.summary("")
+    assert invalid.facts.is_empty() && invalid.state == .Unconfirmed
+    e.state = .Running
+    e.details = std.json.Value.parse(r#"{"questionnaire":"queued"}"#)?
+    assert e.summary("").state == .Queued
+    e.state = .Error
+    assert e.summary("Failed validation").state == .Error
+}
+
+pub fn Summary.question_preview(mut s: Summary, e: Entry) {
+    s.action = s.question_heading(e)
+}
+
+pub fn Summary.fit_questions(mut s: Summary, cells: u64, expanded: bool, time: str) {
+    let .Some(boxed) = s.question else { return }
+    let t = boxed.view()
+    if !t.listing || s.facts.len() < 2 { return }
+    let reserved = pi.tui.width(s.action) + 5 + (if expanded { 0 } else { 3 }) +
+        (if time.is_empty() { 0 } else { pi.tui.width(time) + 3 })
+    let room = cells - std.num.min(cells, reserved)
+    if pi.tui.width(std.text.join(s.facts, " · ")) <= room { return }
+    let first = s.facts[0].clone()
+    let split = first.find(" ") ?? return
+    let n = t.receipts.len()
+    let counted = "${first[..split]} of $n${first[split..]}"
+    s.facts.clear()
+    if pi.tui.width(counted) <= room { s.fact(counted) }
+    else if pi.tui.width(first) <= room { s.fact(first) }
+    else { s.fact("$n questionnaires") }
+}

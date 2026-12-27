@@ -1,0 +1,138 @@
+namespace pi
+
+priv fn plugin_edit(cfg: Config, sheet: plugins.Sheet, project: bool, key: str, raw: str)
+    -> str needs { std.sys.Fs } fails { Problem } {
+    if project && (!cfg.trusted || !sheet.project) { fail problem("Project settings require a trusted project.") }
+    let i = sheet.fields.find_index { f => f.key == key } ?? fail problem("Unknown setting $key. See ${sheet.command} help.")
+    let field = sheet.fields[i]
+    let value = field.parse(raw)?
+    let path = if project { cfg.paths.project(sheet.file) } else { cfg.paths.global(sheet.file) }
+    change_field(path, key, value)?
+    let scope = if project { "project" } else { "global" }
+    let label = if value is .Some(v) { field.show(v) } else { "inherit" }
+    "Saved $scope $key · $label"
+}
+
+priv fn split_word(text: str) -> (str, str) {
+    let end = text.find(" ") ?? return (text.clone(), "")
+    (text[..end].clone(), text[end..].trim())
+}
+
+priv fn settings_text(cfg: Config, sheet: plugins.Sheet, args: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if args.is_empty() || args is "help" | "status" {
+        let text = "${sheet.title} settings"
+        let status = args != "help"
+        let current = sheet.current(cfg, true)
+        if !status {
+            let scope = if sheet.project { "[global|project] " } else { "" }
+            text.push("\n${sheet.command} ${scope}<key> <value|inherit>")
+        }
+        for field in sheet.fields {
+            let detail = if status { field.show(wire.field(current, field.key)) } else { field.help.clone() }
+            text.push("\n${field.key}  $detail")
+        }
+        return text
+    }
+    let (scope, edit) = split_word(args)
+    let (key, value) = if scope is "global" | "project" { split_word(edit) } else { (scope.clone(), edit.clone()) }
+    if value.is_empty() { fail problem("Expected a value for $key. See ${sheet.command} help.") }
+    plugin_edit(cfg, sheet, scope == "project", key, value)?
+}
+
+priv fn settings_command(cfg: Config, sheet: plugins.Sheet, args: str) -> bool needs { std.sys.Fs, std.sys.Stdio, Interaction } fails { Problem } {
+    let text = settings_text(cfg, sheet, args) catch {
+        e => { Interaction.present(.Notify { message: e.message.clone(), level: "warning" })?; return false },
+    }
+    Interaction.present(.Notify { message: text })?
+    !args.is_empty() && !(args is "help" | "status")
+}
+
+priv fn setting_input(field: plugins.Field, own: std.json.Value, fallback: std.json.Value) -> Option<str> needs { Display } fails { Problem } {
+    let items: Vec<tui.Choice> = [tui.Choice.item("inherit", "Inherit", field.show(fallback))]
+    let value = field.show(own)
+    for preset in field.values {
+        let parsed = field.parse(preset) ?? continue
+        if parsed is .Some(v) { items.push(tui.Choice.item(preset, field.show(v))) }
+    }
+    if field.format is .Quantity { .. } | .Text { items.push(tui.Choice.item("custom", "Custom…")) }
+    let selected = items.find_index { item => item.title == value } ?? 0
+    let menu = tui.Menu.new(move items, field.label)
+    menu.selected = selected
+    menu.searchable = false
+    menu.vi = true
+    menu.hint = field.help.clone()
+    let .Accept { key, .. } = Display.choose(move menu)? else { return .None }
+    if key != "custom" { return .Some(key) }
+    Display.ask(field.label, if own is .Null { "" } else { value }, false)?
+}
+
+priv fn plugin_scope(cfg: Config, sheet: plugins.Sheet, project: bool) -> bool needs { App } fails { Problem } {
+    let label = if project { "Project" } else { "Global" }
+    let file = if project { cfg.paths.project(sheet.file) } else { cfg.paths.global(sheet.file) }
+    let selected = ""
+    let query = ""
+    let changed = false
+    let inherited = if project { sheet.current(cfg, false) } else { sheet.defaults.clone() }
+    loop {
+        let own = optional_object(file)
+        let choices: Vec<tui.Choice> = []
+        for field in sheet.fields {
+            let local = wire.field(own, field.key)
+            let fallback = field.show(wire.field(inherited, field.key))
+            let detail = if local is .Null { "inherit · $fallback" } else { field.show(local) }
+            choices.push(tui.Choice { key: field.key.clone(), title: field.label.clone(), help: field.help.clone(), detail, tags: field.key.clone() })
+        }
+        let menu = tui.Menu.new(move choices, "${sheet.title} · $label")
+        menu.restore(query, selected)
+        menu.settings = true
+        menu.vi = true
+        menu.hint = "↑↓ move · enter change · / search · esc back"
+        let .Accept { key, query: filter, .. } = Display.choose(move menu)? else { break }
+        selected = key
+        query = filter
+        let i = sheet.fields.find_index { f => f.key == selected } ?? continue
+        let input = setting_input(sheet.fields[i], wire.field(own, selected), wire.field(inherited, selected))? ?? continue
+        let _ = plugin_edit(cfg, sheet, project, selected, input) catch {
+            e => { notice(e.message, "warning")?; continue },
+        }
+        changed = true
+    }
+    changed
+}
+
+priv fn plugin_settings(cfg: Config, sheet: plugins.Sheet, args: str) -> bool needs { App } fails { Problem } {
+    if !args.is_empty() { return settings_command(cfg, sheet, args)? }
+    if !sheet.project { return plugin_scope(cfg, sheet, false)? }
+    let changed = false
+    let selected = "global"
+    loop {
+        let choices: Vec<tui.Choice> = [
+            tui.Choice.item("global", "Global", "Every project"),
+            tui.Choice.item("project", "Project", if cfg.trusted { "This project" } else { "Requires project trust" }),
+        ]
+        let menu = tui.Menu.new(move choices, "${sheet.title} settings", selected)
+        menu.searchable = false
+        menu.vi = true
+        menu.hint = "↑↓ move · enter open · esc close"
+        let .Accept { key, .. } = Display.choose(move menu)? else { break }
+        selected = key
+        if selected == "project" && !cfg.trusted { notice("Trust this project with /trust before changing project settings.", "warning")?; continue }
+        if plugin_scope(cfg, sheet, selected == "project")? { changed = true }
+    }
+    changed
+}
+
+/// Small plugin menus share navigation, filtering, escape handling, and
+/// selection restoration with Pi's built-in menus.
+priv fn pick_option(title: str, move choices: Vec<tui.Choice>, initial: str = "", hint: str = "")
+    -> Option<str> needs { Display } fails { Problem } {
+    let menu = tui.Menu.new(move choices, title, initial)
+    menu.vi = true
+    menu.hint = hint.clone()
+    let .Accept { key, .. } = Display.choose(move menu)? else { return .None }
+    .Some(key)
+}
+
+priv fn pick_text(title: str, items: Vec<str>, initial: str = "") -> Option<str> needs { Display } fails { Problem } {
+    pick_option(title, [tui.Choice.item(i, i) for i in items], initial)?
+}

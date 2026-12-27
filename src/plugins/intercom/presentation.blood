@@ -1,0 +1,137 @@
+namespace pi.intercom
+
+priv fn envelope(tool: str, move data: std.json.Value) -> std.json.Value {
+    pi.wire.overlay(pi.wire.object([
+        ("contract", .Str("pi-intercom/session")), ("version", pi.wire.number(1)), ("tool", pi.wire.string(tool)),
+    ]), data)
+}
+
+priv fn output(move text: str, move details: std.json.Value, structured: bool = false, refused: bool = false) -> pi.tools.Outcome {
+    let data: Option<std.json.Value> = if structured { .Some(details.clone()) } else { .None }
+    let output = pi.tools.Output { content: [pi.ai.Block.text(move text)], details: .Some(move details), structured_content: data }
+    pi.tools.Outcome { output, is_error: refused }
+}
+
+priv fn count_text(d: Directory) -> str {
+    let n = d.sessions.len() + d.omitted
+    if n == 1 { "1 other live session" } else { "$n other live sessions" }
+}
+
+priv fn state_text(state: State) -> str {
+    match state {
+        .Idle => "idle", .Busy => "busy", .Unreachable => "unreachable", .Unresponsive => "unresponsive", .Unavailable => "unavailable",
+    }
+}
+
+priv fn Directory.text(d: Directory) -> str {
+    if d.sessions.is_empty() { return "No other live blood pi sessions of this user are registered on this machine." }
+    let lines: Vec<str> = ["${count_text(d)}:"]
+    let unavailable = false
+    let unresponsive = false
+    let unreachable = false
+    for item in d.sessions {
+        let name = pi.tui.line(item.name)
+        let label = if name.is_empty() { "" } else { " ${std.json.encode(name)}" }
+        let suffix = if item.duplicate { " (duplicate id; can't be addressed)" } else { "" }
+        lines.push("- ${pi.tui.line(item.session_id)}$label in ${pi.tui.line(item.cwd)}: ${state_text(item.state)}$suffix")
+        if item.state == .Unavailable { unavailable = true }
+        if item.state == .Unresponsive { unresponsive = true }
+        if item.state == .Unreachable { unreachable = true }
+    }
+    if d.omitted > 0 { lines.push("- and ${d.omitted} more") }
+    let hint = "Use the sessionId as `to` in session_send or session_read."
+    if unavailable { hint.push(" An unavailable session refused to answer and may be reloading or shutting down.") }
+    if unresponsive { hint.push(" An unresponsive session didn't answer in time and may be busy or stuck.") }
+    if unreachable { hint.push(" An unreachable session may have exited.") }
+    lines.push(move hint)
+    std.text.join(lines, "\n")
+}
+
+pub fn Directory.output(d: Directory) -> pi.tools.Outcome {
+    let details = envelope("session_list", pi.wire.object([("sessions", pi.wire.value(d.sessions)), ("omitted", pi.wire.number(d.omitted))]))
+    output(d.text(), move details, true)
+}
+
+priv fn label(session: Identity, capital: bool = false) -> str {
+    let title = if capital { "Session" } else { "session" }
+    let id = pi.tui.line(session.session_id)
+    let name = pi.tui.line(session.name)
+    if name.is_empty() { "$title $id" } else { "$title ${std.json.encode(name)} ($id)" }
+}
+
+priv fn summary(delivery: Disposition) -> str {
+    match delivery {
+        .Woken => "It was idle; your message started its turn.",
+        .Queued => "It is busy; it sees your message when its current turn ends, or after its user's next prompt if they interrupted that turn.",
+        .Held => "It is waiting on its user, behind an open dialog or after an interrupt; your message waits in its conversation and wakes it when the dialog closes or on the user's next prompt.",
+    }
+}
+
+priv fn uncertain(reason: Fault) -> str {
+    match reason {
+        .Timeout => "the session didn't answer in time",
+        .Disconnected => "the connection ended before the session answered",
+        _ => "the session's answer couldn't be read",
+    }
+}
+
+priv fn refusal_text(code: Refusal, session: Option<Identity>, to: str) -> str {
+    let id = pi.tui.line(to)
+    let recipient = if session is .Some(target) { label(target, true) } else { "Session $id" }
+    match code {
+        .SessionNotFound => "No other live session has id ${std.json.encode(id)}. Use session_list to see the sessions you can reach.",
+        .SessionAmbiguous => "More than one live session has id ${std.json.encode(id)}, so it can't be addressed. Ask the user to close the duplicate.",
+        .SessionUnreachable => {
+            let name = if session is .Some(target) { label(target) } else { "session $id" }
+            "Couldn't reach $name; it may have exited. Nothing was delivered."
+        },
+        .SessionUnresponsive => "$recipient didn't answer in time; it may be busy or stuck. Nothing was delivered; try again later.",
+        .SessionUnavailable => "$recipient is shutting down or being replaced. Nothing was delivered.",
+        .SessionReceiveDisabled => "$recipient has turned off messages from other sessions. Nothing was delivered.",
+        .SessionMessageTooLong => "The message is longer than 32,768 characters. Shorten it and send again.",
+    }
+}
+
+priv fn read_text(session: Identity, last: Last) -> str {
+    let subject = "${label(session, true)} is ${state_text(last.state)}"
+    let .Some(text) = last.text else { return "$subject and has no reply yet." }
+    let cut = if last.truncated { " (cut to the first 32 KiB)" } else { "" }
+    "$subject. Its latest assistant message$cut:\n\n$text"
+}
+
+priv fn present(tool: str, to: str, response: Response) -> pi.tools.Outcome {
+    match response {
+        .Read(session, last) => {
+            let extra = pi.wire.overlay(pi.wire.object([("session", pi.wire.value(session))]), pi.wire.value(last))
+            output(read_text(session, last), envelope(tool, move extra), true)
+        },
+        .Delivered(session, how) => {
+            let text = "Delivered to ${label(session)}. ${summary(how)} A reply, if any, arrives as a message from that session; don't wait for it in a loop."
+            output(move text, envelope(tool, pi.wire.object([
+                ("session", pi.wire.value(session)), ("outcome", .Str("delivered")), ("disposition", pi.wire.value(how)),
+            ])))
+        },
+        .Uncertain(session, reason) => {
+            let text = "The message to ${label(session)} may or may not have been delivered: ${uncertain(reason)}. Don't resend it. Use session_read later to see whether the session responded."
+            output(move text, envelope(tool, pi.wire.object([
+                ("session", pi.wire.value(session)), ("outcome", .Str("uncertain")), ("reason", pi.wire.value(reason)),
+            ])))
+        },
+        .Refused(code, session) => {
+            let fields: Vec<(str, std.json.Value)> = [("to", pi.wire.string(to)), ("code", pi.wire.value(code)), ("outcome", .Str("refused"))]
+            if session is .Some(s) { fields.push(("session", pi.wire.value(s))) }
+            output(refusal_text(code, session, to), envelope(tool, pi.wire.object(move fields)), false, true)
+        },
+    }
+}
+
+pub fn execute(address: Address, name: str, args: std.json.Value) -> pi.tools.Outcome needs { Browser } fails { pi.Problem } {
+    let to = pi.wire.text(args, "to")
+    if to.is_empty() || !fits(to, 1024) { fail pi.problem("Expected a sessionId of 1 to 1,024 characters in to.") }
+    let body: Option<str> = if name == "session_send" {
+        let text = pi.wire.text(args, "message")
+        if text.is_empty() { fail pi.problem("Expected a non-empty message.") }
+        .Some(move text)
+    } else { .None }
+    present(name, to, send_or_read(address, to, body)?)
+}

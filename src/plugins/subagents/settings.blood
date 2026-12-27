@@ -1,0 +1,111 @@
+namespace pi
+
+priv fn update_agents(mut a: Agent, move edits: std.json.Value) needs { Runtime } fails { Problem } {
+    let policy = a.native.agents.base_policy.clone() ?? a.native.agents.policy.clone() ?? fail problem("Check pi-subagents.json.")
+    let active = policy.clone()
+    active.apply_session(edits)
+    let _ = a.session.append(.Custom { custom_type: agents.CUSTOM.clone(), data: .Some(move edits) })?
+    agents.hints(mut a.library, active, false)
+    a.native.agents.policy = .Some(move active)
+    a.native.agents.base_policy = .Some(move policy)
+}
+
+priv fn verify_agent_scope(a: Agent, scope: str) needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    if scope != "project" { return }
+    if !a.config.trusted || !(trust_decision(a.config.paths, a.config.global, a.options.trust_override(a.config.paths.cwd)) ?? false) {
+        fail problem("Trust this project before changing or using its profiles.")
+    }
+}
+
+priv fn agent_scope(cfg: Config, requested: str, key: str) -> str {
+    if requested == "session" && key is "sessionHost" | "writerWorkspace" {
+        return if cfg.trusted { "project" } else { "global" }
+    }
+    requested.clone()
+}
+
+priv fn agent_setting(mut a: Agent, scope: str, field: plugins.Field, raw: str, expected: Option<agents.Document> = .None)
+    -> str needs { Runtime } fails { Problem } {
+    let value = field.parse(raw)?
+    let key = field.key
+    let key_name = if key == "writerWorkspace" { "writerWorkspaceMode" } else { key.clone() }
+    let section = if key.starts_with("max") { "nesting" } else { "" }
+    let edit = agents.Edit { key: key_name, section, value }
+    if key is "writerWorkspace" | "sessionHost" {
+        let target = agent_scope(a.config, scope, key)
+        verify_agent_scope(a, target)?
+        agents.save(a.config, target, edit, expected)?
+        let fresh = agents.Policy.load(a.config, a.options.profile_set)
+        if a.native.agents.policy is .Some(active) {
+            let updated = active.clone()
+            updated.host = fresh.host.clone()
+            updated.isolation = fresh.isolation
+            a.native.agents.policy = .Some(move updated)
+        }
+        if a.native.agents.base_policy is .Some(old) {
+            let updated = old.clone()
+            updated.host = fresh.host.clone()
+            updated.isolation = fresh.isolation
+            a.native.agents.base_policy = .Some(move updated)
+        }
+        let effective = field.show(wire.field(fresh.effective(), key))
+        return "Saved $target $key · $raw. Later launches use $effective."
+    }
+    if scope != "session" {
+        verify_agent_scope(a, scope)?
+        agents.save(a.config, scope, edit, expected)?
+        return "Saved $scope $key · $raw. Use /reload to apply."
+    }
+    let current = agents.latest(a.session)
+    let next = agents.updated(current, edit.section, edit.key, edit.value)
+    update_agents(mut a, move next)?
+    "Session $key · $raw"
+}
+
+priv fn agent_settings_text(mut a: Agent, args: str) -> str needs { Runtime } fails { Problem } {
+    let fields = agents.fields()
+    if args.is_empty() || args is "help" | "status" {
+        let active = a.native.agents.policy ?? fail problem("Check pi-subagents.json.")
+        let values = active.effective()
+        let lines: Vec<str> = ["Subagents · ${active.badge()}", "In effect"]
+        for field in fields { lines.push("${field.key}  ${field.show(wire.field(values, field.key))}  ·  ${field.help}") }
+        lines.push("/subagents settings [session|global|project] <key> <value|inherit>")
+        lines.push("Delegation and limits default to this session. Writer workspace and session host default to the trusted project or global settings and apply to later launches.")
+        return std.text.join(lines, "\n")
+    }
+    let (first, rest) = split_word(args)
+    let scope = if first is "session" | "project" | "global" { first } else { "session" }
+    let (key, value) = if first is "session" | "project" | "global" { split_word(rest) } else { (first.clone(), rest.clone()) }
+    for field in fields { if field.key == key { return agent_setting(mut a, scope, field, value)? } }
+    fail problem("Unknown subagent setting. See /subagents settings help.")
+}
+
+priv fn agent_diagnosis(a: Agent, profile: str, doctor: bool) -> str needs { Runtime } fails { Problem } {
+    let p = a.native.agents.policy.clone() ?? agents.Policy.load(a.config, a.options.profile_set)
+    let lines: Vec<str> = []
+    if doctor {
+        lines.push("Subagents · ${p.badge()} · ${p.host}")
+        lines.push(recent_warnings(a.config.paths))
+        lines.push("Global · ${a.config.paths.global(agents.FILE)}")
+        lines.push(if a.config.trusted { "Project · ${a.config.paths.project(agents.FILE)}" } else { "Project settings skipped until trusted" })
+        if p.issues.is_empty() { lines.push("Configuration OK") } else { for issue in p.issues { lines.push("Check $issue") } }
+        if std.sys.which("git", .BinaryOnly).is_none() { lines.push("Git unavailable. Worktree writers need Git.") }
+        if p.host == "rex" && std.sys.Env.var("REX_BLOCK").is_none() { lines.push("Rex session unavailable in this terminal.") }
+    }
+    let args = wire.object([("profile", wire.string(profile))])
+    let outcome = agents.describe(a, p, args) catch { err => fail problem(err.message) }
+    lines.push(ai.text_content(outcome.output.content))
+    std.text.join(lines, "\n")
+}
+
+priv fn subagent_command(mut a: Agent, args: str) needs { Runtime, Interaction } fails { Problem } {
+    let (name, options) = split_word(args)
+    let text = match name {
+        "settings" => agent_settings_text(mut a, options)?,
+        "profiles" => agent_diagnosis(a, options, false)?,
+        "doctor" => agent_diagnosis(a, "", true)?,
+        "" => "Use /subagents in the terminal or agent_read to inspect runs.",
+        _ => "Usage  /subagents [settings|profiles|doctor]",
+    }
+    Interaction.present(.Notify { message: text })?
+}
