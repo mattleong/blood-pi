@@ -77,7 +77,9 @@ Pi resource packages can contribute prompts, skills and themes. User-written Typ
 - [CodeMode](docs/codemode.md) covers the guest runtime and nested tools.
 - [Native plugin architecture](docs/native-plugins.md) describes registration, ownership and cleanup.
 - [Embedding](docs/sdk.md) covers the Blood API, JSON events and RPC.
-- [Performance](bench/README.md) describes workloads, machine-readable measurements, baselines and targets.
+- [Release readiness](docs/release-readiness.md) records the checks, known limitations and remaining verification gaps for 0.0.1.
+- [M4 Pro results](bench/RESULTS.md) compares blood pi, Pi and Pi + Cosmic and tracks the launch, memory and responsiveness goals.
+- [Benchmark guide](bench/README.md) describes how to run the workloads and compare results over time.
 
 ## Development
 

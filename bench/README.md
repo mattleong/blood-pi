@@ -2,6 +2,8 @@
 
 Use a release build on an otherwise quiet machine. Python 3.9 or later drives the PTY, process sampler and loopback server. The native entry in [driver.blood](driver.blood) uses the same session, plugin dispatcher, tool validation and provider code as the CLI. No benchmark mode is exposed in the installed application.
 
+See the [M4 Pro results](RESULTS.md) for the three-client comparison, the goals that remain open and the regression review. The [machine-readable scorecard](scorecard-m4.json) contains the target rows and the filenames of the raw samples in the source checkout.
+
 ## Repeat a release comparison
 
 Run these commands from the repository root when the machine is free. Each target trains or reuses the same optimized app and benchmark driver. Use a fresh output directory for each revision. The saved measurements under `bench/baselines/quiet-original*` give every build the same pre-optimization comparison on an M4 Pro. For meaningful comparisons, record your own local baseline on other machines.

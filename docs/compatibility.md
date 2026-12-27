@@ -38,6 +38,13 @@ Interactive, print, JSON and RPC modes share the same session engine. Keep exist
 
 The distribution covers the terminal coding agent and the AI, agent, session, RPC and terminal libraries it uses. Standalone services and experiments in the Pi monorepo are outside this release. blood pi omits Pi usage analytics, tracking identifiers, the Radius introduction and extension changelog tracking. Model requests, explicit sharing, configured services and update checks can still use the network. See [configuration](configuration.md) for offline behavior and sharing destinations.
 
+## Differences visible to clients
+
+- A pending assistant `message_start` has an empty content list. Pi can include a partial first block if the stream advances before the event is written. Consume the subsequent updates and the final message to reconstruct the response.
+- Cosmic can publish a completed report while its child process is still closing. A successful native `agent_await` reports the settled worker without a pending process cleanup flag. Use the state, report generation and outcome to decide whether to consume a report.
+- Each subagent is a supervised Blood task in the parent process. Inherited histories share a read-only prefix. Tool permissions, subsequent messages and cancellation are scoped to the child. Separate worktrees are available to writers. Review shell and MCP permissions even for a read-only role.
+- The default limit is 12 direct children per parent and the configurable maximum is 32. Higher loads in the benchmark use a dedicated driver. See [delegation and background tasks](cosmic.md) for session ownership and cleanup.
+
 ## Verify a checkout
 
 From the source tree, set `PI_REFERENCE_BINARY` to a pinned Pi 1.12.0 executable and `PI_COSMIC_REFERENCE_DIR` to a matching Cosmic checkout with its dependencies installed.
