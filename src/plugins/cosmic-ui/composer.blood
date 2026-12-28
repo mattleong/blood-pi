@@ -1,0 +1,284 @@
+namespace pi.cosmic
+
+/// Cache only the stable pieces. Row positions follow the editor viewport
+/// and are recorded during composition, including any wrapping or padding.
+@derive(Copy, Eq)
+pub enum Shape { Rounded, Columns, Side, Single, Stacked, Bare }
+
+pub struct Composer {
+    pub shape: Shape = .Bare,
+    pub width: u64 = 0,
+    pub compact: bool = false,
+    pub standalone: bool = false,
+    pub side: u64 = 0,
+    pub content: Rendered = Rendered {},
+}
+
+pub fn Settings.shape(s: Settings, size: pi.tui.Size) -> Shape {
+    if !s.enabled || size.columns < 8 || size.rows < 4 { return .Bare }
+    if s.layout == "single" { return .Single }
+    if s.layout == "rounded" && size.columns >= 24 { return .Rounded }
+    if size.columns < 72 || size.rows < 7 { return .Stacked }
+    if s.layout == "side" { .Side } else { .Columns }
+}
+
+priv fn pair_line(left: Readout, right: Readout, width: u64, top: bool, rounded: bool,
+                  theme: pi.tui.Theme, mut out: Rendered) {
+    let pad = if rounded { 3u64 } else if width >= 48 { 2u64 } else { 0u64 }
+    let start = width - pad - right.cells
+    left.place(pad, mut out)
+    right.place(start, mut out)
+    let gap = start - left.cells - pad
+    if rounded {
+        let a = if top { "╭─" } else { "╰─" }
+        let b = if top { "─╮" } else { "─╯" }
+        let l = if left.cells == 0 { "─" } else { " " }
+        let r = if right.cells == 0 { "─" } else { " " }
+        let rule = if gap > 2 { "$l${std.text.repeat("─", gap - 2)}$r" } else { std.text.repeat(" ", gap) }
+        out.rows.push("${theme.paint("border", "$a$l")}${left.text}${theme.paint("border", rule)}${right.text}${theme.paint("border", "$r$b")}")
+    } else {
+        out.rows.push("${std.text.repeat(" ", pad)}${left.text}${std.text.repeat(" ", gap)}${right.text}")
+    }
+}
+
+priv fn workspace_row(data: Footer, s: Settings, repo: Repository, theme: pi.tui.Theme,
+                      width: u64, rounded: bool, links: bool, mut out: Rendered) {
+    let room = width - (if rounded { 6 } else if width >= 48 { 4 } else { 0 })
+    let budget = usage_label(data, s, theme, room / 2, mut out)
+    let workspace = workspace_label(data, repo, s, theme, room_after(room, budget.cells + 2), links, "all", mut out)
+    pair_line(workspace, budget, width, true, rounded, theme, mut out)
+}
+
+priv fn column_row(a: Readout, b: Readout, c: Readout, first: u64, second: u64,
+                   theme: pi.tui.Theme, mut out: Rendered) {
+    let divider = theme.paint("border", "│")
+    a.place(2, mut out)
+    b.place(first + 5, mut out)
+    c.place(first + second + 8, mut out)
+    out.rows.push("  ${a.padded(first)}$divider  ${b.padded(second)}$divider  ${c.text}")
+}
+
+priv fn inspector_line(value: Readout, width: u64, side: u64, theme: pi.tui.Theme, mut out: Rendered) {
+    value.place(width - side + 2, mut out)
+    out.rows.push(theme.background("userMessageBg", "  ${value.padded(side - 4)}  "))
+}
+
+pub fn Footer.composer(data: Footer, s: Settings, repo: Repository, theme: pi.tui.Theme,
+                       size: pi.tui.Size, links: bool) -> Composer {
+    let w = size.columns
+    let shape = s.shape(size)
+    let out = Rendered {}
+    let side: u64 = 0
+    match shape {
+        .Bare => {},
+        .Rounded | .Stacked => {
+            let round = shape == .Rounded
+            if round { workspace_row(data, s, repo, theme, w, true, links, mut out) }
+            let room = w - (if round { 6 } else if w >= 48 { 4 } else { 0 })
+            // Reserve the route before allocating extra cells to the context bar.
+            let need = if !s.visible("model") { 0u64 } else {
+                pi.tui.width(model_text(data)) + if data.provider.is_empty() { 0 } else { pi.tui.width(provider_text(data)) + 5 }
+            }
+            if s.visible("effort") && data.effort is .Some(level) && need + level.name().len() + 13 <= room {
+                need += level.name().len() + 3
+            }
+            let available = std.num.max(room_after(room, need + 2), std.num.min(8, room / 3))
+            let usage = context_label(data, s, theme, available)
+            let label = model_label(data, s, theme, room_after(room, usage.cells + 2), false, mut out)
+            pair_line(label, usage, w, false, round, theme, mut out)
+            if !round { workspace_row(data, s, repo, theme, w, false, links, mut out) }
+        },
+        .Single => {
+            let room = if w >= 48 { w - 4 } else { w }
+            let usage = context_label(data, s, theme, std.num.min(8, room / 2))
+            let label = model_label(data, s, theme, room_after(room, usage.cells + 2), false, mut out)
+            let room_for_path = room_after(room, label.cells + usage.cells + 5)
+            let right = Readout {}
+            if room_for_path >= 8 {
+                right = workspace_label(data, repo, s, theme, room_for_path, links, "single", mut out)
+            }
+            if right.cells > 0 && usage.cells > 0 { right.put("", "   ") }
+            right.extend(usage)
+            pair_line(label, right, w, false, false, theme, mut out)
+        },
+        .Columns => {
+            let usable = w - 10
+            let third = std.num.min(usable / 3 + 1, 28)
+            let first = (usable - third) / 2
+            let second = usable - third - first
+            let a = Readout {}
+            if s.visible("model") { a.put("model", theme.paint("accent", "✦ ")) }
+            let name = model_label(data, s, theme, first - a.cells - 1, true, mut out)
+            a.extend(name)
+            let b = workspace_label(data, repo, s, theme, second - 1, links, "folder", mut out)
+            let c = context_label(data, s, theme, third)
+            column_row(a, b, c, first, second, theme, mut out)
+            let provider = Readout {}
+            let line = provider_label(data, s, theme, first - 3)
+            if line.cells > 0 { provider.put("", "  "); provider.extend(line) }
+            let branch = workspace_label(data, repo, s, theme, second - 1, links, "branch", mut out)
+            let budget = usage_label(data, s, theme, third, mut out)
+            column_row(provider, branch, budget, first, second, theme, mut out)
+        },
+        .Side => {
+            let desired = std.num.max(pi.tui.width(model_text(data)) + 12, pi.tui.width(provider_text(data)) + 4)
+            side = std.num.clamp(desired, 26, std.num.min(40, w / 2))
+            let n = side - 4
+            let a = model_label(data, s, theme, n, true, mut out)
+            let b = provider_label(data, s, theme, n)
+            let c = context_label(data, s, theme, n)
+            for line in [a, b, c] { inspector_line(line, w, side, theme, mut out) }
+            workspace_row(data, s, repo, theme, w, false, links, mut out)
+        },
+    }
+    Composer { shape, width: w, compact: s.compact(w), side, content: out }
+}
+
+pub struct InputArea {
+    pub cells: u64,
+    pub left: u64,
+    priv name: str,
+}
+
+/// Leave one cell for a caret at an exact wrap boundary. The same left
+/// edge is used by the renderer, mouse positioning and vertical editing.
+pub fn Composer.area(c: Composer, padding: u64, agent: str = "") -> InputArea {
+    let width = c.width - c.side
+    if c.standalone {
+        let pad = std.num.min(3, std.num.min(padding, width / 4))
+        let cells = std.num.max(2, width) - std.num.max(1, pad * 2)
+        return InputArea { cells, left: pad, name: "" }
+    }
+    let margin = if c.shape == .Rounded { 3u64 } else if width >= 24 { 2u64 } else { 0u64 }
+    let pad = std.num.min(margin + std.num.min(padding, 3), width / 5)
+    let name = if agent.is_empty() || width < 10 { "" } else { "${pi.tui.clip(pi.tui.line(agent), width / 3)} " }
+    let arrow = if width >= 4 { 2u64 } else { 0u64 }
+    let left = pad + pi.tui.width(name) + arrow
+    let cells = std.num.max(1, room_after(width, left + std.num.max(1, pad)))
+    InputArea { cells, left, name }
+}
+
+pub struct Prompt {
+    pub rows: Vec<str> = [],
+    pub top: u64 = 0,
+    pub positions: Vec<u64> = [],
+}
+
+priv fn Prompt.add(mut result: Prompt, c: Composer) {
+    result.positions.push(result.rows.len())
+    result.rows.push(c.content.rows[result.positions.len() - 1].clone())
+}
+
+priv fn edge_row(theme: pi.tui.Theme, width: u64, text: str) -> str {
+    let rail = theme.paint("border", "│")
+    let fill = std.text.repeat(" ", room_after(width - 2, pi.tui.width(pi.tui.plain(text))))
+    "$rail$text$fill$rail"
+}
+
+pub fn Composer.draw(c: Composer, theme: pi.tui.Theme, area: InputArea, window: pi.tui.EditorWindow,
+                     height: u64, shell: bool = false) -> Prompt {
+    let result = Prompt {}
+    let n = window.frame.rows.len()
+    let round = c.shape == .Rounded
+    let side = c.shape == .Side
+    let padding = round && !c.compact && height >= n + 6
+    let role = if shell { "bashMode" } else if area.name.is_empty() { "accent" } else { "uiValue" }
+    let leader = if !c.standalone && c.width >= 4 { "${area.name}› " } else { "" }
+    let left = area.left - (if round { 1 } else { 0 })
+    let prefix = "${std.text.repeat(" ", left - pi.tui.width(leader))}${theme.paint(role, leader)}"
+    if round { result.add(c) }
+    if window.above > 0 || c.shape == .Bare {
+        result.rows.push(theme.paint("border", pi.tui.prompt_border(c.width, window.above, true)))
+    }
+    if padding { result.rows.push(edge_row(theme, c.width, "")) }
+    let before = if side && n == 1 { 1u64 } else { 0u64 }
+    result.top = result.rows.len() + before
+    let count = if side { std.num.max(3, n) } else { n }
+    let indent = std.text.repeat(" ", left)
+    for i in 0..count {
+        let label = if i == before { prefix } else { indent }
+        let row = if i >= before && i < before + n { "$label${window.frame.rows[i - before]}" } else { "" }
+        if side && i < 3 {
+            result.positions.push(result.rows.len())
+            let gap = std.text.repeat(" ", room_after(c.width - c.side, pi.tui.width(pi.tui.plain(row))))
+            row.push("$gap${c.content.rows[i]}")
+        }
+        result.rows.push(if round { edge_row(theme, c.width, row) } else { move row })
+    }
+    if padding { result.rows.push(edge_row(theme, c.width, "")) }
+    if window.below > 0 || c.shape == .Bare || side {
+        result.rows.push(theme.paint("border", pi.tui.prompt_border(c.width, window.below, false)))
+    } else if c.shape is .Columns | .Single && !c.compact && height >= n + 3 { result.rows.push("") }
+    while result.positions.len() < c.content.rows.len() { result.add(c) }
+    result
+}
+
+test "footer layouts respect cell budgets and keep hover targets on the painted rows" {
+    let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+    let data = Footer {
+        model: "二倍-width 🩸", provider: "mock-provider", effort: .Some(.High), location: "~/my/项目",
+        usage: .Some(pi.ContextUsage { tokens: .Some(128000), percent: .Some(100.0), context_window: 128000 }),
+        quotas: [pi.plugins.Quota { key: "openai.usage", provider: "OpenAI", windows: [
+            pi.plugins.UsageWindow { label: "5h", left: .Some(72) },
+            pi.plugins.UsageWindow { label: "7d", left: .Some(85) },
+        ] }],
+    }
+    let repo = Repository { branch: "fix/🚀", modified: 7, added: 132, removed: 4, conflicts: 1 }
+    for layout in layouts() {
+        let s = Settings { layout: layout.clone() }
+        let editor = pi.tui.Editor.new()
+        editor.reset("a wrapped draft\nwith two lines")
+        for width in 4..160 {
+            let c = data.composer(s, repo, theme, .{ columns: width, rows: 24 }, true)
+            let area = c.area(0, "Review")
+            let input = editor.prompt(area.cells, 24)
+            let result = c.draw(theme, area, input, 24)
+            assert area.left + input.frame.cursor.x < width - c.side
+            assert result.top + input.frame.cursor.y < result.rows.len()
+            assert result.positions.len() == c.content.rows.len()
+            for row in result.rows { assert pi.tui.width(pi.tui.plain(row)) <= width }
+            for target in c.content.targets {
+                assert target.end <= pi.tui.width(pi.tui.plain(result.rows[result.positions[target.row]]))
+                assert c.content.at(target.start, target.row) == target.key
+                assert c.content.at(target.end - 1, target.row) == target.key
+            }
+            if width == 100 {
+                let plain = pi.tui.plain(std.text.join(result.rows, "\n"))
+                assert plain.contains("Review › ") && plain.contains("mock-provider")
+                if layout == "single" {
+                    assert c.content.rows.len() == 1 && plain.contains("ctx 100%")
+                    assert !plain.contains("5h ") && plain.contains("fix/🚀")
+                } else { assert plain.contains("5h 72% · 7d 85% left") }
+            }
+        }
+    }
+}
+
+test "layout defaults, inheritance and responsive fallback leave the preference intact" {
+    let s = Settings {}
+    assert s.layout == "rounded"
+    assert s.shape(.{ columns: 80, rows: 24 }) == .Rounded
+    s.set("layout", "side")?
+    let invalid = pi.wire.object([("footer", pi.wire.object([("layout", pi.wire.string("other"))]))])
+    assert s.apply(invalid).layout == "side"
+    assert s.shape(.{ columns: 80, rows: 24 }) == .Side
+    assert s.shape(.{ columns: 71, rows: 24 }) == .Stacked
+    assert s.shape(.{ columns: 80, rows: 5 }) == .Stacked
+    assert s.layout == "side"
+    s.set("layout", "columns")?
+    assert s.shape(.{ columns: 72, rows: 24 }) == .Columns
+    s.set("enabled", "off")?
+    assert s.shape(.{ columns: 72, rows: 24 }) == .Bare
+}
+
+test "the provider and effort fit beside Astra without rewriting custom IDs" {
+    let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+    let data = Footer { model: "gpt-6.3-astra", provider: "openai-codex", effort: .Some(.High) }
+    for layout in layouts() {
+        let c = data.composer(Settings { layout: layout.clone() }, Repository {}, theme, .{ columns: 76, rows: 24 }, false)
+        let text = pi.tui.plain(std.text.join(c.content.rows, "\n"))
+        assert text.contains("OpenAI Codex") && text.contains("Astra 6.3") && text.contains("high")
+    }
+    data.provider = "local"
+    assert model_text(data) == "gpt-6.3-astra"
+}

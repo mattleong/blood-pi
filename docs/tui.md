@@ -4,6 +4,8 @@ Start `bpi` in a terminal. Use `/help` for commands, `/hotkeys` for the resolved
 
 ## Compose a message
 
+The primary prompt starts with `›`. A subagent’s name appears before it when you are writing to that agent. Change the default Rounded frame in [Footer layout](cosmic.md#choose-a-footer-layout) under `/cosmic-ui settings`.
+
 Type `/` to browse commands. Use Tab to complete the selection. Type `@` followed by a path fragment to search the project, or press Tab to complete an ordinary path. The file menu waits 20 ms after typing stops. Tab bypasses that delay. Inspect suggested paths before sending. A leading `!` runs a shell command with the result in the conversation. A leading `!!` keeps the output out of model context. Commands run with your user permissions.
 
 | Default | Action |

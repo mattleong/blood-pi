@@ -59,7 +59,24 @@ The status above the editor follows your latest message. The inspector keeps the
 
 The receipts are live, in-memory status. No offline mailbox or automatic replay survives a restart. Tools can check recent outgoing messages with a targeted `agent_read` or `session_read`. The UI shows the latest reply independently of the receipt. That reply can be about another task.
 
-The working row summarizes ongoing activity. The footer adjusts to the available columns. `/cosmic-ui settings` opens the footer editor. Try `/cosmic-ui settings density compact` or `/cosmic-ui settings branch off`. Choose `auto` for responsive density. The settings file is `extensions/pi-cosmic-ui.json`. Disabling the custom footer leaves the other features available.
+## Choose a footer layout
+
+Open `/cosmic-ui settings`, select **Footer layout** and press Enter. Use `j` and `k` or the arrow keys to preview a layout. Enter saves the choice, Esc cancels the preview and `q` closes the settings panel.
+
+| Layout | Where to look | Direct command |
+|---|---|---|
+| Rounded frame (default) | Workspace and usage above the draft, model, provider and context below | `/cosmic-ui settings layout rounded` |
+| Three columns | Model and provider, workspace, then usage in three groups below the draft | `/cosmic-ui settings layout columns` |
+| Side inspector | Model, provider and context beside the draft, workspace and usage below | `/cosmic-ui settings layout side` |
+| Single line | One row with the model, provider, thinking level, folder, branch and context percentage | `/cosmic-ui settings layout single` |
+
+The primary prompt is `›`. When you enter a subagent conversation, the prompt includes the recipient, for example `Reviewer ›`. The footer follows that agent’s model. The context percentage reflects the latest reported context size. A question mark means no current measurement is available.
+
+Single line leaves out diff counts and subscription windows. In fullscreen, hover over the workspace for Git details or the context percentage for available subscription limits. Narrow windows drop the workspace first to keep the current route visible.
+
+Three columns and Side inspector stack below the editor at widths under 72 columns or heights under seven rows. Rounded frame stacks below 24 columns. Very small windows prioritize the draft. The selected layout returns when there is room. Density is independent of layout. Try `/cosmic-ui settings density compact` or `/cosmic-ui settings branch off`.
+
+The choice is stored as `footer.layout` in `~/.blood-pi/agent/extensions/pi-cosmic-ui.json`. An existing `.blood-pi/extensions/pi-cosmic-ui.json` in a trusted project overrides inherited fields and receives changes for that project. Hiding the footer preserves the layout choice.
 
 ## Answer a question
 
@@ -129,7 +146,7 @@ Use `/tasks` to inspect output. `x` stops a running process group and `c` clears
 `/openai settings` edits `extensions/pi-better-openai.json`. Check account eligibility and cost before using priority tiers or image generation.
 
 - `--fast` and `/openai fast` select priority service for supported OpenAI models. `--ultrafast` and `/openai ultrafast` target `openai-codex/gpt-6.2-sol` in this version. An incompatible selection pauses the tier. `/openai settings fast.enabled off` disables it.
-- `/openai usage` requests subscription usage and reset information when supported. The footer shows subscription windows alongside session costs. Hiding the usage segment stops automatic refresh. A transient error can leave an older reading marked stale. Switching accounts clears it. Open **Diagnostics** in the settings menu to inspect eligibility, request status, or a redacted configuration.
+- `/openai usage` requests subscription usage and reset information when supported. When subscription data is available, the footer prioritizes the remaining allowance. Hover over it in fullscreen for session totals. Hiding the usage segment stops automatic refresh. A transient error can leave an older reading marked stale. Switching accounts clears it. Open **Diagnostics** in the settings menu to inspect eligibility, request status, or a redacted configuration.
 - `/openai settings compaction.enabled on` opts in to native compaction on compatible models. The session stores an encrypted prefix and retains the original dialogue for tree navigation. A model change or an edit to a covered turn restores the dialogue. If the provider rejects compaction, the ordinary summarizer uses the restored history and keeps a safe tail after the checkpoint.
 - `/openai image <prompt>` requests an image. `openai_image` supports generation and edits with input images, PNG, JPEG or WebP output and explicit save options. The default project location is `.blood-pi/generated-images/`. Global saves go to `generated-images/` under the agent directory. Use `none` to skip the file save, or `custom` with `saveDir` or `PI_IMAGE_SAVE_DIR`. Inputs must stay in the workspace, with up to five different files, 20 MiB each and 50 MiB total. The tool validates returned pixels before publishing the file. Press Esc to interrupt an interactive request. A cancelled request clears its progress row.
 

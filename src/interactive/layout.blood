@@ -1,18 +1,21 @@
 namespace pi
 
-priv fn input_width(p: Panel, size: tui.Size) -> u64 {
-    let padding = std.num.min(3, std.num.min(p.settings.editor_padding_x, size.columns / 4))
-    std.num.max(2, size.columns) - std.num.max(1, padding * 2)
+priv fn prepare_composer(mut p: Panel, size: tui.Size) {
+    if p.footer_width == size.columns && (!p.cosmic || p.composer.shape == p.style.shape(size)) { return }
+    if p.cosmic {
+        p.composer = p.footer.custom.composer(p.style, p.repo.probe.repo, p.theme, size, p.caps.links)
+    } else {
+        let content = p.footer.custom.render(p.style, p.repo.probe.repo, p.theme, size.columns, p.caps.links)
+        p.composer = cosmic.Composer { width: size.columns, standalone: true, content }
+    }
+    p.footer_width = size.columns
 }
 
-priv fn bottom_rows(mut p: Panel, width: u64) -> Vec<str> {
+/// Menus have no input field to frame. Keep the standalone footer there.
+priv fn bottom_rows(p: Panel, width: u64, prompt: bool = false) -> Vec<str> {
     if !p.style.enabled { return [] }
-
-    if p.footer_width != width {
-        p.rendered = p.footer.custom.render(p.style, p.repo.probe.repo, p.theme, width, p.caps.links)
-        p.footer_width = width
-    }
-    let lines = p.rendered.rows.clone()
+    let lines: Vec<str> = if prompt { [] }
+        else { p.footer.custom.render(p.style, p.repo.probe.repo, p.theme, width, p.caps.links).rows }
     if p.style.visible("extensions") {
         for key in p.status.keys_view() {
             if (try p.status.get(key)) is .Ok(value) && !value.is_empty() {
@@ -31,22 +34,27 @@ priv fn widgets(p: Panel, above: bool, columns: u64, mut rows: Vec<str>) {
     }
 }
 
+priv fn has_prompt(p: Panel) -> bool {
+    p.popup.is_none() && p.palette.is_none() && p.inspector.is_none()
+}
+
 priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs { std.sys.Clock } {
     let width = size.columns
     p.strip = tui.Strip {}
+    p.prompt_rows.clear()
     if std.mem.take(mut p.popup) is .Some(popup) {
         let rows = popup.menu.rows(p.theme, size)
         p.popup = .Some(move popup)
         return tui.Frame { rows, cursor: .{ y: 1 } }
     }
     if std.mem.take(mut p.palette) is .Some(menu) {
-        let reserved = bottom_rows(mut p, width).len()
+        let reserved = bottom_rows(p, width).len()
         let rows = menu.palette_rows(p.theme, .{ columns: width, rows: std.num.max(size.rows, reserved) - reserved })
         p.palette = .Some(move menu)
         return tui.Frame { rows, cursor: .{ y: 1 } }
     }
     if std.mem.take(mut p.inspector) is .Some(view) {
-        let reserved = bottom_rows(mut p, width).len()
+        let reserved = bottom_rows(p, width).len()
         let rows = view.rows(p.theme, .{ columns: width, rows: std.num.max(size.rows, reserved) - reserved }, p.keys)
         p.inspector = .Some(move view)
         return tui.Frame { rows, cursor: .{ y: 0 } }
@@ -76,16 +84,14 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
         rows.push(p.theme.paint("muted", tui.clip(message, width)))
     }
     widgets(p, true, width, mut rows)
-    let border = p.theme.border(p.footer.thinking, p.editor.text.starts_with("!"))
-    let cells = input_width(p, size)
-    let pad = (width - cells) / 2
-    let gap = std.text.repeat(" ", pad)
-    let window = p.editor.prompt(cells, size.rows, p.hardware || p.image_focus.is_some() || p.browse.active)
+    prepare_composer(mut p, size)
+    let area = p.composer.area(p.settings.editor_padding_x)
+    let window = p.editor.prompt(area.cells, size.rows, p.hardware || p.image_focus.is_some() || p.browse.active)
     if p.browse.active { rows.push(tui.Browse.hint(p.theme, width)) }
-    else { rows.push("$border${tui.prompt_border(width, window.above, true)}${tui.RESET}") }
+    let prompt = p.composer.draw(p.theme, area, window, size.rows, p.editor.text.starts_with("!"))
     let pictures: Vec<tui.Placement> = []
     if !p.chat.gallery.drafts.is_empty() {
-        let reserved = rows.len() + window.frame.rows.len() + bottom_rows(mut p, width).len() + 2
+        let reserved = rows.len() + prompt.rows.len() + bottom_rows(p, width, true).len()
         let room = std.num.max(size.rows, reserved + 1) - reserved
         let area = tui.Size { columns: width, rows: std.num.min(room, std.num.max(2, size.rows / 3)) }
         let hint = if p.image_focus.is_some() {
@@ -99,12 +105,14 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
         }
         p.strip = p.chat.gallery.strip(p.theme, area, p.image_focus, hint, mut rows, mut pictures)
     }
-    let editor = window.frame
-    p.editor_row = rows.len()
-    p.editor_rows = editor.rows.len()
-    let cursor = tui.Cursor { x: pad + editor.cursor.x, y: rows.len() + editor.cursor.y, hardware: p.hardware && p.image_focus.is_none() && !p.browse.active }
-    for row in editor.rows { rows.push("$gap$row") }
-    rows.push("$border${tui.prompt_border(width, window.below, false)}${tui.RESET}")
+    p.editor_row = rows.len() + prompt.top
+    p.editor_rows = window.frame.rows.len()
+    p.editor_left = area.left
+    p.editor_cells = area.cells
+    p.prompt_rows = [rows.len() + position for position in prompt.positions]
+    let cursor = tui.Cursor { x: area.left + window.frame.cursor.x, y: p.editor_row + window.frame.cursor.y,
+        hardware: p.hardware && p.image_focus.is_none() && !p.browse.active }
+    rows.append_move(move prompt.rows)
     widgets(p, false, width, mut rows)
     if !p.completion.menu.visible.is_empty() {
         let limit = std.num.min(std.num.clamp(p.settings.autocomplete_max_visible, 3, 20), size.rows / 3)
@@ -113,8 +121,8 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
     tui.Frame { rows, cursor, pictures }
 }
 
-priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame) -> tui.Frame {
-    let bottom = bottom_rows(mut p, size.columns)
+priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame, prompt: bool) -> tui.Frame {
+    let bottom = bottom_rows(p, size.columns, prompt)
     let reserved = bottom.len() + block.rows.len()
     let space = std.num.max(size.rows, reserved) - reserved
     p.chat.layout(p.theme, size.columns, if p.full { space } else { 0 })
@@ -126,7 +134,6 @@ priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame) -> tui.Fram
         for row in p.chat.rows { header.push(row.clone()) }
         move header
     }
-    let footer_height = bottom.len()
     let cursor = block.cursor
     p.block_start = rows.len()
     p.block_cut = 0
@@ -139,7 +146,6 @@ priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame) -> tui.Fram
         p.block_cut = first
         cursor.y -= first
     }
-    p.footer_start = std.num.max(rows.len(), footer_height) - footer_height
     cursor.x = std.num.min(size.columns - 1, cursor.x)
     let start = if p.full { p.viewport.top } else { 0 }
     let visible = if p.full { space } else { rows.len() }
@@ -159,7 +165,7 @@ priv fn panel_frame(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs {
     if p.full && width > 0 && std.mem.take(mut p.inspector) is .Some(view) {
         let left = tui.Size { columns: size.columns - width - 1, rows: size.rows }
         let block = editor_block(mut p, left, now)
-        let frame = compose(mut p, left, move block)
+        let frame = compose(mut p, left, move block, true)
         let right = view.rows(p.theme, .{ columns: width, rows: size.rows }, p.keys)
         p.inspector = .Some(move view)
         let divider = p.theme.paint("border", "│")
@@ -172,8 +178,9 @@ priv fn panel_frame(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs {
         frame.cursor.hardware = false
         return frame
     }
+    let prompt = has_prompt(p)
     let block = editor_block(mut p, size, now)
-    compose(mut p, size, move block)
+    compose(mut p, size, move block, prompt)
 }
 
 pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails { Problem } {
@@ -213,11 +220,11 @@ pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails
     p.dirty = false
 }
 
-pub fn Panel.modal(mut p: Panel, move block: tui.Frame) needs { tui.Console } fails { Problem } {
+pub fn Panel.modal(mut p: Panel, move block: tui.Frame, preview: bool = false) needs { tui.Console } fails { Problem } {
     p.hover = .None
     p.image_hover = .None
     let size = p.tty.size()
-    let frame = compose(mut p, size, move block)
+    let frame = compose(mut p, size, move block, preview)
     p.tty.draw(move frame, size, p.chat.gallery)?
     p.size = size
     p.dirty = true

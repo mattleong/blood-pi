@@ -203,6 +203,96 @@ class Plugins(Native):
             tty.wait("[REDACTED]")
             self.assertNotIn(raw.encode(), tty.log)
 
+    def test_layout_preview_cancel_save_and_reopen(self):
+        config = self.agent / "extensions/pi-cosmic-ui.json"
+        with self.terminal("--approve", "--no-session") as tty:
+            tty.wait("╰─ demo via lab · medium")
+            tty.wait("│  › ")
+            tty.send("/cosmic-ui settings\r")
+            tty.wait("Footer layout")
+            tty.send("jj\r")
+            tty.wait("✓ Rounded frame")
+            tty.send("j")
+            tty.wait("✦ demo · medium")
+            tty.wait("Footer preview")
+            tty.send("k")
+            tty.wait("╰─ demo via lab")
+            tty.send("jj")
+            tty.wait("Model and context beside")
+            tty.send("\x1b")
+            tty.wait("Footer density")
+            tty.wait("╰─ demo via lab")
+            self.assertFalse(config.exists())
+            tty.send("\rj\r")
+            tty.wait("Footer density")
+            tty.until(lambda: config.exists() and json.loads(config.read_text())["footer"]["layout"] == "columns",
+                      "saved three columns")
+            tty.send("q")
+            tty.wait_editor()
+        with self.terminal("--approve", "--no-session") as tty:
+            tty.wait("✦ demo · medium")
+            tty.wait("lab ")
+            tty.send("/cosmic-ui settings layout unknown\r")
+            tty.wait("Footer layout must be rounded, columns, side or single")
+            self.assertEqual(json.loads(config.read_text())["footer"]["layout"], "columns")
+
+    def test_single_line_preview_and_direct_command(self):
+        with self.terminal("--approve", "--no-session", columns=80) as tty:
+            tty.send("/cosmic-ui settings\r")
+            tty.wait("Footer layout")
+            tty.send("jj\rjjj")
+            tty.wait("Single line")
+            tty.wait("demo · lab · medium")
+            tty.wait("ctx 0%")
+            tty.send("\r")
+            tty.wait("Footer density")
+            tty.send("q")
+            tty.wait_editor()
+        with self.terminal("--approve", "--no-session", columns=80) as tty:
+            tty.wait("demo · lab · medium")
+            tty.wait("ctx 0%")
+            tty.resize(38, 24)
+            tty.wait("demo · lab · medium")
+            tty.wait("ctx 0%")
+            tty.send("/cosmic-ui settings layout rounded\r")
+            tty.wait("╰─ demo via lab")
+            tty.send("/cosmic-ui settings layout single\r")
+            tty.wait("Saved Footer layout · single")
+
+    def test_debug_and_exit_transcript_include_only_one_footer(self):
+        self.settings({"fullscreenExitOutput": "transcript"})
+        with self.terminal("--approve", "--no-session") as tty:
+            tty.send("/debug\r")
+            tty.wait("Debug log written")
+        debug = (self.agent / "bpi-debug.log").read_text()
+        transcript = terminal.CONTROL.sub(b"", tty.log.split(b"\x1b[?1049l")[-1]).decode()
+        for output in (debug, transcript):
+            self.assertEqual(output.count("╰─"), 1)
+            self.assertNotIn("▤", output)
+
+    def test_layout_project_override_resize_and_draft(self):
+        base = self.configure("cosmic-ui", {"footer": {"layout": "columns"}})
+        project = self.configure("cosmic-ui", {"footer": {"density": "auto"}, "other": 13}, True)
+        original = base.read_bytes()
+        with self.terminal("--approve", "--no-session", columns=80) as tty:
+            tty.wait("✦ demo · medium")
+            tty.send("/cosmic-ui settings layout side\r")
+            tty.wait("Saved Footer layout · side")
+            tty.send("Keep this draft")
+            tty.wait("Keep this draft")
+            tty.resize(38, 24)
+            tty.wait("demo via lab")
+            tty.wait("Keep this draft")
+            tty.resize(80, 28)
+            tty.wait("Keep this draft")
+            tty.wait("demo            medium")
+            tty.send("\r")
+            tty.wait("Done ✓")
+        self.assertEqual(base.read_bytes(), original)
+        self.assertEqual(json.loads(project.read_text()),
+                         {"footer": {"density": "auto", "layout": "side"}, "other": 13})
+        self.assertEqual(self.requests[0][2]["messages"][-1]["content"][0]["text"], "Keep this draft")
+
     def test_footer_search_preview_and_revert(self):
         with self.terminal("--approve", "--no-session") as tty:
             tty.resize(57, 46)
@@ -225,7 +315,7 @@ class Plugins(Native):
             settings = json.loads((self.agent / "extensions/pi-cosmic-ui.json").read_text())
             self.assertEqual(settings["footer"]["hidden"], ["git"])
             tty.send("q")
-            tty.wait("────")
+            tty.wait_editor(56)
 
     def test_footer_project_inheritance_and_filter_return(self):
         global_file = self.configure("cosmic-ui", {"footer": {"hidden": ["git", 9, "branch"]}})
@@ -247,7 +337,7 @@ class Plugins(Native):
             tty.send("\r")
             tty.until(lambda: json.loads(local.read_text())["footer"].get("hidden") == ["branch"], "project visibility")
             tty.send("q")
-            tty.wait("────")
+            tty.wait_editor(46)
             tty.send("/cosmic-ui settings visible:branch on\r")
             tty.wait("Saved Branch")
         self.assertEqual(global_file.read_bytes(), original)
@@ -267,7 +357,7 @@ class Plugins(Native):
             tty.wait("Could not save Footer density")
             tty.wait("comfortable")
             tty.send("q")
-            tty.wait("────")
+            tty.wait_editor(34)
         self.assertEqual(doc.read_text(), "{broken")
 
     def test_git_probe_is_async_and_suppressed_when_hidden(self):
@@ -307,7 +397,7 @@ printf '%s\\n' '{"number":42,"url":"https://example.org/demo/42"}'
         commands.unlink()
         self.configure("cosmic-ui", {"footer": {"hidden": ["pullRequest", "git", "branch"]}})
         with self.terminal("--approve", "--no-session") as tty:
-            tty.wait("used")
+            tty.wait("Context ")
             time.sleep(.22)
         self.assertFalse(commands.exists())
 

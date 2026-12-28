@@ -12,7 +12,7 @@
 
 ### Native features
 
-- Customize the Cosmic layout and choose a theme in `/settings`.
+- Preview Rounded frame (default), Three columns, Side inspector or Single line in `/cosmic-ui settings`. Choose a theme in `/settings`.
 - Search with Ctrl+R. Inspect token usage and compaction with `/context`.
 - Paste images with Ctrl+V and manage previews above the draft with F2.
 - In fullscreen, click picker rows or right-click text to copy or quote it.

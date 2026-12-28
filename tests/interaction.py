@@ -110,7 +110,7 @@ class Interaction(Harness):
             tty.wait("\x1b_Ga=d")
             self.assertFalse(self.requests)
             x = row_of(tty, "A界C", history=True)
-            tty.send(click(4, x) + "B\r")
+            tty.send(click(9, x) + "B\r")
             tty.wait("Done ✓")
         self.assertEqual(self.content(), [{"type": "text", "text": "A界BC"}])
 
@@ -245,10 +245,26 @@ class Interaction(Harness):
             tty.send("\x03")
         self.assertFalse(self.requests)
 
+    def test_layout_hit_targets_follow_the_editor_and_provider(self):
+        folder = self.agent / "extensions"
+        folder.mkdir(exist_ok=True)
+        for layout, provider_x in (("columns", 6), ("side", 57), ("single", 18)):
+            with self.subTest(layout=layout):
+                (folder / "pi-cosmic-ui.json").write_text(json.dumps({"footer": {"layout": layout}}))
+                with self.terminal("--no-session", model="lab/demo-alpha", columns=80) as tty:
+                    tty.send("A\u754cC")
+                    line = row_of(tty, "A\u754cC")
+                    provider = row_of(tty, "lab ", history=True)
+                    tty.send(hover(provider_x, provider))
+                    tty.wait("Text and images")
+                    tty.send(click(8, line) + "B\r")
+                    tty.wait("Done ✓")
+                    self.assertEqual(self.content(-1)[0]["text"], "A\u754cBC")
+
     def test_hover_uses_painted_footer_and_cancels_on_typing(self):
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             row = row_of(tty, "demo-alpha")
-            tty.send(hover(3, row))
+            tty.send(hover(5, row))
             tty.wait("Text and images")
             tty.wait("Max output")
             tty.send(hover(83, row))
@@ -257,11 +273,13 @@ class Interaction(Harness):
             tty.send("hello\r")
             tty.wait("Done ✓")
             tokens = row_of(tty, "↑")
-            tty.send(hover(2, tokens))
+            tty.send(hover(79, tokens))
             tty.wait("Session usage")
             tty.wait("Last turn")
             tty.send("\x1b")
-            tty.wait("demo-alpha")
+            # The usage tooltip covers the transcript above the top edge.
+            tty.wait(f"\x1b[{tokens - 1};1H\x1b[2K")
+            self.assertNotIn(b"Session usage", tty.log[tty.start:])
         self.assertEqual(self.content()[0]["text"], "hello")
 
     def test_file_preview_redacts_and_rejects_outside_links(self):
@@ -516,10 +534,10 @@ class Interaction(Harness):
             tty.wait("Ctrl+Y choose")
             tty.wait("Ctrl+T back")
             tty.send("\x14")
-            tty.wait("────")
+            tty.wait_editor(35)
             tty.send("/cosmic-ui settings\r")
             tty.wait("Cosmic UI settings")
             tty.wait("Ctrl+Y Change")
             tty.wait("Ctrl+T Close")
             tty.send("\x14")
-            tty.wait("────")
+            tty.wait_editor(35)

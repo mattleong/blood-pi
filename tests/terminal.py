@@ -106,8 +106,10 @@ class Driver:
     def wait_editor(self, rows=28):
         # The responsive footer occupies a variable number of rows. Match
         # the editor caret above it once the modal has been dismissed.
-        self.until(lambda: any(f"\x1b[{i};1H\x1b[?7h".encode() in self.log[self.start:]
-                               for i in range(rows - 7, rows)), "editor cursor")
+        # Bare prompts start at 1, the rounded frame at 6, and the two
+        # unframed layouts at 5. Match the final caret move in a full paint.
+        self.until(lambda: any(f"\x1b[{i};{x}H\x1b[?7h".encode() in self.log[self.start:]
+                               for i in range(rows - 7, rows) for x in (1, 5, 6)), "editor cursor")
 
     def wait(self, text, timeout=7):
         needle = text.encode()
