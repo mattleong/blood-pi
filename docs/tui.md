@@ -111,11 +111,19 @@ Use `/reload` after editing and check `/hotkeys`. Choose distinct chords your te
 
 ## Choose a theme
 
-Pick `system`, `light`, `dark`, `blood`, `cosmic` or `minimal` in `/settings`. The last three are dark color palettes for the same layout. Blood uses crimson and warm white, Cosmic uses violet headings and tool names with blue paths, links and values, and Minimal uses muted grays.
+Pick `system`, `light`, `dark`, `blood`, `cosmic` or `minimal` in `/settings`. The last three are dark color palettes for the same layout. Blood pairs rose with apricot, Cosmic pairs violet with sky blue, and Minimal pairs pearl with a restrained blue on graphite.
+
+Headings, tool actions and the current selection share the main accent. File paths, inline code, links, commands and measured values share a second color. Descriptions and hints use quieter text. The selection arrow and bold label work with `NO_COLOR` too.
 
 The system theme uses terminal palette and foreground/background reports. Terminals without color reports keep their own ANSI colors. For automatic switching use `bpi --use-theme light/dark` or set `"theme": "light/dark"` in `settings.json`. The first name is used on light backgrounds. Either name can be a custom theme. A reported background takes priority over a light/dark notification, then `COLORFGBG`.
 
-Save custom JSON files in `themes/` under the agent directory or in `.blood-pi/themes/` in a trusted project. Use `/reload` before selecting a new theme. A theme can override a subset of colors. Set `userMessageText` for prompts, `text` for replies, `mdStrong` for bold phrases and `toolTitle` for tool names. Paths (`toolTarget`) and values such as commands and token counts (`uiValue`) follow `mdCode` unless overridden. Inline code and links keep their own colors inside bold text. For example, save this as `harbor.json`.
+Save custom JSON files in `themes/` under the agent directory or in `.blood-pi/themes/` in a trusted project. Use `/reload` before selecting a new theme. A theme can override a subset of colors.
+
+- Set `userMessageText` for prompts, `text` for replies, `mdStrong` for bold phrases and `toolTitle` for tool names.
+- Paths (`toolTarget`) and values such as commands and token counts (`uiValue`) follow `mdCode` unless overridden. Inline code and links keep their own colors inside bold text.
+- Set `syntaxMeta` to color shebangs, Python decorators and C preprocessor directives independently of interface descriptions.
+
+For example, save this as `harbor.json`.
 
 ```json
 {
@@ -124,7 +132,7 @@ Save custom JSON files in `themes/` under the agent directory or in `.blood-pi/t
   "colors": {
     "accent": "sea",
     "border": "sea",
-    "markdownHeading": "foam",
+    "mdHeading": "foam",
     "success": 78
   }
 }

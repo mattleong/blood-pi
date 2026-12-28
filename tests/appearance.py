@@ -84,6 +84,20 @@ class Appearance(Harness):
             self.assertIn(b"note.txt", tty.log)
             self.assertNotRegex(tty.log, rb"\x1b\[(?:38|48);")
 
+    def test_code_preview_tracks_theme_unless_syntax_is_explicit(self):
+        (self.agent / "themes" / "paper.json").write_text(json.dumps({
+            "name": "paper", "appearance": "light", "colors": {"syntaxNumber": "#123456"},
+        }))
+        (self.cwd / "limits.ts").write_text("const limit = 3600;\n")
+        self.tool = ("read", {"path": "limits.ts"})
+        for settings, ink in (({}, "18;52;86"), ({"shikiTheme": "github-light"}, "5;80;174")):
+            with self.subTest(settings=settings):
+                (self.agent / "code-previews.json").write_text(json.dumps(settings))
+                with self.terminal("--no-session", "--use-theme", "paper", "--approve") as tty:
+                    tty.send("read limits\r")
+                    tty.wait("Done ✓")
+                    self.assertIn(f"\x1b[38;2;{ink}m3600".encode(), tty.log)
+
     def test_unavailable_theme_falls_back_and_handles_late_colors(self):
         with self.terminal("--no-session", "--use-theme", "missing", rows=40) as tty:
             tty.wait("Fell back to the system theme")

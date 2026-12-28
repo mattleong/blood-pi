@@ -97,6 +97,8 @@ Use `/tasks` to inspect output. `x` stops a running process group and `c` clears
 
 `/code-previews settings` adjusts code colors, collapsed line counts, word emphasis, diff intensity and rendering per tool. Use `/code-previews health` for diagnostics. Settings live in `code-previews.json`. For example, `/code-previews settings editCollapsedLines all` keeps the whole diff visible. Select `inherit` to drop an override.
 
+The default syntax palette, `terminal`, follows the active Blood Pi theme. A fixed `shikiTheme` overrides it even when the terminal switches between light and dark. Use `/code-previews settings shikiTheme terminal` to follow the active theme again.
+
 Read the status and warnings alongside each preview. Expand results for more context. Calls inside [CodeMode](codemode.md) and [MCP](mcp.md) can appear nested under their parent. Reopening a conversation uses the saved messages and nested records. A replay does not run the original tool again.
 
 In compact mode, a `•` marks a returned result, `≈` marks an unconfirmed result and `⚠` flags an issue such as a partial resource listing. MCP previews check the stored server and tool against the recorded alias. Ctrl+O expands the call, including arguments, failed servers, pagination and the path to any saved output. Long or ambiguous JSON stays in its original form. Preview redaction is a display aid. Treat session files and saved output as sensitive.
