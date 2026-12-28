@@ -22,6 +22,7 @@ Type `/` to browse commands. Use Tab to complete the selection. Type `@` followe
 | Ctrl+Y, Alt+Y | Yank, then cycle through cuts |
 | Ctrl+− | Undo |
 | Ctrl+V | Paste from the system clipboard |
+| F2 | Move between the editor and attached images |
 | Ctrl+X | Copy the latest assistant message |
 | Ctrl+R | Search commands, settings and models |
 | Ctrl+O | Expand or collapse tool results |
@@ -38,7 +39,18 @@ On the first line, Up moves to the start of the draft. Press Up again to browse 
 
 Pastes over 10 lines or 1,000 UTF-16 units appear as numbered markers. Move over a marker or delete it in one step. Undo restores the marker and its contents. The complete text goes into the submitted prompt. Bracketed paste preserves literal marker text inside a large paste.
 
-When a terminal turns Shift+Enter into an ordinary Enter, end a line with a backslash and press Enter. On macOS, Alt shortcuts may require configuring Option as Meta in the terminal. For text, the terminal's regular Paste command also works. Right-click in fullscreen pastes plain text. Ctrl+V first checks copied file paths on macOS. In shell mode it quotes each path as one argument. Otherwise it inserts the paths on separate lines. Pasted images are saved as owner-only temporary files and their paths are inserted into the editor. Use the path to ask the agent to read the image. Text is the final fallback.
+When a terminal turns Shift+Enter into an ordinary Enter, end a line with a backslash and press Enter. On macOS, Alt shortcuts may require configuring Option as Meta in the terminal. For text, the terminal's regular Paste command also works. For images, press Ctrl+V in bpi or right-click the input line in fullscreen. The terminal's own paste shortcut usually delivers only text.
+
+### Attach images
+
+Copy an image and press Ctrl+V. A card appears above your text. Paste again to add another image. Terminals that support Kitty or iTerm2 graphics show a thumbnail when there's room. Other terminals show a compact label. On macOS you can also copy image files in Finder. Mixed selections insert paths on separate lines. In shell mode, copied paths are quoted as individual arguments.
+
+- Click **×** to remove a picture in fullscreen. Click the card or press F2 (`app.attachments`) to focus it. Backspace at the beginning of the draft focuses the last card.
+- Move with Left and Right or Tab and Shift+Tab. Delete or Backspace removes the focused image. Esc or Enter returns to the editor.
+- Press Enter in the editor to send with or without text. For a model that accepts images, bpi submits the original through the usual image resizing and validation steps. For text-only models the strip says **Sends as file path**. In that case bpi writes owner-only temporary files on submission and sends their paths.
+- Remove attachments before running slash or shell commands. Ctrl+C in the editor clears the whole draft, including attachments.
+
+### Clipboard and queued input
 
 Over SSH or Mosh, bpi also sends copied text to the terminal using OSC 52. Set `PI_CLIPBOARD_OSC52=1` to request this locally. This route accepts up to 75,000 bytes of text and requires terminal support.
 
@@ -53,6 +65,10 @@ Run a shell command with `!command`. Its output streams alongside a pending repl
 Escape interrupts a streaming model response first. If the command is still running, press Escape again to stop it. While only a shell is running, Escape cancels it directly. The hints use your configured interrupt and expansion keys.
 
 ## Find an action
+
+In searchable pickers, type to filter, use ↑ and ↓ to move, and Page Up or Page Down to move by the visible list height. Home and End move to the first and last item when the filter is empty. Use Ctrl+Home and Ctrl+End while editing a filter. Enter chooses the highlighted item. Esc backs out. See `/hotkeys` for remapped keys.
+
+In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
 Press Ctrl+R (`app.palette`) or type `/palette`. Type a few letters, move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`. Selecting a setting focuses its row in Settings. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The five most recent selections appear first when you open the palette again in this process. Use `/resume` to search saved sessions.
 
@@ -83,6 +99,8 @@ Fenced `mermaid` diagrams adapt to the terminal width. The Mermaid setting contr
 - Page Up and Page Down scroll a page. Ctrl+Home and Ctrl+End go to the top and bottom. Ctrl+Up and Ctrl+Down jump between prompts.
 - Ctrl+Shift+F opens search. Enter or Ctrl+G selects the next match. Shift+Enter or Ctrl+Shift+G selects the previous one. Esc closes search.
 - Use the mouse wheel to scroll. Drag to select text. `fullscreenCopyOnSelect` controls automatic copying. Click a tool heading to expand or collapse it.
+- Right-click transcript text to copy the line or selection, quote it in your draft, or paste text. Right-click a hyperlink to copy its target. Esc dismisses the menu.
+- Follow URLs and existing local file references with your terminal’s link gesture, often Cmd+click or Ctrl+click. A reference such as `src/main.blood:42` links to the file and keeps the line number visible.
 - Set `fullscreenExitOutput` to `transcript` or `resume-hint` for the text left on exit. `fullscreenScrollbar` accepts `auto`, `always` or `hidden`.
 
 ### Sessions

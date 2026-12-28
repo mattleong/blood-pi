@@ -1,0 +1,131 @@
+namespace pi.tui
+
+/// Only the original goes through prompt admission. Thumbnails live as long as
+/// the draft and never enter the transcript's image cache.
+pub struct DraftImage {
+    pub block: pi.ai.Block,
+    priv preview: Option<Picture> = .None,
+    priv description: str = "",
+}
+
+priv fn thumbnail(bytes: [u8]) -> Option<Picture> {
+    let pixels = image.decode(bytes, image.Caps.default()) ?? return .None
+    let w = pixels.w.to_u64()
+    let h = pixels.h.to_u64()
+    let longest = std.num.max(w, h)
+    let small = if longest > 320 {
+        image.resize(pixels, std.num.max(1, w * 320 / longest).to_u32(),
+            std.num.max(1, h * 320 / longest).to_u32()) ?? return .None
+    } else { move pixels }
+    let png = image.png_encode(small) ?? return .None
+    let data = std.enc.base64_str(png.view_of(), .Standard)
+    // The upper half of the Kitty ID space is reserved for drafts.
+    let hash = std.crypto.sha256(data)
+    let id = 2147483648 + std.bytes.load_u32_be(hash[..], 0).to_u64() % 2147483648
+    .Some(Picture { width: w, height: h, label: "", base64: data, length: png.len(), id })
+}
+
+pub fn DraftImage.from_bytes(bytes: [u8], mime: str) -> DraftImage {
+    let block = pi.ai.Block.Image { data: std.enc.base64_str(bytes, .Standard), mime_type: mime.clone() }
+    DraftImage { block, preview: thumbnail(bytes), description: std.text.upper(mime[6..]) }
+}
+
+pub fn DraftImage.restore(move block: pi.ai.Block) -> DraftImage {
+    let preview: Option<Picture> = if block is .Image { data, .. } && (try std.enc.base64_decode_vec(data, .Standard)) is .Ok(bytes) {
+        thumbnail(bytes.view_of())
+    } else { .None }
+    let description = if block is .Image { mime_type, .. } && mime_type.starts_with("image/") {
+        line(std.text.upper(mime_type[6..]))
+    } else { "Image" }
+    DraftImage { block, preview, description }
+}
+
+@derive(Copy)
+pub struct Strip {
+    pub top: u64 = 0,
+    pub height: u64 = 0,
+    pub first: u64 = 0,
+    pub count: u64 = 0,
+    pub step: u64 = 0,
+}
+
+pub fn Strip.hit(s: Strip, x: u64, y: u64) -> Option<(u64, bool)> {
+    if s.step == 0 || x == 0 || y < s.top || y >= s.top + s.height { return .None }
+    let col = (x - 1) % s.step
+    let item = (x - 1) / s.step
+    if item >= s.count || col == s.step - 1 { return .None }
+    .Some((s.first + item, y == s.top && col >= s.step - 4))
+}
+
+/// Keep the focused card in view even when the terminal shrinks. All cards
+/// reserve the same cells, so moving focus never changes editor geometry.
+pub fn Gallery.strip(g: Gallery, theme: Theme, size: Size, focus: Option<u64>, hint: str,
+    mut rows: Vec<str>, mut pictures: Vec<Placement>) -> Strip {
+    let total = g.drafts.len()
+    if total == 0 || size.rows == 0 { return Strip {} }
+    if size.columns < 10 {
+        rows.push(theme.paint("accent", clip("▧ $total", size.columns)))
+        return Strip {}
+    }
+    let active = focus ?? (total - 1)
+    let pixels = g.enabled && g.protocol != .None && size.rows >= 6 &&
+        g.drafts.any { d => d.preview.is_some() }
+    let height = if pixels { std.num.min(8, size.rows - 3) } else { 0 }
+    let step = std.num.min(size.columns - 1, if pixels { 21u64 } else { 16u64 })
+    let count = std.num.min(total, (size.columns - 1) / step)
+    let first = std.num.min(total - count, std.num.max(count, active + 1) - count)
+    let strip = Strip { top: rows.len(), height: if pixels { height + 2 } else { 1 }, first, count, step }
+    let bar = std.text.repeat("─", step - 3)
+    for y in 0..strip.height {
+        let row = " "
+        for index in first..first + count {
+            let chosen = focus == .Some(index)
+            let ink = if chosen { "accent" } else { "border" }
+            let draft = g.drafts[index]
+            let label = if step >= 13 { "Image ${index + 1}" } else { "#${index + 1}" }
+            if y == 0 {
+                let left = if pixels { "╭" } else { "[" }
+                let right = if pixels { "╮" } else { "]" }
+                row.push(theme.paint(ink, left))
+                row.push(theme.paint(if chosen { "accent" } else { "uiValue" }, pad(" $label", step - 6)))
+                row.push(theme.paint(if chosen { "error" } else { "muted" }, " × "))
+                row.push(theme.paint(ink, right))
+            } else if y + 1 == strip.height {
+                row.push(theme.paint(ink, "╰$bar╯"))
+            } else {
+                let content = if draft.preview.is_none() && y == (height + 1) / 2 { " No preview" } else { "" }
+                row.push(theme.paint(ink, "│${pad(content, step - 3)}│"))
+            }
+            row.push(" ")
+        }
+        rows.push(move row)
+    }
+    if pixels {
+        for index in first..first + count {
+            let .Some(pic) = g.drafts[index].preview else { continue }
+            let box = scaled_size(pic, step - 3, g.cells, height)
+            pictures.push(Placement {
+                draft: true, index, id: pic.id, protocol: g.protocol, instance: index + 1,
+                x: 2 + (index - first) * step + (step - 3 - box.columns) / 2,
+                y: strip.top + 1 + (height - box.rows) / 2, columns: box.columns, rows: box.rows, height: box.rows,
+            })
+        }
+    }
+    if size.rows > strip.height {
+        let draft = g.drafts[active]
+        let details = if draft.preview is .Some(pic) { "${draft.description} ${pic.width}×${pic.height}" } else { "Preview unavailable" }
+        let status = if total > count { "${active + 1}/$total · " } else { "" }
+        let with_details = "$status$details  ·  $hint"
+        let line = if width(with_details) < size.columns { with_details } else { "$status$hint" }
+        rows.push(theme.paint("muted", clip(" $line", size.columns)))
+    }
+    strip
+}
+
+pub fn Frame.add_drafts(mut frame: Frame, move pictures: Vec<Placement>, start: u64, cut: u64) {
+    for box in move pictures {
+        if box.y + start < cut { continue }
+        box.y = box.y + start - cut
+        if box.y + box.rows <= frame.rows.len() { frame.pictures.push(move box) }
+    }
+}

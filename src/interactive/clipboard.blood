@@ -1,8 +1,9 @@
 namespace pi
 
-priv fn start_paste(mut p: Panel, mode: clipboard.Mode) needs { clipboard.Reader, std.sys.Env, std.sys.Fs } {
-    let plan = clipboard.sources(mode == .TextOnly)
+priv fn start_paste(mut p: Panel, mode: clipboard.Mode) needs { clipboard.Reader, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let plan = clipboard.sources(mode, !p.editor.text.starts_with("!"))
     if plan.is_empty() { return }
+    p.paste_after = std.sys.Clock.now() + 150_000_000
     p.paste_ticket = clipboard.Reader.start(move plan)
     p.paste_mode = mode
 }
@@ -10,6 +11,7 @@ priv fn start_paste(mut p: Panel, mode: clipboard.Mode) needs { clipboard.Reader
 priv fn cancel_paste(mut p: Panel) needs { clipboard.Reader } {
     if p.paste_ticket == 0 { return }
     clipboard.Reader.cancel(p.paste_ticket)
+    p.dirty = true
     p.paste_ticket = 0
 }
 
@@ -25,7 +27,7 @@ priv fn poll_paste(mut p: Panel, busy: bool) -> bool
             p.dirty = true
             return true
         }
-        clipboard.deliver(move content, mut p.editor, p.paste_dir, p.paste_mode) catch {
+        clipboard.deliver(move content, mut p.editor, mut p.chat.gallery.drafts, p.paste_dir, p.paste_mode) catch {
             e => { if p.paste_mode == .All { p.chat.note("Failed to paste from clipboard: ${e.message}", "error") } },
         }
         p.completion.close()
@@ -37,8 +39,40 @@ priv fn poll_paste(mut p: Panel, busy: bool) -> bool
         cancel_paste(mut p)
         return true
     }
+    if p.paste_after != 0 && std.sys.Clock.now() >= p.paste_after { p.paste_after = 0; p.dirty = true }
     let keys = p.tty.read(if busy { 0 } else { 100 })?
     if keys.any({ k => k is .Key("ctrl+c" | "escape" | "eof") }) { cancel_paste(mut p) }
     p.pending.append_move(move keys)
+    false
+}
+
+pub fn Panel.remove_image(mut p: Panel, index: u64) {
+    let _ = p.chat.gallery.drafts.remove(index) ?? return
+    let n = p.chat.gallery.drafts.len()
+    if n == 0 { p.image_focus = .None }
+    else if p.image_focus.is_some() { p.image_focus = .Some(std.num.min(n - 1, index)) }
+}
+
+pub fn Panel.image_key(mut p: Panel, key: str) -> bool {
+    let n = p.chat.gallery.drafts.len()
+    if n == 0 || key.is_empty() { return false }
+    if p.keys.matches("app.attachments", key) {
+        p.image_focus = if p.image_focus.is_some() { .None } else { .Some(n - 1) }
+        p.completion.close()
+        return true
+    }
+    if p.image_focus is .Some(i) {
+        if p.keys.matches("tui.select.cancel", key) || p.keys.matches("tui.select.confirm", key) {
+            p.image_focus = .None
+        } else if key is "delete" | "backspace" { p.remove_image(i) }
+        else if key is "left" | "shift+tab" { p.image_focus = .Some((i + n - 1) % n) }
+        else if key is "right" | "tab" { p.image_focus = .Some((i + 1) % n) }
+        else { p.image_focus = .None; return false }
+        return true
+    }
+    if p.editor.at == 0 && key == "backspace" {
+        p.image_focus = .Some(n - 1)
+        return true
+    }
     false
 }

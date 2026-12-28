@@ -21,13 +21,15 @@ Use `/help` for the current session and `bpi --list-plugins` for the configured 
 
 A row's available actions depend on its state. Read the confirmation before stopping a process, cancelling a question or closing a subagent family.
 
+In fullscreen, click a row to focus it. Scroll over the list to move between items or over the detail pane to read more. Esc closes the current help, filter or detail view before leaving Activity.
+
 The working row summarizes ongoing activity. The footer adjusts to the available columns. `/cosmic-ui settings` opens the footer editor. Try `/cosmic-ui settings density compact` or `/cosmic-ui settings branch off`. Choose `auto` for responsive density. The settings file is `extensions/pi-cosmic-ui.json`. Disabling the custom footer leaves the other features available.
 
 ## Answer a question
 
 Ask the agent to check with you before making a decision. `ask_user` pauses for one questionnaire. A question may accept a single choice, several choices or text. Use the arrows and Enter, or number keys for choices. Space toggles selections on a multiple-choice question. Press `n` to add a note. Move between tabs with Tab and Shift+Tab. Review all answers before confirming a multi-question form.
 
-During text entry use Shift+Enter for a newline and Ctrl+G for an external editor. Esc backs out of text entry. Outside text entry, `b` hides the form and retains the draft in the session. Reopen it through `/ask-user`. Esc or `q` cancels the form. Keep credentials out of answers. The agent receives them and the conversation can be saved.
+During text entry use Shift+Enter for a newline and Ctrl+G for an external editor. In fullscreen, clicking an option moves focus without answering. Esc backs out of text entry or closes help first. Outside text entry, `b` hides the form and retains the draft in the session. Reopen it through `/ask-user`. Esc on the main form cancels it. Keep credentials out of answers. The agent receives them and the conversation can be saved.
 
 In the terminal, `ask_user_async` lets the agent work independently until it needs an answer. `ask_user_async_control` checks, awaits or cancels the request. A child can raise a question through its supervisor. Use `m` on that child to reply. The parent can also identify the child with `askedBy` when presenting a form. RPC supports blocking questions through the [UI protocol](sdk.md). Print mode has no questionnaire tools.
 
@@ -50,6 +52,8 @@ Reloading or leaving a session saves completed reports and lists the unfinished 
 A finished child can remain available for another message. Its saved status can omit the transient subprocess cleanup notice you see in Cosmic Pi. Stopping an agent also stops its descendants, including any commands still running for them.
 
 In Activity use `o` to open a conversation, `m` to send a message, `e` to rename, `i` to interrupt a run, `u` to resume it or `x` to stop the agent and its descendants. Interrupting one agent leaves its children running. A saved transcript can preserve results, while live workers belong to the running parent.
+
+Esc in a conversation returns to Activity or hides a Rex reader pane. The worker keeps running. Ctrl+C clears a nonempty reply. With an empty reply it interrupts an active worker.
 
 - `/subagents profiles` opens the five routes. Edit the primary candidate, reorder fallbacks or disable a profile. A star marks a session override that changes a route. Clearing it restores the selected set.
 - **Save as a set** takes a snapshot of all five routes. **Saved profiles** lets you preview, use, edit, copy, rename or remove a saved set. Editing a saved route updates its file. You can undo changes to that route while the editor is open. Selecting **Use in this session** pins a snapshot to the current branch. Returning to configured defaults drops both the snapshot and your session route edits.

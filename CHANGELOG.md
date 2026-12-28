@@ -12,13 +12,15 @@
 
 ### Native features
 
-- Use one responsive Cosmic layout with any combination of built-ins. Choose Blood, Cosmic or Minimal colors in `/settings`.
-- Search commands, models and preferences with Ctrl+R. Inspect context usage, largest messages and compaction with `/context`.
-- Fold related successful tool calls, expand them with Ctrl+O and follow the current action in the working row.
+- Customize the Cosmic layout and choose a theme in `/settings`.
+- Search with Ctrl+R. Inspect token usage and compaction with `/context`.
+- Paste images with Ctrl+V and manage previews above the draft with F2.
+- In fullscreen, click picker rows or right-click text to copy or quote it.
+- Follow progress in the working row. Expand grouped tool calls with Ctrl+O.
 - Use `/activity` to manage delegated agents, background tasks, and questions.
-- Inspect tool previews, including nested calls, and review changes in isolated Git worktrees.
-- Configure OpenAI tiers, usage, compaction, and image tools. Opt into per-directory model choices.
-- Discover and message other local sessions with Intercom. Use `/intercom receive off` to decline incoming messages.
+- Inspect nested tool previews and review changes in isolated Git worktrees.
+- Configure OpenAI tiers, usage and image tools. Choose models per directory.
+- Message local sessions with Intercom. Use `/intercom receive off` to opt out.
 - Run `bpi --list-plugins` to inspect the built-ins.
 
 Public custom extensions are deferred. Existing TypeScript extension files are never executed by this build.

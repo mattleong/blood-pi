@@ -16,10 +16,31 @@ pub enum UserAction {
     Navigate { selection: TreeSelection },
 }
 
-priv fn submit_input(mut p: Panel, follow: bool) -> UserAction {
-    if p.editor.text.trim().is_empty() && p.attached.is_empty() { return .None }
+priv fn submit_input(mut p: Panel, follow: bool) -> UserAction needs { std.sys.Fs, std.sys.Random } {
+    let draft = p.editor.text.trim()
+    if draft.is_empty() && p.chat.gallery.drafts.is_empty() { return .None }
+    let paths: Vec<str> = []
+    if !p.chat.gallery.drafts.is_empty() {
+        if draft.starts_with("!") || draft.starts_with("/") {
+            p.chat.note("Remove attached images before running a command.", "warning")
+            return .None
+        }
+        if !p.image_input {
+            paths = clipboard.save_images(p.chat.gallery.drafts, p.paste_dir) catch {
+                e => { p.chat.note("Could not save image: ${e.message}", "error"); return .None },
+            }
+        }
+    }
     let text = p.editor.take().trim()
-    let images = std.mem.take(mut p.attached)
+    let images: Vec<ai.Block> = []
+    p.image_focus = .None
+    if !paths.is_empty() {
+        p.chat.gallery.drafts.clear()
+        if !text.is_empty() { text.push("\n") }
+        text.push(std.text.join(paths, "\n"))
+    } else {
+        for draft_image in move std.mem.take(mut p.chat.gallery.drafts) { images.push(move draft_image.block) }
+    }
     p.viewport.bottom()
     p.completion.close()
     .Submit { prompt: Prompt { text, images }, follow }
@@ -28,29 +49,59 @@ priv fn submit_input(mut p: Panel, follow: bool) -> UserAction {
 priv fn clear_editor(mut p: Panel) {
     p.editor.reset()
     p.completion.close()
-    p.attached.clear()
+    p.chat.gallery.drafts.clear()
+    p.image_focus = .None
 }
 
-pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs { tui.Dictionary, std.sys.Clock, std.sys.Fs, std.sys.Env, clipboard.Reader } {
+pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs { tui.Dictionary, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, clipboard.Reader } {
     p.dirty = true
     let now = std.sys.Clock.now()
+    if std.mem.take(mut p.popup) is .Some(menu) { return p.transcript_action(move menu, input) }
     if std.mem.take(mut p.palette) is .Some(menu) { return p.palette_key(move menu, input, busy) }
     if std.mem.take(mut p.inspector) is .Some(view) {
         let key = input.name()
         if key == "eof" { return .Quit }
-        if key is "escape" | "enter" | "ctrl+c" | "q" || p.keys.matches("tui.select.cancel", key) { return .None }
-        let up = key is "up" | "k" | "pageUp"
-        let down = key is "down" | "j" | "pageDown"
+        let action = p.keys.action("tui.select", key)
+        if key == "q" || action is "cancel" | "confirm" { return .None }
+        let up = key == "k" || action is "up" | "pageUp"
+        let down = key == "j" || action is "down" | "pageDown"
+        if key == "home" { view.offset = 0 }
+        if key == "end" { view.offset = view.limit }
         if input is .Mouse(mouse) { up = mouse.button == .Up; down = mouse.button == .Down }
-        let delta = if key is "pageUp" | "pageDown" { 5 } else { 1 }
+        let delta = if action is "pageUp" | "pageDown" { view.page } else { 1 }
         if up { view.offset -= std.num.min(view.offset, delta) }
-        if down { view.offset += delta }
+        if down { view.offset = std.num.min(view.limit, view.offset + delta) }
         p.inspector = .Some(move view)
         return .None
     }
     if input is .Mouse(event) {
         if !p.full { return .None }
-        if event.button == .Right { start_paste(mut p, .TextOnly); return .None }
+        if event.y >= p.block_start && event.button is .Left | .Right &&
+                p.strip.hit(event.x, event.y - p.block_start + p.block_cut) is .Some((index, remove)) {
+            if index < p.chat.gallery.drafts.len() {
+                if remove && event.button == .Left { p.remove_image(index) }
+                else { p.image_focus = .Some(index) }
+            }
+            return .None
+        }
+        if event.button == .Left { p.image_focus = .None }
+        if event.button == .Right {
+            if p.local_row(event.y) is .Some(row) && row >= p.editor_row && row < p.editor_row + p.editor_rows {
+                start_paste(mut p, .All)
+            } else if !p.transcript_menu(event) { start_paste(mut p, .TextOnly) }
+            return .None
+        }
+        if p.local_row(event.y) is .Some(row) {
+            if p.completion.point(mut p.editor, event.button, row) { return .None }
+            if event.button == .Left && row >= p.editor_row && row < p.editor_row + p.editor_rows {
+                let cells = input_width(p, p.size)
+                let pad = (p.size.columns - cells) / 2
+                p.editor.point(cells, row - p.editor_row, std.num.max(event.x, pad) - pad)
+                p.completion.close()
+                p.viewport.clear_selection()
+                return .None
+            }
+        }
         if p.viewport.toggle_tool(mut p.chat, event) { return .None }
         if p.viewport.mouse(event, p.chat, p.settings, now) is .Some(text) { return .Copy(text) }
         return .None
@@ -63,19 +114,21 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
     if input is .Key(_) | .Text(_) | .RepeatKey(_) | .RepeatText(_) | .Paste(_) { p.viewport.clear_selection() }
     if key == "eof" { return .Quit }
     if p.full && p.viewport.handle(input, p.keys) { return .None }
+    if input is .Paste(_) { p.image_focus = .None }
+    if p.image_key(key) { return .None }
     if p.keys.matches("app.clear", key) {
         clear_editor(mut p)
         if p.last_clear > 0 && now - p.last_clear < 500_000_000 { return .Quit }
         p.last_clear = now
         return .None
     }
-    if p.keys.matches("app.exit", key) && p.editor.text.is_empty() { return .Quit }
+    if p.keys.matches("app.exit", key) && p.editor.text.is_empty() && p.chat.gallery.drafts.is_empty() { return .Quit }
     if p.keys.matches("app.interrupt", key) {
         if p.completion.active() { p.completion.close(); return .None }
         if busy { return .Abort }
         if p.editor.text.starts_with("!") { clear_editor(mut p); return .None }
         if !p.viewport.follow { p.viewport.bottom(); return .None }
-        if p.editor.text.is_empty() && p.last_escape != 0 && now - p.last_escape < 500_000_000 {
+        if p.editor.text.is_empty() && p.chat.gallery.drafts.is_empty() && p.last_escape != 0 && now - p.last_escape < 500_000_000 {
             p.last_escape = 0
             let name = p.settings.double_escape_action
             if name == "tree" || name == "fork" { return .Command(name.clone()) }

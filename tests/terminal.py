@@ -1106,19 +1106,18 @@ echo https://gist.github.com/example/abc
             tty.send("draft\x07")
             tty.wait("draft edited")
             tty.send("\x16")
-            tty.wait("blood-pi-clipboard-")
+            tty.wait("Image 1")
+            self.assertNotIn(b"blood-pi-clipboard-", tty.log)
             tty.send("\r")
             tty.wait("Done ✓")
             tty.send("\x18")
             tty.wait("Copied last assistant message")
         self.assertEqual((self.home / "copied.txt").read_text(), "Done ✓")
         content = self.requests[0][-1]["messages"][-1]["content"]
-        self.assertEqual(len(content), 1)
-        path = content[0]["text"].removeprefix("draft edited")
-        image, = self.dir.rglob("blood-pi-clipboard-*.png")
-        self.assertEqual(str(image), path)
-        self.assertEqual(image.read_bytes(), base64.b64decode(png))
-        self.assertEqual(image.stat().st_mode & 0o777, 0o600)
+        text, image = content
+        self.assertEqual(text["text"], "draft edited")
+        self.assertEqual(image["image_url"]["url"], f"data:image/png;base64,{png}")
+        self.assertFalse(list(self.dir.rglob("blood-pi-clipboard-*")))
 
     def test_regular_mode_and_signal_cleanup(self):
         with self.terminal("--no-session", mode="regular") as tty:

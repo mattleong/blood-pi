@@ -1,0 +1,263 @@
+"""Terminal interaction checks with a private clipboard and loopback model."""
+import base64
+import json
+import re
+import sys
+import unittest
+
+import attachments
+import clipboard
+import terminal
+from cli import Harness
+
+
+def row_of(tty, label, *, history=False):
+    """Find the last absolute screen row painted with a given label."""
+    if not history:
+        tty.wait(label)
+    paints = re.findall(rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;\d+H|\x1b_G|$)", tty.log, re.S)
+    matches = [int(y) for y, row in paints if label.encode() in terminal.CONTROL.sub(b"", row)]
+    if not matches:
+        raise AssertionError(f"no painted row for {label}")
+    return matches[-1]
+
+
+def click(x, y, button=0):
+    return f"\x1b[<{button};{x};{y}M\x1b[<{button};{x};{y}m"
+
+
+class Interaction(Harness):
+    terminal = terminal.TerminalTests.terminal
+    executable = clipboard.PasteTests.executable
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        self.env.update(PATH=f"{self.bin}:/usr/bin:/bin", WAYLAND_DISPLAY="fixture", TERM_PROGRAM="Rex")
+        self.executable("osascript", 'printf image:; /usr/bin/base64 < "$HOME/image" | tr -d "\\n"')
+        self.executable("wl-paste", 'cat "$HOME/image"')
+        for command in ("pbcopy", "wl-copy"):
+            self.executable(command, 'cat > "$HOME/copied"')
+        self.image = self.home / "image"
+        self.image.write_bytes(attachments.tile())
+
+    def content(self, index=0):
+        return self.requests[index][2]["messages"][-1]["content"]
+
+    def test_image_only_submit_and_text_only_model_fallback(self):
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send("\x16\r")
+            tty.wait("Done ✓")
+        image = self.content()[-1]
+        self.assertEqual(base64.b64decode(image["image_url"]["url"].split(",")[1]), attachments.tile())
+        with self.terminal("--no-session") as tty:
+            tty.send("inspect\x16")
+            tty.wait("Sends as file path")
+            self.assertFalse(list(self.dir.rglob("blood-pi-clipboard-*")))
+            tty.send("\r")
+            tty.wait("Done ✓")
+        path, = self.dir.rglob("blood-pi-clipboard-*.png")
+        self.assertEqual(self.content(1)[0]["text"], f"inspect\n{path}")
+        self.assertEqual(path.read_bytes(), attachments.tile())
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_repeated_paste_resize_keyboard_remove_and_restore_draft(self):
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send("check\x16")
+            tty.wait("PNG 64×32")
+            tty.wait("\x1b_Ga=p")
+            self.image.write_bytes(attachments.bitmap())
+            tty.send("\x16")
+            tty.wait("Image 2")
+            tty.wait("BMP 1×1")
+            tty.send("\x1bOQ\x1b[D")
+            tty.wait("Delete remove")
+            tty.resize(34, 18)
+            tty.wait("1/2")
+            tty.wait("Esc edit")
+            tty.send("\x1b[3~")
+            tty.wait("\x1b_Ga=d")
+            tty.send("\x1b")
+            tty.wait("F2 manage")
+            tty.send("\x12")
+            tty.wait("Command palette")
+            tty.send("\x1b")
+            tty.wait("Image 1")
+            tty.send(" this\r")
+            tty.wait("Done ✓")
+        text, image = self.content()
+        self.assertIn("check this", text["text"])
+        self.assertIn("image/bmp", text["text"])
+        self.assertIn("data:image/png", image["image_url"]["url"])
+
+    def test_click_remove_never_edits_or_sends_text(self):
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send("A界C\x16")
+            y = row_of(tty, "Image 1")
+            tty.wait("\x1b_Ga=p")
+            tty.send(click(19, y))
+            tty.wait("\x1b_Ga=d")
+            self.assertFalse(self.requests)
+            x = row_of(tty, "A界C", history=True)
+            tty.send(click(4, x) + "B\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.content(), [{"type": "text", "text": "A界BC"}])
+
+    def test_regular_and_fullscreen_preview_protocols(self):
+        for mode in ("regular", "fullscreen"):
+            for protocol in ("kitty", "iterm2", "none"):
+                with self.subTest(mode=mode, protocol=protocol):
+                    self.env["PI_IMAGE_PROTOCOL"] = protocol
+                    with self.terminal("--no-session", mode=mode, model="lab/demo-alpha") as tty:
+                        tty.send("\x16")
+                        tty.wait("Image 1")
+                        tty.wait("F2 manage")
+                        if protocol == "kitty":
+                            tty.wait("\x1b_Ga=p")
+                        elif protocol == "iterm2":
+                            tty.wait("\x1b]1337;File=inline=1;")
+                        else:
+                            self.assertNotIn(b"\x1b_Ga=", tty.log)
+                            self.assertNotIn(b"File=inline", tty.log)
+                        tty.send("\x03")
+                        if protocol == "kitty":
+                            tty.wait("\x1b_Ga=d")
+                        tty.send("just text\r")
+                        tty.wait("Done ✓")
+                    self.assertEqual(len(self.content(-1)), 1)
+
+    def test_palette_scroll_bounds_and_mouse_focus(self):
+        with self.terminal("--no-session", rows=24) as tty:
+            tty.send("keep\x12")
+            tty.wait("Command palette")
+            tty.send("demo")
+            row = row_of(tty, "lab/demo-alpha")
+            tty.send(click(6, row))
+            tty.wait("→ lab/demo-alpha")
+            self.assertFalse(self.requests)
+            tty.send("\x1b[1;5H")
+            tty.wait("→ lab/demo ")
+            tty.send("\x1b[1;5F")
+            tty.until(lambda: re.search(rb"\((\d+)/\1\)", tty.log[tty.start:]), "last result")
+            tty.send("\x1b")
+            tty.wait("keep")
+            tty.send("\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.content()[0]["text"], "keep")
+
+    def test_right_click_link_and_quote(self):
+        def serve(peer, req):
+            peer.send_response(200)
+            peer.send_header("Content-Type", "text/event-stream")
+            peer.end_headers()
+            peer.chunk({"role": "assistant", "content": "See 'note.txt:23' or https://example.org/a(b)."})
+            peer.chunk({}, "stop")
+        self.serve_model = serve
+        with self.terminal("--no-session") as tty:
+            tty.send("lookup\r")
+            row = row_of(tty, "example.org")
+            tty.wait("\x1b]8;;file://")
+            tty.wait("\x1b]8;;https://example.org/a(b)\x1b\\")
+            tty.send("draft" + click(8, row, 2))
+            tty.wait("Copy link")
+            tty.send("\r")
+            saved = self.home / "copied"
+            tty.until(lambda: saved.exists() and saved.read_text().endswith("/note.txt"), "file link")
+            tty.send(click(8, row, 2))
+            quote = row_of(tty, "Quote in draft")
+            tty.send(click(3, quote))
+            tty.wait("> See")
+            tty.send("\r")
+            tty.until(lambda: len(self.requests) > 1, "second turn")
+            tty.wait("example.org")
+        self.assertIn("draft\n> See", self.content(1)[0]["text"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "Finder selections")
+    def test_finder_images_and_mixed_selections(self):
+        self.executable("osascript", 'cat "$HOME/finder"')
+        first = self.cwd / "Screen Shot.PNG"
+        first.write_bytes(attachments.tile())
+        second = self.cwd / "logo.bmp"
+        second.write_bytes(attachments.bitmap())
+        selection = self.home / "finder"
+        selection.write_text(json.dumps([str(first), str(second)]))
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send("compare\x16")
+            tty.wait("Image 2")
+            tty.send("\r")
+            tty.wait("Done ✓")
+            selection.write_text(json.dumps([str(first), str(self.cwd / "note.txt")]))
+            tty.send("review\x16\r")
+            tty.wait("Done ✓")
+        text, a, b = self.content()
+        self.assertIn("compare", text["text"])
+        self.assertEqual(base64.b64decode(a["image_url"]["url"].split(",")[1]), attachments.tile())
+        self.assertIn("data:image/png", b["image_url"]["url"])
+        self.assertEqual(self.content(1)[0]["text"], f"review {first}\n{self.cwd}/note.txt")
+
+    def test_remapped_controls_and_cancel_preserve_the_draft(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({
+            "app.attachments": "ctrl+y", "tui.select.cancel": "ctrl+t",
+        }))
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send("draft\x16")
+            tty.wait("Ctrl+Y manage")
+            tty.send("\x19")
+            tty.wait("Ctrl+T edit")
+            tty.send("\x14")
+            tty.wait("Ctrl+Y manage")
+            tty.send("\x12")
+            tty.wait("Ctrl+T close")
+            tty.send("\x14")
+            tty.wait("Image 1")
+            tty.send("\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.content()[0]["text"], "draft")
+        self.assertEqual(len(self.content()), 2)
+
+    def test_clicking_command_completion_only_fills_the_draft(self):
+        with self.terminal("--no-session") as tty:
+            tty.send("/sett")
+            y = row_of(tty, "settings")
+            tty.send(click(6, y))
+            tty.wait("/settings ")
+            self.assertFalse(self.requests)
+            tty.send("\x03continue\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.content()[0]["text"], "continue")
+
+    def test_backspace_focus_and_commands_do_not_discard_images(self):
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send("\x16")
+            tty.wait("Image 1")
+            tty.send("\x7f")
+            tty.wait("Delete remove")
+            tty.send("\r")
+            tty.wait("F2 manage")
+            tty.send("!echo test\r")
+            tty.wait("Remove attached images")
+            self.assertFalse(self.requests)
+            tty.send("\x15describe\r")
+            tty.wait("Done ✓")
+        text, image = self.content()
+        self.assertEqual(text["text"], "describe")
+        self.assertEqual(image["type"], "image_url")
+
+    def test_plugin_picker_hints_follow_remapped_actions(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({
+            "tui.select.confirm": "ctrl+y", "tui.select.cancel": "ctrl+t",
+        }))
+        with self.terminal("--no-session", "--approve", rows=35) as tty:
+            tty.send("/code-previews settings\r")
+            tty.wait("Code Previews settings")
+            tty.wait("Ctrl+Y choose")
+            tty.wait("Ctrl+T back")
+            tty.send("\x14")
+            tty.wait("────")
+            tty.send("/cosmic-ui settings\r")
+            tty.wait("Cosmic UI settings")
+            tty.wait("Ctrl+Y Change")
+            tty.wait("Ctrl+T Close")
+            tty.send("\x14")
+            tty.wait("────")

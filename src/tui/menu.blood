@@ -37,6 +37,13 @@ pub struct Menu {
     pub model_picker: bool = false,
     pub clear_query: bool = false,
     pub status: str = "",
+    pub status_role: str = "accent",
+    pub loading: bool = false,
+    pub empty: str = "No choices available",
+    priv list_top: u64 = 0,
+    priv list_first: u64 = 0,
+    priv page: u64 = 0,
+    priv click: u64 = 0,
     pub title: str = "",
     pub hint: str = "",
     pub instructions: Vec<(str, str)> = [],
@@ -65,6 +72,7 @@ pub fn Menu.new(move choices: Vec<Choice>, title: str = "", initial: str = "") -
 }
 
 pub fn Menu.filter(mut menu: Menu, pattern: str) {
+    menu.click = 0
     let previous = menu.selected
     menu.selected = 0
     menu.visible = if !menu.sessions.is_empty() { filter_sessions(menu.sessions, pattern, menu.order) }
@@ -87,6 +95,7 @@ pub fn Menu.current(menu: Menu) -> Option<Choice> {
 }
 
 pub fn Menu.step(mut menu: Menu, delta: i64) {
+    menu.click = 0
     let n = menu.visible.len()
     if n == 0 { return }
     if menu.wrap && delta == -1 { menu.selected = (menu.selected + n - 1) % n }
@@ -97,6 +106,8 @@ pub fn Menu.step(mut menu: Menu, delta: i64) {
 pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -> Decision needs { pi.tui.Dictionary } {
     let name = input.name()
     let action = keys.action("tui.select", name)
+    if !(input is .Mouse(_)) { menu.click = 0 }
+    let page = if menu.page > 0 { menu.page } else { menu.max_rows }
     if input is .Mouse(event) {
         if event.button == .Up { menu.step(-1) }
         if event.button == .Down { menu.step(1) }
@@ -136,8 +147,8 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
             menu.query.reset("")
             return .Run { op: .Search, key, query: "" }
         }
-        if keys.matches("tui.editor.cursorLeft", name) { menu.step(-menu.max_rows.to_i64()); return .Pending }
-        if keys.matches("tui.editor.cursorRight", name) { menu.step(menu.max_rows.to_i64()); return .Pending }
+        if keys.matches("tui.editor.cursorLeft", name) { menu.step(-page.to_i64()); return .Pending }
+        if keys.matches("tui.editor.cursorRight", name) { menu.step(page.to_i64()); return .Pending }
     }
     if keys.matches("tui.input.tab", name) && menu.tabs { return .Shortcut("tab") }
     if name == "eof" || action == "cancel" { return .Cancel }
@@ -145,11 +156,19 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         let choice = menu.current() ?? return .Pending
         return .Accept { key: choice.key, query: menu.query.text.clone() }
     }
+    if name == "ctrl+home" || name == "home" && menu.query.text.is_empty() {
+        menu.selected = 0
+        return .Pending
+    }
+    if name == "ctrl+end" || name == "end" && menu.query.text.is_empty() {
+        menu.selected = std.num.max(1, menu.visible.len()) - 1
+        return .Pending
+    }
     match action {
         "up" => menu.step(-1),
         "down" => menu.step(1),
-        "pageUp" => menu.step(-menu.max_rows.to_i64()),
-        "pageDown" => menu.step(menu.max_rows.to_i64()),
+        "pageUp" => menu.step(-page.to_i64()),
+        "pageDown" => menu.step(page.to_i64()),
         _ if name == "tab" => menu.step(1),
         _ if name == "shift+tab" => menu.step(-1),
         _ => {
@@ -172,7 +191,37 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
 pub fn Menu.start(menu: Menu, max: u64) -> u64 {
     let count = menu.visible.len()
     if max >= count { return 0 }
+    if menu.click != 0 && menu.list_first <= menu.selected && menu.selected < menu.list_first + max {
+        return std.num.min(count - max, menu.list_first)
+    }
     std.num.min(count - max, std.num.max(menu.selected, max / 2) - max / 2)
+}
+
+/// The hit region and page size come from the same layout pass that drew
+/// the rows. Headers, previews, blank lines and the count are never targets.
+pub fn Menu.list(mut menu: Menu, theme: Theme, width: u64, count: u64, mut rows: Vec<str>) {
+    menu.list_top = rows.len()
+    menu.list_first = menu.start(count)
+    menu.page = if width < 4 { 0 } else { count }
+    rows.append_move(menu.items(theme, width, count))
+}
+
+pub fn Menu.hit(menu: Menu, y: u64) -> Option<u64> {
+    if y < menu.list_top || y >= menu.list_top + menu.page { return .None }
+    let index = menu.list_first + y - menu.list_top
+    if index < menu.visible.len() { .Some(index) } else { .None }
+}
+
+pub fn Menu.point(mut menu: Menu, y: u64, now: u64) -> Decision {
+    let previous = std.mem.take(mut menu.click)
+    let i = menu.hit(y) ?? return .Pending
+    if menu.searchable && i == menu.selected && previous > 0 && now - previous <= 450_000_000 {
+        let choice = menu.current() ?? return .Pending
+        return .Accept { key: choice.key, query: menu.query.text.clone() }
+    }
+    menu.selected = i
+    menu.click = now
+    .Pending
 }
 
 pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64) -> Vec<str> {
@@ -205,8 +254,11 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64) -> Vec<str> {
         lines.push(move label)
     }
     if menu.visible.is_empty() {
-        let message = if menu.model_picker { "  No matching models" } else { "  No matches" }
-        lines.push(theme.paint("muted", clip(message, width)))
+        let message = if menu.loading { "Loading…" }
+            else if menu.model_picker { "No matching models" }
+            else if menu.choices.is_empty() && menu.query.text.is_empty() { menu.empty.clone() }
+            else { "No matches" }
+        lines.push(theme.paint("muted", clip("  $message", width)))
     }
     if menu.visible.len() > max {
         lines.push(theme.paint("muted", clip("  (${menu.selected + 1}/${menu.visible.len()})", width)))
@@ -271,7 +323,7 @@ priv fn scope_rows(menu: Menu, size: Size) -> Vec<str> {
 
 /// The command palette shares the editor's rows with the transcript and
 /// footer. Keep the search field and selection visible on short screens.
-pub fn Menu.palette_rows(menu: Menu, theme: Theme, size: Size) -> Vec<str> {
+pub fn Menu.palette_rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let width = size.columns
     let rows: Vec<str> = []
     let tall = size.rows >= 9
@@ -287,21 +339,21 @@ pub fn Menu.palette_rows(menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     if tall { rows.push("") }
     let reserved = rows.len() + if tall { 4 } else { 1 }
     let count = std.num.min(menu.max_rows, std.num.max(size.rows, reserved + 1) - reserved)
-    rows.append_move(menu.items(theme, width, count))
+    menu.list(theme, width, count, mut rows)
     if tall {
         rows.push("")
-        let hint = if width < 32 { " ↑↓ move · Enter select" } else { " ${menu.hint}" }
+        let hint = " ${menu.hint}"
         rows.push(theme.paint("dim", clip(hint, width)))
         rows.push(move rule)
     }
     rows
 }
 
-pub fn Menu.rows(menu: Menu, theme: Theme, size: Size) -> Vec<str> {
+pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let width = size.columns
     let rule = theme.paint("border", std.text.repeat("─", width))
     let rows: Vec<str> = [rule.clone()]
-    if !menu.title.is_empty() { rows.push(""); rows.push(theme.paint("muted", clip(line(menu.title), width))) }
+    if !menu.title.is_empty() { rows.push(""); rows.push(theme.paint("accent", "$BOLD${clip(line(menu.title), width)}\x1b[22m")) }
     for text in scope_rows(menu, size) { rows.push(theme.paint("accent", text)) }
     if menu.searchable && (!menu.vi || menu.search_active || !menu.query.text.is_empty()) {
         rows.push("")
@@ -309,11 +361,11 @@ pub fn Menu.rows(menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     }
     rows.push("")
     let preview = menu.sample.is_some() && size.rows >= 18
-    if !menu.status.is_empty() { rows.push(theme.paint("accent", clip(line(menu.status), width))) }
+    if !menu.status.is_empty() { rows.push(theme.paint(menu.status_role, clip(line(menu.status), width))) }
     let help = hints(menu, width)
     let reserved = rows.len() + (if preview { 14 } else { 8 }) + help.len()
     let count = std.num.min(menu.max_rows, std.num.max(size.rows, reserved + 1) - reserved)
-    rows.append_move(menu.items(theme, width, count))
+    menu.list(theme, width, count, mut rows)
     if menu.current() is .Some(choice) && !choice.help.is_empty() {
         rows.push("")
         rows.push(theme.paint("muted", clip("  ${line(choice.help)}", width)))
@@ -373,5 +425,40 @@ test "menu search keeps the caret visible within narrow terminals" {
         assert width(plain(row)) <= n
         if n > 0 { assert row.contains(REVERSE) }
         if n >= 4 { assert row.contains("${REVERSE}界") }
+    }
+}
+
+test "pointer hits use painted rows and a second click cannot confirm a protected prompt" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let menu = Menu.new([Choice.item("$i", "Row $i") for i in 0..40])
+    let rows: Vec<str> = ["Header", "Query"]
+    menu.list(theme, 35, 4, mut rows)
+    assert menu.hit(1).is_none() && menu.hit(6).is_none()
+    assert menu.point(5, 100) is .Pending && menu.selected == 3
+    rows.truncate(2)
+    menu.list(theme, 35, 4, mut rows)
+    assert menu.hit(5) == .Some(3)
+    assert menu.point(5, 200) is .Accept { key: "3", .. }
+    menu.searchable = false
+    assert menu.point(4, 300) is .Pending
+    assert menu.point(4, 400) is .Pending
+    assert menu.selected == 2
+}
+
+test "menu paging uses the painted height and keeps home and end for text editing" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let menu = Menu.new([Choice.item("$i", "Row $i") for i in 0..40])
+        menu.page = 3
+        let _ = menu.handle(.Key("pagedown"), keys, 12)
+        assert menu.selected == 3
+        let _ = menu.handle(.Key("end"), keys, 12)
+        assert menu.selected == 39
+        let _ = menu.handle(.Text("row"), keys, 12)
+        let _ = menu.handle(.Key("down"), keys, 12)
+        let _ = menu.handle(.Key("home"), keys, 12)
+        assert menu.selected == 1 && menu.query.at == 0
+        let _ = menu.handle(.Key("ctrl+home"), keys, 12)
+        assert menu.selected == 0
     }
 }

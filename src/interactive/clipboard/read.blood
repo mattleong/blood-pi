@@ -5,6 +5,7 @@ pub enum Format { Finder, Image, Text }
 
 pub struct Query {
     kind: Format,
+    attach_files: bool = false,
     command: std.sys.Command,
 }
 
@@ -17,19 +18,20 @@ priv fn add(mut queries: Vec<Query>, format: Format, program: str, move args: Ve
     queries.push(Query { kind: format, command: move cmd })
 }
 
-pub fn sources(text_only: bool) -> Vec<Query> needs { std.sys.Env, std.sys.Fs } {
+pub fn sources(mode: Mode, attach_files: bool) -> Vec<Query> needs { std.sys.Env, std.sys.Fs } {
     let plan: Vec<Query> = []
     if std.os.macos() {
-        if !text_only {
+        if mode == .All {
             add(mut plan, .Finder, "osascript", ["-e", APPKIT.clone()])
             if plan.is_empty() { add(mut plan, .Image, "pngpaste", ["-"]) }
+            else { plan[0].attach_files = attach_files }
         }
         add(mut plan, .Text, "pbpaste", [])
         return plan
     }
     let wayland = std.sys.Env.var_non_empty("WAYLAND_DISPLAY").is_some()
     let x = std.sys.Env.var_non_empty("DISPLAY").is_some()
-    if !text_only {
+    if mode == .All {
         for mime in ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"] {
             if wayland { add(mut plan, .Image, "wl-paste", ["--type", mime.clone()]) }
             if x { add(mut plan, .Image, "xclip", ["-selection", "clipboard", "-t", mime.clone(), "-o"]) }
@@ -48,8 +50,7 @@ pub fn sources(text_only: bool) -> Vec<Query> needs { std.sys.Env, std.sys.Fs } 
 
 priv fn picture(move bytes: Vec<u8>) -> Content fails { pi.Problem } {
     let mime = pi.tools.image_mime(bytes.view_of()) ?? fail pi.problem("Invalid clipboard image")
-    let extension = if mime == "image/jpeg" { "jpg" } else { mime[6..].clone() }
-    .Image { bytes: move bytes, extension }
+    .Images([pi.tui.DraftImage.from_bytes(bytes.view_of(), mime)])
 }
 
 priv fn finder(raw: str) -> Content fails { pi.Problem } {
@@ -63,7 +64,28 @@ priv fn finder(raw: str) -> Content fails { pi.Problem } {
     .Files(move paths)
 }
 
-pub fn read(move plan: Vec<Query>) -> Content needs { std.sys.Process, std.sys.Clock, pi.Progress } fails { pi.Problem } {
+/// Only explicit Finder file selections qualify. Never follow paths in
+/// pasted text. Keep mixed selections intact and bound total input bytes.
+priv fn selected_images(paths: Vec<str>) -> Option<Content> needs { std.sys.Fs, pi.Progress } {
+    if paths.len() > 16 { return .None }
+    for path in paths {
+        if !path.starts_with("/") || pi.tui.line(path) != path { return .None }
+        let extension = std.text.lower(std.path.extension(path) ?? "")
+        if !(extension is "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") { return .None }
+    }
+    let remaining: u64 = 67_108_864
+    let pics: Vec<pi.tui.DraftImage> = []
+    for path in paths {
+        if pi.Progress.cancelled() { return .None }
+        let bytes = std.sys.Fs.read_regular_bounded(path, remaining) ?? return .None
+        remaining -= bytes.len()
+        let mime = pi.tools.image_mime(bytes.view_of()) ?? return .None
+        pics.push(pi.tui.DraftImage.from_bytes(bytes.view_of(), mime))
+    }
+    .Some(.Images(move pics))
+}
+
+pub fn read(move plan: Vec<Query>) -> Content needs { std.sys.Process, std.sys.Clock, std.sys.Fs, pi.Progress } fails { pi.Problem } {
     let started = std.sys.Clock.now()
     for query in move plan {
         let limit: u64 = if query.kind == .Finder { 90_000_000 } else { 67_108_864 }
@@ -78,6 +100,7 @@ pub fn read(move plan: Vec<Query>) -> Content needs { std.sys.Process, std.sys.C
         match query.kind {
             .Finder => {
                 let response = finder(std.text.from_utf8_slice(raw.view_of()) ?? fail pi.problem("Invalid clipboard response"))?
+                if query.attach_files && response is .Files(paths) && selected_images(paths) is .Some(pics) { return pics }
                 if !(response is .Empty) { return response }
             },
             .Image => return picture(raw.into_vec())?,

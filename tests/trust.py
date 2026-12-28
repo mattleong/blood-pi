@@ -23,6 +23,8 @@ class Trust(Harness):
     def check_turn(self, tty, trusted):
         start = len(self.requests)
         tty.send("/probe\r")
+        # Redrawing a resumed session can replay "Done ✓" from an older turn.
+        tty.until(lambda: len(self.requests) > start, "new /probe request")
         tty.wait("Done ✓")
         self.assertEqual(len(self.requests), start + 1)
         body = self.requests[-1][-1]

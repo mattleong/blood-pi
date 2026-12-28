@@ -74,8 +74,48 @@ priv fn file_part(href: str) -> str from {} {
     href.clone()
 }
 
+priv fn path_candidate(text: str) -> bool {
+    if text.is_empty() || text.len() > 4096 || text.contains("://") { return false }
+    text.contains("/") || text.contains(".") && !text.ends_with(".")
+}
+
+priv fn MarkdownStyle.resolve_file(mut style: MarkdownStyle, paths: pi.Paths, href: str) needs { std.sys.Fs } {
+    if direct_link(href) || href.is_empty() || href.len() > 4096 || style.files.get_view(href).is_some() { return }
+    let path = file_part(href)
+    if path.is_empty() { return }
+    let absolute = paths.resolve(path)
+    if std.sys.Fs.exists(absolute) ?? false {
+        let url = "file://"
+        std.enc.push_percent(mut url, absolute, .Path)
+        style.files.insert(href.clone(), url)
+    }
+}
+
+/// Bare references in prose use the same target for painting and indexing.
+/// Trim sentence punctuation, but retain balanced parentheses inside a URL.
+priv fn reference_end(text: str, start: u64) -> u64 {
+    let at = start
+    let depth: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if c <= 32 || c is '`' | '"' | 39 | '<' | '>' | '[' | ']' | '|' | '*' { break }
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        at += 1
+    }
+    while at > start && text.byte(at - 1) is '.' | ',' | ';' | ':' | '!' | '?' { at -= 1 }
+    at
+}
+
+priv fn reference_start(text: str, at: u64) -> bool {
+    at == 0 || text.byte(at - 1) is ' ' | '(' | 10 | '"' | 39
+}
+
 pub fn MarkdownStyle.resolve(mut style: MarkdownStyle, paths: pi.Paths, text: str) needs { std.sys.Fs } {
-    if !text.contains("](") { return }
+    if !text.contains("](") && (!style.links || !text.contains("/") && !text.contains(".")) { return }
     let clean = plain(text)
     let at: u64 = 0
     let checked: u64 = 0
@@ -83,17 +123,25 @@ pub fn MarkdownStyle.resolve(mut style: MarkdownStyle, paths: pi.Paths, text: st
         at = (std.text.find_from(clean, "](", at) ?? break) + 2
         let target = link_target(clean, at) ?? continue
         at = target.after
-        let href = target.href
-        if direct_link(href) || href.is_empty() || href.len() > 4096 || style.files.get_view(href).is_some() { continue }
-        let path = file_part(href)
-        if path.is_empty() { continue }
+        style.resolve_file(paths, target.href)
         checked += 1
-        let absolute = paths.resolve(path)
-        if std.sys.Fs.exists(absolute) ?? false {
-            let url = "file://"
-            std.enc.push_percent(mut url, absolute, .Path)
-            style.files.insert(href.clone(), url)
+    }
+    if !style.links { return }
+    at = 0
+    while at < clean.len() && checked < 128 && style.files.len() < 4096 {
+        let begin = at
+        if clean.byte(at) == '`' {
+            at += 1
+            begin = at
+            at = std.text.find_from(clean, "`", at) ?? break
+        } else if reference_start(clean, at) {
+            at = reference_end(clean, at)
         }
+        if at > begin && path_candidate(clean[begin..at]) {
+            style.resolve_file(paths, clean[begin..at].clone())
+            checked += 1
+        }
+        if at < clean.len() { at += 1 }
     }
 }
 
@@ -156,4 +204,40 @@ pub fn link_rows(url: str, theme: Theme, columns: u64, max_rows: u64, links: boo
     let label = clip(line(url), columns * std.num.max(1, max_rows))
     rich.add(label, "accent", "", if links { .Some(url.clone()) } else { .None })
     rich.rows(theme, columns, .Cells)
+}
+
+/// Only inspect hyperlinks emitted by the renderer. A cell on either half
+/// of a wide glyph points to the same target.
+pub fn link_at(row: str, x: u64) -> str {
+    let at: u64 = 0
+    let column: u64 = 0
+    let target = ""
+    while at < row.len() {
+        if row.byte(at) == 27 {
+            let next = control_limit(row, at)
+            if row[at..].starts_with("\x1b]8;;") && next >= at + 7 && row[..next].ends_with("\x1b\\") {
+                target = row[at + 5..next - 2].clone()
+            }
+            at = next
+            continue
+        }
+        let next = std.text.next_grapheme(row, at)
+        column += std.text.str_width_range(row, at, next)
+        if column > x { return target }
+        at = next
+    }
+    ""
+}
+
+test "bare web links and inline file references survive wrapping and adjacent punctuation" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let style = MarkdownStyle { links: true }
+    style.files.insert("src/猫.ts:42", "file:///src/%E7%8C%AB.ts")
+    let url = "https://example.com/a(b)"
+    let rows = markdown("Go $url.", theme, 50, style)
+    assert link_at(rows[0], 3) == url && link_at(rows[0], 3 + url.len()).is_empty()
+    let wrapped = markdown("`src/猫.ts:42`", theme, 6, style)
+    assert wrapped.len() >= 2
+    for row in wrapped { assert link_at(row, 0) == "file:///src/%E7%8C%AB.ts" }
+    assert !markdown("Read javascript:bad and untrusted://foo", theme, 80, style)[0].contains("\x1b]8")
 }

@@ -33,14 +33,21 @@ priv fn widgets(p: Panel, above: bool, columns: u64, mut rows: Vec<str>) {
 
 priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs { std.sys.Clock } {
     let width = size.columns
-    if p.palette is .Some(menu) {
+    p.strip = tui.Strip {}
+    if std.mem.take(mut p.popup) is .Some(popup) {
+        let rows = popup.menu.rows(p.theme, size)
+        p.popup = .Some(move popup)
+        return tui.Frame { rows, cursor: .{ y: 1 } }
+    }
+    if std.mem.take(mut p.palette) is .Some(menu) {
         let reserved = bottom_rows(mut p, width).len()
         let rows = menu.palette_rows(p.theme, .{ columns: width, rows: std.num.max(size.rows, reserved) - reserved })
+        p.palette = .Some(move menu)
         return tui.Frame { rows, cursor: .{ y: 1 } }
     }
     if std.mem.take(mut p.inspector) is .Some(view) {
         let reserved = bottom_rows(mut p, width).len()
-        let rows = view.rows(p.theme, .{ columns: width, rows: std.num.max(size.rows, reserved) - reserved })
+        let rows = view.rows(p.theme, .{ columns: width, rows: std.num.max(size.rows, reserved) - reserved }, p.keys)
         p.inspector = .Some(move view)
         return tui.Frame { rows, cursor: .{ y: 0 } }
     }
@@ -60,25 +67,44 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
         let message = p.theme.paint(role, tui.clip(" $icon $label", width))
         rows.push("$message${p.theme.paint("dim", hint)}")
     }
-    if !p.attached.is_empty() { rows.push(p.theme.paint("accent", tui.clip(" [${p.attached.len()} images]", width))) }
+    if p.paste_ticket != 0 && now >= p.paste_after {
+        rows.push(p.theme.paint("muted", tui.clip(" Reading clipboard…", width)))
+    }
     widgets(p, true, width, mut rows)
     let border = p.theme.border(p.footer.thinking, p.editor.text.starts_with("!"))
     let cells = input_width(p, size)
     let pad = (width - cells) / 2
     let gap = std.text.repeat(" ", pad)
-    let window = p.editor.prompt(cells, size.rows, p.hardware)
+    let window = p.editor.prompt(cells, size.rows, p.hardware || p.image_focus.is_some())
     rows.push("$border${tui.prompt_border(width, window.above, true)}${tui.RESET}")
+    let pictures: Vec<tui.Placement> = []
+    if !p.chat.gallery.drafts.is_empty() {
+        let reserved = rows.len() + window.frame.rows.len() + bottom_rows(mut p, width).len() + 2
+        let room = std.num.max(size.rows, reserved + 1) - reserved
+        let area = tui.Size { columns: width, rows: std.num.min(room, std.num.max(2, size.rows / 3)) }
+        let hint = if p.image_focus.is_some() {
+            let controls = if width < 32 { "←→ · Del" } else if width < 48 { "←→ · Del remove" } else { "← → move · Delete remove" }
+            binding_hints(p.keys, [("", controls), ("tui.select.cancel", "edit")])
+        } else {
+            let manage = p.keys.hint("app.attachments", "manage")
+            if p.image_input { manage }
+            else if width < 42 { "Path only · $manage" }
+            else { "Sends as file path  ·  $manage" }
+        }
+        p.strip = p.chat.gallery.strip(p.theme, area, p.image_focus, hint, mut rows, mut pictures)
+    }
     let editor = window.frame
-    let cursor = tui.Cursor { x: pad + editor.cursor.x, y: rows.len() + editor.cursor.y, hardware: p.hardware }
+    p.editor_row = rows.len()
+    p.editor_rows = editor.rows.len()
+    let cursor = tui.Cursor { x: pad + editor.cursor.x, y: rows.len() + editor.cursor.y, hardware: p.hardware && p.image_focus.is_none() }
     for row in editor.rows { rows.push("$gap$row") }
     rows.push("$border${tui.prompt_border(width, window.below, false)}${tui.RESET}")
     widgets(p, false, width, mut rows)
     if !p.completion.menu.visible.is_empty() {
-        let menu = p.completion.menu
         let limit = std.num.min(std.num.clamp(p.settings.autocomplete_max_visible, 3, 20), size.rows / 3)
-        rows.append_move(menu.items(p.theme, width, limit))
+        p.completion.menu.list(p.theme, width, limit, mut rows)
     }
-    tui.Frame { rows, cursor }
+    tui.Frame { rows, cursor, pictures }
 }
 
 priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame) -> tui.Frame {
@@ -95,18 +121,22 @@ priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame) -> tui.Fram
         move header
     }
     let cursor = block.cursor
+    p.block_start = rows.len()
+    p.block_cut = 0
     cursor.y += rows.len()
     rows.append_move(move block.rows)
     rows.append_move(move bottom)
     if p.full && rows.len() > size.rows {
         let first = std.num.min(cursor.y, rows.len() - size.rows)
         rows = rows.slice(first, first + size.rows)
+        p.block_cut = first
         cursor.y -= first
     }
     cursor.x = std.num.min(size.columns - 1, cursor.x)
     let start = if p.full { p.viewport.top } else { 0 }
     let visible = if p.full { space } else { rows.len() }
     let frame = tui.Frame { rows, cursor, pictures: p.chat.gallery.visible(start, visible, offset) }
+    frame.add_drafts(move block.pictures, p.block_start, p.block_cut)
     if p.full { p.viewport.overlay(p.theme, mut frame) }
     frame
 }
