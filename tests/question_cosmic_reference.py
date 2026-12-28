@@ -235,7 +235,8 @@ class DialogReference(unittest.TestCase):
                     tty.drain(.8)
                 for keys, expected in [
                     (b"check\r", "Use main"), (b"j", "Use test"),
-                    (b"?", "? Less"), (b"?", "? More"), (b"n", "Note for Branch"),
+                    (b"?", "? Less"), (b"?" if extensions else b"\x1b", "? More"),
+                    (b"n", "Note for Branch"),
                     (b"my note", "7 / 2,000"), (b"\r", "Edit note"),
                     (b"1", "0 selected"), (b"2", "1 selected"), (b"1", "2 selected"),
                     (b"\t", "0 / 4,000"), (b"bq23 ship this", "14 / 4,000"), (b"\r", "Submit answers")
@@ -276,4 +277,9 @@ class DialogReference(unittest.TestCase):
                 self.assertEqual(submitted, actual)
                 self.assertEqual(len(expected), len(shown))
                 for reference, row in zip(expected, shown):
+                    # Blood Pi closes help first. The next frame exercises Esc
+                    # and must match Cosmic's result after toggling help off.
+                    if any("? Less" in line for line in reference):
+                        self.assertEqual(sum("Esc Cancel" in line for line in reference), 1)
+                        reference = [line.replace("Esc Cancel", "Esc Back") for line in reference]
                     self.assertEqual(reference, row)
