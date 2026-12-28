@@ -42,8 +42,7 @@ def train_app(binary):
     with tempfile.TemporaryDirectory(prefix="bpi-train-") as temp:
         project, env = environment(Path(temp).resolve())
         for i in range(24):
-            args = ["--preset", "classic"] if i % 4 == 1 else []
-            with terminal(binary, project, env, args=args) as app:
+            with terminal(binary, project, env) as app:
                 if i % 3 == 1:
                     app.send(b"working draft")
                     app.frames(b"working draft")

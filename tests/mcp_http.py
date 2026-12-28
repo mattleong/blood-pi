@@ -194,6 +194,8 @@ class ChildSessions(Loopback, subagents.Tree):
 
 
 class HttpTests(Loopback, Harness):
+    pi_compat = True
+
     def test_remote_header(self):
         """Use the remote example as-is except for the local URL and activation."""
         from documentation import blocks

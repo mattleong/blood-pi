@@ -12,11 +12,13 @@
 
 ### Native features
 
-- Choose the default Cosmic layout or switch to classic. The blood pi wordmark adapts to the terminal width.
+- Use one responsive Cosmic layout with any combination of built-ins. Choose Blood, Cosmic or Minimal colors in `/settings`.
+- Search commands, models and preferences with Ctrl+R. Inspect context usage, largest messages and compaction with `/context`.
+- Fold related successful tool calls, expand them with Ctrl+O and follow the current action in the working row.
 - Use `/activity` to manage delegated agents, background tasks, and questions.
 - Inspect tool previews, including nested calls, and review changes in isolated Git worktrees.
 - Configure OpenAI tiers, usage, compaction, and image tools. Opt into per-directory model choices.
 - Discover and message other local sessions with Intercom. Use `/intercom receive off` to decline incoming messages.
-- Run `bpi --preset classic` for the classic layout or `bpi --list-plugins` to inspect the built-ins.
+- Run `bpi --list-plugins` to inspect the built-ins.
 
 Public custom extensions are deferred. Existing TypeScript extension files are never executed by this build.

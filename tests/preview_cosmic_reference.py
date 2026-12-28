@@ -418,7 +418,8 @@ class PreviewReference(unittest.TestCase):
         h.setUp()
         try:
             h.env.update(TERM="xterm-256color", LANG="en_US.UTF-8")
-            h.settings({"extensions": extensions, "retry": {"enabled": False}})
+            # Compare individual calls with upstream. Folded runs have a separate replay test.
+            h.settings({"extensions": extensions, "retry": {"enabled": False}, "groupToolCalls": False})
             h.config(toolCallCollapsedStyle=style, toolCallTiming=False, pathIcons="off")
             if exposure:
                 h.server(exposure)

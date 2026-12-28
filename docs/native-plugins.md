@@ -1,12 +1,12 @@
 # Native plugins
 
-blood pi builds its features into the executable. Select them with [presets and settings](configuration.md) and inspect the result with `bpi --list-plugins`. A profile may name a built-in. It cannot supply executable code to the plugin registry.
+blood pi builds its features into the executable. Select them with [plugin settings](configuration.md) and inspect the result with `bpi --list-plugins`. A profile may name a built-in. It cannot supply executable code to the plugin registry.
 
 ## How a session is composed
 
 The agent in `src/agent` owns the conversation, tool loop, session transitions and provider calls. Its `Interaction` service connects the same loop to print, JSON, RPC, terminal and [embedded](sdk.md) hosts. `pi.Local` installs the local services. `pi.supervised` scopes the scheduler and its tasks.
 
-`src/plugins/plan.blood` resolves settings, environment, presets and command-line switches into a small set of enabled IDs. `src/plugins/composition.blood` attaches session state, tools and prompt sections. The implementations in `src/plugins/` can use direct Blood calls and declare service requirements with `needs`.
+`src/plugins/plan.blood` resolves plugin defaults, settings and command-line switches into a small set of enabled IDs. `src/plugins/composition.blood` attaches session state, tools and prompt sections. The implementations in `src/plugins/` can use direct Blood calls and declare service requirements with `needs`.
 
 | Contribution | How the host uses it |
 |---|---|

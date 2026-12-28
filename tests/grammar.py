@@ -10,6 +10,8 @@ import providers
 
 
 class Grammar(Harness):
+    pi_compat = True
+
     code = 'const msg = "a\\\\π"\nreturn msg + " ✓"'
     broken = False
     incomplete = False

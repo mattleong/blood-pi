@@ -72,10 +72,10 @@ def verify_reports(root, count, proc, server):
     verify(server.completed == expected, "missing model completion")
 
 
-def sample(binary, workspace, count, strokes, timed=False, preset=None, batch_size=32):
+def sample(binary, workspace, count, strokes, timed=False, batch_size=32):
     with tempfile.TemporaryDirectory(prefix="bpi-render-") as tmp, provider() as server:
         root = Path(tmp).resolve()
-        project, env = environment(root, workspace, server.url, preset)
+        project, env = environment(root, workspace, server.url)
         if timed:
             env["BPI_BENCH_TUI"] = "1"
         load = Workload(server, count, batch_size)
@@ -119,13 +119,13 @@ def sample(binary, workspace, count, strokes, timed=False, preset=None, batch_si
         return result
 
 
-def suite(binary, workspace, sizes, strokes, timed, preset=None, batch_size=32):
+def suite(binary, workspace, sizes, strokes, timed, batch_size=32):
     values = {}
     # The upstream plugin has a twelve-child policy out of the box.
     # Keep its standard scale points so we exercise the original runtime.
     children = sizes if timed else [n for n in sizes if workspace and n <= 8]
     for count in [0, *children]:
-        data = sample(binary, workspace, count, strokes, timed, preset, batch_size)
+        data = sample(binary, workspace, count, strokes, timed, batch_size)
         for metric, value in data.items():
             values[f"tui.{count}.{metric}"] = value
             if count and metric in ("input.p95.ms", "frame.p95.ms"):

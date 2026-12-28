@@ -51,9 +51,9 @@ class Billing(Harness):
             send("payg", 2)
 
     def test_footer_changes_before_first_token(self):
-        for preset in ("classic", "cosmic"):
-            with self.subTest(preset=preset), terminal.TerminalTests.terminal(
-                    self, "--preset", preset, "--no-session", "--approve", columns=140) as tty:
+        for flags in (("--no-plugin", "cosmic-ui"), ()):
+            with self.subTest(flags=flags), terminal.TerminalTests.terminal(
+                    self, *flags, "--no-session", "--approve", columns=140) as tty:
                 self.pause = True
                 self.pool = "plan"
                 self.release.clear()

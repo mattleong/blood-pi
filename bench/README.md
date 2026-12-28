@@ -70,7 +70,6 @@ python3 bench/run.py --suite tui --strokes 48 --repeat 3 --out build/interactive
 python3 bench/run.py --suite sharing --heap --repeat 3 --out build/sharing.json
 python3 bench/run.py --suite sharing --sizes 64 --heap --settle 8 --repeat 3 --out build/rested.json
 python3 bench/run.py --suite recovery --lifecycles 1000 --heap --repeat 3 --out build/memory.json
-python3 bench/run.py --suite startup --preset classic --repeat 7 --out build/classic.json
 python3 bench/run.py --suite admission tui --sizes 128 --repeat 5 --out build/extra-load.json
 python3 bench/relink.py --repeat 5 --out build/first-launch.json
 python3 bench/relink.py --phases --repeat 5 --out build/first-phases.json
@@ -82,7 +81,7 @@ Each run creates temporary homes, workspaces and agent directories. The default 
 
 Use Python 3.9 or later and the LLVM profile tools that match the compiler. On macOS the build calls `xcrun llvm-profdata`. Elsewhere it uses `llvm-profdata` on PATH. To select a specific executable, set `LLVM_PROFDATA` to its path.
 
-`make optimized` builds two instrumented release executables. Each trains in temporary homes, with a separate output directory for its LLVM counters. The CLI recipe covers default and classic launch, draft editing, listing commands, foreground and child streams, idle children, transcript restoration and direct MCP discovery. The benchmark host covers fresh and inherited admission, history sharing, messaging, cancellation, lifecycle cleanup, background jobs, editing during streaming, resume and search. The two profiles stay separate. The last step recompiles both release executables with their own merged profiles. The app uses the ordinary isolated CodeMode worker.
+`make optimized` builds two instrumented release executables. Each trains in temporary homes, with a separate output directory for its LLVM counters. The CLI recipe covers interactive launch, draft editing, listing commands, foreground and child streams, idle children, transcript restoration and direct MCP discovery. The benchmark host covers fresh and inherited admission, history sharing, messaging, cancellation, lifecycle cleanup, background jobs, editing during streaming, resume and search. The two profiles stay separate. The last step recompiles both release executables with their own merged profiles. The app uses the ordinary isolated CodeMode worker.
 
 The build writes input and output fingerprints to `build/.optimized/build.json`. Pass a saved manifest to `compare.py --build` to verify the checkout, app and driver digests in the current measurements. For freshly linked executables it verifies the checkout and the app profile. Baselines can come from earlier builds. Matching builds are reused. Run `python3 bench/optimize.py --force` after building the worker to retrain from scratch. A change to a source file during training stops publication. Keep any compiler coverage diagnostics with the build log. Unexercised paths can still affect production behavior and latency. Both release variants run the same integration tests.
 

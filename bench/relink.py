@@ -15,11 +15,11 @@ from run import ROOT, host, interactive, table
 from pty_session import environment, terminal
 
 
-def phase_timings(binary, preset):
+def phase_timings(binary):
     """Time exec to the first frame and the interval within Blood's main."""
     result = {}
     with tempfile.TemporaryDirectory(prefix="bpi-phases-") as tmp:
-        project, env = environment(Path(tmp).resolve(), preset=preset)
+        project, env = environment(Path(tmp).resolve())
         env.update(BPI_TIMING="1", BPI_STARTUP_BENCHMARK="yes")
         for label in ("new_image", "second_exec"):
             with terminal(binary, project, env) as child:
@@ -50,7 +50,6 @@ def main():
     cli.add_argument("--baseline", type=Path)
     cli.add_argument("--idle", type=float, default=2)
     cli.add_argument("--phases", action="store_true", help="also sample the startup timer inside the agent")
-    cli.add_argument("--preset", choices=("classic", "cosmic"))
     conditions.add_guard(cli)
     opt = cli.parse_args()
     if opt.idle <= 0 or opt.repeat < 1:
@@ -64,7 +63,7 @@ def main():
         data["profile_sha256"] = hashlib.sha256(profile.read_bytes()).hexdigest()
         flags = ["--pgo", f"use={profile}"]
     report = dict(schema=1, machine=host(opt.require_quiet), settings=dict(suite=["relink"], repeat=opt.repeat,
-                  preset=opt.preset, phases=opt.phases, idle_seconds=opt.idle), cases={"bpi": data}, goals=GOALS, v2_goals=V2)
+                  phases=opt.phases, idle_seconds=opt.idle), cases={"bpi": data}, goals=GOALS, v2_goals=V2)
     opt.out.parent.mkdir(parents=True, exist_ok=True)
     partial = opt.out.with_name(opt.out.name + ".partial")
     for i in range(opt.repeat):
@@ -75,7 +74,7 @@ def main():
             print(f"Fresh build {i + 1}/{opt.repeat}", flush=True)
             subprocess.run([os.environ.get("BLOOD", "blood"), "build", "bpi.main", "--release", *flags, "-o", binary], cwd=ROOT, check=True)
             if opt.phases:
-                observation = phase_timings(binary, opt.preset)
+                observation = phase_timings(binary)
             else:
                 timings = interactive(binary, [], opt)
                 observation = {"startup.new_image.ms": timings["startup.cold.ms"],

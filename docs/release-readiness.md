@@ -15,7 +15,7 @@ The executable is `bpi`. Source commit `e50ad862288679bfc032c03d7fc1f78f1533158a
 | Medium | The release build and installation checks ran on one M4 Pro with macOS 26.5.1. | Linux, Intel macOS, Windows, distribution signing and notarization are unverified. |
 | Low | First execution of a newly linked image missed both launch targets. Other misses include editor RSS, cold and warm profiles, single-agent admission, messaging and input latency at 0, 8 and 64 streams. The review also records small CPU, job timing and heap increases. | See the [scorecard for completed measurements](../bench/scorecard-m4.json) and the [regression review](../bench/RESULTS.md#regression-review). |
 
-The supported scope is the terminal coding agent and its libraries. [Moving from Pi](compatibility.md) lists intentional protocol, branding and product differences. The default preset is Cosmic. The classic preset retains the Pi layout. Directory-specific models are opt-in. Switching presets does not start a TypeScript extension host.
+The supported scope is the terminal coding agent and its libraries. [Moving from Pi](compatibility.md) lists intentional protocol, branding and product differences. The original release candidate offered two layouts. Current builds use the Cosmic interface throughout. Directory-specific models are opt-in. Switching presets does not start a TypeScript extension host.
 
 ## Verification
 

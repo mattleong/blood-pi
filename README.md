@@ -2,7 +2,7 @@
 
 blood pi is a terminal coding agent written in [Blood](https://blood-lang.org/). Run it with `bpi`. It targets [Pi 1.12.0](https://github.com/earendil-works/pi/tree/99807607b652a36197568751315ed14405b5c9d4) and includes native versions of the [Cosmic Pi](https://github.com/mattleong/cosmic-pi) workflows. [UPSTREAM](UPSTREAM) records the exact reference revisions.
 
-The default layout has a live status row, a responsive footer and a shared Activity manager. `bpi --preset classic` selects the classic Pi layout. `bpi --minimal` turns off the optional plugins.
+The Cosmic interface has a live status row, a responsive footer and a shared Activity manager. Press Ctrl+R to search commands, settings and models. Use `/context` to inspect token usage and compaction. `bpi --minimal` turns off optional plugins while keeping the same layout.
 
 ## Build and run
 
@@ -45,7 +45,7 @@ blood pi keeps global settings, credentials, and sessions in `~/.blood-pi/agent`
 
 ```sh
 bpi --no-session --no-approve
-bpi --preset classic --tools read,grep,find,ls -p "Explain the test layout."
+bpi --tools read,grep,find,ls -p "Explain the test layout."
 bpi -c
 bpi --mode json -p "Review the last change."
 bpi --mode rpc
@@ -57,7 +57,7 @@ bpi --mode rpc
 
 ```sh
 bpi --list-plugins
-bpi --preset classic --plugin ask-user,subagents
+bpi --plugins ask-user,subagents
 bpi --plugins mcp,codemode,code-previews
 bpi --no-plugin intercom
 bpi --plugin directory-models
@@ -69,7 +69,7 @@ Pi resource packages can contribute prompts, skills and themes. User-written Typ
 
 ## Guides
 
-- [Moving from Pi](docs/compatibility.md) maps profile locations, presets, compatible interfaces and intentional differences.
+- [Moving from Pi](docs/compatibility.md) maps profile locations, built-ins, compatible interfaces and intentional differences.
 - [Native Cosmic features](docs/cosmic.md) covers questions, delegation, worktrees, background tasks, OpenAI, previews, Activity and Intercom.
 - [Terminal guide](docs/tui.md) covers keyboard input, themes, menus, transcript search and Rex.
 - [Configuration](docs/configuration.md) covers model selection, auth, sessions, tools and packages.

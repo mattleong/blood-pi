@@ -9,6 +9,8 @@ import terminal
 
 
 class Loadout(Harness):
+    pi_compat = True
+
     terminal = terminal.TerminalTests.terminal
 
     def names(self):

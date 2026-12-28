@@ -1,0 +1,113 @@
+namespace pi
+
+/// Only command names and stable preference/model identifiers cross the
+/// turn boundary. Never reinterpret a search string as a submitted prompt.
+priv fn palette(a: Agent) -> Vec<tui.Choice> {
+    let choices: Vec<tui.Choice> = []
+    let builtins = builtin_commands()
+    let seen: Set<str> = Set.new()
+    for item in move commands(a) {
+        let name = item.key
+        if name == "palette" || seen.contains(name) { continue }
+        let _ = seen.insert(name.clone())
+        let native = (builtins.find_index { b => b.key == name }).is_some() || command_named(a, name).is_some()
+        let kind = if native { "command" } else { "insert" }
+        let detail = match name {
+            "model" => "Choose a model",
+            "settings" => "Open settings",
+            "context" => "Inspect token usage and compaction",
+            "resume" => "Search saved sessions",
+            "scoped-models" => "Edit model rotation",
+            "tree" => "Switch session branches",
+            _ => if native { item.detail.clone() } else { "Insert into editor" },
+        }
+        choices.push(tui.Choice {
+            key: "$kind $name", title: "/$name", detail, tags: "$kind ${item.detail}",
+        })
+    }
+    for pref in move preferences() {
+        choices.push(tui.Choice {
+            key: "setting ${pref.path}", title: pref.title.clone(), detail: "Setting  ·  ${pref.help}",
+            tags: "settings ${pref.path} ${pref.help}",
+        })
+    }
+    for i in available_indices(a, !a.scope.is_empty()) {
+        let m = a.registry.models[i]
+        let key = m.key()
+        let active = if a.selected == .Some(i) { "  ·  current" } else { "" }
+        choices.push(tui.Choice {
+            key: "model $key", title: key.clone(), detail: "Model$active  ·  ${m.name}", tags: "model ${m.name}",
+        })
+    }
+    choices
+}
+
+priv fn palette_shortcut(keys: tui.Bindings, id: str) -> str {
+    let action = match id {
+        "command model" => "app.model.select",
+        "command copy" => "app.message.copy",
+        "command new" => "app.session.new",
+        "command resume" => "app.session.resume",
+        "command tree" => "app.session.tree",
+        "command fork" => "app.session.fork",
+        _ => return "",
+    }
+    let binding = shortcut(keys, action)
+    if binding.is_empty() { "" } else { "${key_text(binding)}  ·  " }
+}
+
+pub fn Panel.palette(mut p: Panel, move entries: Vec<tui.Choice>, query: str) {
+    let choices: Vec<tui.Choice> = []
+    for item in move entries {
+        let binding = palette_shortcut(p.keys, item.key)
+        let recent = if p.recent.contains(item.key) { "Recent  ·  " } else { "" }
+        item.detail = "$recent$binding${item.detail}"
+        choices.push(move item)
+    }
+    if !p.recent.is_empty() {
+        let order = p.recent.clone()
+        choices.sort_by_key { item => order.find_index { id => id == item.key } ?? order.len() }
+    }
+    let menu = tui.Menu.new(move choices, "Command palette")
+    menu.hint = binding_hints(p.keys, [("", "↑↓ move"), ("tui.select.confirm", "select"), ("tui.select.cancel", "close")])
+    if !query.is_empty() { menu.restore(query, "") }
+    p.palette = .Some(move menu)
+    p.dirty = true
+}
+
+pub fn Panel.palette_key(mut p: Panel, move menu: tui.Menu, input: tui.Input, busy: bool) -> UserAction needs { tui.Dictionary } {
+    if input.name() == "eof" { return .Quit }
+    if p.keys.matches("app.palette", input.name()) || input.name() == "escape" { return .None }
+    match menu.handle(input, p.keys, p.size.columns) {
+        .Pending => p.palette = .Some(move menu),
+        .Accept { key, .. } => {
+            let pair = std.text.split_once(key, " ") ?? return .None
+            let kind = pair.before
+            let value = pair.after
+            p.recent.retain { id => id != key }
+            p.recent.insert(0, key.clone()) ?? return .None
+            p.recent.truncate(5)
+            if kind == "insert" {
+                p.editor.insert("/$value ")
+                p.completion.close()
+                return .None
+            }
+            if kind == "command" && value == "context" { return .Command("context") }
+            if busy { p.chat.note("Queued $value for the end of this turn.") }
+            return .Pick { kind: kind.clone(), value: value.clone() }
+        },
+        _ => {},
+    }
+    .None
+}
+
+priv fn pick_action(mut a: Agent, kind: str, value: str) needs { App } fails { Problem } {
+    match kind {
+        "command" => {
+            if !run_command(mut a, value, "")? { notice("Command /$value is unavailable.", "warning")? }
+        },
+        "model" => choose_model(mut a, value)?,
+        "setting" => settings_menu(mut a, value)?,
+        _ => {},
+    }
+}

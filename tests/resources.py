@@ -9,6 +9,8 @@ from cli import Harness, BIN
 
 
 class Resources(Harness):
+    pi_compat = True
+
     def setUp(self):
         super().setUp()
         self.project = self.cwd / ".blood-pi"

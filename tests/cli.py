@@ -158,6 +158,7 @@ class Rpc:
 
 class Harness(unittest.TestCase):
     base_args = ("--model", "lab/demo")
+    pi_compat = False
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="blood-pi-")
@@ -168,7 +169,7 @@ class Harness(unittest.TestCase):
         self.home = self.dir / "home"
         for directory in (self.agent, self.cwd, self.home):
             directory.mkdir()
-        self.env = dict(BPI_PRESET="classic", HOME=str(self.home), PATH=os.environ["PATH"], PI_OFFLINE="1",
+        self.env = dict(HOME=str(self.home), PATH=os.environ["PATH"], PI_OFFLINE="1",
                         PI_CODING_AGENT_DIR=str(self.agent), TMPDIR=str(self.dir))
         if os.environ.get("BPI_TEST_TSAN") == "1":
             # Keep race detection active through shutdown. The default sanitizer
@@ -198,6 +199,12 @@ class Harness(unittest.TestCase):
         (self.agent / "models.json").write_text(json.dumps({"providers": {"lab": opts}}))
 
     def settings(self, opts):
+        # Tests comparing Pi's exact tools, skills or wire declarations need
+        # that same feature set, independent of the terminal layout.
+        if self.pi_compat and "bpi" not in opts:
+            extras = ("ask-user", "background-task", "better-openai", "code-previews",
+                      "cosmic-ui", "intercom", "subagents")
+            opts = {**opts, "bpi": {"plugins": dict.fromkeys(extras, False)}}
         (self.agent / "settings.json").write_text(json.dumps(opts))
 
     def cli(self, *args, data="", ok=True):
@@ -229,6 +236,8 @@ class Harness(unittest.TestCase):
 
 
 class CliTests(Harness):
+    pi_compat = True
+
     def test_turn_with_fragmented_tool_call_and_session_replay(self):
         self.tool = ("read", {"path": "note.txt"})
         result = self.cli("--mode", "json", "--name", "Test & Show", "Read note.txt")

@@ -1,0 +1,159 @@
+"""Exercise the native UI in a real PTY with an isolated agent home."""
+import json
+import unittest
+
+from cli import Harness
+import terminal
+import previews
+from preview_cosmic_reference import fixture, nested_calls, remote_calls, sample_calls
+
+
+class Interface(Harness):
+    terminal = terminal.TerminalTests.terminal
+
+    def serve_model(self, peer, request):
+        peer.send_response(200)
+        peer.send_header("Content-Type", "text/event-stream")
+        peer.end_headers()
+        peer.chunk({"role": "assistant", "content": ""})
+        if len(self.requests) == 1:
+            for i in range(4):
+                peer.chunk({"tool_calls": [{"index": i, "id": f"read_{i}", "type": "function",
+                            "function": {"name": "read", "arguments": json.dumps({"path": "note.txt"})}}]})
+            peer.chunk({}, "tool_calls")
+        else:
+            if self.pause:
+                peer.chunk({"reasoning_content": "Checking findings"})
+                self.release.wait(10)
+            peer.chunk({"content": "Research complete."})
+            peer.chunk({}, "stop")
+
+    def test_palette_shortcut_keeps_draft_and_settings_requires_confirmation(self):
+        self.settings({"theme": "blood", "groupToolCalls": True})
+        with self.terminal("--no-session") as tty:
+            tty.send("draft text\x12")
+            tty.wait("Command palette")
+            tty.send("group tool")
+            tty.wait("Group tool calls")
+            tty.send("\r")
+            tty.wait("→ Group tool calls")
+            tty.send("\x1b")
+            tty.wait("draft text")
+            self.assertTrue(json.loads((self.agent / "settings.json").read_text())["groupToolCalls"])
+            tty.send("\x12")
+            tty.wait("Recent")
+            tty.send("\x1b")
+            tty.wait("draft text")
+            tty.send("\x03")
+            tty.wait_editor()
+        self.assertFalse(self.requests)
+
+    def test_palette_selects_exact_model_and_respects_remap(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "alt+k"}))
+        with self.terminal("--no-session", mode="regular") as tty:
+            tty.send("\x1bk")
+            tty.wait("Command palette")
+            tty.send("demo-alpha\r")
+            tty.wait("Model: demo-alpha")
+            tty.send("/palette context\r")
+            tty.wait("→ /context")
+            tty.send("\r")
+            tty.wait("Context inspector")
+            tty.wait("lab/demo-alpha")
+            tty.send("qrestored draft")
+            tty.wait("restored draft")
+            tty.send("\x03")
+            tty.send("/quit\r")
+            tty.shutdown()
+        self.assertFalse(self.requests)
+
+    def test_narrow_session_keeps_layout_and_never_submits_template(self):
+        path = self.agent / "prompts" / "recheck.md"
+        path.parent.mkdir()
+        path.write_text("Review $1")
+        with self.terminal("--no-session", "--minimal", columns=46, rows=14, ready="demo") as tty:
+            tty.wait("▤")
+            tty.send("/palette recheck\r")
+            tty.wait("Insert into editor")
+            tty.send("\r")
+            tty.wait("/recheck")
+            tty.send("\x03/context\r")
+            tty.wait("Context inspector")
+            tty.wait("Esc close")
+            tty.resize(46, 10)
+            tty.wait("↑↓ scroll")
+            tty.resize(46, 14)
+            tty.wait("Auto-compact")
+            tty.send("q")
+            tty.wait_editor(14)
+        self.assertFalse(self.requests)
+
+    def test_live_stream_context_and_grouping(self):
+        self.pause = True
+        self.settings({"theme": "cosmic", "reducedMotion": True,
+                       "compaction": {"reserveTokens": 1234, "keepRecentTokens": 4321}})
+        with self.terminal("--no-session", "--approve", columns=94) as tty:
+            tty.send("inspect\r")
+            tty.wait("4 reads")
+            tty.wait("◆ Thinking")
+            tty.send("\x12")
+            tty.wait("Command palette")
+            tty.send("context\r")
+            tty.wait("Context inspector")
+            tty.wait("Reserve 1,234")
+            tty.wait("4,321 tokens")
+            tty.resize(43, 12)
+            tty.wait("Context inspector")
+            tty.send("\x1b[B" * 12)
+            tty.wait("Auto-compact")
+            self.release.set()
+            tty.resize(100, 36)
+            tty.wait("Research complete.")
+            tty.send("\x1b")
+            tty.wait("4 reads")
+            tty.send("\x0f")
+            tty.wait("a note")
+            tty.send("\x0f")
+            tty.wait("4 reads")
+        self.assertEqual(len(self.requests), 2)
+
+    def test_replay_respects_warning_boundaries_and_remote_provenance(self):
+        base = list(sample_calls())
+        change, truncated, failure = base[2], base[10], base[8]
+        program = list(nested_calls())[1]
+        remote = next(remote_calls())
+        calls = base[3:6] + [change] * 3 + [truncated] + [program] * 3 + [remote] * 3 + [failure]
+        h = previews.Previews()
+        h.setUp()
+        self.addCleanup(h.doCleanups)
+        h.server("direct")
+        log = fixture(h, calls)
+        with h.terminal("--session", str(log), "--approve", rows=62, columns=108, ready="End of items") as tty:
+            # Opening an older session can append a thinking-level record.
+            original = log.read_bytes()
+            first = previews.shown(tty)
+            for text in ("Explored · 2 searches · 1 listing", "Edited 1 file · 3 operations · +3 −3",
+                         "read log.txt", "3 CodeMode runs · 12 calls", "3 MCP results · demo-server/get-one",
+                         "File not found"):
+                self.assertIn(text, first)
+            tty.send("\x0f")
+            tty.wait("The content")
+            tty.send("/context\r")
+            tty.wait("Context inspector")
+            tty.send("q")
+            tty.wait("End of items")
+        self.assertEqual(log.read_bytes(), original)
+        self.assertFalse(h.requests)
+
+    def test_grouping_can_be_disabled_independently(self):
+        self.settings({"theme": "minimal", "groupToolCalls": False})
+        with self.terminal("--approve", "--no-session") as tty:
+            tty.send("inspect\r")
+            tty.wait("Research complete.")
+            data = terminal.CONTROL.sub(b"", tty.log)
+            self.assertIn(b"note.txt", data)
+            self.assertNotIn(b"4 reads", data)
+
+
+if __name__ == "__main__":
+    unittest.main()

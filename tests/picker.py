@@ -122,7 +122,7 @@ class Selector(Harness):
             tty.send("\x04")
             tty.wait("Cannot delete the currently active session")
             tty.send("\x1b")
-            tty.wait("\x1b[25;1H\x1b[?7h")
+            tty.wait_editor()
         self.assertTrue(active.exists())
 
     def test_all_custom_storage_includes_other_projects_and_returns_to_filtered_view(self):
@@ -198,7 +198,7 @@ class Selector(Harness):
             tty.send("\r")
             tty.wait("→ Last")
             tty.send("\x1b")
-            tty.wait("\x1b[25;1H\x1b[?7h")
+            tty.wait_editor()
         self.assertFalse(middle.exists())
         self.assertIn("Middle renamed", (self.home / "removed").read_text())
 
@@ -219,7 +219,7 @@ class Selector(Harness):
             self.assertIn(b"All sessions", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertIn(b"curren", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")
-            tty.wait("\x1b[25;1H\x1b[?7h")
+            tty.wait_editor()
 
     def test_progress_accepts_input_during_large_index_and_cancel(self):
         self.add("target", 120)

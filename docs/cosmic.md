@@ -1,8 +1,8 @@
 # Native Cosmic features
 
-Run `bpi` for the Cosmic preset. `bpi --preset classic` keeps the simpler Pi interface, MCP, CodeMode and the llama.cpp router integration. Add individual plugins to either preset with `--plugin`. For example, `bpi --preset classic --plugin subagents,ask-user` keeps the classic footer while adding delegation and questionnaires. The `/subagents` and `/tasks` commands open their views on demand even with a classic footer. The persistent activity row and the general `/activity` command come from `cosmic-ui`.
+Blood Pi uses the Cosmic layout throughout. Select individual built-ins with `--plugins`. For example, `bpi --plugins subagents,ask-user` enables delegation and questionnaires. The `/subagents` and `/tasks` commands open their views when the corresponding feature is enabled. The persistent activity row, repository probes and `/activity` command come from `cosmic-ui`.
 
-Use `/help` for the current session and `bpi --list-plugins` for the configured selection. The [configuration guide](configuration.md) explains how to persist a preset. Plugin files under `extensions/` are data files shared with Cosmic Pi. bpi never loads user code from those files.
+Use `/help` for the current session and `bpi --list-plugins` for the configured selection. The [configuration guide](configuration.md) explains how to save feature choices. Plugin files under `extensions/` are data files shared with Cosmic Pi. bpi never loads user code from those files.
 
 ## See what is running
 

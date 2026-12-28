@@ -103,6 +103,12 @@ class Driver:
                 break
             self.log += data
 
+    def wait_editor(self, rows=28):
+        # The responsive footer occupies a variable number of rows. Match
+        # the editor caret above it once the modal has been dismissed.
+        self.until(lambda: any(f"\x1b[{i};1H\x1b[?7h".encode() in self.log[self.start:]
+                               for i in range(rows - 7, rows)), "editor cursor")
+
     def wait(self, text, timeout=7):
         needle = text.encode()
 
@@ -132,6 +138,8 @@ class Driver:
 
 
 class TerminalTests(Harness):
+    pi_compat = True
+
     def test_startup_benchmark_draws_restores_and_never_admits_the_prompt(self):
         self.env.update(PI_TIMING="1", PI_STARTUP_BENCHMARK="yes")
         with self.terminal("--no-session", "--offline", "--no-approve", "should not run") as tty:
@@ -204,7 +212,7 @@ class TerminalTests(Harness):
         self.assertIn(b"bpi --agent-dir", exit_text)
 
     def test_idle_resize_and_signals_do_not_wait_for_the_next_footer_tick(self):
-        with self.terminal("--offline", "--no-session", "--preset", "classic") as tty:
+        with self.terminal("--offline", "--no-session", "--minimal") as tty:
             tty.send("scratch")
             tty.wait("scratch")
             # Keep the editor entirely quiescent before changing the PTY.
@@ -331,7 +339,7 @@ class TerminalTests(Harness):
             tty.send("\x04\r")
             tty.wait("No matches")
             tty.send("\x1b")
-            tty.wait("\x1b[25;1H\x1b[?7h")
+            tty.wait_editor()
         self.assertIn("New name", (self.cwd / "trashed").read_text())
         self.assertEqual(len(list(self.agent.rglob("*.jsonl"))), 1)
 
@@ -455,7 +463,7 @@ class TerminalTests(Harness):
             tty.send("\t")
             tty.wait("/thinking high")
             tty.send("\r")
-            tty.wait("demo • high")
+            tty.wait("demo · high")
             tty.send("/model demo")
             tty.wait("demo-alpha")
             tty.send("\x1b[B\t")
@@ -918,7 +926,7 @@ echo https://gist.github.com/example/abc
             tty.send("/share\r")
             tty.wait("Share this session?")
             tty.send("\r")
-            tty.wait("\x1b[25;1H\x1b[?7h")
+            tty.wait_editor()
             self.assertFalse((self.home / "shared").exists())
             tty.send("/share\r")
             tty.wait("Share this session?")
@@ -943,7 +951,7 @@ echo https://gist.github.com/example/abc
             tty.send("T")
             tty.wait("Z user:")
             tty.send("\x1b")
-            tty.wait("\x1b[25;1H\x1b[?7h")
+            tty.wait_editor()
             tty.send("/scoped-models\r")
             tty.wait("Ctrl+P cycling")
             tty.send("alpha")
@@ -953,7 +961,7 @@ echo https://gist.github.com/example/abc
             tty.send("\x13")
             tty.wait("Model selection saved to settings")
             tty.send("\x1b")
-            tty.wait("\x1b[25;1H\x1b[?7h")
+            tty.wait_editor()
         log = next(self.agent.rglob("*_s-label.jsonl"))
         records = [json.loads(s) for s in log.read_text().splitlines()]
         user = next(r for r in records if r.get("message", {}).get("role") == "user")
@@ -971,7 +979,7 @@ echo https://gist.github.com/example/abc
             tty.send("\r")
             tty.wait("false")
             tty.send("\x1b")
-            tty.wait("\x1b[25;1H\x1b[?7h")
+            tty.wait_editor()
             tty.send("first request\r")
             tty.wait("Done ✓")
             tty.send("/tree\r")
@@ -993,7 +1001,7 @@ echo https://gist.github.com/example/abc
             tty.wait("Auto-compact")
             self.assertRegex(CONTROL.sub(b"", tty.log), rb"Auto-compact\s+false")
             tty.send("\x1b")
-            tty.wait("\x1b[25;1H\x1b[?7h")
+            tty.wait_editor()
 
     def test_live_followup_and_abort(self):
         self.pause = True

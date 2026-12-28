@@ -45,7 +45,7 @@ class Activity(Tree):
             tty.wait("Activity")
             tty.send("q")
             tty.wait("Done ✓")
-            self.assertNotIn("▤".encode(), tty.log)
+            self.assertIn("▤".encode(), tty.log)
 
     def test_reply_receipts_follow_the_selected_branch(self):
         self.scripts = [start(launch(name="Scout"))]

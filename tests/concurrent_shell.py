@@ -9,6 +9,8 @@ import terminal
 
 
 class ConcurrentShell(Harness):
+    pi_compat = True
+
     terminal = terminal.TerminalTests.terminal
 
     def pause_turn(self, rpc):

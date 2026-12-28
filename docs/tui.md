@@ -23,6 +23,7 @@ Type `/` to browse commands. Use Tab to complete the selection. Type `@` followe
 | Ctrl+− | Undo |
 | Ctrl+V | Paste from the system clipboard |
 | Ctrl+X | Copy the latest assistant message |
+| Ctrl+R | Search commands, settings and models |
 | Ctrl+O | Expand or collapse tool results |
 | Ctrl+T | Toggle thinking block visibility |
 | Shift+Tab | Cycle thinking level |
@@ -50,6 +51,24 @@ You can open `/tree` and search while the current response continues. The agent 
 Run a shell command with `!command`. Its output streams alongside a pending reply and enters the transcript after that turn. Use `!!command` to keep the command and its output out of later model requests. Both forms are recorded in saved sessions. The terminal shows the last 20 screen lines as the command runs. Ctrl+O expands earlier output, including commands waiting for an assistant reply to finish. If the result exceeds the context limit, look for the full output path below it.
 
 Escape interrupts a streaming model response first. If the command is still running, press Escape again to stop it. While only a shell is running, Escape cancels it directly. The hints use your configured interrupt and expansion keys.
+
+## Find an action
+
+Press Ctrl+R (`app.palette`) or type `/palette`. Type a few letters, move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`. Selecting a setting focuses its row in Settings. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The five most recent selections appear first when you open the palette again in this process. Use `/resume` to search saved sessions.
+
+The palette and inspector can open while a response streams. Commands and setting or model changes selected through the palette wait for the turn to finish. The inspector opens immediately.
+
+## Inspect context
+
+Use `/context` to see a snapshot of the active branch. The top line uses the last valid provider count plus an estimate for later messages. Before the first response, it uses an estimate. After compaction, the count can remain pending until the next response.
+
+The source bars are shares of the local token estimate. Provider accounting can differ. The largest messages are identified by position and type so the inspector need not display their contents. Auto-compaction uses the current model’s reserve and recent-token settings. The preview describes the prospective cut when available. Opening the view never runs compaction. Scroll with ↑ and ↓ and close with Escape or Q.
+
+## Follow work
+
+The working row shows the current operation, elapsed time, and a streaming rate when available. A tilde marks a live estimate. The rate after a response uses reported output tokens. Retry delays count down. File operations show a basename and shell commands keep arguments private. Select **Reduce motion** in `/settings` for a steady marker.
+
+With code previews enabled, three or more consecutive successful inspections, file changes with diffs, matching MCP results or routine CodeMode runs can fold into a single row. MCP results indicate receipt. Errors, warnings, images and incomplete results stay separate. Press Ctrl+O to expand all results, or click a group in fullscreen. Turn off **Group tool calls** in `/settings` to show individual calls. Grouping only changes the display.
 
 ## Read equations and diagrams
 
@@ -92,7 +111,7 @@ Use `/reload` after editing and check `/hotkeys`. Choose distinct chords your te
 
 ## Choose a theme
 
-Pick `system`, `light` or `dark` in `/settings`. The system theme uses terminal palette and foreground/background reports. Terminals without color reports keep their own ANSI colors. For automatic switching use `bpi --use-theme light/dark` or set `"theme": "light/dark"` in `settings.json`. The first name is used on light backgrounds. Either name can be a custom theme. A reported background takes priority over a light/dark notification, then `COLORFGBG`. Save custom JSON files in `themes/` under the agent directory or in `.blood-pi/themes/` in a trusted project. Use `/reload` before selecting a new theme. A theme can override a subset of colors. For example, save this as `harbor.json`.
+Pick `system`, `light`, `dark`, `blood`, `cosmic` or `minimal` in `/settings`. The last three are dark color palettes for the same layout. Blood uses crimson and warm white, Cosmic uses violet and teal, and Minimal uses muted grays. The system theme uses terminal palette and foreground/background reports. Terminals without color reports keep their own ANSI colors. For automatic switching use `bpi --use-theme light/dark` or set `"theme": "light/dark"` in `settings.json`. The first name is used on light backgrounds. Either name can be a custom theme. A reported background takes priority over a light/dark notification, then `COLORFGBG`. Save custom JSON files in `themes/` under the agent directory or in `.blood-pi/themes/` in a trusted project. Use `/reload` before selecting a new theme. A theme can override a subset of colors. For example, save this as `harbor.json`.
 
 ```json
 {

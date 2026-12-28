@@ -8,8 +8,6 @@ priv struct Widget {
 }
 
 priv struct Footer {
-    priv path: str = "",
-    priv usage: str = "",
     priv model: str = "",
     priv thinking: ai.Thinking = .Off,
     priv custom: cosmic.Footer = cosmic.Footer {},
@@ -55,6 +53,9 @@ pub struct Panel {
     priv intercom: u64 = 0,
     priv watching: bool = false,
     priv cosmic: bool = false,
+    priv palette: Option<tui.Menu> = .None,
+    priv recent: Vec<str> = [],
+    priv inspector: Option<ContextView> = .None,
     priv tree: Option<TreeDialog> = .None,
     priv presenting_form: bool = false,
     priv presenting_activity: bool = false,
@@ -96,9 +97,8 @@ priv fn theme_choice(library: Library, name: str) -> tui.ThemeChoice needs { std
             .Ok(data) => { choice.data = move data },
             .Err(err) => { choice.error = err.message },
         }
-    } else if name != "light" && name != "dark" {
-        choice.error = "Theme not found."
-    }
+    } else if !tui.theme_names().contains(name) { choice.error = "Theme not found." }
+    else { choice.data = tui.theme_palette(name) }
     choice
 }
 
@@ -155,31 +155,9 @@ priv fn footer(a: Agent) -> Footer {
     let path = a.config.paths.cwd.clone()
     let home = a.config.paths.home
     if path == home || path.starts_with("$home/") { path = "~${path[home.len()..]}" }
-    let custom = if a.config.plugins.has(.CosmicUI) { cosmic.Footer.capture(a, stats, path) } else { cosmic.Footer {} }
-    if !a.session.name().is_empty() { path.push(" • ${a.session.name()}") }
-    let parts: Vec<str> = []
-    let t = stats.tokens
-    if t.input > 0 { parts.push("↑${count_label(t.input)}") }
-    if t.output > 0 { parts.push("↓${count_label(t.output)}") }
-    if t.cache_read > 0 { parts.push("R${count_label(t.cache_read)}") }
-    if t.cache_write > 0 { parts.push("W${count_label(t.cache_write)}") }
-    let billing = a.billing_label()
-    if stats.cost > 0.0 || !billing.is_empty() { parts.push("$$${std.text.fmt_f64_fixed(stats.cost, 3)}") }
-    if !billing.is_empty() { parts.push(billing) }
-    if stats.context_usage is .Some(usage) {
-        let pct = if usage.percent is .Some(p) { std.text.fmt_f64_fixed(p, 1) } else { "?" }
-        parts.push("$pct%/${count_label(usage.context_window)}")
-        if a.config.effective.compaction.enabled { parts.push("(auto)") }
-    }
-    let name = "no model"
-    if a.selected is .Some(i) {
-        let model = a.registry.models[i]
-        name = model.id.clone()
-        let speed = a.native.openai.speed.effective(model)
-        if speed != .Normal { name.push(" ${speed.mark()}") }
-        if model.reasoning { name.push(" • ${a.thinking.name()}") }
-    }
-    Footer { custom, path: tui.line(path), usage: std.text.join(parts, " "), model: tui.line(name), thinking: a.thinking }
+    let custom = cosmic.Footer.capture(a, stats, path)
+    let model = if a.selected is .Some(i) { a.registry.models[i].key() } else { "" }
+    Footer { custom, model, thinking: a.thinking }
 }
 
 pub fn Panel.open(a: Agent) -> Panel needs { Interactive } fails { Problem } {
@@ -245,6 +223,7 @@ priv fn sync_panel(mut p: Panel, a: Agent, reset: bool) needs { Runtime } {
         } else {
             if p.repo.active() { cosmic.Probes.cancel() }
             p.repo = cosmic.Checkout {}
+            p.style = cosmic.Settings {}
         }
     }
     p.quota_meter.activate(a, !p.cosmic || p.style.visible("openai.usage"))
@@ -260,6 +239,7 @@ priv fn sync_panel(mut p: Panel, a: Agent, reset: bool) needs { Runtime } {
     p.viewport.bottom()
     p.viewport.clear_selection()
     p.chat = tui.Chat.new(p.settings.hide_thinking_block, p.settings.output_pad)
+    p.chat.group_tools = p.settings.group_tool_calls
     p.chat.policy = previews.Policy.for_session(a)
     p.terminal_settings()
     p.header = startup(a, p.keys)
@@ -289,16 +269,15 @@ pub fn Panel.event(mut p: Panel, event: Event) needs { std.sys.Clock, std.sys.Fs
     p.tty.program.observe(event)
     if event is .MessageEnd(message) { p.chat.format.index(p.source.paths, message) }
     p.chat.event(event, std.sys.Clock.now())
-    if p.cosmic { p.working.update(event, std.sys.Clock.now()) }
+    p.working.update(event, std.sys.Clock.now())
     match event {
         .AgentStart | .TurnStart => { p.busy = "Working…"; p.started = std.sys.Clock.now() },
-        .ToolExecutionStart { tool_name, .. } => p.busy = "Running $tool_name…",
+        .ToolExecutionStart { .. } => p.busy = "Working…",
         .AgentSettled { .. } | .AgentEnd { .. } => p.busy = "",
         .SummarizationRetryAttemptStart { source, .. } => {
             p.busy = if source == "branchSummary" { "Summarizing branch…" } else { "Compacting context…" }
         },
-        .AutoRetryStart { attempt, max_attempts, delay_ms, .. } |
-        .SummarizationRetryScheduled { attempt, max_attempts, delay_ms, .. } => p.busy = "Retry $attempt/$max_attempts in ${delay_ms / 1000}s…",
+        .AutoRetryStart { .. } | .SummarizationRetryScheduled { .. } => p.busy = "Working…",
         .QueueUpdate { steering, follow_up } => {
             if steering.is_empty() && follow_up.is_empty() { p.resume_input = .None }
             p.queued = ["Steering: $s" for s in steering]

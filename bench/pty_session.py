@@ -32,7 +32,7 @@ def entries(cosmic):
     return paths
 
 
-def environment(root, workspace=(), url="http://127.0.0.1:1/v1", preset=None):
+def environment(root, workspace=(), url="http://127.0.0.1:1/v1"):
     home, agent, project = (root / part for part in ("home", "agent", "project"))
     for directory in home, agent, project:
         directory.mkdir(exist_ok=True)
@@ -40,8 +40,6 @@ def environment(root, workspace=(), url="http://127.0.0.1:1/v1", preset=None):
                PATH=os.environ["PATH"], TERM="xterm-256color", PI_OFFLINE="1", LANG="en_US.UTF-8")
     if os.environ.get("BPI_LOCAL_HTTP") == "curl":
         env["BPI_LOCAL_HTTP"] = "curl"
-    if preset:
-        env["BPI_PRESET"] = preset
     provider = dict(apiKey="local-benchmark", baseUrl=url, api="openai-completions",
                     models=[dict(id="demo", name="Demo", reasoning=True)])
     (agent / "models.json").write_text(json.dumps({"providers": {"lab": provider}}))

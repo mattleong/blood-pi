@@ -19,7 +19,9 @@ class ProcessExit(Harness):
             cmd += ["--mode", "rpc"]
         with subprocess.Popen(cmd, cwd=self.cwd, env=self.env,
                               stdin=subprocess.PIPE if rpc else subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                              # Large JSON declarations can fill an unread PTY-sized pipe.
+                              stdout=subprocess.PIPE if rpc else subprocess.DEVNULL,
+                              stderr=subprocess.PIPE, text=True) as proc:
             try:
                 yield proc
             finally:
@@ -63,7 +65,6 @@ class ProcessExit(Harness):
                 os.kill(pid, 0)
 
     def test_rpc_host_signal_closes_background_process_group(self):
-        self.env.pop("BPI_PRESET", None)
         self.tool = ("background_task", {"action": "start",
                       "command": "sleep 25 & echo $! > descendant; wait"})
         marker = self.cwd / "descendant"

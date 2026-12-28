@@ -14,6 +14,7 @@ priv struct Bubble {
     priv card: Option<ToolCard> = .None,
     priv images: Vec<u64> = [],
     priv toggle: Option<bool> = .None,
+    priv group: str = "",
 }
 
 pub struct Chat {
@@ -38,6 +39,7 @@ pub struct Chat {
     pub revision: u64 = 0,
     pub report_due: bool = false,
     pub expanded: bool = false,
+    pub group_tools: bool = true,
     pub hide_thinking: bool = false,
     pub padding: u64 = 1,
 }
@@ -58,10 +60,11 @@ pub fn Chat.invalidate(mut chat: Chat, from: u64 = 0) {
     hide_shells(mut chat)
     if from == 0 { chat.syntax = .None }
     if from >= chat.offsets.len() { return }
-    let first = chat.offsets[from]
+    let start = chat.group_start(from)
+    let first = chat.offsets[start]
     if chat.gallery.positions.find_index({ p => p.y >= first }) is .Some(index) { chat.gallery.positions.truncate(index) }
     chat.rows.truncate(first)
-    chat.offsets.truncate(from)
+    chat.offsets.truncate(start)
 }
 
 pub fn Chat.note(mut chat: Chat, message: str, level: str = "info") {
@@ -110,6 +113,7 @@ priv fn Chat.tool_output(mut chat: Chat, id: str, name: str, content: Vec<pi.ai.
     let i = chat.tool(id, name, .Null)
     chat.invalidate(i)
     chat.items[i].kind = kind
+    chat.items[i].group = ""
     let card = std.mem.take(mut chat.items[i].card) ?? return
     card.duration = duration
     let body = pi.ai.text_content(content)
@@ -142,6 +146,9 @@ priv fn Chat.tool_output(mut chat: Chat, id: str, name: str, content: Vec<pi.ai.
             entry.text_only = content.len() == 1 && content[0] is .Text { .. }
             entry.result(policy.settings, state, body, details)
             if entry.renderer == .Image { entry.image_result(policy, content) }
+            if kind == .Success && entry.text_only && card.file.is_empty() && card.unsupported.is_empty() {
+                chat.items[i].group = group_key(entry, body)
+            }
             if entry.session is .Some(report) { chat.peers.remember(report.view()) }
             card.native = .Some(std.Box.new(move entry))
         } else { card = tool_card(name, .Null) }
@@ -155,6 +162,7 @@ priv fn Chat.tool_output(mut chat: Chat, id: str, name: str, content: Vec<pi.ai.
         }
     }
     chat.items[i].body = body
+    if chat.group_tools && !chat.items[i].group.is_empty() { chat.invalidate(chat.group_start(i)) }
 }
 
 priv fn replay_tool(policy: pi.previews.Policy, args: std.json.Value, result: pi.ai.ToolResult) -> Chat {
@@ -353,11 +361,20 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
     let gap = std.text.repeat(" ", n)
     let room = std.num.max(1, columns - n * 2)
     let empty = std.text.repeat(" ", columns)
+    let group_end: u64 = 0
+    let open = false
     for i in chat.offsets.len()..chat.items.len() {
         chat.offsets.push(chat.rows.len())
         let item = chat.items[i]
         if item.kind == .Thinking && chat.hide_thinking { continue }
-        let expanded = item.toggle ?? chat.expanded
+        if i >= group_end && chat.group_tools && !item.group.is_empty() {
+            group_end = chat.group_end(i)
+            open = item.toggle ?? chat.expanded
+            if group_end - i >= 3 { chat.group_header(i, group_end, open, theme, columns) }
+            else { group_end = 0 }
+        }
+        if i < group_end && !open { continue }
+        let expanded = if i < group_end { open } else { item.toggle ?? chat.expanded }
         if item.kind == .Shell {
             shell_rows(mut chat.rows, item, theme, columns, gap, expanded, chat.expand_key, chat.interrupt_key, .Recorded)
             continue
@@ -425,4 +442,22 @@ pub fn Chat.preview(mut chat: Chat, text: str) {
     if text.is_empty() { return }
     chat.streaming = .Some(chat.items.len())
     chat.delta(.Assistant, text)
+}
+
+test "late results can join or split runs without leaving stale folded rows" {
+    let chat = Chat.new()
+    chat.policy = .Some(pi.previews.Policy {})
+    let theme = Theme.load("minimal", .None, false)?
+    for i in 0..5 {
+        let _ = chat.tool("$i", "read", pi.wire.object([("path", .Str("file-$i"))]))
+    }
+    for i in [0u64, 1, 3, 4, 2] {
+        chat.tool_output("$i", "read", [pi.ai.Block.text("line")], .None, .Success)
+        chat.layout(theme, 60)
+    }
+    assert flat(chat).contains("5 reads")
+    chat.tool_output("2", "read", [pi.ai.Block.text("failed")], .None, .Error)
+    chat.layout(theme, 60)
+    assert !flat(chat).contains("Explored")
+    for i in 0..5 { assert flat(chat).contains("file-$i") }
 }

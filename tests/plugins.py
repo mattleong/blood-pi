@@ -27,14 +27,14 @@ class Plugins(Native):
         self.assertEqual(names, ["read", "codemode", "agent_start", "agent_await",
                                  "agent_lifecycle", "agent_worktree", "agent_read", "agent_send"])
 
-    def test_default_classic_and_selective_activation(self):
+    def test_default_and_selective_activation(self):
         listing = self.cli("--list-plugins").stdout
         self.assertIn("cosmic", listing)
         self.assertIn("off  directory-models", listing)
         self.assertIn("on   cosmic-ui", listing)
         self.assertIn("background_task", self.list_tools())
         builtins = ["read", "bash", "edit", "write"]
-        for flags in (["--preset", "classic"], ["--minimal"], ["--no-extensions"]):
+        for flags in (["--plugins", "mcp,codemode,llama"], ["--minimal"], ["--no-extensions"]):
             self.assertEqual(self.list_tools(*flags), builtins)
         self.assertEqual(self.list_tools("--plugins", "pi-background-task"), builtins + ["background_task"])
         self.assertEqual(self.list_tools("--no-tools"), [])
@@ -42,8 +42,12 @@ class Plugins(Native):
         for flags in (["--tools", "-background_task"], ["--exclude-tools", "background*"], ["--no-plugin", "background-task"]):
             self.assertNotIn("background_task", self.list_tools(*flags))
         self.assertIn("Unknown built-in", self.cli("--plugin", "./local.blood", ok=False).stderr)
-        self.settings({"bpi": {"preset": "minimal", "plugins": {"background-task": True}}})
-        self.assertEqual(self.list_tools(), builtins + ["background_task"])
+        self.env["BPI_PRESET"] = "classic"
+        self.settings({"bpi": {"preset": "classic", "plugins": {"background-task": False}}})
+        self.assertIn("agent_start", self.list_tools())
+        self.assertNotIn("background_task", self.list_tools())
+        self.assertNotIn("--preset", self.cli("--help").stdout)
+        self.cli("--preset", "classic", "--list-plugins", ok=False)
 
     def test_disabled_plugins_do_not_read_settings_or_contribute_commands(self):
         path = self.configure("background-task", {})
@@ -75,10 +79,10 @@ class Plugins(Native):
                     self.assertEqual(command["sourceInfo"]["path"], "builtin:" + source)
         self.assertEqual(self.requests, [])
 
-    def test_tasks_have_an_on_demand_view_with_the_classic_footer(self):
+    def test_tasks_have_an_on_demand_view_without_activity(self):
         self.scripts = [("background_task", {"action": "start", "name": "Tracker",
             "command": "echo ready; sleep 30"})]
-        with self.terminal("--no-session", "--approve", "--preset", "classic", "--plugin", "background-task") as tty:
+        with self.terminal("--no-session", "--approve", "--plugins", "background-task") as tty:
             tty.send("run\r")
             tty.wait("Done ✓")
             tty.send("/tasks\r")
@@ -89,7 +93,7 @@ class Plugins(Native):
             tty.wait("cancelled")
             tty.send("q")
             tty.wait("Done ✓")
-            self.assertNotIn("▤".encode(), tty.log)
+            self.assertIn("▤".encode(), tty.log)
 
     def test_first_editor_frame_knows_the_active_workflows_and_command_options(self):
         with self.terminal("--no-session", "--no-approve", "--plugins", "subagents") as tty:

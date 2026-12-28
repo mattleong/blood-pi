@@ -152,7 +152,7 @@ echo "https://gist.github.com/fixture/$BPI_TEST_ID"
 
     def test_codemode_presentations_survive_reused_ids_without_unescaped_text(self):
         self.tool = ("codemode", {"code": 'text(await tools.read({path:"note.txt"}))'})
-        with self.rpc("--preset", "cosmic", "--approve", "--tools", "+codemode") as client:
+        with self.rpc("--approve", "--tools", "+codemode") as client:
             for i in range(2):
                 (self.cwd / "note.txt").write_text(f"archived reading {i} </span><script>evil()</script>\n")
                 client.call("prompt", message="Review the record")
@@ -175,9 +175,9 @@ echo "https://gist.github.com/fixture/$BPI_TEST_ID"
                 self.assertNotIn("\x1b", full)
             source = client.call("get_state")["sessionFile"]
         self.source = Path(source)
-        self.export(self.file)
+        self.export(self.file, "--no-plugin", "code-previews")
         self.assertNotIn("previewsByEntry", payload(self.file.read_text()))
-        self.export(self.file, "--preset", "cosmic")
+        self.export(self.file)
         self.assertEqual(payload(self.file.read_text())["previewsByEntry"], data["previewsByEntry"])
 
     def test_interactive_exports_tree_or_selected_branch(self):

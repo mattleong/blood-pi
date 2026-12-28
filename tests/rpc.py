@@ -75,6 +75,8 @@ def normalize(value, field=None):
 
 
 class Protocol(Harness):
+    pi_compat = True
+
     def scenario(self, binary):
         trace = []
         self.settings({"retry": {"enabled": False}})

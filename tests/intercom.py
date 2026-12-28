@@ -174,11 +174,11 @@ class Intercom(Native):
             caller.call("prompt", message="/intercom list")
             self.assertTrue(any("1 other live session" in str(e) for e in caller.events))
 
-    def test_disabled_print_and_classic_do_not_register(self):
+    def test_disabled_print_and_selective_plugins_do_not_register(self):
         self.cli("--mode", "json", "test")
         self.assertFalse(self.sessions.exists())
         self.assertFalse(any(t["function"]["name"].startswith("session_") for t in self.requests[0][-1]["tools"]))
-        for args in (("--preset", "classic"), ("--no-plugin", "intercom"), ("--minimal",)):
+        for args in (("--plugins", "mcp,codemode"), ("--no-plugin", "intercom"), ("--minimal",)):
             with self.rpc(*args) as client:
                 self.assertNotIn("intercom", [c["name"] for c in client.call("get_commands")["commands"]])
                 client.call("prompt", message="normal")

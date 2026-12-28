@@ -21,7 +21,6 @@ class DocumentationTests(Harness):
         lab["baseUrl"] = self.url
         self.provider(lab)
         self.settings(settings)
-        self.env.pop("BPI_PRESET")
         self.expected_key = self.env["LAB_API_KEY"] = "from-configuration-example"
         self.base_args = ()
         self.cli("--no-session", "-p", "Which directory?")

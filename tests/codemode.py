@@ -11,6 +11,8 @@ from cli import Harness, ROOT
 
 
 class CodeMode(Harness):
+    pi_compat = True
+
     def script(self, code, *args, error=False):
         self.tool = ("codemode", {"code": code})
         result = self.cli("--mode", "json", "--tools", "+codemode", *args, "run the script")
@@ -50,7 +52,7 @@ class CodeMode(Harness):
         self.assertLessEqual(len(row["args"].encode("utf-16-le")) // 2, 200)
         self.assertEqual((self.cwd / "line.txt").read_text(), arg)
 
-        text = self.script('return (await tools.agent_start({agents:[{profile:"worker",task:"edit"}]})).outcome', "--preset", "cosmic")
+        text = self.script('return (await tools.agent_start({agents:[{profile:"worker",task:"edit"}]})).outcome', "--plugin", "subagents")
         self.assertIn("failed", text)
         row, = self.details["calls"]
         self.assertEqual(row["status"], "error")

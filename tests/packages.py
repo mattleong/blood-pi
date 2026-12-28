@@ -11,6 +11,8 @@ from cli import BIN, Harness
 
 
 class Packages(Harness):
+    pi_compat = True
+
     def setUp(self):
         super().setUp()
         self.pkg = self.dir / "resources"

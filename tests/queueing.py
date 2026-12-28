@@ -12,6 +12,8 @@ import terminal
 
 
 class QueuedInput(Harness):
+    pi_compat = True
+
     terminal = terminal.TerminalTests.terminal
 
     def setUp(self):
@@ -55,7 +57,7 @@ class QueuedInput(Harness):
 
     def test_native_commands_run_even_during_streaming_but_do_not_enter_the_queue(self):
         self.pause = True
-        with self.rpc("--no-session", "--preset", "cosmic") as rpc:
+        with self.rpc("--no-session", "--plugin", "background-task") as rpc:
             rpc.call("prompt", message="first")
             self.assertTrue(self.request_started.wait(2))
             for kind in ("steer", "follow_up"):

@@ -6,7 +6,6 @@ from cli import Harness, check_contract
 class Native(Harness):
     def setUp(self):
         super().setUp()
-        self.env.pop("BPI_PRESET", None)
         self.scripts = []
 
     def configure(self, plugin, data, project=False):

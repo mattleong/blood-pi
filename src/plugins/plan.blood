@@ -36,31 +36,14 @@ priv fn Id.mask(id: Id) -> u32 {
     }
 }
 
-@derive(Copy, Eq, std.Json)
-@std.Json(rename_all: "lowercase")
-pub enum Preset { Cosmic, Classic, Minimal }
-
-pub fn Preset.name(preset: Preset) -> str {
-    match preset { .Cosmic => "cosmic", .Classic => "classic", .Minimal => "minimal" }
-}
-
-pub fn Preset.parse(name: str) -> Preset fails { pi.Problem } {
-    match std.text.lower(name.trim()) {
-        "cosmic" => .Cosmic, "classic" => .Classic, "minimal" => .Minimal,
-        _ => fail pi.problem("Unknown preset '$name'. Expected cosmic, classic or minimal."),
-    }
-}
-
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Preferences {
     pub last_changelog_version: str = "",
-    pub preset: Preset = .Cosmic,
     pub plugins: Map<str, bool> = Map.new(),
 }
 
 pub struct Overrides {
-    pub preset: Option<Preset> = .None,
     pub only: Option<Vec<Id>> = .None,
     pub changes: Vec<(Id, bool)> = [],
 }
@@ -68,7 +51,6 @@ pub struct Overrides {
 /// Keep feature tests on the hot path allocation-free.
 @derive(Copy, Eq, std.Json)
 pub struct Plan {
-    pub preset: Preset,
     priv active: u32 = 0,
 }
 
@@ -79,31 +61,22 @@ pub fn Plan.set(mut plan: Plan, id: Id, enabled: bool) {
     else if plan.has(id) { plan.active = plan.active ^ id.mask() }
 }
 
-pub fn Plan.base(preset: Preset) -> Plan {
-    let plan = Plan { preset }
-    for id in all() {
-        let enabled = match preset {
-            .Cosmic => id != .DirectoryModels,
-            .Classic => id is .Mcp | .CodeMode | .Llama,
-            .Minimal => false,
-        }
-        plan.set(id, enabled)
-    }
+/// Cosmic is the single default. Explicit lists replace configured
+/// contributions without changing the terminal layout.
+pub fn Plan.base() -> Plan {
+    let plan = Plan {}
+    for id in all() { plan.set(id, id != .DirectoryModels) }
     plan
 }
 
-/// Explicit CLI lists replace a preset, then per-invocation switches apply.
-/// Compatibility restrictions (--no-mcp, --no-extensions) always win.
-pub fn Plan.resolve(saved: Preferences, env: Option<str>, opts: pi.Options) -> Plan {
-    if opts.resources.no_extensions { return Plan.base(.Minimal) }
+pub fn Plan.resolve(saved: Preferences, opts: pi.Options) -> Plan {
+    if opts.resources.no_extensions { return Plan {} }
     let flags = opts.plugins
-    let selected = if env is .Some(name) { Preset.parse(name) ?? saved.preset } else { saved.preset }
-    let preset = flags.preset ?? selected
-    let plan = Plan.base(preset)
+    let plan = Plan {}
     if flags.only is .Some(ids) {
-        plan.active = 0
         for id in ids { plan.set(id, true) }
-    } else if flags.preset.is_none() && env.is_none() {
+    } else {
+        plan = Plan.base()
         for key in saved.plugins.keys_view() {
             let id = Id.parse(key) ?? continue
             plan.set(id, saved.plugins.get(key) ?? false)
@@ -115,7 +88,7 @@ pub fn Plan.resolve(saved: Preferences, env: Option<str>, opts: pi.Options) -> P
 }
 
 pub fn Plan.list(plan: Plan) -> str {
-    let text = "Built-in plugins · ${plan.preset.name()}\n"
+    let text = "Built-in plugins\n"
     for id in all() {
         let status = if plan.has(id) { "on " } else { "off" }
         text.push("$status  ${id.name()}\n")
@@ -126,7 +99,7 @@ pub fn Plan.list(plan: Plan) -> str {
 test "plugin names round trip and all capabilities can be disabled independently" {
     for plugin in all() {
         assert Id.parse(plugin.name())? == plugin
-        let plan = Plan.base(.Cosmic)
+        let plan = Plan.base()
         plan.set(plugin, false)
         for other in all() { assert plan.has(other) == (other != plugin && other != .DirectoryModels) }
         plan.set(plugin, true)
@@ -134,18 +107,15 @@ test "plugin names round trip and all capabilities can be disabled independently
     }
 }
 
-test "only, presets, and explicit restrictions have deterministic precedence" {
+test "saved plugins, selection and explicit restrictions have deterministic precedence" {
     let saved = Preferences {}
     saved.plugins.insert("ask-user", false)
-    assert !Plan.resolve(saved, .None, pi.Options {}).has(.AskUser)
+    assert !Plan.resolve(saved, pi.Options {}).has(.AskUser)
     let opts = pi.Options {}
-    opts.plugins.preset = .Some(.Classic)
-    let classic = Plan.resolve(saved, .None, opts)
-    assert !classic.has(.AskUser) && classic.has(.CodeMode)
     opts.plugins.only = .Some([.AskUser, .Mcp])
     opts.resources.no_mcp = true
-    let custom = Plan.resolve(saved, .None, opts)
+    let custom = Plan.resolve(saved, opts)
     assert custom.has(.AskUser) && !custom.has(.Mcp) && !custom.has(.CodeMode)
     opts.resources.no_extensions = true
-    assert Plan.resolve(saved, .None, opts) == Plan.base(.Minimal)
+    assert Plan.resolve(saved, opts) == Plan {}
 }

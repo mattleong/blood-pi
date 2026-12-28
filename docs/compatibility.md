@@ -17,18 +17,18 @@ Starting `bpi` does not copy or synchronize a Pi profile. If you already have a 
 
 For an individual conversation use `/export` with JSONL in Pi, then `/import` in blood pi. Use `bpi -c` to continue the most recent session for the current workspace. See [profiles and trust](configuration.md#profiles-and-trust) and [session storage](configuration.md#sessions-and-input) for details.
 
-## Pick a starting layout
+## Choose built-in features
+
+Blood Pi uses the Cosmic interface for every plugin selection. Regular and fullscreen terminal rendering remain available. The default selection includes the seven [native Cosmic workflows](cosmic.md). Directory models are opt-in with `--plugin directory-models`.
 
 ```sh
 bpi --offline --list-plugins
-bpi --preset classic
-bpi --preset classic --plugin subagents,ask-user
+bpi --plugins mcp,codemode,llama
+bpi --plugins subagents,ask-user
 bpi --minimal
 ```
 
-- **Cosmic** is the default. It includes the seven [native Cosmic workflows](cosmic.md). Directory models are opt-in with `--plugin directory-models`.
-- **Classic** uses the classic layout and keeps MCP, CodeMode and llama.cpp available. Use it to start with the Pi tool set.
-- **Minimal** starts with all optional plugins off. Add individual built-ins with `--plugin`. The compatibility flag `-ne` or `--no-extensions` keeps them off even if another flag enables one.
+Use `--minimal` to start with all optional plugins off, then add individual built-ins with `--plugin`. The compatibility flag `-ne` or `--no-extensions` keeps them off even if another flag enables one. Remove `--preset` from old shell aliases. Legacy `BPI_PRESET` and `bpi.preset` values are ignored. To retain a limited set of features, select them explicitly.
 
 The host accepts Pi resource packages for skills, prompts and themes. `-e` selects one for the current run. Existing extension entry points stay inactive. Public TypeScript and compiled Blood extensions, including the Rex side conversation, are deferred. The [Rex viewer integrations](tui.md#rex-and-other-terminals) work independently. [CodeMode](codemode.md) runs JavaScript in an isolated QuickJS worker. Only npm package operations consult `npmCommand`.
 

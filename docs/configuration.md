@@ -91,13 +91,14 @@ Trusted project settings overlay the global file. `/reload` keeps the last valid
   "retry": { "enabled": true, "maxRetries": 3 },
   "compaction": { "enabled": true, "reserveTokens": 8192, "keepRecentTokens": 10000 },
   "bpi": {
-    "preset": "cosmic",
     "plugins": { "directory-models": true, "intercom": false }
   }
 }
 ```
 
-Use `bpi --list-plugins` to see which plugins are enabled. A command-line preset replaces the saved feature selection. `BPI_PRESET` does the same for the environment. `--plugins` replaces the selection with a comma-separated list, then `--plugin` and `--no-plugin` apply explicit changes. `--no-mcp` disables MCP. `--no-extensions` is a compatibility switch that disables all optional built-ins.
+Use `bpi --list-plugins` to see which plugins are enabled. Use `bpi.plugins` for per-feature defaults. Every selection uses the Cosmic interface. `--plugins` replaces the selection with a comma-separated list, then `--plugin` and `--no-plugin` apply explicit changes. `--no-mcp` disables MCP. `--no-extensions` is a compatibility switch that disables all optional built-ins.
+
+The terminal groups consecutive routine tool calls by default. Set `"groupToolCalls": false` to keep each one visible. Set `"reducedMotion": true` to replace the animated working marker with a steady diamond. Both are top-level settings and take effect immediately when changed through `/settings`. See the [terminal guide](tui.md) for colors, shortcuts and the context inspector.
 
 ### Context, traffic and costs
 

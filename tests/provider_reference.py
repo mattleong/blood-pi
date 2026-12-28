@@ -45,7 +45,9 @@ def capture(binary, directory):
                 dst = directory / f"{suite.__name__}-{name}"
                 dst.mkdir()
                 os.environ["PI_CAPTURE"] = str(dst)
-                suite("test_" + name).debug()
+                case = suite("test_" + name)
+                case.pi_compat = True
+                case.debug()
                 if not list(dst.glob("*.json")):
                     raise AssertionError(f"No traces produced by {dst.name}")
 

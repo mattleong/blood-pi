@@ -130,7 +130,7 @@ class TreeTests(Harness):
             tty.send("\x1b")
             tty.wait("Reference image")
             tty.send("\x1b")
-            tty.wait("\x1b[43;1H\x1b[?7h")
+            tty.wait_editor(46)
 
     def test_incoming_response_is_saved_while_the_user_edits_a_summary_prompt(self):
         self.pause = True

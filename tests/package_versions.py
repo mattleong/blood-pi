@@ -7,6 +7,8 @@ import packages
 
 
 class PackageVersions(Harness):
+    pi_compat = True
+
     commands = packages.Packages.commands
     manage = packages.Packages.manage
 

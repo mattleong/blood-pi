@@ -70,7 +70,7 @@ def reference_version(binary):
 
 def interactive(binary, workspace, options):
     with tempfile.TemporaryDirectory(prefix="bpi-bench-") as tmp:
-        project, env = environment(Path(tmp).resolve(), workspace, preset=options.preset)
+        project, env = environment(Path(tmp).resolve(), workspace)
         result = {}
         for key in ("cold", "warm"):
             with terminal(binary, project, env, startup_timeout=120 if workspace else 30) as child:
@@ -133,7 +133,6 @@ def main():
     parser.add_argument("--lifecycles", type=int, default=1000)
     parser.add_argument("--heap", action="store_true",
                         help="also count live Darwin allocations during sharing and lifecycle recovery")
-    parser.add_argument("--preset", choices=["classic", "cosmic"])
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--idle", type=float, default=5, help="idle sampling interval in seconds")
     parser.add_argument("--settle", type=float, default=0,
@@ -158,8 +157,6 @@ def main():
         parser.error("--settle is a nonnegative delay for the sharing suite")
     if opt.deliveries < 1 or opt.lifecycles < 1:
         parser.error("Use positive delivery and lifecycle counts")
-    if "bpi" in opt.cases and opt.preset == "classic" and set(opt.suite) - {"startup"}:
-        parser.error("Agent measurements use the cosmic preset")
     requires_driver = "bpi" in opt.cases and (set(opt.suite) - {"startup", "ui-memory", "catalog", "catalog-agents"}
                          or ("ui-memory" in opt.suite and max(opt.sizes) > 32))
     if requires_driver:
@@ -169,7 +166,7 @@ def main():
     previous = json.loads(opt.baseline.read_text()) if opt.baseline else {}
     baseline = {key: recompute(case) for key, case in previous.get("cases", {}).items()}
     results = dict(schema=1, machine=host(opt.require_quiet), settings=dict(repeat=opt.repeat,
-                   idle_seconds=opt.idle, suite=opt.suite, preset=opt.preset, sizes=opt.sizes,
+                   idle_seconds=opt.idle, suite=opt.suite, sizes=opt.sizes,
                    ui_batch_size=opt.ui_batch_size,
                    deliveries=opt.deliveries, lifecycles=opt.lifecycles, strokes=opt.strokes, heap=opt.heap, settle=opt.settle),
                    cases={}, goals=GOALS, v2_goals=V2)
@@ -206,7 +203,7 @@ def main():
                     values.update(large.native(opt.driver))
             if "tui" in opt.suite:
                 values.update(render.suite(opt.driver if label == "bpi" else binary, workspace if label == "cosmic" else [],
-                                           opt.sizes, opt.strokes, label == "bpi", opt.preset, opt.ui_batch_size))
+                                           opt.sizes, opt.strokes, label == "bpi", opt.ui_batch_size))
             if "ui-memory" in opt.suite and label != "pi":
                 values.update(interactive_memory.suite(binary, workspace if label == "cosmic" else [],
                                                        opt.sizes, opt.idle, opt.driver, opt.ui_batch_size))

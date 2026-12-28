@@ -2,7 +2,7 @@
 
 The native MCP client can launch local stdio servers and connect to streamable HTTP endpoints. These are separate programs or services with their own permissions. A server can run commands, see the arguments passed to it, and return untrusted text. Review the server before enabling it.
 
-Use `/mcp` to inspect connection state and tools. Use `--no-mcp` to skip the client for a run. The classic and Cosmic presets include MCP. The minimal preset needs `--plugin mcp` and, for script-only exposure, `--plugin codemode`.
+Use `/mcp` to inspect connection state and tools. Use `--no-mcp` to skip the client for a run. MCP is enabled by default. When starting with `--minimal`, add `--plugin mcp` and, for script-only exposure, `--plugin codemode`.
 
 ## Configure a server
 
