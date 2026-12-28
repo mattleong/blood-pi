@@ -14,6 +14,7 @@ pub struct PaneMap {
 }
 
 pub struct Manager {
+    pub dashboard: bool = false,
     pub pointer: PaneMap = PaneMap {},
     pub selection: Selection,
     pub tree: Tree = Tree {},
@@ -48,7 +49,7 @@ pub fn Manager.inspect(m: Manager) -> Option<u64> {
     m.tree.rows[m.current].source
 }
 
-priv fn Manager.select(mut m: Manager, to: u64) {
+pub fn Manager.select(mut m: Manager, to: u64) {
     m.current = std.num.min(to, std.num.max(1, m.tree.rows.len()) - 1)
     let id = if m.tree.rows.is_empty() { "" } else { m.tree.rows[m.current].id.clone() }
     let assignment = if m.inspect() is .Some(i) { m.tree.items[i].assignment } else { 0 }
@@ -73,12 +74,32 @@ priv fn Manager.select(mut m: Manager, to: u64) {
     m.following = if m.inspect() is .Some(i) { m.tree.items[i].state == .Running && m.tree.items[i].can_follow() } else { false }
 }
 
-pub fn Manager.update(mut m: Manager, move items: Vec<Item>, focus: Option<Kind> = .None, initial: bool = false) {
+pub fn Manager.update(mut m: Manager, move items: Vec<Item>, focus: Option<Kind> = .None, initial: bool = false, open: str = "") {
+    if m.dashboard {
+        // A questionnaire belonging to a worker stays reachable here. The
+        // general Activity view owns unrelated tasks and session questions.
+        let owners: Set<str> = Set.new()
+        for item in items { if item.kind == .Agent { let _ = owners.insert(item.id.clone()) } }
+        items.retain { item => item.kind == .Agent || item.kind == .Question && owners.contains(item.parent) }
+        // A transient filter must never put the selection marker on a
+        // different recipient when the open agent changes state.
+        if m.conversation.is_some() && !m.filter.text.is_empty() &&
+            !items.any({ item => item.id == m.selection.id && item.matches(m.filter.text) }) {
+            m.reset_filter()
+        }
+    }
     m.tree = Tree.build(move items, m.filter.text)
     let target = m.selection.id.clone()
     if initial {
         m.tree.flatten(Set.new())
         target = m.tree.first(focus, m.selection.id)
+        if m.dashboard {
+            if !open.is_empty() && m.tree.index.contains(open) { target = open.clone() }
+            else if m.tree.counts.input == 0 {
+                if m.tree.index.contains(m.selection.id) { target = m.selection.id.clone() }
+                else if m.tree.items.find_index({ item => item.state == .Parent }) is .Some(i) { target = m.tree.items[i].id.clone() }
+            }
+        }
         if focus.is_some() || target != m.selection.id || m.tree.counts.input > 0 {
             m.selection.focus = ""
             m.tree.open_path(target, mut m.selection)
@@ -122,12 +143,17 @@ pub fn Manager.install(mut m: Manager, id: str, revision: u64, move detail: Deta
     m.detail = detail
 }
 
+priv fn Manager.awaits_reply(m: Manager, i: u64) -> bool {
+    let state = m.tree.items[i].state
+    state == .User || m.dashboard && state == .Parent
+}
+
 priv fn Manager.next_input(mut m: Manager) {
-    let start = if m.inspect() is .Some(i) && m.tree.items[i].state == .User { i + 1 } else { 0 }
+    let start = if m.inspect() is .Some(i) && m.awaits_reply(i) { i + 1 } else { 0 }
     let count = m.tree.items.len()
     for n in 0..count {
         let k = (start + n) % count
-        if m.tree.items[k].state != .User { continue }
+        if !m.awaits_reply(k) { continue }
         let id = m.tree.items[k].id.clone()
         if !m.tree.items[k].matches(m.filter.text) { m.reset_filter() }
         m.selection.focus = ""
@@ -218,6 +244,14 @@ pub fn Manager.key(mut m: Manager, input: pi.tui.Input, keys: pi.tui.Bindings, c
         }
         return .Continue
     }
+    if m.dashboard {
+        if keys.matches("tui.input.tab", raw) { m.toggle_sidebar(); return .Continue }
+        if key == "enter" && !m.details && !m.tree.rows.is_empty() { return m.open_row(m.current) }
+        if input is .Mouse(event) && event.button == .Left {
+            if m.toggle_hit(event.x, event.y) { m.toggle_sidebar(); return .Continue }
+            if m.sidebar_at(event.x, event.y) is .Some(i) { return m.open_row(i) }
+        }
+    }
     if input is .Mouse(event) {
         let map = m.pointer
         let list = event.x >= map.x && event.x < map.x + map.width &&
@@ -255,7 +289,16 @@ pub fn Manager.key(mut m: Manager, input: pi.tui.Input, keys: pi.tui.Bindings, c
         "G" | "end" => m.step(true, m.tree.rows.len() + m.max_scroll),
         "h" | "left" => m.collapse(true, false),
         "l" | "right" | "enter" => m.collapse(false, key == "enter"),
-        "t" => { if m.inspect().is_some() { m.technical = !m.technical } },
+        "t" => {
+            if m.inspect().is_some() {
+                m.technical = !m.technical
+                if m.dashboard {
+                    if m.single { m.details = true }
+                    m.offset = 0
+                    m.following = false
+                }
+            }
+        },
         "r" => m.revision = std.u64.MAX,
         "f" => {
             if m.inspect() is .Some(i) && m.tree.items[i].can_follow() {

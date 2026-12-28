@@ -5,11 +5,134 @@ import threading
 import unittest
 
 import terminal
+from interaction import click, row_of
 from subagents import Tree, content, launch, start
 
 
 class Activity(Tree):
     terminal = terminal.TerminalTests.terminal
+
+    def test_click_live_agent_opens_its_conversation_without_consuming_main_draft(self):
+        self.scripts = [start(launch(name="Editor"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which file?"}), None]
+        with self.terminal("--no-session", "--approve", columns=108) as tty:
+            tty.send("launch\r")
+            tty.wait("Editor asks: Which file?")
+            tty.wait("waiting for reply")
+            tty.send("main draft")
+            tty.wait("main draft")
+            tty.send(click(4, row_of(tty, "waiting for reply", history=True)))
+            tty.wait("Main › Editor")
+            tty.wait("Enter reply")
+            tty.send("note.txt\r")
+            tty.wait("completed")
+            self.assertIn("Parent reply: note.txt", content(self.children[-1]))
+            tty.send(click(5, 2))
+            tty.wait("main draft")
+            tty.send("\x15")  # Leave an empty prompt so Ctrl+D can exit.
+
+    def test_dashboard_switches_live_recipients_and_preserves_each_draft(self):
+        def ask(_peer, req):
+            branch = "alpha" if "first task" in content(req) else "beta"
+            return "agent_contact_parent", {"kind": "question", "message": f"Continue {branch}?"}
+
+        self.scripts = [start(launch(name="Alpha", task="first task"), launch(name="Beta", task="second task"))]
+        self.child_steps = [ask, ask]
+        with self.terminal("--no-session", "--approve", columns=104, rows=32) as tty:
+            tty.send("launch both\r")
+            tty.wait("Continue alpha?")
+            tty.wait("Continue beta?")
+            tty.send("/subagents\r")
+            tty.wait("Main › Alpha")
+            tty.send("\r")
+            tty.wait("Enter reply")
+            tty.send("first draft")
+            tty.wait("first draft")
+            tty.send("\t")
+            tty.wait("› Agents")
+            tty.wait("first draft")
+            tty.send("\x1b[1;3B")  # Alt+Down while collapsed
+            tty.wait("Main › Beta")
+            tty.send("second draft")
+            tty.wait("second draft")
+            tty.send("\t")
+            tty.wait("blood pi")
+            tty.send(click(6, 3))  # Alpha in the sidebar
+            tty.wait("Main › Alpha")
+            tty.wait("first draft")
+            tty.send("\r")
+            tty.wait("completed")
+            self.assertIn("Parent reply: first draft", content(self.children[-1]))
+            self.assertIn("first task", content(self.children[-1]))
+            tty.send("\x1b[1;3A")
+            tty.wait("Main › Beta")
+            tty.wait("second draft")
+            tty.send("\r")
+            tty.wait("completed")
+            self.assertIn("Parent reply: second draft", content(self.children[-1]))
+            self.assertIn("second task", content(self.children[-1]))
+            tty.send(click(6, 2))  # Main
+            tty.wait("Done ✓")
+
+    def test_sidebar_reflows_around_a_live_editor_and_restores_after_resize(self):
+        self.scripts = [start(launch(name="Scout"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Branch?"}), None]
+        with self.terminal("--no-session", "--approve", columns=80) as tty:
+            tty.send("start\r")
+            tty.wait("Branch?")
+            tty.send("/subagents\r")
+            tty.wait("Main › Scout")
+            tty.send(click(6, 3))
+            tty.wait("Enter reply")
+            tty.send("trnk")
+            tty.wait("trnk")
+            tty.send(click(31, 26) + "u")
+            tty.wait("trunk")
+            tty.resize(48, 19)
+            tty.wait("› Agents")
+            tty.wait("trunk")
+            tty.send("\t")
+            tty.wait("◆ Main")
+            tty.send("\r")
+            tty.wait("trunk")
+            tty.resize(100, 32)
+            tty.wait("◆ Main")
+            tty.wait("trunk")
+            tty.send("\r")
+            tty.wait("completed")
+            self.assertIn("Parent reply: trunk", content(self.children[-1]))
+            tty.send("\x1b")
+            tty.wait("Activity")
+            tty.send("q")
+
+    def test_filtered_conversation_keeps_its_recipient_when_the_run_finishes(self):
+        self.scripts = [start(launch(name="Scout"))]
+        self.wait_children = True
+        with self.terminal("--no-session", "--approve", columns=105) as tty:
+            tty.send("inspect\r")
+            tty.wait("Scout")
+            self.assertTrue(self.arrived.wait(2))
+            tty.send("/subagents\r")
+            tty.wait("Main › Scout")
+            tty.send("/running\r")
+            tty.wait("1 match")
+            tty.send("\r")
+            tty.wait("Enter message")
+            tty.send("quietly check the tests")
+            tty.wait("quietly check the tests")
+            self.release.set()
+            tty.wait("Enter resume")
+            tty.send(click(23, 1))
+            tty.wait("› Agents")
+            tty.send(click(3, 1))
+            tty.wait("› ✓ Scout")
+            tty.wait("quietly check the tests")
+            tty.send("\r")
+            tty.wait("Agent changed")
+            self.assertEqual(len(self.children), 1)
+            tty.send("\x1b")
+            tty.wait("Activity")
+            tty.send("q")
 
     def test_live_wait_tracks_child_without_opening_activity(self):
         self.wait_children = True

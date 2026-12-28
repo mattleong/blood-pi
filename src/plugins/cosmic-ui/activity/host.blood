@@ -1,16 +1,16 @@
 namespace pi
 
-priv fn activity_items(a: Agent, brief: bool = false) -> Vec<activity.Item> needs { Runtime } {
+priv fn activity_items(a: Agent, brief: bool = false, dashboard: bool = false) -> Vec<activity.Item> needs { Runtime } {
     let items: Vec<activity.Item> = []
     if !a.native.questions.entries.is_empty() { a.native.questions.activity(a.session.header.id, mut items) }
     if a.native.agents.started {
         let runs = agents.Supervisor.activities(a.native.caller.root, brief)
         items.append_move(move runs.items)
-        if a.config.plugins.has(.BackgroundTask) && !background.Tasks.empty() {
+        if !dashboard && a.config.plugins.has(.BackgroundTask) && !background.Tasks.empty() {
             for (session, parent) in runs.sessions { items.append_move(background.Tasks.items(session, parent)) }
         }
     }
-    if a.native.tasks.started() { items.append_move(background.Tasks.items(a.session.header.id, "")) }
+    if !dashboard && a.native.tasks.started() { items.append_move(background.Tasks.items(a.session.header.id, "")) }
     items
 }
 
@@ -44,11 +44,16 @@ priv fn activity_action(mut a: Agent, mut manager: activity.Manager, target: act
     "Unavailable action."
 }
 
-priv fn manage_activity(mut a: Agent, focus: Option<activity.Kind> = .None) needs { Runtime, Display } fails { Problem } {
+priv fn manage_activity(mut a: Agent, focus: Option<activity.Kind> = .None, open: str = "") needs { Runtime, Display } fails { Problem } {
     // /tasks and /subagents can borrow this view without installing a
     // footer, a persistent widget, or the general /activity command.
-    let view = activity.Manager { selection: std.mem.replace(mut a.native.activity, activity.Selection {}) }
-    view.update(activity_items(a), focus, true)
+    let view = activity.Manager { dashboard: focus == .Some(.Agent), selection: std.mem.replace(mut a.native.activity, activity.Selection {}) }
+    view.update(activity_items(a, false, view.dashboard), focus, true, open)
+    if !open.is_empty() {
+        if view.selection.id == open && view.open_row(view.current) is .Invoke(target) {
+            view.message = activity_action(mut a, mut view, target) catch { e => e.message }
+        } else { view.message = "The selected agent is no longer available." }
+    }
     a.native.manager = .Some(std.Box.new(move view))
     Display.show_activity(true)
     step_activity(mut a, 0)?
@@ -68,19 +73,12 @@ priv fn close_activity(mut a: Agent) needs { Display } {
 priv fn step_activity(mut a: Agent, wait: u64) needs { Runtime, Display } fails { Problem } {
     let active = std.mem.take(mut a.native.manager) ?? return
     let view = active.take()
-    if view.conversation.is_some() {
-        step_conversation(mut a, mut view, std.num.min(85, wait)) catch {
-            e => { Display.show_activity(false); fail e },
-        }
-        a.native.manager = .Some(std.Box.new(move view))
-        if a.shutting_down || a.native.questions.visible().is_some() { close_activity(mut a) }
-        return
-    }
     let now = std.sys.Clock.now()
     let paint = now >= view.refresh_at
-    if paint {
-        view.update(activity_items(a))
-        if view.inspect() is .Some(i) {
+    let reading = view.conversation.is_some()
+    if paint && (!reading || view.dashboard) {
+        view.update(activity_items(a, false, view.dashboard))
+        if !reading && view.inspect() is .Some(i) {
             let item = view.tree.items[i]
             if view.needs_detail(item) {
                 let detail = activity_detail(a, item)
@@ -89,8 +87,14 @@ priv fn step_activity(mut a: Agent, wait: u64) needs { Runtime, Display } fails 
         }
         view.refresh_at = now + 85_000_000
     }
-    let decision = Display.activity(mut view, wait, paint) catch {
-        e => { Display.show_activity(false); fail e },
+    let decision = if reading {
+        step_conversation(mut a, mut view, std.num.min(85, wait), paint) catch {
+            e => { Display.show_activity(false); fail e },
+        }
+    } else {
+        Display.activity(mut view, wait, paint) catch {
+            e => { Display.show_activity(false); fail e },
+        }
     }
     match move decision {
         .Close => {

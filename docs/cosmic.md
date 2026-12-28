@@ -23,6 +23,24 @@ A row's available actions depend on its state. Read the confirmation before stop
 
 In fullscreen, click a row to focus it. Scroll over the list to move between items or over the detail pane to read more. Esc closes the current help, filter or detail view before leaving Activity.
 
+### Work with a subagent
+
+Open `/subagents` for the agent tree and inspector. A single line shows each agent’s name, status and nesting. A question mark means a questionnaire needs your input. An ellipsis means the agent is waiting on its parent. Press `w` to cycle through both kinds of requests. The dashboard includes questionnaires attached to agents. Use `/activity` for the full list of questions and background tasks.
+
+| Key | In the dashboard |
+|---|---|
+| ↑ ↓ | Select an agent and preview its assignment, recent activity and results |
+| Enter or o | Open the selected agent’s live conversation |
+| t | Toggle technical details, including the workspace and write access |
+| Tab | Hide or show the 25-column sidebar |
+| Option+↑ ↓ on macOS, Alt+↑ ↓ elsewhere | Switch agents while in a conversation |
+| Esc | Leave a conversation without stopping the agent |
+| q | Return to the main conversation from the inspector |
+
+In fullscreen, click an agent in the sidebar or in the live activity rows above the main prompt to open its conversation. Click the sidebar header to collapse it, **Agents** to reopen it, or **Main** to return to your original prompt. Below 70 columns the list and conversation use separate screens. Tab returns to the list from a conversation.
+
+Type into the selected agent’s editor and press Enter to send guidance, answer its question or resume a resumable agent. Each agent keeps its unsent text while you switch. If the assignment changes while you type, check the draft before pressing Enter again. A reply uses the existing worker and its permissions. You can still expand tool output with Ctrl+O and toggle thinking with Ctrl+T.
+
 The working row summarizes ongoing activity. The footer adjusts to the available columns. `/cosmic-ui settings` opens the footer editor. Try `/cosmic-ui settings density compact` or `/cosmic-ui settings branch off`. Choose `auto` for responsive density. The settings file is `extensions/pi-cosmic-ui.json`. Disabling the custom footer leaves the other features available.
 
 ## Answer a question

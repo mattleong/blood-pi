@@ -18,6 +18,7 @@
 - In fullscreen, click picker rows or right-click text to copy or quote it.
 - Follow progress in the working row. Expand grouped tool calls with Ctrl+O.
 - Use `/activity` to manage delegated agents, background tasks, and questions.
+- Open `/subagents` to switch between live agent conversations. Tab hides the compact sidebar. Each agent keeps its own draft.
 - Inspect nested tool previews and review changes in isolated Git worktrees.
 - Configure OpenAI tiers, usage and image tools. Choose models per directory.
 - Message local sessions with Intercom. Use `/intercom receive off` to opt out.

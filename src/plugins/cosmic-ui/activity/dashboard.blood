@@ -1,0 +1,250 @@
+namespace pi.activity
+
+/// The inspector and live conversation use the same folded, filtered tree.
+/// The section heading doubles as the way back to the main conversation.
+priv const SIDEBAR: u64 = 25
+priv const SPLIT_AT: u64 = 70
+
+pub enum ConversationInput { Edit { action: pi.agents.ViewAction }, Navigate { decision: Decision } }
+
+pub fn Manager.chat_size(m: Manager, size: pi.tui.Size) -> pi.tui.Size {
+    if !m.dashboard { return size }
+    .{ columns: size.columns - m.sidebar_width(size.columns, true), rows: size.rows }
+}
+
+pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.tui.Theme,
+                          size: pi.tui.Size, hardware: bool, keys: pi.tui.Bindings) -> pi.tui.Frame {
+    if !m.dashboard { return view.frame(theme, size, hardware, keys) }
+    m.pointer = PaneMap {}
+    m.single = size.columns < SPLIT_AT
+    let pane = m.chat_size(size)
+    let width = size.columns - pane.columns
+    let prefix = if width > 0 { "" } else { "› Agents  │  " }
+    let path = if m.tree.index.get_view(view.card.id) is .Some(i) { trail(m, i) } else { view.card.name.clone() }
+    let back = keys.hint("tui.select.cancel", if m.single { "back" } else { "details" })
+    let spare = remaining(pane.columns, pi.tui.width(back) + 2)
+    let heading = if pi.tui.width(path) + pi.tui.width(prefix) + 1 <= spare { path } else { pi.tui.line(view.card.name) }
+    let waiting = if view.card.state == .WaitingForParent && m.tree.index.get_view(view.card.id) is .Some(i) {
+        m.waiting_on(m.tree.items[i])
+    } else { "" }
+    let body = view.frame(theme, pane, hardware, keys, "$prefix$heading", waiting)
+    if size.rows > 3 && spare >= pi.tui.width(heading) + pi.tui.width(prefix) + 1 && !back.is_empty() {
+        body.rows[0] = "${contained(body.rows[0], spare + 1)}${theme.paint("muted", back)}"
+        m.pointer.detail_x = width + spare + 1
+    }
+    m.with_sidebar(theme, width, size, move body)
+}
+
+pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tui.Input, keys: pi.tui.Bindings)
+    -> ConversationInput needs { pi.tui.Dictionary } {
+    if m.dashboard {
+        let key = input.name()
+        let mouse = if input is .Mouse(e) && e.button == .Left { m.toggle_hit(e.x, e.y) } else { false }
+        if mouse || keys.matches("tui.input.tab", key) {
+            if m.single {
+                m.selection.sidebar_hidden = false
+                m.details = false
+                return .Navigate(.Continue)
+            }
+            m.toggle_sidebar()
+            view.dirty = true
+            return .Edit(.Continue)
+        }
+        if input is .Mouse(e) {
+            if e.x < m.pointer.width {
+                if e.button == .Left && m.sidebar_at(e.x, e.y) is .Some(i) && m.tree.rows[i].id != view.card.id {
+                    return .Navigate(m.open_row(i))
+                }
+                return .Edit(.Continue)
+            }
+            if e.button == .Left {
+                if e.y == 0 && m.pointer.detail_x != 0 && e.x >= m.pointer.detail_x { return .Edit(.Close) }
+                view.point(e.x - m.pointer.width, e.y)
+                return .Edit(.Continue)
+            }
+        }
+        if key is "alt+up" | "alt+down" {
+            let n = m.tree.rows.len()
+            for delta in 1..n {
+                let i = (m.current + if key == "alt+down" { delta } else { n - delta }) % n
+                if m.tree.rows[i].source is .Some(j) && m.tree.items[j].kind == .Agent {
+                    return .Navigate(m.open_row(i))
+                }
+            }
+            return .Edit(.Continue)
+        }
+    }
+    .Edit(view.handle(input, keys))
+}
+
+priv fn Manager.sidebar_width(m: Manager, columns: u64, chat: bool) -> u64 {
+    if m.selection.sidebar_hidden { return 0 }
+    if columns >= SPLIT_AT { return SIDEBAR }
+    if chat || m.details { 0 } else { columns }
+}
+
+pub fn Manager.toggle_sidebar(mut m: Manager) {
+    if m.single && m.details {
+        m.details = false
+        m.selection.sidebar_hidden = false
+    } else { m.selection.sidebar_hidden = !m.selection.sidebar_hidden }
+}
+
+pub fn Manager.toggle_hit(m: Manager, x: u64, y: u64) -> bool {
+    y == 0 && if m.pointer.width == 0 { x < 9 } else { x < m.pointer.width }
+}
+
+pub fn Manager.sidebar_at(m: Manager, x: u64, y: u64) -> Option<u64> {
+    let map = m.pointer
+    if x >= map.width || y < map.y || y >= map.y + map.list.len() { return .None }
+    .Some(map.list[y - map.y])
+}
+
+pub fn Manager.open_row(mut m: Manager, index: u64) -> Decision {
+    if index >= m.tree.rows.len() { return .Continue }
+    if m.tree.rows[index].source.is_none() { return .Close }
+    m.select(index)
+    m.details = false
+    let row = m.tree.rows[index]
+    if m.tree.target(row, "o") is .Some(target) { return .Invoke(move target) }
+    m.details = true
+    .Continue
+}
+
+pub fn Manager.waiting_on(m: Manager, item: Item) -> str {
+    if item.parent.is_empty() { return "waiting on Main" }
+    let parent = m.tree.index.get(item.parent) ?? return "waiting on parent"
+    "waiting on ${pi.tui.line(m.tree.items[parent].title)}"
+}
+
+priv fn Manager.agent_line(m: Manager, i: u64, theme: pi.tui.Theme, width: u64) -> str {
+    let row = m.tree.rows[i]
+    let selected = i == m.current
+    let label = if row.source is .Some(n) {
+        let item = m.tree.items[n]
+        let mark = item.state.glyph()
+        let role = match item.state {
+            .Running => "uiValue", .Parent => "accent", _ => item.state.role(),
+        }
+        let branch = guide(row.trail, width / 2, if row.folded { "▸" } else { "" })
+        let room = remaining(width, pi.tui.width(branch) + 4)
+        let name = shortened(pi.tui.line(item.title), room)
+        let ink = if selected { "accent" } else if row.history { "muted" } else { "text" }
+        "${theme.paint("dim", branch)}${theme.paint(role, mark)} ${theme.paint(ink, name)}"
+    } else { theme.paint("accent", "◆ Main") }
+    let cursor = if selected { theme.paint("accent", "› ") } else { "  " }
+    let line = contained("$cursor$label", width)
+    if !selected { return line }
+    "${pi.tui.BOLD}${theme.background("selectedBg", line)}${pi.tui.RESET}"
+}
+
+/// Compose with the actual rendered editor. Column offsets also apply to
+/// images and the hardware cursor, never to the editor's wrapping width.
+priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, size: pi.tui.Size, move body: pi.tui.Frame) -> pi.tui.Frame {
+    m.pointer.width = width
+    m.pointer.list.clear()
+    if width == 0 { return body }
+    let split = width < size.columns
+    let cells = if split { width - 1 } else { width }
+    let height = remaining(size.rows, 1)
+    let count = m.tree.rows.len()
+    let start = std.num.min(remaining(count, height), remaining(m.current, height / 2))
+    let title = theme.paint("accent", " blood pi")
+    let toggle = theme.paint("muted", "‹ ")
+    let rail = if split { theme.paint("border", "│") } else { "" }
+    body.rows.reserve(remaining(size.rows, body.rows.len()))
+    while body.rows.len() < size.rows { body.rows.push("") }
+    for y in 0..size.rows {
+        let line = if y == 0 { "${contained(title, remaining(cells, 2))}$toggle" }
+            else if start + y <= count {
+                let i = start + y - 1
+                m.pointer.list.push(i)
+                m.agent_line(i, theme, cells)
+            } else { std.text.repeat(" ", cells) }
+        body.rows[y] = "$line$rail${body.rows[y]}"
+    }
+    if split { body.inset_left(width) }
+    body
+}
+
+priv fn dashboard_footer(m: Manager, theme: pi.tui.Theme, cells: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if m.filtering || m.pending.is_some() || !m.message.is_empty() {
+        let text = hint(m)
+        for span in pi.tui.wrap_ranges(text, cells) {
+            rows.push(theme.paint(if m.pending.is_some() { "warning" } else { "muted" }, " ${text[span.start..span.end]}"))
+        }
+        return rows
+    }
+    let labels: Vec<(str, str)> = []
+    if m.details { labels.push(("Esc", "Back")); labels.push(("↑↓", "Scroll")) }
+    else if !m.tree.rows.is_empty() { labels.push(("Enter", "Open")) }
+    labels.push(("Tab", "Sidebar"))
+    labels.push(("?", "Help"))
+    labels.push(("q", "Main"))
+    if m.inspect() is .Some(i) {
+        let item = m.tree.items[i]
+        for action in item.actions {
+            if action.key is "p" | "u" | "m" | "i" | "x" { labels.push((action.key.clone(), action.label.clone())) }
+        }
+        labels.push(("t", if m.technical { "Overview" } else { "Details" }))
+    }
+    let line = ""
+    let used: u64 = 0
+    for (key, label) in labels {
+        let n = pi.tui.width("$key $label") + 2
+        if used + n > cells && !line.is_empty() {
+            rows.push(move line)
+            line = ""
+            used = 0
+        }
+        if n > cells { continue }
+        line.push(" ${theme.paint("accent", key)} ${theme.paint("muted", label)} ")
+        used += n
+    }
+    if !line.is_empty() { rows.push(move line) }
+    rows
+}
+
+pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui.Size, now: u64) -> pi.tui.Frame {
+    m.single = size.columns < SPLIT_AT
+    let width = m.sidebar_width(size.columns, false)
+    let height = size.rows
+    let rows: Vec<str> = []
+    if width == size.columns {
+        m.page = height - 2
+        let list = m.with_sidebar(theme, width, .{ columns: width, rows: height - 1 }, pi.tui.Frame {})
+        let prompt = if m.filtering || m.pending.is_some() || !m.message.is_empty() { hint(m) }
+            else if m.tree.rows.is_empty() { if m.filter.text.is_empty() { "No subagents · q Main" } else { "No matches · Esc Clear" } }
+            else if width < 35 { "Enter Open · ? Help" }
+            else { "Enter Open · → Inspect · ? Help" }
+        list.rows.push(theme.paint(if m.pending.is_some() { "warning" } else { "muted" }, pi.tui.clip(prompt, width)))
+        return list
+    }
+    let cells = size.columns - width - 2
+    let toggle = if width == 0 { "› Agents  │  " } else { "" }
+    let heading = "${toggle}Activity · Subagents"
+    if !m.filter.text.is_empty() { heading.push(" · ${m.tree.matches} matches") }
+    if !m.selection.focus.is_empty() { heading.push(" · focused") }
+    rows.push(theme.paint("muted", " ${pi.tui.clip(heading, cells)}"))
+    let footer = dashboard_footer(m, theme, cells)
+    footer.truncate(std.num.min(footer.len(), std.num.max(1, height / 4)))
+    let space = height - footer.len() - 2
+    m.page = space
+    m.pointer = PaneMap { detail_x: width, detail_y: 1, detail_width: cells + 2, detail_height: space }
+    let preview: Vec<str> = if m.tree.rows.is_empty() {
+        [if m.filter.text.is_empty() { "No subagents in this session." } else { "No matches. Press Esc to clear the filter." }]
+    } else { detail_rows(m, theme, cells, now) }
+    m.max_scroll = remaining(preview.len(), space)
+    m.offset = if m.following { m.max_scroll } else { std.num.min(m.offset, m.max_scroll) }
+    for i in 0..space {
+        let line = preview.get(m.offset + i) ?? ""
+        rows.push(" $line")
+    }
+    if m.inspect() is .Some(index) && m.tree.items[index].state == .Failed {
+        let _ = m.selection.seen.insert(m.tree.items[index].inspection())
+    }
+    rows.push(theme.paint("border", " ${std.text.repeat("─", cells)}"))
+    rows.append_move(move footer)
+    m.with_sidebar(theme, width, size, pi.tui.Frame { rows })
+}
