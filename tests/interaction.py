@@ -26,6 +26,10 @@ def click(x, y, button=0):
     return f"\x1b[<{button};{x};{y}M\x1b[<{button};{x};{y}m"
 
 
+def hover(x, y):
+    return f"\x1b[<35;{x};{y}M"
+
+
 class Interaction(Harness):
     terminal = terminal.TerminalTests.terminal
     executable = clipboard.PasteTests.executable
@@ -104,6 +108,84 @@ class Interaction(Harness):
             tty.wait("Done ✓")
         self.assertEqual(self.content(), [{"type": "text", "text": "A界BC"}])
 
+    def test_hover_is_transient_and_does_not_change_the_draft(self):
+        self.env["PI_IMAGE_PROTOCOL"] = "kitty"
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            self.assertNotIn(b"\x1b[?1003h", tty.log)
+            tty.send("Review\x16")
+            row = row_of(tty, "Image 1")
+            tty.wait("\x1b[?1003h")
+            tty.wait("\x1b_Ga=p")
+            tty.send(hover(5, row + 1) + hover(8, row + 2))
+            tty.wait("▼")
+            tty.wait(",p=2,q=2,C=1")
+            self.assertNotIn(b"\x1b_Ga=t", tty.log[tty.start:])
+            tty.send(hover(10, row + 3) + hover(1, 1))
+            tty.wait(",p=2,q=2;")
+            tty.send(hover(9, row + 2))
+            tty.wait("▼")
+            tty.send("\x1b")
+            tty.wait(",p=2,q=2;")
+            tty.send(hover(11, row + 2))
+            tty.wait("▼")
+            tty.send(" this\r")
+            tty.wait("\x1b[?1003l\x1b[?1002h")
+            tty.wait("Done ✓")
+        text, image = self.content()
+        self.assertEqual(text["text"], "Review this")
+        self.assertEqual(image["type"], "image_url")
+
+    def test_hover_switches_cards_and_closes_on_resize_or_blur(self):
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send("\x16")
+            tty.wait("Image 1")
+            self.image.write_bytes(attachments.bitmap())
+            tty.send("\x16")
+            row = row_of(tty, "Image 2")
+            tty.send(hover(9, row + 1))
+            tty.wait("╭─ Image 1 ")
+            tty.send(hover(30, row + 1))
+            tty.wait("╭─ Image 2 ")
+            tty.send("\x1b[O")
+            tty.wait(",p=3,q=2;")
+            tty.send("\x1b[I" + hover(9, row + 1))
+            tty.wait("╭─ Image 1 ")
+            tty.wait(",p=3,q=2,C=1")
+            tty.resize(38, 25)
+            tty.wait("2/2")
+            self.assertNotIn("▼".encode(), tty.log[tty.start:])
+            row = row_of(tty, "Image 2")
+            tty.send(hover(9, row + 1))
+            tty.wait("╭─ Image 2 ")
+            tty.send(click(19, row))
+            tty.wait("Image 1")
+            self.assertFalse(self.requests)
+            tty.send("\x03")
+            tty.wait("\x1b[?1003l")
+
+    def test_iterm_hover_during_streaming_restores_updated_transcript(self):
+        self.env["PI_IMAGE_PROTOCOL"] = "iterm2"
+        self.env["PI_PROGRAM_STATUS"] = "1"
+        self.pause = True
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send("first\r")
+            tty.until(self.request_started.is_set, "stream request")
+            tty.send("draft\x16")
+            row = row_of(tty, "Image 1")
+            tty.wait("File=inline=1;")
+            tty.send(hover(8, row + 1))
+            tty.wait("▼")
+            tty.wait("File=inline=1;")
+            self.release.set()
+            tty.wait("\x1b]7501;state=done:app=bpi")
+            tty.send(hover(1, 1))
+            tty.wait("Done ✓")
+            tty.send("\r")
+            tty.until(lambda: len(self.requests) == 2, "draft with attachment")
+            tty.wait("Done ✓")
+        self.assertEqual(self.content(1)[0]["text"], "draft")
+        self.assertEqual(len(self.content(1)), 2)
+
     def test_regular_and_fullscreen_preview_protocols(self):
         for mode in ("regular", "fullscreen"):
             for protocol in ("kitty", "iterm2", "none"):
@@ -113,6 +195,8 @@ class Interaction(Harness):
                         tty.send("\x16")
                         tty.wait("Image 1")
                         tty.wait("F2 manage")
+                        self.assertEqual(b"\x1b[?1003h" in tty.log,
+                                         mode == "fullscreen" and protocol != "none")
                         if protocol == "kitty":
                             tty.wait("\x1b_Ga=p")
                         elif protocol == "iterm2":

@@ -45,6 +45,8 @@ When a terminal turns Shift+Enter into an ordinary Enter, end a line with a back
 
 Copy an image and press Ctrl+V. A card appears above your text. Paste again to add another image. Terminals that support Kitty or iTerm2 graphics show a thumbnail when there's room. Other terminals show a compact label. On macOS you can also copy image files in Finder. Mixed selections insert paths on separate lines. In shell mode, copied paths are quoted as individual arguments.
 
+In fullscreen, hover over a thumbnail to see a larger preview above its card. Move away or press Esc to dismiss it. Typing continues in your draft. The preview needs a terminal that reports pointer movement and enough space above the card to enlarge the image.
+
 - Click **×** to remove a picture in fullscreen. Click the card or press F2 (`app.attachments`) to focus it. Backspace at the beginning of the draft focuses the last card.
 - Move with Left and Right or Tab and Shift+Tab. Delete or Backspace removes the focused image. Esc or Enter returns to the editor.
 - Press Enter in the editor to send with or without text. For a model that accepts images, bpi submits the original through the usual image resizing and validation steps. For text-only models the strip says **Sends as file path**. In that case bpi writes owner-only temporary files on submission and sends their paths.
