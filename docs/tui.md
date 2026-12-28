@@ -43,7 +43,11 @@ When a terminal turns Shift+Enter into an ordinary Enter, end a line with a back
 
 ### Attach images
 
-Copy an image and press Ctrl+V. A card appears above your text. Paste again to add another image. Terminals that support Kitty or iTerm2 graphics show a thumbnail when there's room. Other terminals show a compact label. On macOS you can also copy image files in Finder. Mixed selections insert paths on separate lines. In shell mode, copied paths are quoted as individual arguments.
+Drop one or more image files into the terminal, or copy an image and press Ctrl+V. A card appears above your text for each image. Terminals that support Kitty or iTerm2 graphics show thumbnails when there's room. Other terminals show compact labels.
+
+Terminals usually send drops as pasted paths. Pasting just the absolute paths or local `file://` URLs of images also attaches them. A drop can contain up to 16 PNG, JPEG, WebP, GIF or BMP files totaling at most 64 MiB. The files must be readable on the machine running bpi. Mixed drops, unreadable paths, paths inside prose and drops into shell or slash commands stay as text.
+
+On macOS you can also copy files in Finder and press Ctrl+V. Mixed Finder selections insert paths on separate lines. In shell mode, copied paths are quoted as individual arguments.
 
 In fullscreen, hover over a thumbnail to see a larger preview above its card. Move away or press Esc to dismiss it. Typing continues in your draft. The preview needs a terminal that reports pointer movement and enough space above the card to enlarge the image.
 

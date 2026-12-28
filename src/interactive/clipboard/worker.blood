@@ -1,16 +1,21 @@
 namespace pi.clipboard
 
+pub enum Plan {
+    Clipboard(Vec<Query>),
+    Drop { paths: Vec<str>, text: str },
+}
+
 /// One editor owns a paste. A new request or session invalidates an old
 /// reply even if the system process is still finishing.
 priv struct Slot {
     generation: u64 = 0,
-    pending: Vec<Query> = [],
+    pending: Option<Plan> = .None,
     completed: Option<Content> = .None,
 }
 
 pub shareable service Reader {
-    fn start(move plan: Vec<Query>) -> u64
-    fn take(ticket: u64) -> Vec<Query>
+    fn start(move plan: Plan) -> u64
+    fn take(ticket: u64) -> Option<Plan>
     fn publish(ticket: u64, move content: Content)
     fn poll(ticket: u64) -> Option<Content>
     fn cancel(ticket: u64)
@@ -22,19 +27,19 @@ priv fn release(move slot: std.sync.Mutex<Slot>) { let _ = std.sync.Mutex.into_i
 pub layer Reader.Local: Reader needs { pi.kernel.Dispatcher } {
     let slot: std.sync.Mutex<Slot> = std.sync.Mutex.new<Slot>(Slot {})
     defer release(move slot)
-    fn start(move plan: Vec<Query>) -> u64 {
+    fn start(move plan: Plan) -> u64 {
         let ticket = slot.with { mut state =>
             state.generation += 1
-            state.pending = move plan
+            state.pending = .Some(move plan)
             state.completed = .None
             state.generation
         }
         pi.kernel.Dispatcher.schedule(.Clipboard(ticket))
         ticket
     }
-    fn take(ticket: u64) -> Vec<Query> {
+    fn take(ticket: u64) -> Option<Plan> {
         slot.with { mut state =>
-            if state.generation == ticket { std.mem.take(mut state.pending) } else { [] }
+            if state.generation == ticket { std.mem.take(mut state.pending) } else { .None }
         }
     }
     fn publish(ticket: u64, move content: Content) {
@@ -63,8 +68,12 @@ priv layer Request(ticket: u64): pi.Progress needs { Reader } {
 }
 
 pub fn worker(ticket: u64) needs { Reader, std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let plan = Reader.take(ticket) ?? return
     let value = provide { Request(ticket) } {
-        read(Reader.take(ticket)) catch { e => Content.Error(e.message.clone()) }
+        match move plan {
+            .Clipboard(queries) => read(move queries) catch { e => Content.Error(e.message.clone()) },
+            .Drop { paths, text } => selected_images(paths) ?? Content.Text(move text),
+        }
     }
     Reader.publish(ticket, move value)
 }

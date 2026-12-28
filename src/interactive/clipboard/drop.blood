@@ -1,0 +1,74 @@
+namespace pi.clipboard
+
+priv fn local_image(move name: str) -> Option<str> {
+    if name.starts_with("file://") {
+        let start: u64 = if name.starts_with("file:///") { 7 }
+            else if name.starts_with("file://localhost/") { 16 }
+            else { return .None }
+        if name.contains("?") || name.contains("#") { return .None }
+        let path = ""
+        std.enc.push_percent_decode(mut path, name[start..]) ?? return .None
+        name = move path
+    }
+    if image_path(name) { .Some(move name) } else { .None }
+}
+
+/// Terminals paste a list of file names, often quoted for a shell. Undo
+/// quoting only. Never expand expressions, execute a shell or fetch a URL.
+priv fn drop_line(line: str, mut paths: Vec<str>) -> bool {
+    // Some terminals send one literal path per line, including spaces.
+    if line.starts_with("/") && !line.contains("\\") && !line.contains(" /") &&
+        !line.contains(" '") && !line.contains(" \"") && !line.contains(" file://") && image_path(line) {
+        paths.push(line.clone())
+        return paths.len() <= MAX_FILES
+    }
+    let name = ""
+    let quote = std.text.Char(0)
+    let escaped = false
+    for c in line.chars() {
+        if escaped {
+            name.push_char(c)
+            escaped = false
+        } else if c == '\\' && quote != '\'' { escaped = true }
+        else if quote != 0 {
+            if c == quote { quote = std.text.Char(0) }
+            else { name.push_char(c) }
+        } else if c is '\'' | '"' { quote = c }
+        else if c is ' ' | '\t' {
+            if name.is_empty() { continue }
+            if paths.len() >= MAX_FILES { return false }
+            paths.push(local_image(std.mem.take(mut name)) ?? return false)
+        } else { name.push_char(c) }
+    }
+    if escaped || quote != 0 || name.is_empty() || paths.len() >= MAX_FILES { return false }
+    paths.push(local_image(move name) ?? return false)
+    true
+}
+
+/// Match the entire paste before asking the worker to open any files.
+pub fn dropped_paths(text: str) -> Option<Vec<str>> {
+    if text.len() > 65_536 { return .None }
+    let body = text.trim()
+    if body.is_empty() || !(body.byte(0) is '/' | '\'' | '"' | 'f') { return .None }
+    let paths: Vec<str> = []
+    for line in body.split("\n") {
+        if !drop_line(line.trim(), mut paths) { return .None }
+    }
+    .Some(move paths)
+}
+
+test "terminal image drops accept shell quoting, space escapes and local file URLs" {
+    let paths = dropped_paths(r#"'/tmp/it'\''s.png' "/tmp/二 2.JPG" /tmp/a\ \(1\).webp "#)
+    assert paths == .Some(["/tmp/it's.png", "/tmp/二 2.JPG", "/tmp/a (1).webp"])
+    assert dropped_paths("/tmp/Screenshot at 1.23 PM.png") == .Some(["/tmp/Screenshot at 1.23 PM.png"])
+    assert dropped_paths("file:///tmp/a%20b+%23.bmp\nfile://localhost/tmp/b.gif\n") ==
+        .Some(["/tmp/a b+#.bmp", "/tmp/b.gif"])
+}
+
+test "an ambiguous drop stays text and cannot silently attach a subset" {
+    for text in ["", "relative.png", "see /tmp/a.png", "/tmp/a.png\nmore", "/tmp/a.png /tmp/b.txt",
+                 "file://remote/x.jpg", "file:///x%00.jpg", "/tmp/x.png\x1b", "'/tmp/a.png", "/tmp/hi.png\\",
+                 "https://example.org/photo.jpg", std.text.repeat("/tmp/a.png ", 17)] {
+        assert dropped_paths(text).is_none()
+    }
+}

@@ -1,7 +1,9 @@
 """Terminal interaction checks with a private clipboard and loopback model."""
 import base64
 import json
+import os
 import re
+import shlex
 import sys
 import unittest
 
@@ -28,6 +30,10 @@ def click(x, y, button=0):
 
 def hover(x, y):
     return f"\x1b[<35;{x};{y}M"
+
+
+def drop(paths):
+    return f"\x1b[200~{paths}\x1b[201~"
 
 
 class Interaction(Harness):
@@ -107,6 +113,100 @@ class Interaction(Harness):
             tty.send(click(4, x) + "B\r")
             tty.wait("Done ✓")
         self.assertEqual(self.content(), [{"type": "text", "text": "A界BC"}])
+
+    def test_dropped_screenshot_previews_and_sends_the_original(self):
+        screenshot = self.cwd / "Screenshot 2026-12-27 at 9.22.16\u202fPM (猫).PNG"
+        screenshot.write_bytes(attachments.tile())
+        escaped = re.sub(r"([ ()])", r"\\\1", str(screenshot))
+        self.image.write_bytes(attachments.bitmap())  # A drop must not consult the clipboard.
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send("A界C\x1b[D" + drop(escaped + " "))
+            row = row_of(tty, "Image 1")
+            tty.wait("PNG 64×32")
+            tty.send(hover(8, row + 1))
+            tty.wait("▼")
+            self.assertFalse(self.requests)
+            screenshot.unlink()
+            tty.send("B\r")
+            tty.wait("Done ✓")
+        text, image = self.content()
+        self.assertEqual(text["text"], "A界BC")
+        self.assertEqual(base64.b64decode(image["image_url"]["url"].split(",")[1]), attachments.tile())
+
+    def test_batch_drop_and_file_url_are_ordered_before_enter(self):
+        first = self.cwd / "it's a screenshot.png"
+        first.write_bytes(attachments.tile())
+        second = self.cwd / "photo + #2.bmp"
+        second.write_bytes(attachments.bitmap())
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send(drop(shlex.quote(str(first)) + " " + second.as_uri()) + "compare\r")
+            tty.wait("Done ✓")
+            tty.send(drop(str(first)) + drop(second.as_uri()))
+            tty.wait("Image 2")
+            tty.send("\x1bOQ\x1b[3~")
+            tty.wait("Delete remove")
+            tty.send("\x1b")
+            tty.wait("F2 manage")
+            tty.send("\r")
+            tty.until(lambda: len(self.requests) == 2, "single remaining attachment")
+            tty.wait("Done ✓")
+        text, a, b = self.content()
+        self.assertIn("compare", text["text"])
+        self.assertNotIn("screenshot", text["text"])
+        self.assertEqual(base64.b64decode(a["image_url"]["url"].split(",")[1]), attachments.tile())
+        self.assertIn("data:image/png", b["image_url"]["url"])
+        self.assertEqual(self.content(1), [a])
+
+    def test_plain_drop_in_regular_mode_does_not_scan_typed_paths(self):
+        pic = self.cwd / "drag me.png"
+        pic.write_bytes(attachments.tile())
+        with self.terminal("--no-session", mode="regular", columns=256, model="lab/demo-alpha") as tty:
+            tty.send(str(pic).replace(" ", "\\ ") + " ")
+            tty.wait("PNG 64×32")
+            tty.send("review\r")
+            tty.wait("Done ✓")
+            tty.send("literally ")
+            tty.wait("literally")
+            tty.send(str(pic)[:-4])
+            tty.wait("drag me")
+            tty.send(".png\r")
+            tty.until(lambda: len(self.requests) == 2, "typed path")
+            tty.wait("Done ✓")
+        self.assertEqual(len(self.content()), 2)
+        self.assertEqual(self.content(1), [{"type": "text", "text": f"literally {pic}"}])
+
+    def test_non_image_and_mixed_drops_preserve_the_original_text(self):
+        pic = self.cwd / "tile.png"
+        pic.write_bytes(attachments.tile())
+        bad = self.cwd / "not a picture.png"
+        bad.write_text("actually plain text")
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            for i, source in enumerate([f"{pic} {self.cwd}/note.txt", f"{pic}\n{bad.as_uri()}",
+                                        f"see {pic}", f"{pic} and more", f"{pic} /missing.png",
+                                        f"https://example.org{pic}", f"file://remote{pic}"]):
+                tty.send("text " + drop(source) + "\r")
+                tty.until(lambda: len(self.requests) > i, "text fallback")
+                tty.wait("Done ✓")
+                self.assertEqual(self.content(i), [{"type": "text", "text": "text " + source}])
+            tty.send("!printf '%s' " + drop(str(pic)) + "\r")
+            tty.wait("tile.png")
+        self.assertNotIn(b"Image 1", tty.log)
+
+    def test_drop_requires_regular_files_within_the_image_budget(self):
+        fifo = self.cwd / "fifo.png"
+        os.mkfifo(fifo)
+        directory = self.cwd / "folder.png"
+        directory.mkdir()
+        large = self.cwd / "large.png"
+        with large.open("wb") as file:
+            file.write(attachments.tile())
+            file.truncate(64 * 1024 * 1024 + 1)
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            for i, path in enumerate([fifo, directory, large]):
+                tty.send("check " + drop(str(path)) + "\r")
+                tty.until(lambda: len(self.requests) > i, "file fallback")
+                tty.wait("Done ✓")
+                self.assertEqual(self.content(i), [{"type": "text", "text": f"check {path}"}])
 
     def test_hover_is_transient_and_does_not_change_the_draft(self):
         self.env["PI_IMAGE_PROTOCOL"] = "kitty"
