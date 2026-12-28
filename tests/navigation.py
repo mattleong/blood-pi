@@ -163,7 +163,7 @@ class TreeTests(Harness):
         self.settings({"compaction": {"keepRecentTokens": 1}})
         with self.terminal(*self.sessions, ready="Reference image", rows=55) as tty:
             tty.send("/compact\r")
-            self.assertTrue(self.request_started.wait(2))
+            tty.until(self.request_started.is_set, "compaction request", timeout=2)
             self.tree(tty)
             self.release.set()
             tty.wait("Context compacted.")

@@ -1006,23 +1006,26 @@ echo https://gist.github.com/example/abc
             tty.wait_editor()
 
     def test_live_followup_and_abort(self):
+        self.env["PI_PROGRAM_STATUS"] = "1"
         self.pause = True
         with self.terminal("--no-session") as tty:
             tty.send("first\r")
-            self.assertTrue(self.request_started.wait(3))
+            tty.until(self.request_started.is_set, "initial request", timeout=3)
             tty.send("and next\x1b\r")
             tty.wait("Follow-up: and next")
             self.release.set()
-            end = time.monotonic() + 4
-            while len(self.requests) < 2 and time.monotonic() < end:
-                time.sleep(.02)
+            tty.until(lambda: len(self.requests) >= 2, "follow-up request", timeout=4)
             self.assertEqual(len(self.requests), 2)
             self.assertEqual(self.requests[1][-1]["messages"][-1]["content"][0]["text"], "and next")
             tty.wait("Done ✓")
+            # Both responses contain the same text. Wait for the follow-up
+            # to settle before closing the provider gate for the third turn.
+            tty.wait("\x1b]7501;state=done:app=bpi", timeout=3)
             self.request_started.clear()
             self.release.clear()
             tty.send("third\r")
-            self.assertTrue(self.request_started.wait(3))
+            tty.until(self.request_started.is_set, "request to abort", timeout=3)
+            self.assertEqual(self.requests[2][-1]["messages"][-1]["content"][0]["text"], "third")
             tty.send("\x1b")
             tty.wait("Aborted", 3)
             self.release.set()
