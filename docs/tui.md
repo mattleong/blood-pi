@@ -111,7 +111,11 @@ Use `/reload` after editing and check `/hotkeys`. Choose distinct chords your te
 
 ## Choose a theme
 
-Pick `system`, `light`, `dark`, `blood`, `cosmic` or `minimal` in `/settings`. The last three are dark color palettes for the same layout. Blood uses crimson and warm white, Cosmic uses violet and teal, and Minimal uses muted grays. The system theme uses terminal palette and foreground/background reports. Terminals without color reports keep their own ANSI colors. For automatic switching use `bpi --use-theme light/dark` or set `"theme": "light/dark"` in `settings.json`. The first name is used on light backgrounds. Either name can be a custom theme. A reported background takes priority over a light/dark notification, then `COLORFGBG`. Save custom JSON files in `themes/` under the agent directory or in `.blood-pi/themes/` in a trusted project. Use `/reload` before selecting a new theme. A theme can override a subset of colors. For example, save this as `harbor.json`.
+Pick `system`, `light`, `dark`, `blood`, `cosmic` or `minimal` in `/settings`. The last three are dark color palettes for the same layout. Blood uses crimson and warm white, Cosmic uses violet headings and tool names with blue paths, links and values, and Minimal uses muted grays.
+
+The system theme uses terminal palette and foreground/background reports. Terminals without color reports keep their own ANSI colors. For automatic switching use `bpi --use-theme light/dark` or set `"theme": "light/dark"` in `settings.json`. The first name is used on light backgrounds. Either name can be a custom theme. A reported background takes priority over a light/dark notification, then `COLORFGBG`.
+
+Save custom JSON files in `themes/` under the agent directory or in `.blood-pi/themes/` in a trusted project. Use `/reload` before selecting a new theme. A theme can override a subset of colors. Set `userMessageText` for prompts, `text` for replies, `mdStrong` for bold phrases and `toolTitle` for tool names. Paths (`toolTarget`) and values such as commands and token counts (`uiValue`) follow `mdCode` unless overridden. Inline code and links keep their own colors inside bold text. For example, save this as `harbor.json`.
 
 ```json
 {

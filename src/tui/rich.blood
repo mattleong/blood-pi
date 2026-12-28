@@ -14,6 +14,8 @@ pub struct Rich {
     priv parts: Vec<Segment> = [],
 }
 
+pub fn Rich.new() -> Rich { Rich {} }
+
 pub fn Rich.add(mut rich: Rich, text: str, role: str = "text", style: str = "", link: Option<str> = .None) {
     if text.is_empty() { return }
     let target = link.clone() ?? ""
@@ -29,27 +31,43 @@ pub fn Rich.add(mut rich: Rich, text: str, role: str = "text", style: str = "", 
     }
 }
 
+priv fn Rich.paint_range(rich: Rich, theme: Theme, range: Span, mut part: u64) -> str {
+    let pos = range.start
+    let row = ""
+    while pos < range.end && part < rich.parts.len() {
+        let segment = rich.parts[part]
+        if pos >= segment.end { part += 1; continue }
+        let end = std.num.min(segment.end, range.end)
+        if !segment.link.is_empty() { row.push("\x1b]8;;${segment.link}\x1b\\") }
+        row.push(segment.style)
+        let color = theme.color(segment.role)
+        row.push(color)
+        row.push(rich.text[pos..end])
+        if !color.is_empty() { row.push(end_color(color)) }
+        if !segment.style.is_empty() { row.push("\x1b[22;23;24;29m") }
+        if !segment.link.is_empty() { row.push("\x1b]8;;\x1b\\") }
+        pos = end
+    }
+    row
+}
+
+/// Clip a single line before applying ANSI styles. A truncated path or
+/// counter keeps its color and any open hyperlink ends before the ellipsis.
+pub fn Rich.clipped(rich: Rich, theme: Theme, cells: u64) -> str {
+    if cells == 0 { return "" }
+    let short = width(rich.text) > cells
+    let end = if short { fit(rich.text, cells - 1) } else { rich.text.len() }
+    let part: u64 = 0
+    let row = rich.paint_range(theme, Span { start: 0, end }, mut part)
+    if short { row.push(theme.paint("dim", "…")) }
+    row
+}
+
 pub fn Rich.rows(rich: Rich, theme: Theme, cells: u64, mode: Wrapping = .Words) -> Vec<str> {
     let lines: Vec<str> = []
     let part: u64 = 0
     for range in wrap_ranges(rich.text, cells, false, mode) {
-        let pos = range.start
-        let row = ""
-        while pos < range.end && part < rich.parts.len() {
-            let segment = rich.parts[part]
-            if pos >= segment.end { part += 1; continue }
-            let end = std.num.min(segment.end, range.end)
-            if !segment.link.is_empty() { row.push("\x1b]8;;${segment.link}\x1b\\") }
-            row.push(segment.style)
-            let color = theme.color(segment.role)
-            row.push(color)
-            row.push(rich.text[pos..end])
-            if !color.is_empty() { row.push(END_FG) }
-            if !segment.style.is_empty() { row.push("\x1b[22;23;24;29m") }
-            if !segment.link.is_empty() { row.push("\x1b]8;;\x1b\\") }
-            pos = end
-        }
-        lines.push(move row)
+        lines.push(rich.paint_range(theme, range, mut part))
     }
     lines
 }
@@ -118,7 +136,8 @@ priv fn inline(mut out: Rich, source: str, format: MarkdownStyle, role: str = "t
                 if c == '`' { out.add(source[from..end], "mdCode", style, link) }
                 else {
                     let added = if c == '~' { "\x1b[9m" } else if marker.len() == 2 { BOLD.clone() } else { ITALIC.clone() }
-                    inline(mut out, source[from..end].clone(), format, role, "$style$added", depth + 1, link)
+                    let ink = if added == BOLD && role is "text" | "userMessageText" { "mdStrong" } else { role }
+                    inline(mut out, source[from..end].clone(), format, ink, "$style$added", depth + 1, link)
                 }
                 i = end + marker.len()
                 next = i
@@ -138,4 +157,19 @@ test "rich segments reject control bytes and unsupported hyperlink targets at th
         let rows = rich.rows(theme, 40)
         assert plain(rows[0]) == "label" && !rows[0].contains("\x1b]8")
     }
+}
+
+test "clipping a styled row preserves the title, path and link boundaries" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let row = Rich {}
+    row.add("read ", "toolTitle", BOLD)
+    row.add("src/世界.ts", "toolTarget", "", .Some("https://example.com"))
+    for cells in 0..19 {
+        let shown = row.clipped(theme, cells)
+        assert plain(shown) == clip(row.text, cells)
+        assert width(plain(shown)) <= cells
+    }
+    let cut = row.clipped(theme, 12)
+    assert cut.contains("${theme.color("toolTarget")}src/世")
+    assert cut.contains("\x1b]8;;\x1b\\${theme.paint("dim", "…")}")
 }

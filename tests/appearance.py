@@ -62,6 +62,28 @@ class Appearance(Harness):
             self.assertNotIn(b"48;2;18;52;86m", tty.log)
         self.assertEqual(json.loads((self.agent / "settings.json").read_text())["theme"], "dawn/dusk")
 
+    def test_tool_targets_and_shortcuts_can_override_inline_code(self):
+        (self.agent / "themes" / "paper.json").write_text(json.dumps({
+            "name": "paper",
+            "colors": {"mdCode": "#aabbcc", "toolTarget": "#bbccdd", "uiValue": "#ccddee"},
+        }))
+        self.tool = ("read", {"path": "note.txt"})
+        with self.terminal("--no-session", "--use-theme", "paper", "--approve") as tty:
+            tty.send("open `note.txt`\r")
+            tty.wait("Done ✓")
+            self.assertIn(b"\x1b[38;2;204;221;238mctrl+c/ctrl+d", tty.log)
+            self.assertIn(b"\x1b[38;2;170;187;204mnote.txt", tty.log)
+            self.assertIn(b"\x1b[38;2;187;204;221mnote.txt", tty.log)
+
+    def test_no_color_keeps_transcript_and_tool_details_readable(self):
+        self.env["NO_COLOR"] = "1"
+        self.tool = ("read", {"path": "note.txt"})
+        with self.terminal("--no-session", "--use-theme", "cosmic", "--approve") as tty:
+            tty.send("open **one** file\r")
+            tty.wait("Done ✓")
+            self.assertIn(b"note.txt", tty.log)
+            self.assertNotRegex(tty.log, rb"\x1b\[(?:38|48);")
+
     def test_unavailable_theme_falls_back_and_handles_late_colors(self):
         with self.terminal("--no-session", "--use-theme", "missing", rows=40) as tty:
             tty.wait("Fell back to the system theme")

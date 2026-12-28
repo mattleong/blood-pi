@@ -90,11 +90,13 @@ class Interface(Harness):
 
     def test_live_stream_context_and_grouping(self):
         self.pause = True
-        self.settings({"theme": "cosmic", "reducedMotion": True,
+        self.settings({"theme": "cosmic", "reducedMotion": True, "terminal": {"trueColor": True},
                        "compaction": {"reserveTokens": 1234, "keepRecentTokens": 4321}})
         with self.terminal("--no-session", "--approve", columns=94) as tty:
             tty.send("inspect\r")
             tty.wait("4 reads")
+            self.assertIn(b"\x1b[38;2;184;219;255minspect", tty.log)
+            self.assertIn(b"\x1b[38;2;188;163;255mExplored", tty.log)
             tty.wait("◆ Thinking")
             tty.send("\x12")
             tty.wait("Command palette")
@@ -113,6 +115,8 @@ class Interface(Harness):
             tty.wait("4 reads")
             tty.send("\x0f")
             tty.wait("a note")
+            self.assertIn("\x1b[38;2;188;163;255m≡ read".encode(), tty.log)
+            self.assertIn(b"\x1b[38;2;133;198;255m note.txt", tty.log)
             tty.send("\x0f")
             tty.wait("4 reads")
         self.assertEqual(len(self.requests), 2)

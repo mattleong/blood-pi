@@ -300,6 +300,8 @@ class TerminalTests(Harness):
             tty.send("\r")
             tty.wait("the copper hats")
             tty.send("new input\r")
+            # Repainting the resumed transcript can also show its old "Done ✓".
+            tty.until(lambda: len(self.requests) == 3, "follow-up in the selected session")
             tty.wait("Done ✓")
         history = json.dumps(self.requests[-1][-1]["messages"])
         self.assertIn("the copper hats", history)
