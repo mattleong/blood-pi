@@ -5,6 +5,8 @@ priv enum Kind { User, Assistant, Markdown, Thinking, Pending, Success, Error, S
 
 priv struct Bubble {
     priv kind: Kind,
+    priv failed_test: bool = false,
+    priv issue: Option<u64> = .None,
     priv heading: str = "",
     priv body: str = "",
     priv detail: str = "",
@@ -18,12 +20,14 @@ priv struct Bubble {
 }
 
 pub struct Chat {
+    pub recovery: Recovery = Recovery {},
     priv items: Vec<Bubble> = [],
     priv tools: Map<str, u64> = Map.new(),
     priv agent_questions: Vec<QuestionRow> = [],
     priv peers: pi.intercom.Names = pi.intercom.Names.new(),
     priv streaming: Option<u64> = .None,
     priv provisional: Map<u64, u64> = Map.new(),
+    priv runners: Map<str, str> = Map.new(),
     priv running: Map<str, (u64, u64)> = Map.new(),
     priv tick_at: u64 = 0,
     pub format: MarkdownStyle = MarkdownStyle {},
@@ -175,6 +179,7 @@ priv fn replay_tool(policy: pi.previews.Policy, args: std.json.Value, result: pi
 pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
     match message {
         .User { content, .. } => {
+            chat.close_issue("provider", "Previous request left unresolved", false)
             let body = pi.ai.text_content(content)
             let n = content.count { b => b is .Image { .. } }
             let heading = if n == 0 { "" } else if n == 1 { "1 image" } else { "$n images" }
@@ -206,9 +211,13 @@ pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
                     _ => {},
                 }
             }
-            if a.stop_reason == .Error { chat.note(a.error_message, "error") }
+            if a.stop_reason == .Error {
+                if chat.recovery.live { chat.provider_error(a) }
+                else { chat.note(diagnostic(a.error_message), "error") }
+            }
             else if a.stop_reason == .Aborted { chat.note("Aborted", "warning") }
             else if a.stop_reason == .Length { chat.note("Response reached the output token limit.", "warning") }
+            if !(a.stop_reason is .Error | .Aborted | .Deferred) { chat.close_issue("provider", "Request recovered") }
             notices.reverse()
             chat.items.append_move(move notices)
         },
@@ -255,6 +264,8 @@ priv fn Chat.delta(mut chat: Chat, kind: Kind, text: str) {
 
 pub fn Chat.event(mut chat: Chat, event: pi.Event, now: u64 = 0) {
     match event {
+        .AutoRetryStart { attempt, max_attempts, .. } => chat.retry_state("Automatic retry $attempt of $max_attempts"),
+        .AutoRetryEnd { success: false, .. } => chat.retry_state(""),
         .MessageStart(.Assistant(_)) => chat.streaming = .Some(chat.items.len()),
         .MessageEnd(message) => chat.message(message),
         .MessageUpdate { assistant_message_event, .. } => match assistant_message_event {
@@ -279,14 +290,25 @@ pub fn Chat.event(mut chat: Chat, event: pi.Event, now: u64 = 0) {
         .ToolExecutionEnd { parent_tool_call_id, .. } if !parent_tool_call_id.is_empty() => {},
         .ToolExecutionStart { tool_call_id, tool_name, args, .. } => {
             let i = chat.tool(tool_call_id, tool_name, args)
+            if chat.recovery.live && tool_name == "bash" {
+                let command = test_command(pi.wire.text(args, "command"))
+                if !command.is_empty() { chat.runners.insert(tool_call_id.clone(), command) }
+            }
             if now != 0 && chat.policy is .Some(p) && p.settings.tool_call_timing && p.resolve(tool_name).is_some() {
                 chat.running.insert(tool_call_id.clone(), (i, now))
             }
         },
         .ToolExecutionUpdate { tool_call_id, tool_name, partial_result, .. } =>
             chat.tool_output(tool_call_id, tool_name, partial_result.content, partial_result.details, .Pending),
-        .ToolExecutionEnd { tool_call_id, tool_name, result, is_error, duration_ms, .. } =>
-            chat.tool_output(tool_call_id, tool_name, result.content, result.details, if is_error { .Error } else { .Success }, duration_ms),
+        .ToolExecutionEnd { tool_call_id, tool_name, result, is_error, duration_ms, .. } => {
+            chat.tool_output(tool_call_id, tool_name, result.content, result.details, if is_error { .Error } else { .Success }, duration_ms)
+            if chat.recovery.live && (try chat.tools.get(tool_call_id)) is .Ok(owner) {
+                let command = chat.runners.remove(tool_call_id) ?? ""
+                if chat.recovery.interrupted.remove(tool_call_id) { return }
+                if is_error { chat.failed_tool(owner, tool_name, command) }
+                else if !command.is_empty() { chat.close_issue("test:$command", "$command passed") }
+            }
+        },
         .BashExecutionUpdate { delta, .. } => shell_delta(mut chat, delta),
         _ => {},
     }
@@ -369,6 +391,13 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
     for i in chat.offsets.len()..chat.items.len() {
         chat.offsets.push(chat.rows.len())
         let item = chat.items[i]
+        if item.issue is .Some(index) {
+            chat.recovery.issues[index].owner = i
+            let selected = chat.recovery.focus == .Some(index)
+            let button = chat.recovery.button
+            paint_issue(mut chat.recovery.issues[index], mut chat.rows, theme, gap, room, selected, button)
+            continue
+        }
         if item.kind == .Thinking && chat.hide_thinking { continue }
         if i >= group_end && chat.group_tools && !item.group.is_empty() {
             group_end = chat.group_end(i)
@@ -378,6 +407,7 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
         }
         if i < group_end && !open { continue }
         let expanded = if i < group_end { open } else { item.toggle ?? chat.expanded }
+        if item.failed_test && !expanded { chat.rows.push(""); continue }
         if item.kind == .Shell {
             shell_rows(mut chat.rows, item, theme, columns, gap, expanded, chat.expand_key, chat.interrupt_key, .Recorded)
             continue

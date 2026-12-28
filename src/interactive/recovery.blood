@@ -1,0 +1,128 @@
+namespace pi
+
+priv fn activate_issue(mut p: Panel, details: bool = false) -> UserAction {
+    p.completion.close()
+    p.browse = tui.Browse {}
+    p.image_focus = .None
+    let action = p.chat.activate(details) ?? return .None
+    if action.action == .Remove {
+        p.chat.gallery.drafts.clear()
+        p.chat.image_warning(p.image_input)
+        return .None
+    }
+    .Recover { session: p.session_id.clone(), request: move action }
+}
+
+priv fn issue_key(mut p: Panel, input: tui.Input) -> Option<UserAction> {
+    let focused = p.chat.recovery.focused()
+    if !p.browse.active && !focused { return .None }
+    let key = input.name()
+    if input is .Paste(_) {
+        p.chat.unfocus()
+        return .None
+    }
+    let prefix = std.mem.take(mut p.chat.recovery.prefix)
+    if key is "[" | "]" {
+        p.chat.recovery.prefix = key.clone()
+        p.browse.prefix = false
+        return .Some(.None)
+    }
+    if key == "e" && !prefix.is_empty() {
+        if p.chat.next_issue(prefix == "[") { p.browse = tui.Browse {} }
+        return .Some(.None)
+    }
+    if !focused { return .None }
+    match key {
+        "h" | "left" => p.chat.move_button(true),
+        "l" | "right" | "tab" => p.chat.move_button(false),
+        "d" => return .Some(activate_issue(mut p, true)),
+        "y" => return .Some(.Copy(p.chat.diagnostics())),
+        "enter" => return .Some(activate_issue(mut p)),
+        "j" | "down" => p.viewport.scroll(false, 1),
+        "k" | "up" => p.viewport.scroll(true, 1),
+        "escape" | "i" | "q" => { p.chat.unfocus(); p.viewport.bottom() },
+        _ if p.keys.matches("app.navigation", key) => p.chat.unfocus(),
+        _ if input is .Text(_) | .RepeatText(_) => {},
+        _ => { p.chat.unfocus(); return .None },
+    }
+    .Some(.None)
+}
+
+priv fn compatible_model(mut a: Agent) needs { App } fails { Problem } {
+    let choices: Vec<tui.Choice> = []
+    for index in available_indices(a, false) {
+        let m = a.registry.models[index]
+        if m.images() { choices.push(tui.model_choice(m, .Selector, preferred_model(a, index))) }
+    }
+    if choices.is_empty() { notice("No configured models accept images. Use /login to add a provider.", "warning")?; return }
+    let .Accept { key, .. } = Display.choose(tui.Menu.new(move choices, "Models that accept images"))? else { return }
+    let selection = a.registry.select(key)?
+    a.select(selection)?
+    report_model(mut a, "set", false)?
+}
+
+priv fn resume_agent(mut a: Agent, request: tui.RecoveryRequest) needs { Runtime, Display } fails { Problem } {
+    for item in activity_items(a) {
+        if item.kind != .Agent || item.id != request.target || item.assignment != request.assignment || item.state != .Failed { continue }
+        for action in item.actions {
+            if action.key != "u" { continue }
+            let target = activity.Target { owner: item.owner.clone(), kind: .Agent, id: item.id.clone(),
+                assignment: item.assignment, action: action.clone() }
+            let manager = activity.Manager { selection: activity.Selection {} }
+            let message = activity_action(mut a, mut manager, target)?
+            if !message.is_empty() { notice(message)? }
+            return
+        }
+    }
+    notice("This assignment can no longer be resumed.", "warning")?
+}
+
+priv fn recover(mut a: Agent, session: str, request: tui.RecoveryRequest) needs { App } fails { Problem } {
+    if session != a.session.header.id || !Display.current_issue(request) { return }
+    let target = request.target
+    match request.action {
+        .Retry => {
+            // Continue from the failed response, as for an automatic retry.
+            // Never append the original user prompt or repeat earlier tools.
+            let path = a.session.path()
+            let n = path.len()
+            while n > 0 {
+                n -= 1
+                match a.session.entries[path[n]].record {
+                    .Message(.Assistant(reply)) if reply.stop_reason == .Error => {
+                        let _ = submit_batch(mut a, [])?
+                        return
+                    },
+                    .ModelChange { .. } | .ThinkingLevelChange(_) => continue,
+                    _ => break,
+                }
+            }
+            notice("The conversation changed. Send a new prompt to continue.", "warning")?
+        },
+        .Switch => {
+            let previous = a.selected
+            choose_model(mut a, "")?
+            if previous != a.selected { Display.credentials_ready() }
+        },
+        .Login => {
+            manage_login(mut a, target, false)?
+            if a.selected.is_some() { Display.credentials_ready() }
+        },
+        .Images => compatible_model(mut a)?,
+        .Authorize | .Reconnect => {
+            let i = a.mcp.find_server(target) ?? fail problem("This MCP server is no longer configured.")
+            if !a.mcp.servers[i].config.enabled { fail problem("This MCP server is disabled.") }
+            let action = if request.action == .Authorize { "login" } else { "reconnect" }
+            manage_mcp(mut a, "$action $target") catch { e => notice(plugins.redact(e.message), "error")? }
+        },
+        .Rerun => {
+            if target.is_empty() || tui.test_command(target) != target { return }
+            let menu = tui.Menu.new([tui.Choice.item("cancel", "Cancel"), tui.Choice.item("run", "Run $target")],
+                "Run this command in the current workspace?", "cancel")
+            if Display.choose(move menu)? is .Accept { key: "run", .. } { shell_line(mut a, "!$target")? }
+        },
+        .Conversation => manage_activity(mut a, .Some(.Agent), target)?,
+        .Resume => resume_agent(mut a, request)?,
+        .Cancel | .Details | .Output | .Remove | .Dismiss => {},
+    }
+}

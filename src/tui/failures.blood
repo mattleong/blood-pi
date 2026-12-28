@@ -1,0 +1,165 @@
+namespace pi.tui
+
+priv fn credentials_error(text: str) -> bool {
+    for part in ["401", "unauthorized", "authentication failed", "token expired", "expired token",
+        "invalid_api_key", "invalid api key", "incorrect api key", "invalid_grant", "authentication_error",
+        "could not refresh", "token has expired", "no api key found"] {
+        if text.contains(part) { return true }
+    }
+    false
+}
+
+pub fn Chat.sign_in(mut chat: Chat, provider: str, message: str, admitted: bool) {
+    let title = if provider.is_empty() { "Choose a provider" } else { "Sign in to ${line(provider)}" }
+    let summary = if admitted { "Sign in or switch providers, then retry this request." }
+        else { "Your draft is still in the editor." }
+    let actions: Vec<Remedy> = [.Login, .Switch, .Details]
+    if admitted { actions.push(.Retry) }
+    chat.issue(Issue { key: "provider", title, summary, target: provider.clone(), diagnostic: diagnostic(message), actions })
+}
+
+pub fn Chat.provider_error(mut chat: Chat, reply: pi.ai.Assistant) {
+    let text = std.text.lower(reply.error_message)
+    if credentials_error(text) { chat.sign_in(reply.provider, reply.error_message, true); return }
+    let temporary = reply.retryable()
+    let title = if temporary && (text.contains("429") || text.contains("rate limit") || text.contains("too many requests")) {
+        "Rate limit reached"
+    } else if temporary { "Request interrupted" } else { "Request failed" }
+    let info = diagnostic(reply.error_message)
+    let summary = if temporary { "Retry this request or switch to another model." }
+        else { pi.kernel.prose(info, 140) }
+    chat.issue(Issue {
+        key: "provider", title: "$title · ${line(reply.provider)}/${line(reply.model)}",
+        target: reply.provider.clone(), summary, diagnostic: info, warning: temporary, actions: [.Retry, .Switch, .Details],
+    })
+}
+
+pub fn Chat.retry_state(mut chat: Chat, progress: str) {
+    let .Ok(i) = try chat.recovery.active.get("provider") else { return }
+    let issue = chat.recovery.issues[i]
+    let waiting = !progress.is_empty()
+    // Backoff may end on a different error, for example a 401. Keep
+    // that specific recovery path instead of offering another blind retry.
+    if !waiting && !issue.actions.contains(.Cancel) { return }
+    let summary = if waiting { progress.clone() } else { "Automatic retries stopped. You can retry this request." }
+    let actions: Vec<Remedy> = if waiting { [.Cancel, .Switch, .Details] } else { [.Retry, .Switch, .Details] }
+    chat.issue(Issue { key: "provider", title: issue.title.clone(), target: issue.target.clone(),
+        warning: true, diagnostic: issue.diagnostic.clone(), summary, actions })
+}
+
+pub fn Chat.credentials_ready(mut chat: Chat) {
+    let .Ok(i) = try chat.recovery.active.get("provider") else { return }
+    let issue = chat.recovery.issues[i]
+    if !issue.actions.contains(.Login) { return }
+    if !issue.actions.contains(.Retry) { chat.close_issue("provider", "Ready to send your draft"); return }
+    chat.issue(Issue { key: "provider", title: "Ready to retry", summary: "Your original request is still in this conversation.",
+        diagnostic: issue.diagnostic.clone(), warning: true, actions: [.Retry, .Switch, .Details] })
+}
+
+pub fn Chat.image_warning(mut chat: Chat, image_input: bool) {
+    if !chat.recovery.live { return }
+    if image_input || chat.gallery.drafts.is_empty() {
+        chat.close_issue("images")
+    } else if !chat.recovery.active.contains("images") {
+        chat.issue(Issue {
+            key: "images", title: "This model only accepts text", warning: true,
+            summary: "Enter sends saved file paths. Switch models to send the images.",
+            diagnostic: "The attachments and your draft stay here while you choose a model.", actions: [.Images, .Remove],
+        })
+    }
+}
+
+pub fn Chat.interrupted_call(mut chat: Chat, server: pi.mcp.Server, id: str, message: str) {
+    if !chat.recovery.live { return }
+    if chat.tools.contains(id) { chat.recovery.interrupted.insert(id.clone()) }
+    let key = "server:${server.name}"
+    let _ = chat.recovery.dismissed.remove(key)
+    chat.issue(Issue { key, title: "MCP connection interrupted · ${line(server.name)}", warning: true,
+        summary: "The call’s outcome is unknown. Reconnecting won’t repeat it.",
+        target: server.name.clone(), assignment: server.job, diagnostic: diagnostic(message),
+        actions: [.Reconnect, .Details, .Dismiss] })
+}
+
+pub fn Chat.servers(mut chat: Chat, pool: pi.mcp.Pool) {
+    if !chat.recovery.live { return }
+    for s in pool.servers {
+        let key = "server:${s.name}"
+        if s.state == .Connected {
+            // A closed stdio peer can still be in the last catalog. Wait
+            // for a new handshake before reporting a successful reconnect.
+            if (try chat.recovery.active.get(key)) is .Ok(index) && chat.recovery.issues[index].assignment != 0 &&
+                chat.recovery.issues[index].assignment == s.job { continue }
+            let _ = chat.recovery.dismissed.remove(key)
+            chat.close_issue(key, "Connected to ${line(s.name)} · MCP")
+        } else if s.state == .Disabled {
+            chat.close_issue(key)
+        } else if (s.state is .Failed | .NeedsAuth || s.state == .Disconnected && !s.error.is_empty()) &&
+            !chat.recovery.dismissed.contains(key) {
+            let login = s.state == .NeedsAuth
+            let actions: Vec<Remedy> = if login { [.Authorize, .Reconnect, .Details, .Dismiss] } else { [.Reconnect, .Details, .Dismiss] }
+            let title = if login { "MCP sign-in required" } else { "MCP disconnected" }
+            let summary = if login { "Sign in to restore access." }
+                else { "Reconnect to restore this server’s tools." }
+            chat.issue(Issue { key, title: "$title · ${line(s.name)}", summary, target: s.name.clone(),
+                diagnostic: diagnostic(s.error), actions, warning: !login })
+        }
+    }
+}
+
+pub fn Chat.agent_failure(mut chat: Chat, item: pi.activity.Item) {
+    if item.kind != .Agent { return }
+    let key = "agent:${item.id}"
+    if item.state != .Failed {
+        if chat.recovery.active.contains(key) {
+            chat.close_issue(key, "${line(item.title)} · ${item.state.label()}", item.state != .Cancelled)
+        }
+        return
+    }
+    let actions: Vec<Remedy> = []
+    if item.actions.any({ act => act.key == "u" }) { actions.push(.Resume) }
+    actions.push(.Conversation)
+    actions.push(.Details)
+    let info = diagnostic(item.summary)
+    chat.issue(Issue { key, title: "Subagent failed · ${line(item.title)}", target: item.id.clone(),
+        assignment: item.assignment, summary: pi.kernel.prose(info, 120),
+        diagnostic: diagnostic("${item.id} · ${item.route}\n$info"), actions })
+}
+
+/// Only exact test runner commands can be offered again. Never recover a
+/// command from a heading, from output or from remote tool arguments.
+pub fn test_command(command: str) -> str {
+    match command {
+        "pnpm test" | "npm test" | "yarn test" | "bun test" | "cargo test" | "go test ./..." |
+        "blood test" | "pytest" | "python3 -m pytest" => command.clone(),
+        _ => "",
+    }
+}
+
+priv fn failure_excerpt(body: str) -> str {
+    let rows: Vec<str> = []
+    for part in body.split("\n") {
+        let lower = std.text.lower(part.trim())
+        if lower.contains("fail") || lower.contains("error") || lower.starts_with("×") || lower.starts_with("✗") {
+            rows.push(pi.kernel.clipped(part.trim(), 240))
+        }
+        if rows.len() >= 12 { break }
+    }
+    if rows.is_empty() { return pi.kernel.clipped(body, 1200) }
+    std.text.join(rows, "\n")
+}
+
+pub fn Chat.failed_tool(mut chat: Chat, owner: u64, name: str, command: str) {
+    let info = diagnostic(failure_excerpt(plain(chat.items[owner].body)))
+    let title = if command.is_empty() { "${line(name)} failed" } else {
+        chat.items[owner].failed_test = true
+        let count = if chat.items[owner].kind == .Shell {
+            pi.previews.command_evidence(command, "${chat.items[owner].body}\n${chat.items[owner].detail}", true)
+        } else { pi.previews.command_evidence(command, chat.items[owner].body, true) }
+        if count.is_empty() { "$command failed" } else { "$command · $count" }
+    }
+    let actions: Vec<Remedy> = [.Details, .Output]
+    if !command.is_empty() { actions.push(.Rerun) }
+    let key = if command.is_empty() { "tool:$owner" } else { "test:$command" }
+    chat.issue(Issue { key, title, target: command.clone(), output: .Some(owner),
+        warning: true, diagnostic: info, actions })
+}

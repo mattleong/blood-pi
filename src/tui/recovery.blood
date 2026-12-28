@@ -1,0 +1,280 @@
+namespace pi.tui
+
+/// Only live events can supply controls. Transcript text (including tool
+/// output, old sessions and pasted text) never defines an executable action.
+@derive(Copy, Eq)
+pub enum Remedy {
+    Retry, Cancel, Login, Switch, Reconnect, Authorize, Resume, Conversation,
+    Images, Remove, Output, Rerun, Details, Dismiss,
+}
+
+pub struct RecoveryRequest {
+    pub action: Remedy,
+    pub target: str,
+    pub assignment: u64,
+    pub index: u64,
+    pub revision: u64,
+}
+
+@derive(Copy)
+priv struct Control {
+    row: u64,
+    left: u64,
+    right: u64,
+}
+
+priv struct Issue {
+    key: str,
+    title: str,
+    summary: str = "",
+    target: str = "",
+    assignment: u64 = 0,
+    diagnostic: str = "",
+    actions: Vec<Remedy> = [],
+    warning: bool = false,
+    expanded: bool = false,
+    revision: u64 = 0,
+    output: Option<u64> = .None,
+    owner: u64 = 0,
+    row: u64 = 0,
+    controls: Vec<Control> = [],
+}
+
+pub struct Recovery {
+    priv interrupted: Set<str> = Set.new(),
+    priv dismissed: Set<str> = Set.new(),
+    pub live: bool = false,
+    priv issues: Vec<Issue> = [],
+    priv active: Map<str, u64> = Map.new(),
+    priv focus: Option<u64> = .None,
+    priv button: u64 = 0,
+    priv reveal: bool = false,
+    pub prefix: str = "",
+}
+
+pub fn Recovery.focused(r: Recovery) -> bool { r.focus.is_some() }
+
+pub fn Recovery.valid(r: Recovery, request: RecoveryRequest) -> bool {
+    request.index < r.issues.len() && (r.issues[request.index].revision == request.revision || request.action == .Switch) &&
+        r.issues[request.index].target == request.target && r.issues[request.index].assignment == request.assignment &&
+        r.issues[request.index].actions.contains(request.action)
+}
+
+priv fn diagnostic(text: str) -> str {
+    let safe: Vec<str> = []
+    for part in pi.plugins.redact(text).split("\n") {
+        let lower = std.text.lower(part)
+        let private = ["authorization", "password", "access-token", "refresh_token", "client_secret", "set-cookie",
+            "\"token\"", "x-auth-token", "api key:", "?key=", "&key=", "://"].any({ marker =>
+                lower.contains(marker) && (marker != "://" || lower.contains("@"))
+            })
+        safe.push(if private { "[REDACTED]" } else { part.clone() })
+    }
+    pi.kernel.clipped(std.text.join(safe, "\n").trim(), 4096)
+}
+
+pub fn Chat.issue(mut chat: Chat, move item: Issue) {
+    if !chat.recovery.live { return }
+    if (try chat.recovery.active.get(item.key)) is .Ok(index) {
+        let old = chat.recovery.issues[index]
+        if old.title == item.title && old.summary == item.summary && old.diagnostic == item.diagnostic &&
+            old.assignment == item.assignment && old.actions == item.actions && old.target == item.target &&
+            old.output == item.output && old.warning == item.warning { return }
+        item.expanded = old.expanded
+        item.revision = old.revision + 1
+        item.owner = old.owner
+        if chat.recovery.focus == .Some(index) {
+            chat.recovery.button = 0
+            chat.recovery.reveal = true
+        }
+        chat.invalidate(item.owner)
+        chat.recovery.issues[index] = move item
+        return
+    }
+    let index = chat.recovery.issues.len()
+    item.owner = chat.items.len()
+    chat.recovery.active.insert(item.key.clone(), index)
+    chat.recovery.issues.push(move item)
+    chat.items.push(Bubble { kind: .Notice, issue: .Some(index) })
+}
+
+pub fn Chat.unfocus(mut chat: Chat) {
+    chat.recovery.prefix = ""
+    let i = std.mem.take(mut chat.recovery.focus) ?? return
+    chat.recovery.reveal = false
+    chat.invalidate(chat.recovery.issues[i].owner)
+}
+
+pub fn Chat.close_issue(mut chat: Chat, key: str, receipt: str = "", success: bool = true) {
+    let i = chat.recovery.active.remove(key) ?? return
+    if chat.recovery.focus == .Some(i) { chat.unfocus() }
+    let owner = chat.recovery.issues[i].owner
+    chat.invalidate(owner)
+    chat.recovery.issues[i] = Issue { key: "", title: receipt.clone(), warning: !success, owner }
+}
+
+priv fn Chat.focus_issue(mut chat: Chat, i: u64, button: u64) {
+    chat.unfocus()
+    chat.recovery.focus = .Some(i)
+    chat.recovery.button = button
+    chat.recovery.reveal = true
+    chat.invalidate(chat.recovery.issues[i].owner)
+}
+
+pub fn Chat.next_issue(mut chat: Chat, previous: bool) -> bool {
+    let n = chat.recovery.issues.len()
+    if n == 0 { return false }
+    let i = chat.recovery.focus ?? if previous { 0 } else { n - 1 }
+    for _ in 0..n {
+        i = if previous { (i + n - 1) % n } else { (i + 1) % n }
+        if chat.recovery.issues[i].actions.is_empty() { continue }
+        chat.focus_issue(i, 0)
+        return true
+    }
+    false
+}
+
+pub fn Chat.move_button(mut chat: Chat, left: bool) {
+    let i = chat.recovery.focus ?? return
+    let n = chat.recovery.issues[i].actions.len()
+    let b = chat.recovery.button
+    chat.focus_issue(i, if left { (b + n - 1) % n } else { (b + 1) % n })
+}
+
+pub fn Chat.point_issue(mut chat: Chat, v: Viewport, x: u64, y: u64) -> bool {
+    if !v.in_chat(y) { return false }
+    if y + 2 == v.height && v.jump is .Some(span) && x >= span.start && x < span.end { return false }
+    let row = v.top + y - v.header.len()
+    for i in chat.recovery.active.values_view() {
+        let controls = chat.recovery.issues[i].controls
+        for b in 0..controls.len() {
+            let hit = controls[b]
+            if row == hit.row && x >= hit.left && x < hit.right { chat.focus_issue(i, b); return true }
+        }
+    }
+    false
+}
+
+pub fn Chat.diagnostics(chat: Chat) -> str {
+    let i = chat.recovery.focus ?? return ""
+    let issue = chat.recovery.issues[i]
+    diagnostic("${issue.title}\n${issue.summary}\n${issue.diagnostic}")
+}
+
+pub fn Chat.activate(mut chat: Chat, details: bool = false) -> Option<RecoveryRequest> {
+    let i = chat.recovery.focus ?? return .None
+    let b = chat.recovery.button
+    let issue = chat.recovery.issues[i]
+    let action = if details { Remedy.Details } else { issue.actions[b] }
+    match action {
+        .Details => {
+            let expanded = !issue.expanded
+            chat.invalidate(issue.owner)
+            chat.recovery.issues[i].expanded = expanded
+            chat.recovery.reveal = true
+        },
+        .Dismiss => {
+            let key = issue.key.clone()
+            let title = "${issue.title} · Dismissed"
+            chat.recovery.dismissed.insert(key.clone())
+            chat.close_issue(key, title, false)
+        },
+        .Output => {
+            if issue.output is .Some(owner) && owner < chat.items.len() {
+                let open = chat.items[owner].toggle ?? chat.expanded
+                chat.invalidate(owner)
+                chat.items[owner].toggle = .Some(!open)
+                chat.recovery.issues[i].expanded = false
+                chat.recovery.reveal = true
+            }
+        },
+        _ => {
+            let req = RecoveryRequest { action, index: i, target: issue.target.clone(), assignment: issue.assignment, revision: issue.revision }
+            chat.unfocus()
+            return .Some(move req)
+        },
+    }
+    .None
+}
+
+priv fn Issue.label(item: Issue, action: Remedy) -> str {
+    match action {
+        .Retry => "Retry now", .Cancel => "Cancel retry", .Login | .Authorize => "Sign in",
+        .Switch => if item.actions.contains(.Login) { "Switch provider" } else { "Switch model" },
+        .Reconnect => "Reconnect", .Conversation => "Open conversation", .Resume => "Resume",
+        .Images => "Choose compatible model", .Remove => "Remove images",
+        .Output => "Full output", .Rerun => "Rerun", .Dismiss => "Dismiss",
+        .Details if item.expanded => "Hide details",
+        .Details if item.output.is_some() => "View failures",
+        .Details if item.actions.contains(.Reconnect) => "Inspect logs",
+        .Details => "Details",
+    }
+}
+
+priv fn paint_issue(mut item: Issue, mut rows: Vec<str>, theme: Theme, gap: str, room: u64, focused: bool, button: u64) {
+    item.controls.clear()
+    item.row = rows.len()
+    if item.title.is_empty() { return }
+    let closed = item.actions.is_empty()
+    let role = if closed { if item.warning { "muted" } else { "success" } }
+        else if item.warning { "warning" } else { "error" }
+    let icon = if closed { if item.warning { "·" } else { "✓" } } else if item.warning { "!" } else { "×" }
+    let title = Rich {}
+    title.add("$icon  ${line(item.title)}", role, if closed { "" } else { BOLD })
+    rows.push("$gap${title.clipped(theme, room)}")
+    if closed { return }
+    let indent = if room >= 12 { "   " } else { "" }
+    let space = room - indent.len()
+    let pad = "$gap$indent"
+    if !item.summary.is_empty() {
+        let hint = Rich {}
+        hint.add(line(item.summary), "muted")
+        for part in hint.rows(theme, space) { rows.push("$pad$part") }
+    }
+    let used: u64 = 0
+    let row = pad.clone()
+    for b in 0..item.actions.len() {
+        let label = clip("[${item.label(item.actions[b])}]", space)
+        let size = width(label)
+        if used > 0 && used + size + 1 > space {
+            rows.push(move row)
+            row = pad.clone()
+            used = 0
+        }
+        if used > 0 { row.push(" "); used += 1 }
+        let left = pad.len() + used
+        item.controls.push(Control { row: rows.len(), left, right: left + size })
+        let active = focused && b == button
+        let text = theme.paint(if active || b == 0 { "accent" } else { "muted" }, label)
+        row.push(if active { theme.background("selectedBg", "$BOLD$text\x1b[22m") } else { text })
+        used += size
+    }
+    rows.push(move row)
+    if item.expanded {
+        let data = Rich {}
+        data.add(item.diagnostic, "muted")
+        for part in data.rows(theme, space) { rows.push("$pad$part") }
+    }
+}
+
+pub fn Recovery.hint(_r: Recovery, theme: Theme, cells: u64) -> str {
+    let row = Rich {}
+    row.add(" ERROR ", "accent", BOLD)
+    row.add(if cells >= 70 { " h/l action · Enter run · d details · y copy · [e ]e jump · Esc edit" }
+        else if cells >= 45 { " h/l · Enter · d details · y copy · Esc" } else { " h/l · Enter · Esc" }, "muted")
+    row.clipped(theme, cells)
+}
+
+pub fn Viewport.reveal_issue(mut v: Viewport, mut r: Recovery) {
+    if !std.mem.take(mut r.reveal) || v.height == 0 { return }
+    let index = r.focus ?? return
+    let item = r.issues[index]
+    if r.button >= item.controls.len() { return }
+    let button = v.header.len() + item.controls[r.button].row
+    let top = v.header.len() + item.row
+    let room = std.num.max(1, v.height) - 1
+    let start = if button > room { std.num.max(top, button - room) } else { top }
+    if item.actions[r.button] == .Output && button > room { start = button - room }
+    v.top = std.num.min(start, v.limit())
+    v.follow = v.top == v.limit()
+}

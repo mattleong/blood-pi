@@ -20,6 +20,10 @@ pub service Display {
     fn preview_writes() -> pi.previews.WritePolicy
     fn take_timings() -> Vec<FrameTiming>
     fn registrations(pool: mcp.Pool)
+    fn interrupted_call(server: mcp.Server, id: str, message: str)
+    fn current_issue(request: tui.RecoveryRequest) -> bool
+    fn credentials_ready()
+    fn sign_in(id: str, message: str, move prompt: Prompt)
     fn overwrite(id: str, move diff: pi.previews.WriteReview)
     fn later(move action: UserAction)
     fn resume_input(steering: bool)
@@ -93,8 +97,22 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
     fn resume_input(steering: bool) {
         ui.with { mut p => if p.resume_input.is_none() { p.resume_input = .Some(steering) } }
     }
+    fn current_issue(request: tui.RecoveryRequest) -> bool { ui.with { mut p => p.chat.recovery.valid(request) } }
+    fn credentials_ready() { ui.with { mut p => p.chat.credentials_ready(); p.dirty = true } }
+    fn sign_in(id: str, message: str, move prompt: Prompt) {
+        ui.with { mut p =>
+            p.editor.set_text(prompt.text)
+            for image in move prompt.images { p.chat.gallery.drafts.push(tui.DraftImage.restore(move image)) }
+            p.chat.sign_in(id, message, false)
+            p.dirty = true
+        }
+    }
+    fn interrupted_call(server: mcp.Server, id: str, message: str) {
+        ui.with { mut p => p.chat.interrupted_call(server, id, message); p.dirty = true }
+    }
     fn registrations(pool: mcp.Pool) {
         ui.with { mut p =>
+            p.chat.servers(pool)
             let policy = std.mem.take(mut p.chat.policy) ?? return
             policy.register(pool)
             p.chat.policy = .Some(move policy)
@@ -176,6 +194,7 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
                 p.keys = tui.Bindings.read(agent.config.paths.global("keybindings.json"))
             }
             sync_panel(mut p, agent, reset)
+            p.chat.servers(agent.mcp)
             if agent.phase == .Idle {
                 if p.chat.report_due { p.chat.complete_reports(session_info(agent)) }
                 if !reset { p.chat.settle_shells() }
@@ -436,6 +455,7 @@ pub layer Interaction.Terminal: Interaction needs { Display, Runtime } {
     fn subscription_warning() { Display.subscription_warning() }
     fn billing(agent: Agent) fails { Problem } { Display.refresh(agent, false)? }
     fn registrations(pool: mcp.Pool) { Display.registrations(pool) }
+    fn interrupted_call(server: mcp.Server, id: str, message: str) { Display.interrupted_call(server, id, message) }
     fn preview_writes() -> pi.previews.WritePolicy { Display.preview_writes() }
     fn overwrite(id: str, move diff: pi.previews.WriteReview) { Display.overwrite(id, move diff) }
     fn emit(event: Event) fails { Problem } { Display.event(event)? }
@@ -463,6 +483,18 @@ pub layer Interaction.Terminal: Interaction needs { Display, Runtime } {
         match move action {
             .Quit => { agent.shutting_down = true; agent.aborted = true },
             .Abort => { agent.aborted = true; restore_queue(mut agent)? },
+            .Recover { session, request } => {
+                if session == agent.session.header.id && Display.current_issue(request) {
+                    let switching = agent.phase == .Retrying && request.action == .Switch
+                    if switching || request.action == .Cancel && agent.phase is .Streaming | .Retrying {
+                        agent.aborted = true
+                        restore_queue(mut agent)?
+                    }
+                    if request.action == .Conversation { manage_activity(mut agent, .Some(.Agent), request.target)? }
+                    else if request.action == .Resume { resume_agent(mut agent, request)? }
+                    else if request.action != .Cancel { Display.later(.Recover { session, request }) }
+                }
+            },
             .RestoreQueue => dequeue_input(mut agent)?,
             .Submit { prompt, follow } => {
                 active_input(mut agent, move prompt, follow) catch { e => notice(e.message, "error")? }

@@ -55,7 +55,7 @@ In fullscreen, hover over a thumbnail to see a larger preview above its card. Mo
 
 - Click **×** to remove a picture in fullscreen. Click the card or press F2 (`app.attachments`) to focus it. Backspace at the beginning of the draft focuses the last card.
 - Move with Left and Right or Tab and Shift+Tab. Delete or Backspace removes the focused image. Esc or Enter returns to the editor.
-- Press Enter in the editor to send with or without text. For a model that accepts images, bpi submits the original through the usual image resizing and validation steps. For text-only models the strip says **Sends as file path**. In that case bpi writes owner-only temporary files on submission and sends their paths.
+- Press Enter in the editor to send with or without text. For a model that accepts images, bpi submits the original through the usual image resizing and validation steps. For text-only models, choose **Choose compatible model** to keep your draft and attachments or **Remove images** to keep just the text. Enter in the editor still sends paths when the strip says **Sends as file path**. Blood pi creates owner-only temporary files only on submission.
 - Remove attachments before running slash or shell commands. Ctrl+C in the editor clears the whole draft, including attachments.
 
 ### Clipboard and queued input
@@ -93,10 +93,22 @@ In fullscreen chat or a subagent conversation, press Alt+N or F3 (`app.navigatio
 | Ctrl+F / Ctrl+B | Move down / up one page |
 | `gg` / `G` | Jump to the beginning / latest message |
 | `h` / `l` | Jump to the previous / next prompt |
+| `[e` / `]e` | Jump to the previous / next active error in the primary conversation |
 | `/` | Find in the transcript. Esc closes search first |
 | `i`, Esc or `q` | Return to editing |
 
 In the command palette and searchable lists, Alt+N or F3 switches between typing and navigation without clearing the filter. In navigation, use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `/` or `i` to edit the filter, Enter or `l` to select, and `h` or `q` to go back. A confirmation still requires the confirm key. In the tree and session picker, leave navigation before using editing shortcuts such as Ctrl+D to delete a session.
+
+## Recover from errors
+
+A live failure adds controls next to the affected request. Amber marks a recoverable problem and red calls for intervention. You can keep typing. Successful recovery leaves a short green confirmation. Reopening a saved session shows the original record without reactivating old actions.
+
+Click a control in fullscreen, or press Alt+N or F3 followed by `[e` for the most recent error. In regular mode Alt+N or F3 focuses a live error directly. While focused, use `h` and `l` to select an action and Enter to run it. Use `d` to toggle details, `j` and `k` to scroll, `y` to copy diagnostics, and Esc to return to your draft. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
+
+- **Provider requests** show the automatic retry countdown in the working row. Cancel the wait, switch models, or retry once automatic attempts stop. Signing in leaves retry under your control. A request that never passed the credential check stays in the editor.
+- **Tools** let you inspect failures and expand the recorded output. Blood pi offers **Rerun** only for recognized test commands such as `pnpm test` and `cargo test`. Confirm before running the command in the current workspace. Actions that need an idle agent wait for the turn to finish.
+- **MCP** lets you inspect the available diagnostics or reconnect. A lost reply leaves the operation’s outcome unknown. Reconnect only restores the connection. Check the server before repeating a write.
+- **Subagents** let you inspect the conversation and any partial work. **Resume** opens a prompt for follow-up instructions when the assignment supports continuation.
 
 ## Inspect a hover preview
 

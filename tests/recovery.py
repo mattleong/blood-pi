@@ -1,0 +1,312 @@
+"""Recovery controls from real terminal events, with offline, disposable fixtures."""
+import json
+import sys
+
+import interaction
+import mcp
+import provider_failures
+import subagents
+import terminal
+from cli import Harness
+
+NEXT = "\x1bn]e"
+PREVIOUS = "\x1bn[e"
+
+
+class Recovery(Harness):
+    terminal = terminal.TerminalTests.terminal
+    serve_model = provider_failures.ProviderFailures.serve_model
+    configure = provider_failures.ProviderFailures.configure
+    executable = interaction.Interaction.executable
+
+    def setUp(self):
+        super().setUp()
+        self.responses = []
+        self.configure()
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        self.env.update(PATH=f"{self.bin}:/usr/bin:/bin", WAYLAND_DISPLAY="fixture", TERM_PROGRAM="Rex")
+        for command in ("pbcopy", "wl-copy"):
+            self.executable(command, 'cat > "$HOME/copied"')
+
+    def test_missing_credentials_restore_the_unsent_prompt(self):
+        self.provider({"baseUrl": self.url, "api": "openai-completions", "models": [{"id": "demo"}]})
+        with self.terminal("--no-session") as tty:
+            tty.send("draft with no credentials\r")
+            tty.wait("Your draft is still in the editor.")
+            tty.send(" intact")
+            tty.wait("draft with no credentials intact")
+            tty.send("\x15")
+        self.assertFalse(self.requests)
+
+    def test_regular_mode_can_inspect_and_retry_without_mouse_support(self):
+        self.responses = [(429, "rate limit")]
+        with self.terminal("--no-session", mode="regular") as tty:
+            tty.send("check\r")
+            tty.wait("Retry now")
+            tty.send("\x1bnd")
+            tty.wait("Hide details")
+            tty.send("\r")
+            tty.wait("Done ✓")
+        self.assertEqual(len(self.requests), 2)
+
+    def test_retry_after_a_tool_does_not_repeat_the_tool(self):
+        self.tool = ("bash", {"command": "echo once >> tool-runs"})
+        original = self.serve_model
+
+        def serve(peer, request):
+            if len(self.requests) == 2:
+                self.responses = [(503, "server error")]
+            original(peer, request)
+
+        self.serve_model = serve
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("run\r")
+            tty.wait("Retry now")
+            tty.send(NEXT + "\r")
+            tty.wait("Done ✓")
+        self.assertEqual((self.cwd / "tool-runs").read_text(), "once\n")
+        self.assertEqual(len(self.requests), 3)
+
+    def test_retry_keeps_draft_and_sends_the_original_request_once(self):
+        self.responses = [(429, "rate limit\nAuthorization: Bearer sk-sensitive\nreset in 30s")]
+        with self.terminal("--no-session") as tty:
+            tty.send("original request\r")
+            tty.wait("[Retry now]")
+            tty.send("draft ]e")
+            tty.wait("draft ]e")
+            tty.send(NEXT + "d")
+            tty.wait("reset in 30s")
+            tty.send("y")
+            copy = self.home / "copied"
+            tty.until(lambda: copy.exists() and "reset in" in copy.read_text(), "copied diagnostics")
+            self.assertIn("[REDACTED]", copy.read_text())
+            self.assertNotIn("sk-sensitive", copy.read_text())
+            tty.send("\r")
+            tty.wait("Request recovered")
+            tty.wait("Done ✓")
+            tty.send(" and more")
+            tty.wait("draft ]e and more")
+            tty.send("\x15")
+            self.assertNotIn(b"sk-sensitive", tty.log)
+        self.assertEqual(len(self.requests), 2)
+        messages = self.requests[1][2]["messages"]
+        self.assertEqual(sum(m["role"] == "user" for m in messages), 1)
+        self.assertIn("original request", str(messages))
+        self.assertNotIn("draft", str(messages))
+
+    def test_click_to_cancel_then_switch_model_and_retry(self):
+        self.configure(2, 9000)
+        self.responses = [(429, "rate limit exceeded")]
+        with self.terminal("--no-session") as tty:
+            tty.send("original\r")
+            row = interaction.row_of(tty, "[Cancel retry]")
+            tty.send(interaction.click(7, row))
+            tty.wait("Automatic retries stopped")
+            self.assertEqual(len(self.requests), 1)
+            tty.send(PREVIOUS + "l\r")
+            tty.wait("demo-alpha")
+            tty.send("demo-alpha\r")
+            tty.wait("Model: demo-alpha")
+            tty.send(PREVIOUS + "\r")
+            tty.wait("Done ✓")
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.requests[1][2]["model"], "demo-alpha")
+
+    def test_automatic_retry_coalesces_and_resolves(self):
+        self.configure(2, 220)
+        self.responses = [(429, "first rate limit"), (503, "server error")]
+        with self.terminal("--no-session") as tty:
+            tty.send("original\r")
+            tty.wait("Automatic retry 1 of 2")
+            tty.wait("Automatic retry 2 of 2")
+            tty.wait("Request recovered")
+            tty.wait("Done ✓")
+            tty.send("[]e")
+            tty.wait("[]e")
+            tty.send("\x15")
+        self.assertEqual(len(self.requests), 3)
+
+    def test_switch_during_backoff_stops_old_model_before_opening_picker(self):
+        self.configure(2, 9000)
+        self.responses = [(429, "rate limit")]
+        with self.terminal("--no-session") as tty:
+            tty.send("hello\r")
+            tty.wait("[Cancel retry]")
+            tty.send(PREVIOUS + "l\r")
+            tty.wait("demo-alpha")
+            tty.send("demo-alpha\r")
+            tty.wait("Model: demo-alpha")
+            self.assertEqual(len(self.requests), 1)
+            tty.send(PREVIOUS + "\r")
+            tty.wait("Done ✓")
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.requests[1][2]["model"], "demo-alpha")
+
+    def test_retry_that_reaches_an_auth_error_keeps_the_sign_in_action(self):
+        self.configure(1, 80)
+        self.responses = [(429, "rate limit"), (401, "unauthorized")]
+        with self.terminal("--no-session") as tty:
+            tty.send("original\r")
+            tty.wait("Automatic retry 1 of 1")
+            tty.wait("[Sign in]")
+            tty.send(PREVIOUS + "\r")
+            tty.wait("API key")
+            tty.send("\x1b")
+            tty.wait("Login cancelled")
+        self.assertEqual(len(self.requests), 2)
+
+    def test_login_offers_retry_without_submitting_the_draft(self):
+        self.responses = [(401, "unauthorized")]
+        with self.terminal("--no-session") as tty:
+            tty.send("original\r")
+            tty.wait("[Sign in]")
+            tty.send("draft" + PREVIOUS + "\r")
+            tty.wait("API key")
+            tty.send("test-fixture-only\r")
+            tty.wait("Ready to retry")
+            self.assertEqual(len(self.requests), 1)
+            tty.send(PREVIOUS + "\r")
+            tty.wait("Done ✓")
+            tty.send(" intact")
+            tty.wait("draft intact")
+            tty.send("\x15")
+            self.assertNotIn(b"test-fixture-only", tty.log)
+        self.assertEqual(len(self.requests), 2)
+
+    def test_expired_auth_does_not_replay_on_login_cancel(self):
+        self.responses = [(401, "unauthorized")]
+        with self.terminal("--no-session") as tty:
+            tty.send("original\r")
+            tty.wait("[Sign in]")
+            tty.send("draft" + PREVIOUS + "\r")
+            tty.wait("API key")
+            tty.send("\x1b")
+            tty.wait("Login cancelled")
+            self.assertEqual(len(self.requests), 1)
+            tty.send(" intact")
+            tty.wait("draft intact")
+            tty.send("\x15")
+
+    def test_tool_output_cannot_define_a_rerun_and_confirmation_defaults_to_cancel(self):
+        self.executable("pnpm", 'echo run >> "$HOME/runs"\necho "suite failed"\nexit 1')
+        with self.terminal("--no-session", "--approve", rows=38) as tty:
+            tty.send("!printf 'pnpm test'; exit 2\r")
+            tty.wait("[Full output]")
+            self.assertNotIn(b"[Rerun]", tty.log)
+            tty.send("!pnpm test\r")
+            tty.wait("[Rerun]")
+            tty.send(PREVIOUS + "h\r")
+            tty.wait("Run this command")
+            tty.send("\r")
+            tty.wait_editor(38)
+            self.assertEqual((self.home / "runs").read_text(), "run\n")
+            tty.send(PREVIOUS + "h\r")
+            tty.wait("Run this command")
+            tty.send("\x1b[B\r")
+            tty.until(lambda: (self.home / "runs").read_text() == "run\nrun\n", "one explicit rerun")
+            tty.send("draft")
+            tty.wait("draft")
+            tty.send("\x15")
+        self.assertFalse(self.requests)
+
+    def test_image_warning_can_change_models_without_losing_the_attachment(self):
+        image = self.home / "image"
+        image.write_bytes(interaction.attachments.tile())
+        self.executable("osascript", 'printf image:; /usr/bin/base64 < "$HOME/image" | tr -d "\\n"')
+        self.executable("wl-paste", 'cat "$HOME/image"')
+        with self.terminal("--no-session") as tty:
+            tty.send("inspect\x16")
+            tty.wait("[Choose compatible model]")
+            tty.send(PREVIOUS + "\r")
+            tty.wait("Models that accept images")
+            tty.send("\r")
+            tty.wait("Model: demo-alpha")
+            self.assertFalse(self.requests)
+            tty.send("\r")
+            tty.wait("Done ✓")
+        user = self.requests[0][2]["messages"][-1]["content"]
+        self.assertEqual(user[0]["text"], "inspect")
+        self.assertEqual(user[1]["type"], "image_url")
+        self.assertFalse(list(self.dir.rglob("blood-pi-clipboard-*")))
+
+    def test_remove_images_preserves_editor(self):
+        image = self.cwd / "tile.png"
+        image.write_bytes(interaction.attachments.tile())
+        with self.terminal("--no-session") as tty:
+            tty.send("inspect" + interaction.drop(str(image)))
+            tty.wait("[Remove images]")
+            tty.send(PREVIOUS + "l\r")
+            tty.wait("\x1b_Ga=d")
+            tty.send("\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.requests[0][2]["messages"][-1]["content"], [{"type": "text", "text": "inspect"}])
+        self.assertTrue(image.exists())
+
+    def test_stderr_from_disconnected_mcp_is_folded_until_inspected(self):
+        log = self.dir / "peer.log"
+        server = {"command": sys.executable, "args": [str(mcp.FIXTURE.resolve()), str(log)],
+                  "env": {"MCP_TEST_NOISE": "fail"}, "exposure": "direct"}
+        (self.agent / "mcp.json").write_text(json.dumps({"mcpServers": {mcp.SERVER: server}}))
+        with self.terminal("--approve", "--no-session", rows=40) as tty:
+            tty.send("check configured tools\r")
+            tty.wait("MCP disconnected")
+            tty.wait("Done ✓")
+            self.assertNotIn(b"failed to bind", tty.log)
+            tty.send(PREVIOUS + "d")
+            tty.wait("failed to bind")
+            tty.send("h\r")
+            tty.wait("Dismissed")
+            tty.send("draft")
+            tty.wait("draft")
+            tty.send("\x15")
+        self.assertEqual(len(self.requests), 1)
+
+    def test_mcp_interrupted_call_only_reconnects(self):
+        log = self.dir / "peer.log"
+        server = {"command": sys.executable, "args": [str(mcp.FIXTURE.resolve()), str(log)], "exposure": "direct"}
+        (self.agent / "mcp.json").write_text(json.dumps({"mcpServers": {mcp.SERVER: server}}))
+        self.tool = (mcp.TOOL, {"key": "drop"})
+        with self.terminal("--approve", "--no-session", rows=40) as tty:
+            tty.send("fetch\r")
+            tty.wait("outcome is unknown")
+            tty.wait("Done ✓")
+            tty.send(PREVIOUS + "\r")
+            tty.wait("Reconnected to MCP server")
+            tty.wait("Connected to demo-server")
+        calls = [json.loads(line).get("method") for line in log.read_text().splitlines()]
+        self.assertEqual(calls.count("tools/call"), 1)
+        self.assertEqual(calls.count("initialize"), 2)
+        self.assertEqual(len(self.requests), 2)
+
+
+class AgentRecovery(subagents.Tree):
+    terminal = terminal.TerminalTests.terminal
+
+    def serve_model(self, peer, request):
+        if "agent_contact_parent" in subagents.tools(request) and not self.children:
+            self.children.append(request)
+            peer.send_response(400)
+            peer.end_headers()
+            peer.wfile.write(b'{"error":{"message":"fixture failed"}}')
+            return
+        super().serve_model(peer, request)
+
+    def test_failed_child_opens_then_resumes_the_same_assignment(self):
+        self.scripts = [subagents.start(subagents.launch(name="Scout"))]
+        with self.terminal("--no-session", "--approve", rows=52) as tty:
+            tty.send("launch\r")
+            tty.wait("Subagent failed")
+            tty.wait("[Resume]")
+            tty.send("main draft" + PREVIOUS + "l\r")
+            tty.wait("Main › Scout")
+            tty.send("\x1b")
+            tty.wait("Activity")
+            tty.send("q")
+            tty.wait("main draft")
+            tty.send(PREVIOUS + "\r")
+            tty.wait("Resume Scout")
+            tty.send("continue this task\r")
+            tty.until(lambda: len(self.children) >= 2, "second child request")
+            self.assertIn("continue this task", subagents.content(self.children[1]))
+            tty.send("\x15")

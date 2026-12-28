@@ -1,0 +1,64 @@
+namespace pi.tui
+
+test "only a live error supplies controls and stale retries expire" {
+    let chat = Chat.new()
+    let reply = pi.ai.Assistant { provider: "lab", model: "test", api: "test", timestamp: 1,
+        stop_reason: .Error, error_message: "429 rate limit\nAuthorization: Bearer sk-test" }
+    chat.message(.Assistant(reply.clone()))
+    assert !chat.next_issue(false)
+    chat.recovery.live = true
+    chat.provider_error(reply)
+    chat.retry_state("Automatic retry 1 of 3")
+    chat.provider_error(reply)
+    assert chat.recovery.issues.len() == 1
+    assert chat.next_issue(false)
+    assert !chat.diagnostics().contains("sk-test")
+    let request = chat.activate() ?? fail pi.problem("missing retry")
+    assert request.action == .Retry && chat.recovery.valid(request)
+    chat.message(.User { content: [pi.ai.Block.text("a new request")], timestamp: 2 })
+    assert !chat.recovery.valid(request) && !chat.next_issue(true)
+}
+
+test "recovery control clicks follow reflow, scroll and header offsets" {
+    let chat = Chat.new()
+    chat.recovery.live = true
+    for _ in 0..12 { chat.note("earlier output") }
+    chat.sign_in("lab", "HTTP 401", true)
+    let theme = Theme.load("dark", .None, false)?
+    let v = Viewport.new()
+    for cells in [80u64, 28, 19, 46] {
+        chat.layout(theme, cells)
+        let _ = v.render(mut chat, ["header"], theme, Size { columns: cells, rows: 12 }, "never")
+        for row in chat.rows { assert width(plain(row)) <= cells }
+        let controls = chat.recovery.issues[0].controls.clone()
+        for i in 0..controls.len() {
+            let hit = controls[i]
+            if hit.row + 1 < v.top { continue }
+            let y = hit.row + 1 - v.top
+            assert !chat.point_issue(v, hit.right, y)
+            assert chat.point_issue(v, hit.left, y)
+            assert chat.recovery.button == i
+        }
+    }
+}
+
+test "diagnostics strip terminal controls and sensitive fields before display or copying" {
+    let data = diagnostic("useful\n\x1b[32mHTTP 502\x1b[m\n{\"token\":\"private\"}\nhttps://private@host\napi-key: private")
+    assert !data.contains("private") && !data.contains("\x1b") && data.contains("HTTP 502")
+}
+
+test "a rerun is tied to the exact test invocation" {
+    for command in ["pnpm test && something", "pnpm test\ncommand", "pnpm test --watch", "echo pnpm test", "run-tests"] {
+        assert test_command(command).is_empty()
+    }
+    assert test_command("pnpm test") == "pnpm test"
+    let chat = Chat.new()
+    chat.recovery.live = true
+    for i in 0..2 {
+        chat.finish_shell(pi.ai.Shell { command: "pnpm test", exit_code: .Some(1), timestamp: i, output: "failed $i" })
+    }
+    assert chat.recovery.issues.len() == 1 && chat.next_issue(true)
+    assert chat.diagnostics().contains("failed 1")
+    chat.finish_shell(pi.ai.Shell { command: "pnpm test", exit_code: .Some(0), timestamp: 3, output: "success" })
+    assert !chat.next_issue(true) && !chat.recovery.focused()
+}

@@ -16,7 +16,7 @@
 - Search with Ctrl+R. Inspect token usage and compaction with `/context`.
 - Paste images with Ctrl+V and manage previews above the draft with F2.
 - In fullscreen, click picker rows or right-click text to copy or quote it.
-- Follow progress in the working row. Expand grouped tool calls with Ctrl+O.
+- Track work, expand tools (Ctrl+O) and jump to errors in Normal mode (`[e`, `]e`).
 - Use `/activity` to manage delegated agents, background tasks, and questions.
 - Open `/subagents` to switch between live agent conversations. Tab hides the compact sidebar. Each agent keeps its own draft.
 - Inspect nested tool previews and review changes in isolated Git worktrees.
