@@ -43,6 +43,8 @@ pub struct Menu {
     priv list_top: u64 = 0,
     priv list_first: u64 = 0,
     priv page: u64 = 0,
+    priv normal: bool = false,
+    priv prefix: bool = false,
     priv click: u64 = 0,
     pub title: str = "",
     pub hint: str = "",
@@ -118,17 +120,36 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         menu.filter("")
         return .Pending
     }
+    let prefix = std.mem.take(mut menu.prefix)
+    if menu.searchable && keys.matches("app.navigation", name) {
+        if menu.vi { menu.search_active = !menu.search_active }
+        else { menu.normal = !menu.normal }
+        return .Pending
+    }
     if menu.vi && menu.search_active && action == "cancel" {
         menu.search_active = false
         menu.query.reset("")
         menu.filter("")
         return .Pending
     }
-    if menu.vi && !menu.search_active {
-        if name == "j" { menu.step(1); return .Pending }
-        if name == "k" { menu.step(-1); return .Pending }
-        if name == "q" { return .Cancel }
-        if name == "/" && menu.searchable { menu.search_active = true; return .Pending }
+    if menu.browsing() {
+        let half = std.num.max(1, page / 2).to_i64()
+        match name {
+            "j" => { menu.step(1); return .Pending },
+            "k" => { menu.step(-1); return .Pending },
+            "ctrl+d" => { menu.step(half); return .Pending },
+            "ctrl+u" => { menu.step(-half); return .Pending },
+            "g" if !prefix => { menu.prefix = true; return .Pending },
+            "g" | "gg" => { menu.selected = 0; return .Pending },
+            "G" => { menu.selected = std.num.max(1, menu.visible.len()) - 1; return .Pending },
+            "q" | "h" => return .Cancel,
+            "/" | "i" if menu.searchable => {
+                menu.normal = false
+                menu.search_active = true
+                return .Pending
+            },
+            _ => {},
+        }
     }
     if !menu.shortcuts.is_empty() {
         let key = if (input is .Text(text) | .RepeatText(text)) && text.len() == 1 && text.byte(0) >= 'A' && text.byte(0) <= 'Z' {
@@ -152,7 +173,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
     }
     if keys.matches("tui.input.tab", name) && menu.tabs { return .Shortcut("tab") }
     if name == "eof" || action == "cancel" { return .Cancel }
-    if action == "confirm" || menu.settings && name == "space" {
+    if action == "confirm" || name == "l" && menu.browsing() && menu.searchable || menu.settings && name == "space" {
         let choice = menu.current() ?? return .Pending
         return .Accept { key: choice.key, query: menu.query.text.clone() }
     }
@@ -172,6 +193,8 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         _ if name == "tab" => menu.step(1),
         _ if name == "shift+tab" => menu.step(-1),
         _ => {
+            if menu.normal && !(input is .Paste(_)) { return .Pending }
+            menu.normal = false
             if menu.vi && menu.searchable { menu.search_active = true }
             let before = menu.query.text.clone()
             if menu.searchable && menu.query.handle(input, keys, columns) {
@@ -204,6 +227,18 @@ pub fn Menu.list(mut menu: Menu, theme: Theme, width: u64, count: u64, mut rows:
     menu.list_first = menu.start(count)
     menu.page = if width < 4 { 0 } else { count }
     rows.append_move(menu.items(theme, width, count))
+}
+
+priv fn Menu.browsing(menu: Menu) -> bool {
+    !menu.searchable || menu.normal || menu.vi && !menu.search_active
+}
+
+pub fn Menu.hover(mut menu: Menu, y: u64) -> bool {
+    let i = menu.hit(y) ?? return false
+    if i == menu.selected { return false }
+    menu.click = 0
+    menu.selected = i
+    true
 }
 
 pub fn Menu.hit(menu: Menu, y: u64) -> Option<u64> {
@@ -268,6 +303,12 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64) -> Vec<str> {
 
 /// Scroll the search field around the insertion point. Treat double-width
 /// glyphs and combining sequences as a single caret cell.
+priv fn Menu.search_line(menu: Menu, theme: Theme, width: u64) -> str {
+    if !menu.browsing() { return query_line(menu.query, width) }
+    let hint = if menu.query.text.is_empty() { "/ search" } else { "/ ${line(menu.query.text)}" }
+    theme.paint("muted", clip(hint, width))
+}
+
 priv fn query_line(editor: Editor, cells: u64) -> str {
     if cells == 0 { return "" }
     let prompt = if cells > 3 { "> " } else { "" }
@@ -335,14 +376,14 @@ pub fn Menu.palette_rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
         if width >= 57 { heading.add("  ·  commands, settings and models", "muted") }
         rows.push(heading.clipped(theme, width))
     }
-    rows.push(query_line(menu.query, width))
+    rows.push(menu.search_line(theme, width))
     if tall { rows.push("") }
     let reserved = rows.len() + if tall { 4 } else { 1 }
     let count = std.num.min(menu.max_rows, std.num.max(size.rows, reserved + 1) - reserved)
     menu.list(theme, width, count, mut rows)
     if tall {
         rows.push("")
-        let hint = " ${menu.hint}"
+        let hint = if menu.normal { " NORMAL · j/k move · / search · l select · q close" } else { " ${menu.hint}" }
         rows.push(theme.paint("dim", clip(hint, width)))
         rows.push(move rule)
     }
@@ -357,12 +398,13 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     for text in scope_rows(menu, size) { rows.push(theme.paint("accent", text)) }
     if menu.searchable && (!menu.vi || menu.search_active || !menu.query.text.is_empty()) {
         rows.push("")
-        rows.push(query_line(menu.query, width))
+        rows.push(menu.search_line(theme, width))
     }
     rows.push("")
     let preview = menu.sample.is_some() && size.rows >= 18
     if !menu.status.is_empty() { rows.push(theme.paint(menu.status_role, clip(line(menu.status), width))) }
-    let help = hints(menu, width)
+    let help: Vec<str> = if menu.normal { [clip("  NORMAL · j/k move · / search · l select · q close", width)] }
+        else { hints(menu, width) }
     let reserved = rows.len() + (if preview { 14 } else { 8 }) + help.len()
     let count = std.num.min(menu.max_rows, std.num.max(size.rows, reserved + 1) - reserved)
     menu.list(theme, width, count, mut rows)
@@ -460,5 +502,34 @@ test "menu paging uses the painted height and keeps home and end for text editin
         assert menu.selected == 1 && menu.query.at == 0
         let _ = menu.handle(.Key("ctrl+home"), keys, 12)
         assert menu.selected == 0
+    }
+}
+
+test "picker normal mode leaves filters intact and hover never confirms" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let theme = Theme.load("dark", .None, false)?
+        let menu = Menu.new([Choice.item("$i", "jacket $i") for i in 0..12])
+        let lines: Vec<str> = ["Heading"]
+        let _ = menu.handle(.Text("j"), keys, 50)
+        assert menu.query.text == "j"
+        menu.list(theme, 50, 6, mut lines)
+        let _ = menu.handle(.Key("f3"), keys, 50)
+        let _ = menu.handle(.Text("j"), keys, 50)
+        assert menu.selected == 1 && menu.query.text == "j"
+        let _ = menu.handle(.Key("ctrl+d"), keys, 50)
+        assert menu.selected == 4
+        assert menu.hover(3) && menu.selected == 2
+        assert !menu.hover(0) && menu.selected == 2
+        let _ = menu.handle(.Text("G"), keys, 50)
+        assert menu.selected == 11
+        let _ = menu.handle(.Text("g"), keys, 50)
+        let _ = menu.handle(.Text("g"), keys, 50)
+        assert menu.selected == 0
+        let _ = menu.handle(.Text("/"), keys, 50)
+        let _ = menu.handle(.Text("k"), keys, 50)
+        assert menu.query.text == "jk"
+        menu.searchable = false
+        assert menu.handle(.Text("l"), keys, 50) is .Pending
     }
 }

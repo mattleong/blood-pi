@@ -81,7 +81,7 @@ class Interface(Harness):
             tty.wait("Context inspector")
             tty.wait("Esc close")
             tty.resize(46, 10)
-            tty.wait("↑↓ scroll")
+            tty.wait("j/k scroll")
             tty.resize(46, 14)
             tty.wait("Auto-compact")
             tty.send("q")

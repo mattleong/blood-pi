@@ -2,10 +2,11 @@
 import json
 import re
 import threading
+import time
 import unittest
 
 import terminal
-from interaction import click, row_of
+from interaction import click, hover, row_of
 from subagents import Tree, content, launch, start
 
 
@@ -187,6 +188,16 @@ class Activity(Tree):
             tty.send("launch\r")
             tty.wait("Waiter · running")
             self.assertTrue(self.arrived.wait(2))
+            tty.wait("Waiter · explorer")
+            tty.send(hover(4, row_of(tty, "Waiter · explorer", history=True)))
+            caption = row_of(tty, "Click to open the conversation")
+            # The spinner changes several times without changing the assignment.
+            until = time.monotonic() + .48
+            tty.until(lambda: time.monotonic() >= until, "live activity redraws")
+            tty.send("draft")
+            tty.wait("draft")
+            self.assertIn(f"\x1b[{caption};1H".encode(), tty.log[tty.start:])
+            tty.send("\x15")
             self.release.set()
             tty.wait("Done ✓")
             self.assertEqual(len(self.children), 1)

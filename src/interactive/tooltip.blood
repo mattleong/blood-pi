@@ -1,0 +1,134 @@
+namespace pi
+
+/// Pending motion has no rendering cost. Keep a visible preview while the
+/// same cells are on screen, without reading a file on each streaming frame.
+priv struct Hover {
+    pointer: tui.Mouse,
+    due: u64,
+    tip: Option<tui.Tooltip> = .None,
+    anchor: str = "",
+    agent: bool = false,
+}
+
+priv fn footer_tip(p: Panel, key: str) -> Option<tui.Tooltip> {
+    let data = p.footer.custom
+    let tip = tui.Tooltip { title: "" }
+    match key {
+        "model" | "effort" | "openai.fast" => {
+            tip.title = data.model.clone()
+            tip.field("Provider", p.footer.provider)
+            tip.field("Input", if p.image_input { "Text and images" } else { "Text" })
+            if data.effort is .Some(level) { tip.field("Reasoning", level.name()) }
+            if data.usage is .Some(usage) { tip.field("Context", "${grouped_count(usage.context_window)} tokens") }
+            if p.footer.max_output > 0 { tip.field("Max output", "${grouped_count(p.footer.max_output)} tokens") }
+        },
+        "context" => {
+            let usage = data.usage ?? return .None
+            tip.title = "Context window"
+            let used = if usage.tokens is .Some(n) { grouped_count(n) } else { "Pending" }
+            tip.field("Used", "$used / ${grouped_count(usage.context_window)}")
+            let limit = usage.context_window - std.num.min(usage.context_window, p.footer.reserve)
+            let compact = p.size.columns < 42
+            let auto = if !p.settings.compaction.enabled { "off" }
+                else if compact { "${grouped_count(limit)} tokens" } else { "after ${grouped_count(limit)} tokens" }
+            tip.field("Auto-compact", auto)
+            tip.field("Reserved", "${grouped_count(p.footer.reserve)} tokens")
+            tip.field("", "/context for the breakdown", "dim")
+        },
+        "metrics.cost" => {
+            tip.title = "Session usage"
+            let t = data.tokens
+            tip.field("Tokens", "${grouped_count(t.input)} in · ${grouped_count(t.output)} out")
+            if t.cache_read + t.cache_write > 0 {
+                tip.field("Cache", "${grouped_count(t.cache_read)} read · ${grouped_count(t.cache_write)} written")
+            }
+            if p.style.visible("metrics.cost") {
+                tip.field("Cost", "$$${std.text.fmt_f64_fixed(data.cost, 4)} ${data.billing}".trim())
+            }
+            if p.last_usage is .Some(u) {
+                tip.field("Last turn", "${grouped_count(u.input)} in · ${grouped_count(u.output)} out")
+                if p.style.visible("metrics.cost") { tip.field("Turn cost", "$$${std.text.fmt_f64_fixed(u.cost.total, 4)}") }
+            }
+        },
+        "git" | "branch" | "git.lines" | "pullRequest" | "location" => {
+            let r = p.repo.probe.repo
+            tip.title = if r.branch.is_empty() { "Workspace" } else { "Git · ${r.branch}" }
+            tip.field("", data.location)
+            if !r.branch.is_empty() && p.style.visible("git") {
+                tip.field("Files", "${r.modified} modified · ${r.staged} staged · ${r.untracked} untracked")
+                if r.conflicts > 0 { tip.field("Conflicts", "${r.conflicts}", "error") }
+                tip.field("Branch", "${r.ahead} ahead · ${r.behind} behind")
+                tip.field("Lines", "+${r.added}  −${r.removed}")
+            }
+        },
+        "subagents" => {
+            tip.title = "Subagents"
+            tip.field("Route", data.routes)
+            tip.field("", "/subagents to open the dashboard", "dim")
+        },
+        _ => return .None,
+    }
+    .Some(move tip)
+}
+
+priv fn preview_agent(p: Panel, row: u64, mut hover: Hover) -> bool needs { std.sys.Clock } {
+    let id = p.activity_rows.agent_at(p.activity, row) ?? return false
+    for item in p.activity.live {
+        if item.kind != .Agent || item.id != id { continue }
+        // The spinner and clock change while the target stays put. A slot
+        // reused by another assignment must dismiss the old preview.
+        let key = "${item.owner}/$id/${item.assignment}"
+        if hover.due == 0 && (!hover.agent || hover.anchor != key) { return false }
+        hover.agent = true
+        hover.anchor = move key
+        let tip = tui.Tooltip { title: item.title.clone() }
+        tip.field("Task", item.task)
+        tip.field("Model", item.model)
+        tip.field("Profile", item.profile)
+        let elapsed = item.elapsed(milliseconds())
+        let state = item.state.label()
+        tip.field("State", if elapsed.is_empty() { state } else { "$state · $elapsed" })
+        tip.field("Activity", item.summary)
+        tip.field("", "Click to open the conversation", "dim")
+        hover.tip = .Some(move tip)
+        return true
+    }
+    false
+}
+
+priv fn hover_enabled(p: Panel) -> bool {
+    p.full && p.inspector.is_none() && p.popup.is_none() && p.palette.is_none() &&
+        !p.viewport.searching() && p.image_hover.is_none() && p.block_cut == 0
+}
+
+pub fn Panel.hover_text(mut p: Panel, pointer: tui.Mouse, now: u64) {
+    if p.hover is .Some(old) {
+        if old.pointer == pointer { return }
+        if old.tip.is_some() { p.dirty = true }
+    }
+    p.hover = .None
+    if !hover_enabled(p) { return }
+    p.hover = .Some(Hover { pointer, due: now + 280_000_000 })
+}
+
+pub fn Panel.preview_text(mut p: Panel, mut frame: tui.Frame, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let hover = std.mem.take(mut p.hover) ?? return
+    if !hover_enabled(p) || hover.pointer.y >= frame.rows.len() { return }
+    if now >= hover.due {
+        let anchor = frame.rows[hover.pointer.y]
+        let event = hover.pointer
+        if event.y < p.footer_start && p.local_row(event.y) is .Some(row) {
+            if !preview_agent(p, row, mut hover) { return }
+        } else if hover.agent { return }
+        else if hover.due != 0 {
+            hover.tip = if event.y >= p.footer_start {
+                footer_tip(p, p.rendered.at(event.x, event.y - p.footer_start))
+            } else { p.viewport.tip(p.chat, p.source.paths, event) }
+            if hover.tip.is_none() { return }
+            hover.anchor = anchor.clone()
+        } else if hover.anchor != anchor { return }
+        hover.due = 0
+        if hover.tip is .Some(tip) { frame.tooltip(tip, p.theme, p.size.columns, hover.pointer) }
+    }
+    p.hover = .Some(move hover)
+}

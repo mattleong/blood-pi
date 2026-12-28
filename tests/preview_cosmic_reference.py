@@ -397,8 +397,10 @@ def redraw(proc, screen, data, previous=None):
             for number, value in zip(parts[1::2], parts[2::2]):
                 screen[int(number)] = " ".join(terminal.CONTROL.sub(b"", value).decode().split())
             rows = [row for _, row in sorted(screen.items()) if row]
-            if "Preview probes" in rows and "End of items" in rows:
-                begin = rows.index("Preview probes") + 1
+            # The user prompt marker is presentation outside the tool rows.
+            start = "▎ Preview probes" if "▎ Preview probes" in rows else "Preview probes"
+            if start in rows and "End of items" in rows:
+                begin = rows.index(start) + 1
                 visible = rows[begin:rows.index("End of items", begin)]
         chunk = proc.read(.15)
         if not chunk and visible and visible != previous:
@@ -419,7 +421,10 @@ class PreviewReference(unittest.TestCase):
         try:
             h.env.update(TERM="xterm-256color", LANG="en_US.UTF-8")
             # Compare individual calls with upstream. Folded runs have a separate replay test.
-            h.settings({"extensions": extensions, "retry": {"enabled": False}, "groupToolCalls": False})
+            # Give both renderers the same 110 content cells. Blood Pi's
+            # default message padding also applies to native tool previews.
+            h.settings({"extensions": extensions, "retry": {"enabled": False},
+                        "groupToolCalls": False, "outputPad": 0})
             h.config(toolCallCollapsedStyle=style, toolCallTiming=False, pathIcons="off")
             if exposure:
                 h.server(exposure)

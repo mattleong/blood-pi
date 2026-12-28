@@ -80,11 +80,33 @@ Press Ctrl+R (`app.palette`) or type `/palette`. Type a few letters, move with �
 
 The palette and inspector can open while a response streams. Commands and setting or model changes selected through the palette wait for the turn to finish. The inspector opens immediately.
 
+## Use Vim keys
+
+In fullscreen chat or a subagent conversation, press Alt+N or F3 (`app.navigation`) to enter Normal mode. The mode line replaces a border or hint. Your draft stays in place. While you edit, letters such as `j` and `k` still type normally.
+
+| Normal mode | Action |
+| --- | --- |
+| `j` / `k` | Scroll down / up one row |
+| Ctrl+D / Ctrl+U | Move down / up half a page |
+| Ctrl+F / Ctrl+B | Move down / up one page |
+| `gg` / `G` | Jump to the beginning / latest message |
+| `h` / `l` | Jump to the previous / next prompt |
+| `/` | Find in the transcript. Esc closes search first |
+| `i`, Esc or `q` | Return to editing |
+
+In the command palette and searchable lists, Alt+N or F3 switches between typing and navigation without clearing the filter. In navigation, use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `/` or `i` to edit the filter, Enter or `l` to select, and `h` or `q` to go back. A confirmation still requires the confirm key. In the tree and session picker, leave navigation before using editing shortcuts such as Ctrl+D to delete a session.
+
+## Inspect a hover preview
+
+In fullscreen, rest the pointer for about 280 ms over the model, context meter, repository, usage totals, a live agent or a tool call. The preview shows details for that target. Typing, moving away or pressing Esc dismisses it. Hover can highlight searchable menu entries and Activity rows. Moving the pointer never submits a prompt, switches conversations or accepts a confirmation.
+
+Hover a source path to preview up to five syntax-highlighted lines. A suffix like `:42` starts the preview at line 42. Previews are local and limited to recognized source files inside the working directory, up to 256 KiB. Hidden paths, binary files and some credential filenames are excluded. Redaction is best effort. The preview doesn't add file contents to your prompt. Mouse features require a terminal that forwards motion reports.
+
 ## Inspect context
 
 Use `/context` to see a snapshot of the active branch. The top line uses the last valid provider count plus an estimate for later messages. Before the first response, it uses an estimate. After compaction, the count can remain pending until the next response.
 
-The source bars are shares of the local token estimate. Provider accounting can differ. The largest messages are identified by position and type so the inspector need not display their contents. Auto-compaction uses the current model’s reserve and recent-token settings. The preview describes the prospective cut when available. Opening the view never runs compaction. Scroll with ↑ and ↓ and close with Escape or Q.
+The source bars are shares of the local token estimate. Provider accounting can differ. The largest messages are identified by position and type so the inspector need not display their contents. Auto-compaction uses the current model’s reserve and recent-token settings. The preview describes the prospective cut when available. Opening the view never runs compaction. Scroll with `j` and `k` or the arrow keys. Ctrl+D and Ctrl+U move half a page, and `gg` and `G` jump to the ends. Close with Esc, `q` or `h`. In fullscreen terminals at least 126 columns by 12 rows, the inspector opens alongside the conversation. Click the conversation to close it. Narrowing the window restores the inline inspector.
 
 ## Follow work
 
@@ -99,6 +121,8 @@ blood pi renders inline math in `$…$` and `\(…\)`. Put `$$…$$` or `\[…\]
 Fenced `mermaid` diagrams adapt to the terminal width. The Mermaid setting controls whether bpi renders diagrams during streaming, after completion, or as source. These display choices leave the original text in session history, RPC and model requests.
 
 ## Navigate the transcript
+
+A colored vertical mark identifies each prompt. On narrow screens the prompt drops its extra padding. Related tool calls sit together with timing in the heading when space allows. Prose wraps at 104 cells on wide screens. Code blocks and tables can use the full width.
 
 `bpi --tui-mode fullscreen` uses the alternate screen. With `--tui-mode regular` the terminal keeps the normal scrollback. The defaults below apply to fullscreen.
 

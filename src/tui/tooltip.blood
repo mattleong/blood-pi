@@ -1,0 +1,165 @@
+namespace pi.tui
+
+pub struct Tooltip {
+    pub title: str,
+    pub fields: Vec<Rich> = [],
+}
+
+pub fn Tooltip.field(mut tip: Tooltip, label: str, value: str, role: str = "uiValue") {
+    if value.is_empty() { return }
+    let row = Rich {}
+    if !label.is_empty() { row.add("$label  ", "muted") }
+    row.add(line(pi.plugins.redact(value)), role)
+    tip.fields.push(move row)
+}
+
+/// Use the same cell boundaries as search and selection, including wide
+/// glyphs. Only the temporary frame owns the overlay.
+pub fn Frame.tooltip(mut frame: Frame, tip: Tooltip, theme: Theme, columns: u64, pointer: Mouse) {
+    if columns < 16 || frame.rows.len() < 4 || tip.fields.is_empty() { return }
+    let title = line(pi.plugins.redact(tip.title))
+    let desired = std.num.max(24, width(title) + 2)
+    for field in tip.fields { desired = std.num.max(desired, measure(field)) }
+    let cells = std.num.min(std.num.min(58, columns - 6), desired)
+    let height = std.num.min(frame.rows.len() - 1, tip.fields.len() + 2)
+    let x = std.num.min(if pointer.x > 3 { pointer.x - 3 } else { 0 }, columns - cells - 6)
+    let top = if pointer.y >= height { pointer.y - height }
+        else { std.num.min(pointer.y + 1, frame.rows.len() - height) }
+    let border = theme.paint("border", "│")
+    let label = clip(title, cells - 2)
+    let fill = std.text.repeat("─", cells - width(label) - 1)
+    let head = theme.background("userMessageBg", "${theme.paint("border", "╭─ ")}$BOLD${theme.paint("accent", label)}\x1b[22m${theme.paint("border", " $fill╮")}")
+    stamp(mut frame.rows[top], columns, x, " $head ")
+    for i in 0..height - 2 {
+        let value = tip.fields[i].clipped(theme, cells)
+        let pad = std.text.repeat(" ", cells - std.num.min(cells, width(plain(value))))
+        let body = theme.background("userMessageBg", "$border $value$pad $border".replace(RESET, "\x1b[22;23;24;29;39m"))
+        stamp(mut frame.rows[top + 1 + i], columns, x, " $body ")
+    }
+    let mark = std.num.clamp(pointer.x - x, 2, cells + 3)
+    let arrow = if top + height == pointer.y { "▼" } else { "─" }
+    let rule = "╰${std.text.repeat("─", mark - 2)}$arrow${std.text.repeat("─", cells + 3 - mark)}╯"
+    let foot = theme.background("userMessageBg", theme.paint("border", rule))
+    stamp(mut frame.rows[top + height - 1], columns, x, " $foot ")
+    frame.pictures.retain { box =>
+        box.x + box.columns <= x || box.x >= x + cells + 6 || box.y + box.rows <= top || box.y >= top + height
+    }
+}
+
+priv fn reference_at(row: str, x: u64) -> str {
+    let url = link_at(row, x)
+    if url.starts_with("file://") {
+        let path = ""
+        std.enc.push_percent_decode(mut path, url[7..]) ?? return ""
+        return path
+    }
+    if !url.is_empty() { return "" }
+    let text = plain(row)
+    let at: u64 = 0
+    let start: u64 = 0
+    let col: u64 = 0
+    while at < text.len() {
+        let end = std.text.next_grapheme(text, at)
+        if text.byte(at) == ' ' {
+            if col > x { break }
+            start = end
+        }
+        col += std.text.str_width_range(text, at, end)
+        at = end
+    }
+    if col <= x || at <= start { return "" }
+    let word = text[start..at].trim()
+    if path_candidate(word) { word } else { "" }
+}
+
+/// Read on dwell only. Never follow an out-of-project target, open devices,
+/// preview hidden configuration, or fetch a file from a URL.
+priv fn file_tip(paths: pi.Paths, reference: str) -> Option<Tooltip> needs { std.sys.Fs } {
+    let file = file_part(reference)
+    let lang = source_language(file)
+    if lang.is_empty() || lang == "env" { return .None }
+    let absolute = paths.resolve(file)
+    if !absolute.starts_with("${paths.cwd}/") { return .None }
+    let base = std.sys.Fs.resolve(paths.cwd) ?? return .None
+    let path = std.sys.Fs.resolve(absolute) ?? return .None
+    if !path.starts_with("$base/") || source_language(path) != lang { return .None }
+    let name = path[base.len() + 1..]
+    if name.starts_with(".") || name.contains("/.") { return .None }
+    let lower = std.text.lower(name)
+    if lower.contains("secret") || lower.contains("credential") || lower.contains("password") || lower.contains("auth.json") { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 262144) ?? return .None
+    let text = bytes.into_str() ?? return .None
+    if text.contains("\x00") || text.is_empty() { return .None }
+    let coordinate = reference[file.len()..].clone().replace("#L", ":")
+    let line_number = if coordinate.starts_with(":") { std.num.parse_u64(coordinate[1..].clone().split(":")[0]) ?? 1 } else { 1 }
+    let lines = text.trim_end().split("\n")
+    let start = std.num.max(1, std.num.min(lines.len(), line_number)) - 1
+    let tip = Tooltip { title: "$name · L${start + 1}" }
+    let painter = Highlighter.new(lang)
+    for i in start..std.num.min(lines.len(), start + 5) {
+        let safe = pi.plugins.redact(cut_line(lines[i], 512)).replace("\t", "    ")
+        tip.fields.push(painter.line(safe))
+    }
+    .Some(move tip)
+}
+
+pub fn Viewport.tip(v: Viewport, chat: Chat, paths: pi.Paths, pointer: Mouse) -> Option<Tooltip> needs { std.sys.Fs } {
+    if !v.in_chat(pointer.y) { return .None }
+    let index = v.top + pointer.y - v.header.len()
+    if index >= chat.rows.len() { return .None }
+    let row = chat.rows[index]
+    if pointer.x >= width(plain(row).trim_end()) { return .None }
+    let path = reference_at(row, pointer.x)
+    if !path.is_empty() && file_tip(paths, path) is .Some(found) { return .Some(found) }
+    let i = chat.item_at(index) ?? return .None
+    let item = chat.items[i]
+    let .Some(card) = item.card else { return .None }
+    let .Some(boxed) = card.native else { return .None }
+    let entry = boxed.view()
+    let summary = entry.summary(cut_line(item.body, 2048))
+    let tip = Tooltip { title: entry.name.clone() }
+    tip.field("Target", summary.subject)
+    let state = match entry.state {
+        .Running => "Running", .Ok => "Completed", .Error => "Failed", .Cancelled => "Cancelled",
+        .Unconfirmed => "Unconfirmed", .Warning => "Warning", .Info => "Info", .Attention => "Needs attention", .Queued => "Queued",
+    }
+    tip.field("Result", state, entry.state.tone())
+    if !summary.facts.is_empty() { tip.field("", std.text.join(summary.facts, " · ")) }
+    if chat.policy is .Some(policy) && policy.settings.tool_call_timing {
+        if card.duration is .Some(ms) { tip.field("Duration", pi.previews.milliseconds(ms)) }
+        else if entry.elapsed > 0 { tip.field("Elapsed", pi.previews.milliseconds(entry.elapsed)) }
+    }
+    tip.field("", "Click to expand or collapse", "dim")
+    .Some(move tip)
+}
+
+test "hover cards fit the viewport and never expose sensitive fields" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let tip = Tooltip { title: "Sample 🩸" }
+    tip.field("Value", "api_key=hidden")
+    tip.field("Name", "日本語")
+    for n in 16..91 {
+        for x in [0u64, n / 2, n - 1] {
+            let frame = Frame { rows: ["", "", "", "", "", ""] }
+            frame.tooltip(tip, theme, n, .{ button: .Hover, x, y: 5 })
+            let text = plain(std.text.join(frame.rows, "\n"))
+            assert !text.contains("hidden") && text.contains("▼")
+            for row in frame.rows { assert width(plain(row)) <= n }
+        }
+    }
+}
+
+test "tool hover includes the same target and elapsed time as the preview" {
+    let theme = Theme.load("dark", .None, false)?
+    let chat = Chat.new()
+    chat.policy = .Some(pi.previews.Policy {})
+    add_preview(mut chat, "read", r#"{"path":"top.blood"}"#, "let symbol = 1")?
+    chat.layout(theme, 80)
+    let view = Viewport { height: 8 }
+    let tip = provide { std.sys.MemFs } {
+        view.tip(chat, pi.Paths { cwd: ".", home: "", agent: "" }, .{ button: .Hover, x: 3, y: 1 })
+    } ?? fail pi.problem("missing tool preview")
+    assert tip.title == "read"
+    let body = std.text.join([r.text.clone() for r in tip.fields], "\n")
+    assert body.contains("top.blood") && body.contains("147ms") && body.contains("Completed")
+}

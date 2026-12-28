@@ -208,13 +208,92 @@ class Interaction(Harness):
                 tty.wait("Done ✓")
                 self.assertEqual(self.content(i), [{"type": "text", "text": f"check {path}"}])
 
+    def test_normal_mode_preserves_draft_and_search_edits(self):
+        with self.terminal("--no-session") as tty:
+            tty.send("jk/draft")
+            tty.wait("jk/draft")
+            tty.send("\x1bn")
+            tty.wait("NORMAL")
+            tty.send("ggGjkhl\x15\x04/")
+            tty.wait("Find in transcript")
+            tty.send("jk")
+            tty.wait("jk")
+            tty.send("\x1b")
+            tty.wait("\x1b[?2026l")
+            tty.send("i done\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.content()[0]["text"], "jk/draft done")
+
+    def test_context_splits_on_wide_screen_and_restores_draft(self):
+        with self.terminal("--no-session", columns=146) as tty:
+            tty.send("keep this\x12")
+            tty.wait("Command palette")
+            tty.send("context\r")
+            tty.wait("Context inspector")
+            tty.wait("│")
+            tty.wait("keep this")
+            tty.resize(44, 10)
+            tty.wait("j/k scroll")
+            tty.send("G")
+            tty.wait("Reserve")
+            tty.send("gg")
+            tty.wait("tokens")
+            tty.resize(146, 26)
+            tty.wait("Context inspector")
+            tty.send(click(4, 3))
+            tty.wait("keep this")
+            tty.send("\x03")
+        self.assertFalse(self.requests)
+
+    def test_hover_uses_painted_footer_and_cancels_on_typing(self):
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            row = row_of(tty, "demo-alpha")
+            tty.send(hover(3, row))
+            tty.wait("Text and images")
+            tty.wait("Max output")
+            tty.send(hover(83, row))
+            tty.wait("Context window")
+            tty.wait("Auto-compact")
+            tty.send("hello\r")
+            tty.wait("Done ✓")
+            tokens = row_of(tty, "↑")
+            tty.send(hover(2, tokens))
+            tty.wait("Session usage")
+            tty.wait("Last turn")
+            tty.send("\x1b")
+            tty.wait("demo-alpha")
+        self.assertEqual(self.content()[0]["text"], "hello")
+
+    def test_file_preview_redacts_and_rejects_outside_links(self):
+        source = self.cwd / "sample.ts"
+        source.write_text("export const retries = 2;\nconst api_key = 'hidden';\n")
+        outside = self.dir / "outside.ts"
+        outside.write_text("outside_project_secret")
+        (self.cwd / "alias.ts").symlink_to(outside)
+        (self.cwd / ".private.ts").write_text("private_file_secret")
+        with self.terminal("--no-session") as tty:
+            tty.send("sample.ts alias.ts .private.ts\r")
+            tty.wait("Done ✓")
+            row = row_of(tty, "sample.ts", history=True)
+            tty.send(hover(7, row))
+            tty.wait("export const retries")
+            tty.wait("[REDACTED]")
+            for x in (16, 26):
+                tty.send(hover(x, row))
+                with self.assertRaisesRegex(AssertionError, "Timed out"):
+                    tty.wait("secret", timeout=.42)
+            tty.send("still here")
+            tty.wait("still here")
+            tty.send("\x03")
+            for value in (b"hidden", b"outside_project_secret", b"private_file_secret"):
+                self.assertNotIn(value, tty.log)
+
     def test_hover_is_transient_and_does_not_change_the_draft(self):
         self.env["PI_IMAGE_PROTOCOL"] = "kitty"
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
-            self.assertNotIn(b"\x1b[?1003h", tty.log)
+            self.assertIn(b"\x1b[?1003h", tty.log)
             tty.send("Review\x16")
             row = row_of(tty, "Image 1")
-            tty.wait("\x1b[?1003h")
             tty.wait("\x1b_Ga=p")
             tty.send(hover(5, row + 1) + hover(8, row + 2))
             tty.wait("▼")
@@ -229,7 +308,6 @@ class Interaction(Harness):
             tty.send(hover(11, row + 2))
             tty.wait("▼")
             tty.send(" this\r")
-            tty.wait("\x1b[?1003l\x1b[?1002h")
             tty.wait("Done ✓")
         text, image = self.content()
         self.assertEqual(text["text"], "Review this")
@@ -261,7 +339,7 @@ class Interaction(Harness):
             tty.wait("Image 1")
             self.assertFalse(self.requests)
             tty.send("\x03")
-            tty.wait("\x1b[?1003l")
+            tty.wait("\x1b_Ga=d")
 
     def test_iterm_hover_during_streaming_restores_updated_transcript(self):
         self.env["PI_IMAGE_PROTOCOL"] = "iterm2"
@@ -296,7 +374,7 @@ class Interaction(Harness):
                         tty.wait("Image 1")
                         tty.wait("F2 manage")
                         self.assertEqual(b"\x1b[?1003h" in tty.log,
-                                         mode == "fullscreen" and protocol != "none")
+                                         mode == "fullscreen")
                         if protocol == "kitty":
                             tty.wait("\x1b_Ga=p")
                         elif protocol == "iterm2":

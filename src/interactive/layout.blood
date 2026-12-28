@@ -80,8 +80,9 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
     let cells = input_width(p, size)
     let pad = (width - cells) / 2
     let gap = std.text.repeat(" ", pad)
-    let window = p.editor.prompt(cells, size.rows, p.hardware || p.image_focus.is_some())
-    rows.push("$border${tui.prompt_border(width, window.above, true)}${tui.RESET}")
+    let window = p.editor.prompt(cells, size.rows, p.hardware || p.image_focus.is_some() || p.browse.active)
+    if p.browse.active { rows.push(tui.Browse.hint(p.theme, width)) }
+    else { rows.push("$border${tui.prompt_border(width, window.above, true)}${tui.RESET}") }
     let pictures: Vec<tui.Placement> = []
     if !p.chat.gallery.drafts.is_empty() {
         let reserved = rows.len() + window.frame.rows.len() + bottom_rows(mut p, width).len() + 2
@@ -101,7 +102,7 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
     let editor = window.frame
     p.editor_row = rows.len()
     p.editor_rows = editor.rows.len()
-    let cursor = tui.Cursor { x: pad + editor.cursor.x, y: rows.len() + editor.cursor.y, hardware: p.hardware && p.image_focus.is_none() }
+    let cursor = tui.Cursor { x: pad + editor.cursor.x, y: rows.len() + editor.cursor.y, hardware: p.hardware && p.image_focus.is_none() && !p.browse.active }
     for row in editor.rows { rows.push("$gap$row") }
     rows.push("$border${tui.prompt_border(width, window.below, false)}${tui.RESET}")
     widgets(p, false, width, mut rows)
@@ -125,6 +126,7 @@ priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame) -> tui.Fram
         for row in p.chat.rows { header.push(row.clone()) }
         move header
     }
+    let footer_height = bottom.len()
     let cursor = block.cursor
     p.block_start = rows.len()
     p.block_cut = 0
@@ -137,13 +139,41 @@ priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame) -> tui.Fram
         p.block_cut = first
         cursor.y -= first
     }
+    p.footer_start = std.num.max(rows.len(), footer_height) - footer_height
     cursor.x = std.num.min(size.columns - 1, cursor.x)
     let start = if p.full { p.viewport.top } else { 0 }
     let visible = if p.full { space } else { rows.len() }
-    let frame = tui.Frame { rows, cursor, pictures: p.chat.gallery.visible(start, visible, offset) }
+    let frame = tui.Frame { rows, cursor, pointer: block.pointer, pictures: p.chat.gallery.visible(start, visible, offset) }
     frame.add_drafts(move block.pictures, p.block_start, p.block_cut)
     if p.full { p.viewport.overlay(p.theme, mut frame) }
     frame
+}
+
+priv fn inspector_width(size: tui.Size) -> u64 {
+    if size.columns < 126 || size.rows < 12 { return 0 }
+    std.num.clamp(size.columns / 3, 46, 62)
+}
+
+priv fn panel_frame(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs { std.sys.Clock } {
+    let width = inspector_width(size)
+    if p.full && width > 0 && std.mem.take(mut p.inspector) is .Some(view) {
+        let left = tui.Size { columns: size.columns - width - 1, rows: size.rows }
+        let block = editor_block(mut p, left, now)
+        let frame = compose(mut p, left, move block)
+        let right = view.rows(p.theme, .{ columns: width, rows: size.rows }, p.keys)
+        p.inspector = .Some(move view)
+        let divider = p.theme.paint("border", "│")
+        for i in 0..frame.rows.len() {
+            let used = tui.width(tui.plain(frame.rows[i]))
+            if used < left.columns { frame.rows[i].push(std.text.repeat(" ", left.columns - used)) }
+            frame.rows[i].push(divider)
+            if i < right.len() { frame.rows[i].push(right[i]) }
+        }
+        frame.cursor.hardware = false
+        return frame
+    }
+    let block = editor_block(mut p, size, now)
+    compose(mut p, size, move block)
 }
 
 pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails { Problem } {
@@ -160,17 +190,19 @@ pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails
     }
     if p.viewport.tick(now) { p.dirty = true }
     let reflow = p.chat.update_cells(cells)
-    if reflow || size != p.size { p.image_hover = .None }
+    if reflow || size != p.size { p.image_hover = .None; p.hover = .None }
     let reveal = p.image_hover is .Some(hover) && hover.due != 0 && now >= hover.due
+    if p.hover is .Some(text) && text.due != 0 && now >= text.due { reveal = true }
     if !force && !reveal && !reflow && size == p.size {
         let elapsed = now - p.painted
         if p.dirty && elapsed < 16_000_000 { return }
         if !p.dirty && (p.busy.is_empty() || elapsed < 85_000_000) { return }
     }
     p.chat.tick(now)
-    let block = editor_block(mut p, size, now)
-    let frame = compose(mut p, size, move block)
+    let frame = panel_frame(mut p, size, now)
+    frame.pointer = p.full && p.inspector.is_none() && !p.viewport.searching()
     p.preview_image(mut frame, now)
+    p.preview_text(mut frame, now)
     p.tty.draw(move frame, size, p.chat.gallery)?
     if p.measure {
         let elapsed = std.sys.Clock.now() - now
@@ -182,6 +214,8 @@ pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails
 }
 
 pub fn Panel.modal(mut p: Panel, move block: tui.Frame) needs { tui.Console } fails { Problem } {
+    p.hover = .None
+    p.image_hover = .None
     let size = p.tty.size()
     let frame = compose(mut p, size, move block)
     p.tty.draw(move frame, size, p.chat.gallery)?
@@ -190,7 +224,7 @@ pub fn Panel.modal(mut p: Panel, move block: tui.Frame) needs { tui.Console } fa
 }
 
 pub fn Panel.read(mut p: Panel, wait: u64, hover: bool = false) -> Option<tui.Input> needs { tui.Console } fails { Problem } {
-    if !hover { p.image_hover = .None }
+    if !hover { p.image_hover = .None; p.hover = .None }
     if p.index >= p.pending.len() {
         p.pending = p.tty.read(wait)?
         if p.tty.colors_changed() && p.themes.adaptive() {
