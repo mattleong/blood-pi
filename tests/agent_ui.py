@@ -134,6 +134,31 @@ class Activity(Tree):
             tty.wait("Activity")
             tty.send("q")
 
+    def test_dashboard_guidance_dropped_on_interrupt_is_marked_undelivered(self):
+        self.scripts = [start(launch(name="Inspector"))]
+        self.wait_children = True
+        with self.terminal("--no-session", "--approve", columns=108) as tty:
+            tty.send("inspect\r")
+            self.assertTrue(self.arrived.wait(2))
+            tty.send("/subagents\r")
+            tty.wait("Main › Inspector")
+            tty.wait("Edit and write disabled")
+            tty.send("o")
+            tty.wait("Enter message")
+            tty.send("pending direction\r")
+            tty.wait("Message · Queued")
+            tty.send("\x03")
+            tty.wait("Undelivered")
+            self.release.set()
+            tty.send("new assignment\r")
+            tty.wait("resumed")
+            tty.wait("Acknowledged")
+            self.assertIn("new assignment", content(self.children[-1]))
+            self.assertNotIn("pending direction", content(self.children[-1]))
+            tty.send("\x1b")
+            tty.wait("Undelivered · pending direction")
+            tty.send("q")
+
     def test_live_wait_tracks_child_without_opening_activity(self):
         self.wait_children = True
 

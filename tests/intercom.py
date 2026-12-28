@@ -15,6 +15,7 @@ import time
 from types import SimpleNamespace
 import unittest
 
+import terminal
 from native import Native
 
 
@@ -29,6 +30,8 @@ def eventually(check, timeout=3):
 
 
 class Intercom(Native):
+    terminal = terminal.TerminalTests.terminal
+
     def setUp(self):
         super().setUp()
         self.sessions = self.agent / "intercom" / "sessions"
@@ -240,6 +243,103 @@ catch (error) { text(error.message) }"""
             self.assertEqual([e["toolName"] for e in caller.events if e["type"] == "tool_execution_end"],
                              ["session_list", "session_read", "codemode"])
 
+    def test_dashboard_isolates_session_drafts_tracks_reply_and_shows_permissions(self):
+        with self.rpc() as one, self.rpc() as two:
+            one.call("set_session_name", name="Alpha")
+            two.call("set_session_name", name="Beta")
+            self.registered(one)
+            self.registered(two)
+            with self.terminal("--no-session", "--approve", columns=101) as tty:
+                tty.send("/subagents\r")
+                tty.wait("Alpha")
+                tty.wait("Beta")
+                tty.wait("Press Enter")
+                tty.send("m")
+                tty.wait("Keep draft")
+                tty.send("alpha private draft")
+                tty.wait("alpha private draft")
+                tty.send("\x1b")
+                tty.wait("Draft saved")
+                tty.send("\x1b")
+                tty.wait("Enter Open")
+                tty.send("j")
+                tty.wait("Beta")
+                tty.send("m")
+                tty.wait("Keep draft")
+                tty.send("beta request\r")
+                tty.wait("Acknowledged")
+                tty.wait("Done ✓")
+                self.assertIn("beta request", str(two.call("get_messages")))
+                self.assertNotIn("alpha private draft", str(two.call("get_messages")))
+                self.assertEqual(one.call("get_messages")["messages"], [])
+                two.call("prompt", message="/intercom receive off")
+                tty.send("r")
+                tty.wait("incoming off")
+                tty.wait("Messages off.")
+                tty.send("\x1b")
+                tty.wait("Enter Open")
+                tty.send("s")
+                tty.wait("Alpha")
+                tty.send("m")
+                tty.wait("alpha private draft")
+                tty.send("\x03")
+                tty.wait("Esc Back")
+                tty.send("q")
+                tty.wait_editor()
+
+    def test_dashboard_narrow_send_refusal_keeps_the_original_draft(self):
+        with self.rpc() as target:
+            target.call("set_session_name", name="Build tests")
+            self.registered(target)
+            with self.terminal("--no-session", "--approve", columns=46) as tty:
+                tty.send("/subagents\r")
+                tty.wait("Build tests")
+                tty.send("s\r")
+                tty.wait("No reply yet")
+                tty.send("m")
+                tty.wait("Keep draft")
+                tty.send("review the patch")
+                tty.wait("review the patch")
+                target.call("prompt", message="/intercom receive off")
+                tty.send("\r")
+                tty.wait("Failed")
+                tty.wait("Draft saved")
+                tty.wait("incoming off")
+                self.assertEqual(target.call("get_messages")["messages"], [])
+                target.call("prompt", message="/intercom receive on")
+                tty.send("r")
+                tty.wait("m Message")
+                tty.send("m")
+                tty.wait("review the patch")
+                tty.send("\r")
+                tty.wait("Acknowledged")
+                tty.send("q")
+                tty.wait_editor()
+
+    def test_context_receipt_precedes_response_and_a_cancelled_response_fails(self):
+        admitted = threading.Event()
+        original = self.serve_model
+
+        def hold(peer, request):
+            if "hold after delivery" in str(request["messages"][-1]) and "pi_extension_message" in str(request["messages"][-1]):
+                admitted.set()
+                self.release.wait(8)
+            original(peer, request)
+
+        self.serve_model = hold
+        with self.rpc() as target, self.rpc() as caller:
+            sid = self.registered(target)["sessionId"]
+            self.registered(caller)
+            sent = self.run_tool(caller, "session_send", {"to": sid, "message": "hold after delivery"})
+            self.assertTrue(admitted.wait(3))
+            self.assertEqual(sent["details"]["delivery"], "queued")
+            current = self.run_tool(caller, "session_read", {"to": sid})["details"]
+            self.assertEqual(current["receipts"], [{"id": sent["details"]["messageId"], "status": "delivered"}])
+            target.abort_turn()
+            self.release.set()
+            latest = self.run_tool(caller, "session_read", {"to": sid})["details"]
+            self.assertEqual(latest["receipts"][0]["status"], "failed")
+
     def test_busy_queue_and_interrupt_hold(self):
         started = threading.Event()
 
@@ -255,6 +355,8 @@ catch (error) { text(error.message) }"""
             self.assertTrue(started.wait(2))
             details = lambda msg: self.run_tool(caller, "session_send", {"to": sid, "message": msg})["details"]
             self.assertEqual(details("queued peer")["disposition"], "queued")
+            queued = self.run_tool(caller, "session_read", {"to": sid})
+            self.assertEqual(queued["details"]["receipts"][0]["status"], "queued")
             target.abort_turn()
             self.release.set()
             self.assertEqual(details("held peer")["disposition"], "held")
@@ -264,6 +366,34 @@ catch (error) { text(error.message) }"""
                         if m.get("customType") == "pi-intercom-message"]
             self.assertEqual(incoming, ["queued peer", "held peer"])
             self.assertIn("held peer", str(self.requests[-1][-1]["messages"]))
+            for _ in range(2):
+                latest = self.run_tool(caller, "session_read", {"to": sid})
+                receipts = latest["details"]["receipts"]
+                self.assertEqual([r["status"] for r in receipts], ["acknowledged", "acknowledged"])
+                self.assertNotEqual(receipts[0]["id"], receipts[1]["id"])
+
+    def test_dashboard_does_not_redirect_a_draft_when_the_same_session_restarts(self):
+        self.cli("create")
+        path = str(next(self.agent.rglob("*.jsonl")))
+        with self.terminal("--no-session", "--approve", columns=102) as tty:
+            with self.rpc("--session", path) as first:
+                first.call("set_session_name", name="Release")
+                original = self.registered(first)
+                tty.send("/subagents\r")
+                tty.wait("Release")
+                tty.send("sm")
+                tty.wait("Keep draft")
+                tty.send("instructions for original only")
+                tty.wait("instructions for original only")
+            with self.rpc("--session", path) as second:
+                current = self.registered(second)
+                self.assertEqual(original["sessionId"], current["sessionId"])
+                self.assertNotEqual(original["instance"], current["instance"])
+                tty.send("\r")
+                tty.wait("Session closed. Message was not sent.")
+                self.assertNotIn("instructions for original only", str(second.call("get_messages")))
+                tty.send("q")
+                tty.wait_editor()
 
     def test_duplicate_resumes_ambiguous_until_one_closes(self):
         self.cli("create")

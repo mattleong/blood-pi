@@ -41,6 +41,20 @@ In fullscreen, click an agent in the sidebar or in the live activity rows above 
 
 Type into the selected agent’s editor and press Enter to send guidance, answer its question or resume a resumable agent. Each agent keeps its unsent text while you switch. If the assignment changes while you type, check the draft before pressing Enter again. A reply uses the existing worker and its permissions. You can still expand tool output with Ctrl+O and toggle thinking with Ctrl+T.
 
+The status above the editor follows your latest message. The inspector keeps the last five with short excerpts. The same states apply to Intercom between updated blood pi sessions.
+
+| Receipt | Meaning |
+|---|---|
+| Queued | The recipient accepted the message. It may still be waiting for a turn or for an interruption to end. |
+| Delivered to context | The recipient saved the message or answer into the conversation. |
+| Acknowledged | The model returned a successful response with that context. Check the reply or report to see what it did. |
+| Undelivered | The assignment ended or paused before the message entered context. Review it before resending. |
+| Failed | A send was refused or the turn failed after delivery. Check for partial work. |
+| Unconfirmed | A receipt was lost or expired. Check with the recipient before resending. |
+| Inbox accepted | A peer running an older protocol confirmed arrival only. |
+
+The receipts are live, in-memory status. No offline mailbox or automatic replay survives a restart. Tools can check recent outgoing messages with a targeted `agent_read` or `session_read`. The UI shows the latest reply independently of the receipt. That reply can be about another task.
+
 The working row summarizes ongoing activity. The footer adjusts to the available columns. `/cosmic-ui settings` opens the footer editor. Try `/cosmic-ui settings density compact` or `/cosmic-ui settings branch off`. Choose `auto` for responsive density. The settings file is `extensions/pi-cosmic-ui.json`. Disabling the custom footer leaves the other features available.
 
 ## Answer a question
@@ -127,7 +141,11 @@ In compact mode, a `•` marks a returned result, `≈` marks an unconfirmed res
 
 ## Contact another session
 
-Open two interactive or RPC sessions under the same agent directory. Give each a distinct `/name`. `/intercom list` discovers live sessions for the current local user. Ask the agent to use `session_list`, `session_read` for the latest response or `session_send` with the recipient's ID. A busy recipient can queue a message. A delivery receipt confirms arrival only. A missing receipt can mean a lost acknowledgement, so check before resending.
+When Intercom is enabled, `/subagents` also lists other live sessions under **Sessions**. Press `s` to jump there, then select a session. Enter reads its latest reply, `m` opens the message editor and `r` refreshes. Use `t` to verify the session ID and full directory. Esc keeps a draft for that specific running session. Ctrl+C clears it. Enter in the editor sends directly to the other session’s main agent, which can start a billable turn. The recipient treats the message as a peer request under its own permissions. You cannot control its workers. If a session restarts or two instances share its ID, select the intended live recipient again.
+
+The inbox holds up to 128 pending messages or 1 MiB of UTF-8 message and sender data. When full, it explicitly refuses new sends. Each turn admits up to 12 queued Intercom messages in arrival order. The sender keeps the 64 most recent outgoing receipts. The recipient keeps pending receipts and the latest 64 settled receipts.
+
+Open two interactive or RPC sessions under the same agent directory. Give each a distinct `/name`. `/intercom list` discovers live sessions for the current local user. Ask the agent to use `session_list`, `session_read` for the latest response or `session_send` with the recipient's ID. A busy recipient can queue a message. The initial send receipt confirms inbox acceptance only. A missing receipt can mean a lost acknowledgement, so check before resending.
 
 Use `/intercom receive off` for the current session to decline incoming messages. This leaves discovery and latest-reply access available. Disable `intercom` entirely to stay outside the registry. Peer requests carry no extra user authority. Verify the recipient before sending sensitive content.
 

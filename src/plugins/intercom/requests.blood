@@ -7,16 +7,53 @@ pub enum Response {
     Refused(Refusal, Option<Identity>),
 }
 
-priv fn attempt(address: Address, to: str, request: Request) -> Response needs { Browser } fails { pi.Problem } {
+pub struct Outgoing {
+    pub id: str,
+    pub to: str,
+    pub peer: str,
+    pub excerpt: str,
+    pub status: pi.delivery.State,
+    pub dashboard: bool,
+}
+
+priv fn attempt(address: Address, to: str, request: Request, expected: str) -> Response needs { Browser, Hub } fails { pi.Problem } {
     let record = match move resolve(address, to)? {
         .Target(r) => r,
         .Refused(code, session) => return .Refused(code, move session),
     }
+    if !expected.is_empty() && expected != record.instance { return .Refused(.SessionUnavailable, .None) }
     let session = record.identity()
-    let result = try call(record, address.registry.uid, request)
+    let ids: Vec<str> = []
+    if request is .ReadLast {
+        for item in Hub.recent(address.instance, to) {
+            if item.peer == record.instance && (item.status is .Queued | .Delivered) { ids.push(item.id.clone()) }
+        }
+    }
+    let result = if ids.is_empty() { try call(record, address.registry.uid, request) }
+        else { try call(record, address.registry.uid, .ReadTracked(move ids)) }
+    if request is .Deliver(msg) {
+        let status: pi.delivery.State = match result {
+            .Ok(.Delivered { tracked, .. }) => if tracked { .Queued } else { .Accepted },
+            .Err(fault) if fault.uncertain() => .Uncertain,
+            _ => .Failed,
+        }
+        if status != .Failed || expected.is_empty() && result is .Ok(.Refused(.SessionReceiveDisabled | .SessionInboxFull)) {
+            Hub.remember(address.instance, Outgoing { dashboard: !expected.is_empty(), to: to.clone(), peer: record.instance.clone(),
+                id: msg.message_id.clone(), excerpt: pi.kernel.clipped(pi.tui.line(msg.text), 120), status })
+        }
+    }
     match move result {
-        .Ok(.Delivered(how)) => .Delivered(move session, how),
-        .Ok(.Last(message)) => .Read(move session, move message),
+        .Ok(.Delivered { disposition, .. }) => .Delivered(move session, disposition),
+        .Ok(.Last(message)) => {
+            Hub.confirm(address.instance, to, record.instance, message.receipts)
+            message.receipts.clear()
+            for item in Hub.recent(address.instance, to) {
+                if item.peer == record.instance && !item.dashboard {
+                    message.receipts.push(Receipt { id: item.id.clone(), status: item.status })
+                }
+            }
+            .Read(move session, move message)
+        },
         .Ok(.Refused(code)) => .Refused(code, .Some(move session)),
         .Err(.Cancelled) => fail pi.problem("Intercom request cancelled."),
         .Err(fault) if fault.uncertain() && request is .Deliver(_) => .Uncertain(move session, fault),
@@ -31,18 +68,18 @@ priv fn attempt(address: Address, to: str, request: Request) -> Response needs {
 
 /// A reloading peer can disappear briefly. Retry once only after definite
 /// non-delivery, and resolve the id again so the new instance is challenged.
-priv fn send_or_read(address: Address, to: str, text: Option<str>) -> Response needs { Browser } fails { pi.Problem } {
+pub fn send_or_read(address: Address, to: str, text: Option<str>, expected: str = "", message_id: str = "") -> Response needs { Browser, Hub } fails { pi.Problem } {
     let request: Request = if text is .Some(body) {
         if !fits(body, MAX_MESSAGE) { return .Refused(.SessionMessageTooLong, .None) }
-        .Deliver(Inbound { from: address.me.clone(), message_id: random(16)?, text: body.clone() })
+        .Deliver(Inbound { from: address.me.clone(), message_id: if message_id.is_empty() { random(16)? } else { message_id.clone() }, text: body.clone() })
     } else { .ReadLast }
-    let first = attempt(address, to, request)?
+    let first = attempt(address, to, request, expected)?
     if first is .Refused(code, _) && code is .SessionNotFound | .SessionUnreachable | .SessionUnavailable {
         for _ in 0..25 {
             if pi.Progress.cancelled() { fail pi.problem("Intercom request cancelled.") }
             std.sys.Clock.sleep(std.time.millis(10))
         }
-        return attempt(address, to, request)?
+        return attempt(address, to, request, expected)?
     }
     first
 }

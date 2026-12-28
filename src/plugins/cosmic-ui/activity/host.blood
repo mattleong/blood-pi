@@ -22,6 +22,16 @@ priv fn activity_detail(a: Agent, item: activity.Item) -> activity.Detail needs 
 }
 
 priv fn activity_action(mut a: Agent, mut manager: activity.Manager, target: activity.Target) -> str needs { Runtime, Display } fails { Problem } {
+    if target.kind == .Session {
+        if manager.sessions.ticket != a.native.intercom || !manager.tree.items.any({ item => target.valid(item) }) {
+            return "That session is no longer available."
+        }
+        manager.details = true
+        manager.technical = false
+        manager.offset = 0
+        manager.loaded = ""
+        return manager.sessions.open(target.id, target.action.key == "m")
+    }
     // A worker may finish while a confirmation is on screen. Resolve the
     // action against fresh state, independent of sort order or selection.
     if !(activity_items(a).find_index { item => target.valid(item) }).is_some() { return "That action is no longer available." }
@@ -48,7 +58,15 @@ priv fn manage_activity(mut a: Agent, focus: Option<activity.Kind> = .None, open
     // /tasks and /subagents can borrow this view without installing a
     // footer, a persistent widget, or the general /activity command.
     let view = activity.Manager { dashboard: focus == .Some(.Agent), selection: std.mem.replace(mut a.native.activity, activity.Selection {}) }
-    view.update(activity_items(a, false, view.dashboard), focus, true, open)
+    let items = activity_items(a, false, view.dashboard)
+    if view.dashboard && a.native.intercom != 0 {
+        if move std.Option.take(mut a.native.sessions) is .Some(saved) { view.sessions = saved.take() }
+        if view.sessions.ticket != a.native.intercom { view.sessions = intercom.Desk { ticket: a.native.intercom } }
+        view.sessions.next_list = 0
+        view.sessions.receiving = intercom.Hub.receiving(a.native.intercom, .None)
+        view.sessions.rows(mut items, a.config.paths.home)
+    }
+    view.update(move items, focus, true, open)
     if !open.is_empty() {
         if view.selection.id == open && view.open_row(view.current) is .Invoke(target) {
             view.message = activity_action(mut a, mut view, target) catch { e => e.message }
@@ -59,11 +77,20 @@ priv fn manage_activity(mut a: Agent, focus: Option<activity.Kind> = .None, open
     step_activity(mut a, 0)?
 }
 
+priv fn save_dashboard(mut a: Agent, move manager: activity.Manager) {
+    if manager.sessions.ticket != 0 {
+        manager.sessions.save()
+        manager.sessions.submit = false
+        a.native.sessions = .Some(std.Box.new(move manager.sessions))
+    }
+    a.native.activity = move manager.selection
+}
+
 priv fn close_activity(mut a: Agent) needs { Display } {
     let active = std.mem.take(mut a.native.manager) ?? return
     let manager = active.take()
     if manager.conversation is .Some(view) { save_agent_draft(mut a, view.view()) }
-    a.native.activity = move manager.selection
+    save_dashboard(mut a, move manager)
     Display.show_activity(false)
 }
 
@@ -77,11 +104,16 @@ priv fn step_activity(mut a: Agent, wait: u64) needs { Runtime, Display } fails 
     let paint = now >= view.refresh_at
     let reading = view.conversation.is_some()
     if paint && (!reading || view.dashboard) {
-        view.update(activity_items(a, false, view.dashboard))
+        let items = activity_items(a, false, view.dashboard)
+        if view.sessions.ticket != 0 {
+            view.sessions.tick(view.selection.id, now)
+            view.sessions.rows(mut items, a.config.paths.home)
+        }
+        view.update(move items)
         if !reading && view.inspect() is .Some(i) {
             let item = view.tree.items[i]
-            if view.needs_detail(item) {
-                let detail = activity_detail(a, item)
+            if view.needs_detail(item) || item.kind == .Session && view.revision != item.revision {
+                let detail = if item.kind == .Session { view.sessions.detail(item) } else { activity_detail(a, item) }
                 view.install(item.id, item.revision, move detail)
             }
         }
@@ -98,7 +130,7 @@ priv fn step_activity(mut a: Agent, wait: u64) needs { Runtime, Display } fails 
     }
     match move decision {
         .Close => {
-            a.native.activity = view.selection
+            save_dashboard(mut a, move view)
             Display.show_activity(false)
             return
         },

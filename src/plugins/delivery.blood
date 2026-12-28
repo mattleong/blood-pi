@@ -1,0 +1,91 @@
+namespace pi.delivery
+
+/// Acknowledgement means a successful assistant response with the message
+/// in context. It makes no claim about agreement or task completion.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum State { Queued, Delivered, Acknowledged, Undelivered, Failed, Uncertain, Accepted }
+
+pub fn State.label(state: State) -> str {
+    match state {
+        .Queued => "Queued", .Delivered => "Delivered to context", .Acknowledged => "Acknowledged",
+        .Undelivered => "Undelivered", .Failed => "Failed", .Uncertain => "Unconfirmed", .Accepted => "Inbox accepted",
+    }
+}
+
+pub fn State.role(state: State) -> str {
+    match state {
+        .Acknowledged => "success", .Failed => "error", .Undelivered | .Uncertain => "warning", _ => "uiValue",
+    }
+}
+
+pub struct Entry {
+    pub id: str,
+    pub sender: str = "",
+    pub excerpt: str = "",
+    pub state: State = .Queued,
+    pub taken: bool = false,
+}
+
+pub struct Book { pub items: Vec<Entry> = [] }
+
+/// Bound completed history independently of the transport's pending limit.
+/// A burst must never evict a receipt while the message is still in flight.
+pub fn Book.trim(mut b: Book) {
+    if b.items.len() <= 64 { return }
+    let keep: u64 = 0
+    let i = b.items.len()
+    while i > 0 {
+        i -= 1
+        if b.items[i].state is .Queued | .Delivered { continue }
+        keep += 1
+        if keep > 64 { let _ = b.items.remove(i) ?? break }
+    }
+}
+
+pub fn Book.take(mut b: Book, id: str) {
+    for entry in mut b.items {
+        if entry.id == id { entry.taken = true; return }
+    }
+}
+
+pub enum Update { Saved { id: str }, Responded, Aborted, Closed }
+
+pub fn Book.apply(mut b: Book, change: Update) {
+    for entry in mut b.items {
+        match change {
+            .Saved(id) if entry.id == id && entry.state == .Queued => entry.state = .Delivered,
+            .Responded if entry.state == .Delivered => entry.state = .Acknowledged,
+            .Closed | .Aborted if entry.state == .Delivered => entry.state = .Failed,
+            .Closed if entry.state == .Queued => entry.state = .Undelivered,
+            .Aborted if entry.state == .Queued && entry.taken => entry.state = .Undelivered,
+            _ => {},
+        }
+    }
+    b.trim()
+}
+
+pub fn Book.recent(b: Book, sender: str, limit: u64) -> Vec<Entry> {
+    let rows: Vec<Entry> = []
+    let i = b.items.len()
+    while i > 0 && rows.len() < limit {
+        i -= 1
+        let entry = b.items[i]
+        if !sender.is_empty() && entry.sender != sender { continue }
+        rows.push(entry.clone())
+    }
+    rows
+}
+
+test "only saved messages can be acknowledged and interrupted deliveries stay distinct" {
+    let b = Book { items: [Entry { id: "a" }, Entry { id: "b" }, Entry { id: "c" }, Entry { id: "d" }] }
+    b.apply(.Saved("a"))
+    b.apply(.Responded)
+    b.apply(.Saved("b"))
+    b.take("c")
+    b.apply(.Aborted)
+    assert b.items[0].state == .Acknowledged && b.items[1].state == .Failed
+    assert b.items[2].state == .Undelivered && b.items[3].state == .Queued
+    b.apply(.Closed)
+    assert b.items[3].state == .Undelivered
+}

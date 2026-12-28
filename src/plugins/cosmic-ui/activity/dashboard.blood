@@ -102,7 +102,12 @@ pub fn Manager.sidebar_at(m: Manager, x: u64, y: u64) -> Option<u64> {
 
 pub fn Manager.open_row(mut m: Manager, index: u64) -> Decision {
     if index >= m.tree.rows.len() { return .Continue }
-    if m.tree.rows[index].source.is_none() { return .Close }
+    if m.tree.rows[index].source.is_none() {
+        if m.tree.rows[index].section != .Session { return .Close }
+        m.select(index)
+        m.details = m.single
+        return .Continue
+    }
     m.select(index)
     m.details = false
     let row = m.tree.rows[index]
@@ -122,7 +127,7 @@ priv fn Manager.agent_line(m: Manager, i: u64, theme: pi.tui.Theme, width: u64) 
     let selected = i == m.current
     let label = if row.source is .Some(n) {
         let item = m.tree.items[n]
-        let mark = item.state.glyph()
+        let mark = if item.kind == .Session && item.state == .Pending { "○" } else { item.state.glyph() }
         let role = match item.state {
             .Running => "uiValue", .Parent => "accent", _ => item.state.role(),
         }
@@ -131,7 +136,7 @@ priv fn Manager.agent_line(m: Manager, i: u64, theme: pi.tui.Theme, width: u64) 
         let name = shortened(pi.tui.line(item.title), room)
         let ink = if selected { "accent" } else if row.history { "muted" } else { "text" }
         "${theme.paint("dim", branch)}${theme.paint(role, mark)} ${theme.paint(ink, name)}"
-    } else { theme.paint("accent", "◆ Main") }
+    } else if row.section == .Session { theme.paint("accent", "Sessions") } else { theme.paint("accent", "◆ Main") }
     let cursor = if selected { theme.paint("accent", "› ") } else { "  " }
     let line = contained("$cursor$label", width)
     if !selected { return line }
@@ -169,6 +174,10 @@ priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, si
 
 priv fn dashboard_footer(m: Manager, theme: pi.tui.Theme, cells: u64) -> Vec<str> {
     let rows: Vec<str> = []
+    if !m.sessions.error.is_empty() && m.message.is_empty() && !m.filtering && m.pending.is_none() {
+        rows.push(theme.paint("warning", pi.tui.clip(" ${pi.tui.line(m.sessions.error)}", cells)))
+        return rows
+    }
     if m.filtering || m.pending.is_some() || !m.message.is_empty() {
         let text = hint(m)
         for span in pi.tui.wrap_ranges(text, cells) {
@@ -177,6 +186,11 @@ priv fn dashboard_footer(m: Manager, theme: pi.tui.Theme, cells: u64) -> Vec<str
         return rows
     }
     let labels: Vec<(str, str)> = []
+    let session = m.inspect() is .Some(i) && m.tree.items[i].kind == .Session
+    if session {
+        if m.inspect() is .Some(index) && m.tree.items[index].actions.any({ a => a.key == "m" }) { labels.push(("m", "Message")) }
+        labels.push(("r", "Refresh"))
+    }
     if m.details { labels.push(("Esc", "Back")); labels.push(("↑↓", "Scroll")) }
     else if !m.tree.rows.is_empty() { labels.push(("Enter", "Open")) }
     labels.push(("Tab", "Sidebar"))
@@ -185,7 +199,7 @@ priv fn dashboard_footer(m: Manager, theme: pi.tui.Theme, cells: u64) -> Vec<str
     if m.inspect() is .Some(i) {
         let item = m.tree.items[i]
         for action in item.actions {
-            if action.key is "p" | "u" | "m" | "i" | "x" { labels.push((action.key.clone(), action.label.clone())) }
+            if !session && (action.key is "p" | "u" | "m" | "i" | "x") { labels.push((action.key.clone(), action.label.clone())) }
         }
         labels.push(("t", if m.technical { "Overview" } else { "Details" }))
     }
@@ -223,13 +237,22 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
     }
     let cells = size.columns - width - 2
     let toggle = if width == 0 { "› Agents  │  " } else { "" }
-    let heading = "${toggle}Activity · Subagents"
+    let remote = m.current < m.tree.rows.len() && m.tree.rows[m.current].section == .Session
+    let heading = if remote { "${toggle}Intercom · Sessions" } else { "${toggle}Activity · Subagents" }
     if !m.filter.text.is_empty() { heading.push(" · ${m.tree.matches} matches") }
     if !m.selection.focus.is_empty() { heading.push(" · focused") }
     rows.push(theme.paint("muted", " ${pi.tui.clip(heading, cells)}"))
     let footer = dashboard_footer(m, theme, cells)
     footer.truncate(std.num.min(footer.len(), std.num.max(1, height / 4)))
-    let space = height - footer.len() - 2
+    let composing = !m.sessions.composing.is_empty()
+    let editor = pi.tui.Frame {}
+    if composing {
+        m.sessions.width = cells - 2
+        editor = m.sessions.editor.prompt(m.sessions.width, std.num.min(5, height - 5), true).frame
+        let hint = if m.sessions.submit { " Sending…" } else if cells < 42 { " Enter Send · Esc Save" } else { " Enter Send · Esc Keep draft · Ctrl+C Clear" }
+        footer = [theme.paint("muted", pi.tui.clip(hint, cells))]
+    }
+    let space = remaining(height, footer.len() + 2 + editor.rows.len())
     m.page = space
     m.pointer = PaneMap { detail_x: width, detail_y: 1, detail_width: cells + 2, detail_height: space }
     let preview: Vec<str> = if m.tree.rows.is_empty() {
@@ -245,6 +268,14 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
         let _ = m.selection.seen.insert(m.tree.items[index].inspection())
     }
     rows.push(theme.paint("border", " ${std.text.repeat("─", cells)}"))
+    if composing {
+        editor.cursor.x += 3
+        editor.cursor.y += rows.len()
+        for i in 0..editor.rows.len() {
+            let prefix = if i == 0 { theme.paint("accent", " › ") } else { "   " }
+            rows.push("$prefix${editor.rows[i]}")
+        }
+    }
     rows.append_move(move footer)
-    m.with_sidebar(theme, width, size, pi.tui.Frame { rows })
+    m.with_sidebar(theme, width, size, pi.tui.Frame { rows, cursor: editor.cursor })
 }

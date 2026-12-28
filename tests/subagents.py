@@ -262,6 +262,7 @@ class Messaging(Tree):
             result = self.call_tool(r, "agent_send", {"to": " " + agent + " ", "message": "  Additional context.  "})
             self.assertEqual(result["details"]["disposition"], "guided")
             self.assertEqual(result["details"]["name"], "Verifier")
+            self.assertEqual(result["details"]["delivery"], "queued")
             self.assertEqual(result["details"]["to"], agent)
             self.release.set()
             self.notice(r, "pi-subagents-completed")
@@ -269,6 +270,9 @@ class Messaging(Tree):
             self.assertIn("Message from main (the session's main agent)", content(self.children[-1]))
             self.assertIn("Additional context.", content(self.children[-1]))
             self.assertIn("peer agent", content(self.children[-1]))
+            read = self.call_tool(r, "agent_read", {"agentIds": [agent]})
+            receipt = {"to": agent, "id": result["details"]["messageId"], "status": "acknowledged"}
+            self.assertEqual(read["structuredContent"]["receipts"], [receipt])
 
 
 class AgentTests(Tree):

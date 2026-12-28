@@ -45,6 +45,8 @@ pub shareable service Supervisor {
     fn send(caller: Caller, move msg: Letter, limits: Limits, writer_ticket: u64) -> Sent fails { Failure }
     fn contact(ticket: u64, kind: str, message: str) fails { Failure }
     fn answer(ticket: u64) -> Option<str>
+    fn delivery(caller: Caller, change: pi.delivery.Update)
+    fn receipts(caller: Caller, target: str) -> Vec<pi.delivery.Entry>
     fn drain(caller: Caller, ledger_only: bool) -> Delivery
     fn claim(caller: Caller, request: Wait) fails { Failure }
     fn poll(caller: Caller, request: Wait, timeout: bool) -> Option<Observation> fails { Failure }
@@ -132,7 +134,10 @@ pub layer Supervisor.Local: Supervisor needs { pi.kernel.Dispatcher, std.sys.Clo
             let i = t.by_ticket(ticket) ?? fail failure("start_cancelled", "The session closed during startup.")
             if t.runs[i].card.state != .Starting { fail failure("start_cancelled", "Start was cancelled.") }
             let root = t.runs[i].card.who.root
-            if move parent is .Some(view) { t.parents.insert(root.clone(), move view) }
+            if move parent is .Some(view) {
+                if move t.parents.remove(root) is .Some(old) { view.deliveries = move old.deliveries }
+                t.parents.insert(root.clone(), move view)
+            }
             if !t.environments.contains(root) { t.environments.insert(root.clone(), job.env.clone()) }
             if job.agent.options.name.is_empty() { job.agent.options.name = t.runs[i].card.name.clone() }
             t.runs[i].trace.enabled = job.agent.options.mode == .Interactive
@@ -398,6 +403,32 @@ pub layer Supervisor.Local: Supervisor needs { pi.kernel.Dispatcher, std.sys.Clo
             if t.runs[i].signal != .Continue && t.runs[i].card.cancel_ns == 0 { t.runs[i].card.cancel_ns = received }
         }
         match move event { .Reply(text) => .Some(move text), .Control => .None }
+    }
+    fn delivery(caller: Caller, change: pi.delivery.Update) {
+        table.with { mut t =>
+            if caller.child() {
+                let i = t.by_ticket(caller.ticket) ?? return
+                if change is .Saved(id) && id.is_empty() {
+                    let answer = std.mem.take(mut t.runs[i].answer_id)
+                    if answer.is_empty() { return }
+                    t.runs[i].deliveries.apply(.Saved(move answer))
+                } else { t.runs[i].deliveries.apply(change) }
+                t.runs[i].changed()
+            } else if move t.parents.remove(caller.root) is .Some(parent) {
+                parent.deliveries.apply(change)
+                t.parents.insert(caller.root.clone(), move parent)
+            }
+        }
+    }
+    fn receipts(caller: Caller, target: str) -> Vec<pi.delivery.Entry> {
+        table.with { mut t =>
+            if target == "main" {
+                let .Some(parent) = t.parents.get_view(caller.root) else { return [] }
+                return parent.deliveries.recent(caller.id, 5)
+            }
+            let i = t.by_id(caller.root, target) ?? return []
+            t.runs[i].deliveries.recent(caller.id, 5)
+        }
     }
     fn drain(caller: Caller, ledger_only: bool) -> Delivery {
         table.with { mut t => t.drain(caller, ledger_only) }

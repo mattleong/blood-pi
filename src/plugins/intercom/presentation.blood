@@ -87,6 +87,8 @@ priv fn refusal_text(code: Refusal, session: Option<Identity>, to: str) -> str {
         },
         .SessionUnresponsive => "$recipient didn't answer in time; it may be busy or stuck. Nothing was delivered; try again later.",
         .SessionUnavailable => "$recipient is shutting down or being replaced. Nothing was delivered.",
+        .SessionDuplicateMessage => "Message already accepted. No second copy was queued.",
+        .SessionInboxFull => "$recipient has a full inbox. Nothing was delivered. Wait for the session to catch up.",
         .SessionReceiveDisabled => "$recipient has turned off messages from other sessions. Nothing was delivered.",
         .SessionMessageTooLong => "The message is longer than 32,768 characters. Shorten it and send again.",
     }
@@ -106,7 +108,7 @@ priv fn present(tool: str, to: str, response: Response) -> pi.tools.Outcome {
             output(read_text(session, last), envelope(tool, move extra), true)
         },
         .Delivered(session, how) => {
-            let text = "Delivered to ${label(session)}. ${summary(how)} A reply, if any, arrives as a message from that session; don't wait for it in a loop."
+            let text = "Accepted by the inbox of ${label(session)}. ${summary(how)} A reply, if any, arrives as a message from that session; don't wait for it in a loop."
             output(move text, envelope(tool, pi.wire.object([
                 ("session", pi.wire.value(session)), ("outcome", .Str("delivered")), ("disposition", pi.wire.value(how)),
             ])))
@@ -125,7 +127,7 @@ priv fn present(tool: str, to: str, response: Response) -> pi.tools.Outcome {
     }
 }
 
-pub fn execute(address: Address, name: str, args: std.json.Value) -> pi.tools.Outcome needs { Browser } fails { pi.Problem } {
+pub fn execute(address: Address, name: str, args: std.json.Value) -> pi.tools.Outcome needs { Browser, Hub } fails { pi.Problem } {
     let to = pi.wire.text(args, "to")
     if to.is_empty() || !fits(to, 1024) { fail pi.problem("Expected a sessionId of 1 to 1,024 characters in to.") }
     let body: Option<str> = if name == "session_send" {
@@ -133,5 +135,23 @@ pub fn execute(address: Address, name: str, args: std.json.Value) -> pi.tools.Ou
         if text.is_empty() { fail pi.problem("Expected a non-empty message.") }
         .Some(move text)
     } else { .None }
-    present(name, to, send_or_read(address, to, body)?)
+    let id = if body.is_some() { random(16)? } else { "" }
+    let response = send_or_read(address, to, body, "", id)?
+    let outcome = present(name, to, response)
+    if !id.is_empty() {
+        let entries = Hub.recent(address.instance, to)
+        let state = if entries.find_index({ item => item.id == id }) is .Some(i) { entries[i].status } else { pi.delivery.State.Failed }
+        let fields = pi.wire.object([("messageId", pi.wire.string(id)), ("delivery", pi.wire.value(state))])
+        outcome.output.details = .Some(pi.wire.overlay(outcome.output.details ?? .Null, fields))
+        outcome.output.content.push(pi.ai.Block.text("Message $id · ${state.label()}"))
+    }
+    if response is .Read(_, last) {
+        let items = last.receipts
+        let n = items.len()
+        while n > 0 && items.len() - n < 5 {
+            n -= 1
+            outcome.output.content.push(pi.ai.Block.text("Outgoing ${items[n].id} · ${items[n].status.label()}"))
+        }
+    }
+    outcome
 }

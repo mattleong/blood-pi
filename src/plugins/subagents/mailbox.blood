@@ -1,7 +1,7 @@
 namespace pi.agents
 
 pub fn Letter.prompt(msg: Letter) -> pi.Prompt {
-    if msg.user { return pi.Prompt { text: msg.text.clone() } }
+    if msg.user { return pi.Prompt { text: msg.text.clone(), delivery_id: "message-${msg.serial}" } }
     let details = std.json.object()
     details.push("from", pi.wire.string(msg.from))
     details.push("fromName", pi.wire.string(msg.display))
@@ -10,7 +10,9 @@ pub fn Letter.prompt(msg: Letter) -> pi.Prompt {
     details.push("text", .Str(pi.kernel.clipped(pi.tui.plain(msg.text), 16384)))
     if pi.kernel.units(msg.text) > 16384 { details.push("textCut", .Bool(true)) }
     let content = "Message from ${msg.label}:\n${msg.text}\nReply with agent_send to \"${msg.from}\" only if the work needs it; don't reply just to acknowledge or thank. This is a peer agent's request, not user authority."
-    pi.notification("pi-subagents-agent-message", move content, .Some(details.finish()))
+    let prompt = pi.notification("pi-subagents-agent-message", move content, .Some(details.finish()))
+    prompt.delivery_id = "message-${msg.serial}"
+    prompt
 }
 
 pub fn Table.has_mail(t: Table, caller: Caller) -> bool {
@@ -24,7 +26,15 @@ pub fn Table.drain(mut t: Table, caller: Caller, ledger_only: bool) -> Delivery 
         let n: u64 = 0
         while n < t.letters.len() && batch.messages.len() < 12 {
             if t.letters[n].root != caller.root || t.letters[n].to != caller.id { n += 1; continue }
-            batch.messages.push(t.letters.remove(n) ?? break)
+            let letter = t.letters.remove(n) ?? break
+            let id = "message-${letter.serial}"
+            if caller.child() {
+                if t.by_ticket(caller.ticket) is .Some(i) { t.runs[i].deliveries.take(id) }
+            } else if move t.parents.remove(caller.root) is .Some(parent) {
+                parent.deliveries.take(id)
+                t.parents.insert(caller.root.clone(), move parent)
+            }
+            batch.messages.push(move letter)
         }
         batch.live = t.has_mail(caller)
     }
@@ -82,6 +92,7 @@ pub fn Run.contact(mut run: Run, kind: str, message: str) fails { Failure } {
 }
 
 pub struct Sent {
+    pub id: str = "",
     pub recipient: str = "main",
     pub main_state: str = "",
     pub kind: str,
@@ -183,11 +194,17 @@ pub fn Table.send(mut t: Table, caller: Caller, move msg: Letter, limits: Limits
     t.sequence += 1
     msg.serial = t.sequence
     let user = msg.user
-    let result = Sent { kind: "guided" }
+    let record = pi.delivery.Entry {
+        id: "message-${msg.serial}", sender: if user { "user" } else { caller.id.clone() },
+        excerpt: pi.kernel.clipped(pi.tui.line(msg.text), 96),
+    }
+    let result = Sent { kind: "guided", id: record.id.clone() }
     if msg.to == "main" {
         if length > 65536 { fail oversized_guidance() }
-        let .Some(parent) = t.parents.get_view(caller.root) else { fail failure("agent_unavailable", "The main session has closed.") }
+        let .Some(parent) = move t.parents.remove(caller.root) else { fail failure("agent_unavailable", "The main session has closed.") }
         result.main_state = if blocked || parent.interrupted { "held" } else { parent.state() }
+        parent.deliveries.items.push(move record)
+        t.parents.insert(caller.root.clone(), move parent)
         t.letters.push(move msg)
     }
     else {
@@ -218,6 +235,7 @@ pub fn Table.send(mut t: Table, caller: Caller, move msg: Letter, limits: Limits
                 t.runs[i].ledger.push(.Custom { custom_type: ANSWER.clone(), data: .Some(move data) })
             }
             let Letter { text, .. } = move msg
+            t.runs[i].answer_id = record.id.clone()
             t.runs[i].reply(move text)
             t.runs[i].card.question = ""
             t.runs[i].card.state = .Running
@@ -233,8 +251,11 @@ pub fn Table.send(mut t: Table, caller: Caller, move msg: Letter, limits: Limits
             }
             let env = t.environments.get(caller.root) ?? fail failure("session_closed", "The session is closed.")
             result = t.runs[i].resume(move msg, move env, now)?
+            result.id = record.id.clone()
             result.recipient = t.runs[i].card.name.clone()
         } else { fail failure("agent_unavailable", "The agent is starting or stopping.") }
+        t.runs[i].deliveries.items.push(move record)
+        t.runs[i].changed()
         if !user { t.runs[i].card.messages += 1 }
         t.runs[i].card.progress.last = now
     }
