@@ -316,6 +316,99 @@ catch (error) { text(error.message) }"""
                 tty.send("q")
                 tty.wait_editor()
 
+    def test_truncation_cannot_acknowledge_delivery(self):
+        original = self.serve_model
+
+        def truncate(peer, request):
+            if "pi_extension_message" in str(request["messages"][-1]):
+                peer.send_response(200)
+                peer.send_header("Content-Type", "text/event-stream")
+                peer.end_headers()
+                peer.respond(request, SimpleNamespace(tool=None, finish="length"))
+            else:
+                original(peer, request)
+
+        self.serve_model = truncate
+        with self.rpc() as source, self.rpc() as target:
+            sid = self.registered(target)["sessionId"]
+            self.registered(source)
+            sent = self.run_tool(source, "session_send", {"to": sid, "message": "truncated"})
+            self.settled(target)
+            last = self.run_tool(source, "session_read", {"to": sid})["details"]
+            self.assertEqual(last["receipts"], [{"id": sent["details"]["messageId"], "status": "failed"}])
+
+    def test_thread_reply_is_pinned_to_the_original_session_and_message(self):
+        with self.rpc() as source, self.rpc() as target, self.rpc() as other:
+            a, b, c = [self.registered(p)["sessionId"] for p in (source, target, other)]
+            question = self.run_tool(source, "session_send", {"to": b, "message": "first question"})
+            parent = question["details"]["messageId"]
+            self.settled(target)
+            self.run_tool(source, "session_send", {"to": b, "message": "another question"})
+            self.settled(target)
+            reply = {"message": "first answer", "replyTo": parent}
+            refused = self.run_tool(target, "session_send", dict(to=c, **reply), True)
+            self.assertEqual(refused["details"]["code"], "session_reply_unavailable")
+            self.assertFalse(other.call("get_messages")["messages"])
+            answer = self.run_tool(target, "session_send", dict(to=a, **reply))
+            self.assertEqual(answer["details"]["replyTo"], parent)
+            self.settled(source)
+            received = source.call("get_messages")["messages"][-2]
+            self.assertEqual(received["details"]["replyTo"], parent)
+            self.assertIn("In reply to " + parent, str(received["content"]))
+
+    def test_dashboard_unread_and_reply_draft_keep_original_target(self):
+        with self.rpc("--name", "Release") as peer, self.terminal("--no-session", "--approve", columns=106) as tty:
+            peer_id = self.registered(peer)["sessionId"]
+            sid = eventually(lambda: next((k for k in self.records() if k != peer_id), None))
+            first = self.run_tool(peer, "session_send", {"to": sid, "message": "first request"})
+            tty.wait("1 unread")
+            self.run_tool(peer, "session_send", {"to": sid, "message": "next request"})
+            tty.wait("2 unread")
+            tty.send("/subagents\r")
+            tty.wait("Release 2")
+            tty.send("k")
+            tty.wait("› Sessions")
+            tty.send("a")
+            tty.wait("› ○ Release")
+            tty.send("\r")
+            tty.wait("R Reply")
+            tty.send("[")
+            tty.wait("› Received")
+            tty.send("R")
+            tty.wait("↳ first request")
+            tty.send("specific answer")
+            tty.wait("specific answer")
+            tty.send("\x1b")
+            tty.wait("Draft saved")
+            self.run_tool(peer, "session_send", {"to": sid, "message": "one more request"})
+            tty.wait("one more request")
+            tty.send("m")
+            tty.wait("↳ first request")
+            tty.send("\r")
+            tty.wait("Acknowledged")
+            self.settled(peer)
+            answer = peer.call("get_messages")["messages"][-2]["details"]
+            self.assertEqual(answer["replyTo"], first["details"]["messageId"])
+            self.assertEqual(answer["text"], "specific answer")
+            tty.send("q")
+            tty.wait_editor()
+
+    def test_unread_from_closed_session_is_inspectable_but_cannot_send(self):
+        with self.terminal("--no-session", "--approve", columns=106) as tty:
+            sid = eventually(lambda: next(iter(self.records()), None))
+            with self.rpc("--name", "Departing") as peer:
+                self.registered(peer)
+                self.run_tool(peer, "session_send", {"to": sid, "message": "temporary peer"})
+                tty.wait("1 unread")
+            tty.send("/subagents\r")
+            tty.wait("Local history 1")
+            tty.wait("temporary peer")
+            tty.send("\r")
+            tty.wait("Esc Back")
+            self.assertNotIn(b"m Message", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("q")
+            tty.wait_editor()
+
     def test_context_receipt_precedes_response_and_a_cancelled_response_fails(self):
         admitted = threading.Event()
         original = self.serve_model
@@ -519,7 +612,7 @@ catch (error) { text(error.message) }"""
             path.chmod(0o600)
             seen = []
 
-            def peer():
+            def exchange():
                 connection, _ = listener.accept()
                 with connection, connection.makefile("rb") as file:
                     def reply(request, value):
@@ -534,15 +627,36 @@ catch (error) { text(error.message) }"""
                     auth = json.loads(file.readline())
                     reply(auth, None)
                     delivery = json.loads(file.readline())
-                    seen.append((delivery["tag"], delivery["payload"]["text"]))
-                    # Close without a receipt. Repeating this send could duplicate it.
-                listener.close()
+                    seen.append(delivery["tag"])
+                    if delivery["tag"] == "Deliver":
+                        # Drop the first acknowledgement.
+                        return delivery["payload"]["messageId"]
+                    if delivery["tag"] == "ReadTracked":
+                        ids = delivery["payload"]
+                        reply(delivery, dict(truncated=False, state="idle",
+                                             receipts=[dict(id=x, status="acknowledged") for x in ids]))
+                        return ids
+                    reply(delivery, dict(truncated=False, state="idle"))
+
+            recovered = threading.Event()
+            results = []
+
+            def peer():
+                results.append(exchange())
+                results.append(exchange())
+                recovered.set()
+                exchange()
 
             worker = threading.Thread(target=peer, daemon=True)
             worker.start()
             delivered = self.run_tool(caller, "session_send", {"to": "fake", "message": "only once"})
+            self.assertTrue(recovered.wait(3), "no automatic receipt check")
+            self.assertEqual(seen, ["Deliver", "ReadTracked"])
+            self.assertEqual(results, [delivered["details"]["messageId"], [delivered["details"]["messageId"]]])
+            read = self.run_tool(caller, "session_read", {"to": "fake"})
             worker.join(2)
-            self.assertEqual(seen, [("Deliver", "only once")])
+            self.assertEqual(seen, ["Deliver", "ReadTracked", "ReadLast"])
+            self.assertEqual(read["details"]["receipts"], [dict(id=results[0], status="acknowledged")])
             self.assertEqual(delivered["details"]["outcome"], "uncertain")
             self.assertEqual(delivered["details"]["reason"], "disconnected")
             self.assertIn("Don't resend", delivered["content"][0]["text"])

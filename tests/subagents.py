@@ -671,8 +671,12 @@ class AgentTests(Tree):
 
     def test_stopped_work_is_attached_only_to_the_session_we_left(self):
         self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Approval?"})]
+        # A fast child can ask during the launch turn. Release it after
+        # call_start has consumed that turn's events so we observe the notice.
+        self.wait_children = True
         with self.rpc() as r:
             entry, = self.call_start(r, launch(name="Review"))
+            self.release.set()
             self.notice(r, "pi-subagents-question")
             self.settled(r)
             source = Path(r.call("get_state")["sessionFile"])

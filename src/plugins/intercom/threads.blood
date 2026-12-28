@@ -1,0 +1,222 @@
+namespace pi.intercom
+
+@derive(Copy, Eq)
+pub enum Author { Peer, Dashboard, Agent }
+
+/// Local only. Each entry belongs to a single activation of both endpoints.
+/// No conversation history is exposed by the Intercom read protocol.
+pub struct Exchange {
+    pub id: str,
+    pub to: str,
+    pub peer: str,
+    pub excerpt: str,
+    pub at: u64,
+    pub reply_to: str = "",
+    pub incoming: bool = false,
+    pub dashboard: bool = false,
+    pub sending: bool = false,
+    pub expired: bool = false,
+    pub unread: bool = false,
+    pub status: pi.delivery.State = .Queued,
+}
+
+pub fn Exchange.pending(item: Exchange) -> bool {
+    !item.incoming && !item.expired && (item.sending || item.status is .Queued | .Delivered | .Uncertain)
+}
+
+priv fn Exchange.failure(item: Exchange) -> bool {
+    item.status is .Failed | .Undelivered | .Uncertain
+}
+
+pub struct Alerts {
+    pub revision: u64 = 0,
+    pub unread: u64 = 0,
+    pub failed: u64 = 0,
+    pub sources: Vec<Probe> = [],
+    pub peers: Map<str, u64> = Map.new(),
+    pub replies: Set<str> = Set.new(),
+    pub errors: Set<str> = Set.new(),
+}
+
+pub struct History {
+    pub lines: Vec<Exchange> = [],
+    revision: u64 = 0,
+    checking: bool = false,
+}
+
+// Trim the two directions independently. Settled sends can never displace
+// a pending send, even while the network call is still in progress.
+priv fn History.changed(mut h: History) {
+    h.revision += 1
+    if h.lines.len() <= MAX_PENDING { return }
+    let sent: u64 = 0
+    let received: u64 = 0
+    let i = h.lines.len()
+    while i > 0 {
+        i -= 1
+        if h.lines[i].pending() { continue }
+        if h.lines[i].incoming {
+            received += 1
+            if received <= MAX_PENDING { continue }
+        } else {
+            sent += 1
+            if sent <= MAX_PENDING { continue }
+        }
+        let _ = h.lines.remove(i) ?? break
+    }
+}
+
+priv fn History.parent(h: History, to: str, peer: str, id: str, incoming: bool) -> bool {
+    id.is_empty() || h.lines.any { line =>
+        line.to == to && line.peer == peer && line.id == id && line.incoming != incoming
+    }
+}
+
+pub fn History.record(mut h: History, to: str, peer: str, msg: Inbound, author: Author, at: u64) -> Option<Refusal> {
+    let incoming = author == .Peer
+    // Legacy senders identify only a session. Their notices still go to
+    // the transcript, but cannot safely be bound to a live activation.
+    if incoming && peer.is_empty() { return .None }
+    if !h.parent(to, peer, msg.reply_to, incoming) { return .Some(.SessionReplyUnavailable) }
+    if !incoming {
+        let count: u64 = 0
+        for line in h.lines { if line.pending() { count += 1 } }
+        if count >= MAX_PENDING { return .Some(.SessionOutboxFull) }
+    }
+    h.lines.push(Exchange {
+        id: msg.message_id.clone(), to: to.clone(), peer: peer.clone(), at, dashboard: author == .Dashboard, incoming,
+        sending: !incoming, unread: incoming, reply_to: msg.reply_to.clone(),
+        excerpt: pi.kernel.clipped(pi.tui.plain(msg.text), 2048),
+    })
+    h.changed()
+    .None
+}
+
+pub fn History.sent(mut h: History, id: str, status: Option<pi.delivery.State>) -> bool {
+    let i = h.lines.find_index { line => line.sending && line.id == id } ?? return false
+    if status is .Some(state) {
+        h.lines[i].sending = false
+        h.lines[i].status = state
+        h.lines[i].unread = h.lines[i].failure()
+    } else { let _ = h.lines.remove(i) ?? return false }
+    h.changed()
+    if h.checking || !h.lines.any({ line => line.pending() && !line.sending }) { return false }
+    h.checking = true
+    true
+}
+
+pub fn History.confirm(mut h: History, to: str, peer: str, receipts: Vec<Receipt>) {
+    let changed = false
+    for item in mut h.lines {
+        if item.to != to || item.peer != peer || item.sending || !item.pending() && !item.expired { continue }
+        let i = receipts.find_index { r => r.id == item.id } ?? continue
+        let state = receipts[i].status
+        if item.status == state || item.status == .Delivered && state == .Queued { continue }
+        // A peer only forgets accepted IDs after settlement. An explicit
+        // miss after acceptance means the outcome expired. A transport
+        // failure or an initially lost acknowledgement is still retryable.
+        if item.expired && state is .Queued | .Delivered { continue }
+        item.expired = state == .Uncertain
+        item.status = state
+        item.unread = item.failure()
+        changed = true
+    }
+    if changed { h.changed() }
+}
+
+pub fn History.alerts(mut h: History, viewed: str) -> Alerts {
+    let a = Alerts {}
+    for line in mut h.lines {
+        let key = "peer-${line.peer}"
+        if line.incoming && !line.peer.is_empty() && hex(line.id, 32) { let _ = a.replies.insert(key.clone()) }
+        if !line.unread { continue }
+        if key == viewed {
+            line.unread = false
+            h.revision += 1
+            continue
+        }
+        if !a.peers.contains(key) && !a.errors.contains(key) {
+            a.sources.push(Probe { to: line.to.clone(), peer: line.peer.clone() })
+        }
+        if line.incoming {
+            a.unread += 1
+            let count = a.peers.get(key) ?? 0
+            a.peers.insert(key, count + 1)
+        } else {
+            a.failed += 1
+            a.errors.insert(key)
+        }
+    }
+    a.revision = h.revision
+    a
+}
+
+pub struct Probe { to: str, peer: str }
+
+pub fn History.probes(mut h: History) -> Vec<Probe> {
+    let work: Vec<Probe> = []
+    for item in h.lines {
+        if !item.sending && item.pending() && !work.any({ p => p.peer == item.peer }) {
+            work.push(Probe { to: item.to.clone(), peer: item.peer.clone() })
+        }
+    }
+    if work.is_empty() { h.checking = false }
+    work
+}
+
+test "pending sends survive settled history pressure and the next send is refused before dispatch" {
+    let h = History {}
+    let msg = Inbound { from: Identity { session_id: "mine", cwd: "/local" }, message_id: "", text: "question" }
+    for i in 0..127 {
+        msg.message_id = "wait-$i"
+        assert h.record("target", "peer", msg, .Agent, i).is_none()
+        let first = h.sent(msg.message_id, .Some(.Queued))
+        assert first == (i == 0)
+    }
+    for i in 0..160 {
+        msg.message_id = "done-$i"
+        assert h.record("target", "peer", msg, .Agent, i).is_none()
+        assert !h.sent(msg.message_id, .Some(.Acknowledged))
+    }
+    assert h.lines.len() == 255 && h.lines[0].id == "wait-0"
+    msg.message_id = "lost"
+    assert h.record("target", "peer", msg, .Dashboard, 999).is_none()
+    assert !h.sent("lost", .Some(.Uncertain))
+    assert h.probes().len() == 1 && h.alerts("").failed == 1
+    msg.message_id = "next"
+    assert h.record("target", "peer", msg, .Dashboard, 1000) == .Some(.SessionOutboxFull)
+    h.confirm("target", "replacement", [Receipt { id: "lost", status: .Acknowledged }])
+    assert h.alerts("").failed == 1
+    h.confirm("target", "peer", [Receipt { id: "lost", status: .Acknowledged }, Receipt { id: "wait-0", status: .Delivered }])
+    h.confirm("target", "peer", [Receipt { id: "lost", status: .Failed }, Receipt { id: "wait-0", status: .Queued }])
+    assert h.alerts("").failed == 0 && h.lines[0].status == .Delivered
+    assert h.record("target", "peer", msg, .Dashboard, 1001).is_none()
+}
+
+test "incoming replies require the right activation and reading a different session cannot clear badges" {
+    let h = History {}
+    let msg = Inbound { from: Identity { session_id: "mine", cwd: "/local" }, message_id: "first", text: "question" }
+    assert h.record("target", "peer", msg, .Dashboard, 1).is_none()
+    msg.message_id = "second"
+    msg.reply_to = "first"
+    assert h.record("target", "replacement", msg, .Peer, 2) == .Some(.SessionReplyUnavailable)
+    assert h.record("other", "peer", msg, .Peer, 2) == .Some(.SessionReplyUnavailable)
+    assert h.record("target", "peer", msg, .Peer, 2).is_none()
+    assert h.alerts("peer-other").unread == 1
+    assert h.alerts("peer-peer").unread == 0
+    assert h.alerts("").unread == 0
+}
+
+test "explicit expiry of an accepted receipt releases capacity while a lost response stays retryable" {
+    let h = History {}
+    for id in ["accepted", "lost"] {
+        let msg = Inbound { from: Identity { session_id: "mine", cwd: "/" }, message_id: id.clone(), text: "hi" }
+        assert h.record("other", "peer", msg, .Agent, 1).is_none()
+        let _ = h.sent(id, .Some(if id == "accepted" { .Queued } else { .Uncertain }))
+        h.confirm("other", "peer", [Receipt { id: id.clone(), status: .Uncertain }])
+    }
+    assert h.lines[0].status == .Uncertain && !h.lines[0].pending()
+    assert h.lines[1].pending()
+    h.confirm("other", "peer", [Receipt { id: "lost", status: .Acknowledged }])
+    assert h.probes().is_empty()
+}

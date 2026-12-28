@@ -2,14 +2,14 @@ namespace pi.intercom
 
 /// The UI only ever queues work. Slow or unresponsive sockets cannot stall
 /// the owning session's model stream, tools, or terminal input.
-pub enum Query { List, Peer { target: Listed, message: Option<str> } }
+pub enum Query { List, Peer { target: Listed, message: Option<str>, reply_to: str } }
 pub enum ResultPage { List { directory: Directory }, Peer { id: str, response: Response }, Error { reason: str } }
 
 priv fn fetch(address: Address, move query: Query) -> ResultPage needs { Browser, Hub } fails { pi.Problem } {
     match move query {
         .List => .List(discover(address, true)?),
-        .Peer { target, message } => {
-            let response = send_or_read(address, target.session_id, message, target.instance)?
+        .Peer { target, message, reply_to } => {
+            let response = send_or_read(address, target.session_id, message, target.instance, "", reply_to)?
             .Peer { id: target.key(), response }
         },
     }
@@ -49,6 +49,10 @@ pub struct Desk {
     pub width: u64 = 1,
     pub drafts: Map<str, str> = Map.new(),
     pub sending: str = "",
+    pub alerts: Alerts = Alerts {},
+    pub parents: Map<str, str> = Map.new(),
+    pub anchors: Map<str, str> = Map.new(),
+    pub quote: str = "",
     pub submit: bool = false,
 }
 
@@ -58,18 +62,26 @@ pub fn Desk.rows(d: Desk, mut items: Vec<pi.activity.Item>, home: str) {
         let peer = d.peers[i]
         let state: pi.activity.State = if !peer.available() { .Blocked } else if peer.state == .Busy { .Running } else { .Pending }
         let actions: Vec<pi.activity.Action> = []
+        actions.push(.{ key: "o", label: "Open conversation" })
         if peer.available() {
-            actions.push(.{ key: "o", label: "Latest reply" })
-            if peer.receiving != .Some(false) { actions.push(.{ key: "m", label: "Message" }) }
+            if peer.receiving != .Some(false) {
+                actions.push(.{ key: "m", label: "Message" })
+                if d.alerts.replies.contains(peer.key()) {
+                    actions.push(.{ key: "R", label: "Reply" })
+                    actions.push(.{ key: "[", label: "Earlier" })
+                    actions.push(.{ key: "]", label: "Later" })
+                }
+            }
         }
         let status = if peer.duplicate { "duplicate ID" } else { peer.state.label() }
         if peer.receiving == .Some(false) { status.push(" · incoming off") }
         items.push(.{ kind: .Session, title: names[i].clone(), id: peer.key(), owner: peer.session_id.clone(),
+            unread: d.alerts.peers.get(peer.key()) ?? 0, delivery_issue: d.alerts.errors.contains(peer.key()) || d.failed_peer == peer.key(),
             state, revision: d.revision, route: short_path(peer.cwd, home), extra: status, actions })
     }
 }
 
-pub fn Desk.detail(d: Desk, item: pi.activity.Item) -> pi.activity.Detail needs { Hub } {
+pub fn Desk.detail(d: Desk, item: pi.activity.Item) -> pi.activity.Detail needs { Hub, std.sys.Clock } {
     let detail = pi.activity.Detail.new()
     let index = d.peers.find_index { p => p.key() == item.id } ?? return detail
     let peer = d.peers[index]
@@ -77,27 +89,20 @@ pub fn Desk.detail(d: Desk, item: pi.activity.Item) -> pi.activity.Detail needs 
         let text = if peer.duplicate { "Multiple sessions have this ID. Close the duplicate before reading or sending." }
             else { "Session unavailable. Press r to refresh." }
         detail.section("Unavailable", text)
+        conversation(mut detail, Hub.thread(d.ticket, peer.session_id, peer.instance), "")
     } else {
         if d.opened == item.id {
             if d.failed_peer == item.id && !d.failure.is_empty() { detail.section("Failed", d.failure, 512, .Facts) }
             if !d.status.is_empty() { detail.section("", d.status, 512, .Facts) }
             if d.sending == item.id { detail.section("", "Sending…", 128, .Facts) }
         }
-        if Hub.address(d.ticket) is .Some(address) {
-            let sent = Hub.recent(address.instance, peer.session_id)
-            let n = sent.len()
-            let shown: u64 = 0
-            while n > 0 && shown < 5 {
-                n -= 1
-                if sent[n].peer != peer.instance { continue }
-                shown += 1
-                detail.section(sent[n].status.label(), sent[n].excerpt, 180)
-            }
-        }
+        let lines = Hub.thread(d.ticket, peer.session_id, peer.instance)
+        let anchor = d.anchors.get(item.id) ?? ""
+        conversation(mut detail, lines, anchor)
         if d.opened == item.id && d.latest is .Some(last) {
-            let title = if last.truncated { "Latest reply · truncated" } else { "Latest reply" }
+            let title = if last.truncated { "Latest reply in session · truncated" } else { "Latest reply in session" }
             detail.section(title, last.text ?? "No reply yet.", 12000)
-        } else if d.opened != item.id { detail.section("", "Press Enter to read the latest reply.", 128, .Facts) }
+        } else if d.opened != item.id { detail.section("", "Press Enter to open the conversation.", 128, .Facts) }
         if d.drafts.contains(item.id) && d.composing.is_empty() && d.sending != item.id {
             detail.section("", if peer.receiving == .Some(false) { "Draft saved" } else { "Draft saved · m to continue" }, 128, .Facts)
         }
@@ -114,25 +119,51 @@ pub fn Desk.save(mut d: Desk) {
     if d.composing.is_empty() { return }
     let id = std.mem.take(mut d.composing)
     if d.status.starts_with("Too long") { d.status = "" }
-    if d.editor.text.is_empty() { let _ = d.drafts.remove(id) }
+    d.quote = ""
+    if d.editor.text.is_empty() { let _ = d.drafts.remove(id); let _ = d.parents.remove(id) }
     else { d.drafts.insert(id, d.editor.value()) }
     d.editor.reset()
     d.revision += 1
 }
 
-pub fn Desk.open(mut d: Desk, id: str, compose: bool) -> str {
+pub fn Desk.open(mut d: Desk, id: str, action: str) -> str needs { Hub } {
     let index = d.peers.find_index { peer => peer.key() == id } ?? return "Session closed."
-    if !d.peers[index].available() { return "Session unavailable." }
+    if action != "o" && !d.peers[index].available() { return "Session unavailable." }
     if d.opened != id {
         d.latest = .None
-        d.status = "Reading…"
+        d.status = if d.peers[index].available() { "Reading…" } else { "" }
         d.opened = id.clone()
     }
     d.next_read = 0
     d.revision += 1
-    if compose {
+    if action is "m" | "R" {
         if !d.sending.is_empty() { return "Sending a message. Please wait." }
         if d.peers[index].receiving == .Some(false) { return "Incoming messages are off." }
+    }
+    if action is "[" | "]" | "R" {
+        let lines = Hub.thread(d.ticket, d.peers[index].session_id, d.peers[index].instance)
+        let targets = [i for i in 0..lines.len() if lines[i].incoming && hex(lines[i].id, 32)]
+        if targets.is_empty() { return "No message to reply to." }
+        let anchor = d.anchors.get(id) ?? ""
+        let selected = targets.find_index { i => lines[i].id == anchor } ?? targets.len() - 1
+        if action == "[" && selected > 0 { selected -= 1 }
+        if action == "]" && selected + 1 < targets.len() { selected += 1 }
+        let parent = lines[targets[selected]].id.clone()
+        if action != "R" {
+            if action == "]" && selected + 1 == targets.len() { let _ = d.anchors.remove(id) }
+            else { d.anchors.insert(id.clone(), parent) }
+            return ""
+        }
+        if d.drafts.contains(id) && (d.parents.get(id) ?? "") != parent {
+            return "Press m to continue or clear your saved draft first."
+        }
+        d.parents.insert(id.clone(), parent)
+    }
+    if action is "m" | "R" {
+        if d.parents.get_view(id) is .Some(parent) {
+            let lines = Hub.thread(d.ticket, d.peers[index].session_id, d.peers[index].instance)
+            d.quote = quote(lines, parent, false)
+        }
         d.composing = id.clone()
         d.editor.reset(d.drafts.get(id) ?? "")
     }
@@ -149,6 +180,18 @@ priv fn Desk.receive(mut d: Desk, move result: ResultPage, now: u64) {
                 d.error = "Session closed. Message was not sent."
                 d.failed_peer = ""
             } else { d.error = "" }
+            // A closed peer may leave an unread message. Keep its local
+            // copy inspectable without ever routing to a replacement.
+            for source in d.alerts.sources {
+                if !dir.sessions.any({ p => p.instance == source.peer }) {
+                    dir.sessions.push(Listed { session_id: source.to.clone(), instance: source.peer.clone(),
+                        name: "Local history", cwd: "", state: .Unavailable })
+                }
+            }
+            if !dir.sessions.any({ p => p.key() == d.opened }) &&
+                d.peers.find_index({ p => p.key() == d.opened && p.state == .Unavailable }) is .Some(i) {
+                dir.sessions.push(d.peers[i].clone())
+            }
             d.peers = move dir.sessions
             d.omitted = dir.omitted
             d.next_list = now + 3000000000
@@ -162,7 +205,10 @@ priv fn Desk.receive(mut d: Desk, move result: ResultPage, now: u64) {
                     d.status = ""
                     return
                 }
+                d.failed_peer = ""
                 let _ = d.drafts.remove(sent)
+                let _ = d.parents.remove(sent)
+                let _ = d.anchors.remove(sent)
                 d.failure = ""
             }
             if id != d.opened { return }
@@ -187,9 +233,12 @@ priv fn Desk.receive(mut d: Desk, move result: ResultPage, now: u64) {
     }
 }
 
-pub fn Desk.tick(mut d: Desk, selected: str, now: u64) needs { Hub } {
+pub fn Desk.tick(mut d: Desk, selected: str, now: u64, reading: bool) needs { Hub } {
     if d.ticket == 0 { return }
     if move Hub.poll(d.ticket) is .Some(result) { d.receive(move result, now) }
+    let viewed = if reading && d.opened == selected { selected.clone() } else { "" }
+    let alerts = Hub.alerts(d.ticket, viewed)
+    if alerts.revision != d.alerts.revision { d.revision += 1; d.alerts = move alerts }
     if d.submit {
         d.submit = false
         let id = d.composing.clone()
@@ -198,7 +247,7 @@ pub fn Desk.tick(mut d: Desk, selected: str, now: u64) needs { Hub } {
         let text = d.editor.value().trim()
         if text.is_empty() { return }
         if !fits(text, MAX_MESSAGE) { d.status = "Too long · 32,768 character limit"; d.revision += 1; return }
-        if Hub.submit(d.ticket, .Peer { target, message: .Some(move text) }) {
+        if Hub.submit(d.ticket, .Peer { target, message: .Some(move text), reply_to: d.parents.get(id) ?? "" }) {
             d.failure = ""
             d.sending = id
             d.status = ""
@@ -211,11 +260,38 @@ pub fn Desk.tick(mut d: Desk, selected: str, now: u64) needs { Hub } {
     if !d.composing.is_empty() || !d.sending.is_empty() { return }
     if !d.opened.is_empty() && selected == d.opened && now >= d.next_read {
         if d.peers.find_index({ p => p.key() == selected && p.available() }) is .Some(i) {
-            if Hub.submit(d.ticket, .Peer { target: d.peers[i].clone(), message: .None }) {
+            if Hub.submit(d.ticket, .Peer { target: d.peers[i].clone(), message: .None, reply_to: "" }) {
                 d.next_read = now + 1500000000
             }
             return
         }
     }
     if now >= d.next_list && Hub.submit(d.ticket, .List) { d.next_list = now + 3000000000 }
+}
+
+priv fn quote(lines: Vec<Exchange>, id: str, incoming: bool) -> str {
+    let i = lines.find_index { other => other.id == id && other.incoming != incoming } ?? return "↳ Earlier message"
+    "↳ ${pi.kernel.clipped(pi.tui.line(pi.plugins.redact(lines[i].excerpt)), 72)}"
+}
+
+priv fn conversation(mut detail: pi.activity.Detail, lines: Vec<Exchange>, anchor: str) needs { std.sys.Clock } {
+    if lines.is_empty() { return }
+    let start = lines.len() - std.num.min(lines.len(), 8)
+    if lines.find_index({ item => item.id == anchor && item.incoming }) is .Some(i) {
+        start = i - std.num.min(i, 1)
+    }
+    let end = std.num.min(lines.len(), start + 8)
+    for i in start..end {
+        let line = lines[i]
+        let ts = std.time.Timestamp { ns: line.at.to_i64() * 1000000 }
+        let stamp = std.time.format_civil(std.time.local(ts) ?? std.time.utc(ts), "%H:%M")
+        let who = if line.incoming { if line.id == anchor { "› Received" } else { "Received" } }
+            else if line.dashboard { "You" } else { "Main" }
+        let title = "$who · $stamp"
+        if !line.incoming { title.push(" · ${line.status.label()}") }
+        let role = if line.incoming { "accent" } else { line.status.role() }
+        let context = if line.reply_to.is_empty() { "" } else { quote(lines, line.reply_to, line.incoming) }
+        detail.section(title, line.excerpt, 1024, .Plain, "", role, context)
+        detail.field("$stamp $who", line.id)
+    }
 }

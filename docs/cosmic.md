@@ -25,7 +25,7 @@ In fullscreen, click a row to focus it. Scroll over the list to move between ite
 
 ### Work with a subagent
 
-Open `/subagents` for the agent tree and inspector. A single line shows each agent’s name, status and nesting. A question mark means a questionnaire needs your input. An ellipsis means the agent is waiting on its parent. Press `w` to cycle through both kinds of requests. The dashboard includes questionnaires attached to agents. Use `/activity` for the full list of questions and background tasks.
+Open `/subagents` for the agent tree and inspector. A single line shows each agent’s name, status and nesting. A question mark marks a questionnaire or an agent waiting on its parent. The inspector identifies who needs to answer. The dashboard includes questionnaires attached to agents. Use `/activity` for the full list of questions and background tasks.
 
 | Key | In the dashboard |
 |---|---|
@@ -33,9 +33,13 @@ Open `/subagents` for the agent tree and inspector. A single line shows each age
 | Enter or o | Open the selected agent’s live conversation |
 | t | Toggle technical details, including the workspace and write access |
 | Tab | Hide or show the 25-column sidebar |
+| a | Jump to the next item needing attention, including items in folded branches |
+| w | Cycle through questions and requests for a parent reply |
 | Option+↑ ↓ on macOS, Alt+↑ ↓ elsewhere | Switch agents while in a conversation |
 | Esc | Leave a conversation without stopping the agent |
 | q | Return to the main conversation from the inspector |
+
+A number next to a session counts unread messages. Open the conversation to clear it. A • marks an agent result awaiting review. Opening the agent conversation clears the marker for that assignment. A ! flags delivery trouble and ⚠ flags a possible stall. The stall warning is advisory. It appears after two minutes without activity, five minutes in a tool, or three consecutive tool failures. The main prompt summarizes outstanding items in one line and drops the line when clear.
 
 In fullscreen, click an agent in the sidebar or in the live activity rows above the main prompt to open its conversation. Click the sidebar header to collapse it, **Agents** to reopen it, or **Main** to return to your original prompt. Below 70 columns the list and conversation use separate screens. Tab returns to the list from a conversation.
 
@@ -47,7 +51,7 @@ The status above the editor follows your latest message. The inspector keeps the
 |---|---|
 | Queued | The recipient accepted the message. It may still be waiting for a turn or for an interruption to end. |
 | Delivered to context | The recipient saved the message or answer into the conversation. |
-| Acknowledged | The model returned a successful response with that context. Check the reply or report to see what it did. |
+| Acknowledged | The model responded with text or a tool call using that context. A response cut short by the output limit cannot acknowledge a message. Check the reply or report to see what it did. |
 | Undelivered | The assignment ended or paused before the message entered context. Review it before resending. |
 | Failed | A send was refused or the turn failed after delivery. Check for partial work. |
 | Unconfirmed | A receipt was lost or expired. Check with the recipient before resending. |
@@ -141,9 +145,13 @@ In compact mode, a `•` marks a returned result, `≈` marks an unconfirmed res
 
 ## Contact another session
 
-When Intercom is enabled, `/subagents` also lists other live sessions under **Sessions**. Press `s` to jump there, then select a session. Enter reads its latest reply, `m` opens the message editor and `r` refreshes. Use `t` to verify the session ID and full directory. Esc keeps a draft for that specific running session. Ctrl+C clears it. Enter in the editor sends directly to the other session’s main agent, which can start a billable turn. The recipient treats the message as a peer request under its own permissions. You cannot control its workers. If a session restarts or two instances share its ID, select the intended live recipient again.
+When Intercom is enabled, `/subagents` also lists other live sessions under **Sessions**. Press `s` to jump there, then select a session. Enter opens its conversation, `m` opens the message editor and `r` refreshes. Use `t` to verify the session ID and full directory. Esc keeps a draft for that specific running session. Ctrl+C clears it. Enter in the editor sends directly to the other session’s main agent, which can start a billable turn. The recipient treats the message as a peer request under its own permissions. You cannot control its workers. If a session restarts or two instances share its ID, select the intended live recipient again.
 
-The inbox holds up to 128 pending messages or 1 MiB of UTF-8 message and sender data. When full, it explicitly refuses new sends. Each turn admits up to 12 queued Intercom messages in arrival order. The sender keeps the 64 most recent outgoing receipts. The recipient keeps pending receipts and the latest 64 settled receipts.
+Between updated Blood Pi sessions, press `R` to reply to the newest incoming message. Use `[` and `]` to select an earlier or later incoming message first. The editor quotes the target. Esc saves the target with your draft and `m` reopens it. Clear a saved draft with Ctrl+C before changing its target. When an agent needs to answer a specific message it can pass the incoming message ID as `replyTo` to `session_send`. Both endpoints check that the message belongs to this conversation.
+
+Each thread shows a window of eight recent excerpts with local times. The peer’s latest assistant output is separate and can concern a different task. Read receipts do not mark messages as read in the dashboard. A peer that closes before you inspect an alert can leave a read-only **Local history** row. Older clients without an instance identifier still deliver notices to the main transcript.
+
+The inbox holds up to 128 pending messages or 1 MiB of UTF-8 message and sender data. When full, it explicitly refuses new sends. Each turn admits up to 12 queued Intercom messages in arrival order. The sender keeps up to 128 outstanding sends separately from its last 128 settled sends. At capacity, the sender refuses another send before contacting the inbox. It checks outstanding receipts in batches of up to 64, backing off to ten seconds between checks. This never resends a message. If the recipient disappears or has already forgotten a receipt, the sender may be unable to confirm it for the rest of the session. The recipient keeps pending receipts and the latest 128 settled receipts. An accepted message whose receipt has expired is marked Unconfirmed and frees its outbox slot. The local conversation index retains the last 128 incoming excerpts and resets when you switch sessions or restart.
 
 Open two interactive or RPC sessions under the same agent directory. Give each a distinct `/name`. `/intercom list` discovers live sessions for the current local user. Ask the agent to use `session_list`, `session_read` for the latest response or `session_send` with the recipient's ID. A busy recipient can queue a message. The initial send receipt confirms inbox acceptance only. A missing receipt can mean a lost acknowledgement, so check before resending.
 

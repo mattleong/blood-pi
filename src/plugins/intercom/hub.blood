@@ -26,8 +26,14 @@ pub shareable service Hub {
     fn take(ticket: u64) -> Option<Query>
     fn complete(ticket: u64, move answer: ResultPage)
     fn poll(ticket: u64) -> Option<ResultPage>
-    fn remember(instance: str, move sent: Outgoing)
-    fn recent(instance: str, to: str) -> Vec<Outgoing>
+    fn reserve(instance: str, to: str, peer: str, msg: Inbound, dashboard: bool) -> Option<Refusal>
+    fn sent(instance: str, id: str, status: Option<pi.delivery.State>)
+    fn probes(ticket: u64) -> Vec<Probe>
+    fn outstanding(instance: str, to: str, peer: str) -> Vec<str>
+    fn counts(ticket: u64) -> (u64, u64)
+    fn recent(instance: str, to: str) -> Vec<Exchange>
+    fn thread(ticket: u64, to: str, peer: str) -> Vec<Exchange>
+    fn alerts(ticket: u64, viewed: str) -> Alerts
     fn confirm(instance: str, to: str, peer: str, receipts: Vec<Receipt>)
     fn pending(ticket: u64) -> bool
     fn delivery(ticket: u64, change: pi.delivery.Update)
@@ -36,7 +42,7 @@ pub shareable service Hub {
 }
 
 priv fn Inbound.weight(m: Inbound) -> u64 {
-    m.text.len() + m.message_id.len() + m.from.name.len() + m.from.cwd.len() + m.from.session_id.len()
+    m.text.len() + m.from_instance.len() + m.reply_to.len() + m.message_id.len() + m.from.name.len() + m.from.cwd.len() + m.from.session_id.len()
 }
 
 priv struct Mailbox {
@@ -47,7 +53,7 @@ priv struct Mailbox {
     backlog: std.VecDeque<Inbound> = std.VecDeque.new(),
     bytes: u64 = 0,
     receipts: pi.delivery.Book = pi.delivery.Book {},
-    outbox: Vec<Outgoing> = [],
+    history: History = History {},
     browsing: bool = false,
     query: Option<Query> = .None,
     page: Option<ResultPage> = .None,
@@ -57,7 +63,7 @@ priv struct Mailbox {
 priv fn Mailbox.holding(m: Mailbox) -> bool needs { pi.kernel.Dispatcher } { m.interrupted || pi.kernel.Dispatcher.blocked() }
 priv fn Mailbox.state(m: Mailbox) -> State needs { pi.kernel.Dispatcher } { if m.busy || !m.holding() && !m.backlog.is_empty() { .Busy } else { .Idle } }
 
-priv fn Mailbox.answer(mut m: Mailbox, me: Identity, move request: Request) -> Reply needs { pi.kernel.Dispatcher } {
+priv fn Mailbox.answer(mut m: Mailbox, me: Identity, move request: Request) -> Reply needs { pi.kernel.Dispatcher, std.sys.Clock } {
     if !m.error.is_empty() { return .Refused(.SessionUnavailable) }
     match move request {
         .Describe => .Description { sender: me.clone(), state: m.state(), receiving: .Some(m.receiving) },
@@ -84,7 +90,10 @@ priv fn Mailbox.answer(mut m: Mailbox, me: Identity, move request: Request) -> R
                 return .Refused(.SessionDuplicateMessage)
             }
             let bytes = message.weight()
-            if m.backlog.len() >= 128 || m.bytes + bytes > 1048576 { return .Refused(.SessionInboxFull) }
+            if m.backlog.len() >= MAX_PENDING || m.bytes + bytes > 1048576 { return .Refused(.SessionInboxFull) }
+            if m.history.record(message.from.session_id, message.from_instance, message, .Peer, pi.milliseconds()) is .Some(code) {
+                return .Refused(code)
+            }
             m.bytes += bytes
             m.receipts.items.push(pi.delivery.Entry { id: message.message_id.clone() })
             let disposition: Disposition = if m.holding() { .Held } else if m.state() == .Busy { .Queued } else { .Woken }
@@ -119,7 +128,7 @@ priv fn dispose(move slot: std.sync.Mutex<Slot>) needs { std.sys.Net } {
     match move control { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => {} }
 }
 
-pub layer Hub.Local: Hub needs { pi.kernel.Dispatcher, std.sys.Net } {
+pub layer Hub.Local: Hub needs { pi.kernel.Dispatcher, std.sys.Net, std.sys.Clock } {
     let slot: std.sync.Mutex<Slot> = std.sync.Mutex.new<Slot>(Slot {})
     defer dispose(move slot)
     fn begin(move address: Address, move last: Last) -> u64 {
@@ -234,33 +243,66 @@ pub layer Hub.Local: Hub needs { pi.kernel.Dispatcher, std.sys.Net } {
             std.Option.take(mut s.mailbox.page)
         }
     }
-    fn remember(instance: str, move sent: Outgoing) {
+    fn reserve(instance: str, to: str, peer: str, msg: Inbound, dashboard: bool) -> Option<Refusal> {
         slot.with { mut s =>
-            if !(s.address is .Some(a) && a.instance == instance) { return }
-            if s.mailbox.outbox.len() >= 64 { let _ = s.mailbox.outbox.remove(0) ?? return }
-            s.mailbox.outbox.push(move sent)
+            if !(s.address is .Some(a) && a.instance == instance) { return .Some(.SessionUnavailable) }
+            s.mailbox.history.record(to, peer, msg, if dashboard { .Dashboard } else { .Agent }, pi.milliseconds())
         }
     }
-    fn recent(instance: str, to: str) -> Vec<Outgoing> {
+    fn sent(instance: str, id: str, status: Option<pi.delivery.State>) {
+        let ticket = slot.with { mut s =>
+            if s.address is .Some(a) && a.instance == instance && s.mailbox.history.sent(id, status) { return s.ticket }
+            0u64
+        }
+        if ticket != 0 { pi.kernel.Dispatcher.schedule(.Reconcile(ticket)) }
+    }
+    fn probes(ticket: u64) -> Vec<Probe> {
+        slot.with { mut s => if s.current(ticket) { s.mailbox.history.probes() } else { [] } }
+    }
+    fn outstanding(instance: str, to: str, peer: str) -> Vec<str> {
         slot.with { mut s =>
             if !(s.address is .Some(a) && a.instance == instance) { return [] }
-            [item.clone() for item in s.mailbox.outbox if item.to == to]
+            [line.id.clone() for line in s.mailbox.history.lines if line.to == to && line.peer == peer && !line.sending && line.pending()]
         }
+    }
+    fn counts(ticket: u64) -> (u64, u64) {
+        slot.with { mut s =>
+            let unread = 0u64
+            let failed = 0u64
+            if s.current(ticket) {
+                for line in s.mailbox.history.lines {
+                    if !line.unread { continue }
+                    if line.incoming { unread += 1 } else { failed += 1 }
+                }
+            }
+            (unread, failed)
+        }
+    }
+    fn recent(instance: str, to: str) -> Vec<Exchange> {
+        slot.with { mut s =>
+            if !(s.address is .Some(a) && a.instance == instance) { return [] }
+            [item.clone() for item in s.mailbox.history.lines if item.to == to && !item.incoming && !item.sending]
+        }
+    }
+    fn thread(ticket: u64, to: str, peer: str) -> Vec<Exchange> {
+        slot.with { mut s =>
+            if !s.current(ticket) { return [] }
+            [item.clone() for item in s.mailbox.history.lines if item.to == to && item.peer == peer && !item.sending]
+        }
+    }
+    fn alerts(ticket: u64, viewed: str) -> Alerts {
+        slot.with { mut s => if s.current(ticket) { s.mailbox.history.alerts(viewed) } else { Alerts {} } }
     }
     fn confirm(instance: str, to: str, peer: str, receipts: Vec<Receipt>) {
         slot.with { mut s =>
-            if !(s.address is .Some(a) && a.instance == instance) { return }
-            for item in mut s.mailbox.outbox {
-                if item.to != to || item.peer != peer || !(item.status is .Queued | .Delivered | .Uncertain) { continue }
-                if receipts.find_index({ r => r.id == item.id }) is .Some(i) { item.status = receipts[i].status }
-            }
+            if s.address is .Some(a) && a.instance == instance { s.mailbox.history.confirm(to, peer, receipts) }
         }
     }
     fn pending(ticket: u64) -> bool {
         slot.with { mut s => s.current(ticket) && !s.mailbox.holding() && !s.mailbox.backlog.is_empty() }
     }
     fn delivery(ticket: u64, change: pi.delivery.Update) {
-        slot.with { mut s => if s.current(ticket) { s.mailbox.receipts.apply(change) } }
+        slot.with { mut s => if s.current(ticket) { s.mailbox.receipts.apply(change, MAX_PENDING) } }
     }
     fn drain(ticket: u64) -> Vec<Inbound> {
         slot.with { mut s =>
@@ -352,6 +394,35 @@ test "held inbox enforces both bounds, refuses duplicates and recovers capacity 
         assert Hub.drain(fresh).len() == 10
         assert Hub.accept(fresh, .Deliver(move large)) is .Delivered { .. }
         Hub.finish(fresh)
+        pi.kernel.Dispatcher.close()
+    }
+}
+
+test "an entire held inbox can settle before the sender reads either receipt page" {
+    provide { std.sys.Host, pi.kernel.Dispatcher.Local, Hub.Local } {
+        let me = Identity { session_id: "self", cwd: "/" }
+        let ticket = Hub.begin(.{ registry: Registry { root: "/unused", uid: 1 }, instance: "live", me: me.clone() }, Last {})
+        let ids: Vec<str> = []
+        for i in 0..MAX_PENDING {
+            let msg = Inbound { message_id: "$i", text: "hi", from: me.clone(), from_instance: std.text.repeat("a", 32) }
+            ids.push(msg.message_id.clone())
+            assert Hub.reserve("live", "self", msg.from_instance, msg, false).is_none()
+            assert Hub.accept(ticket, .Deliver(msg.clone())) is .Delivered { .. }
+            Hub.sent("live", msg.message_id, .Some(.Queued))
+        }
+        while Hub.pending(ticket) {
+            for msg in Hub.drain(ticket) { Hub.delivery(ticket, .Saved(msg.message_id.clone())) }
+            Hub.delivery(ticket, .Responded)
+        }
+        let peer = std.text.repeat("a", 32)
+        for start in [0u64, 64u64] {
+            let .Last(last) = Hub.accept(ticket, .ReadTracked(ids.slice(start, start + 64))) else { assert false; return }
+            Hub.confirm("live", "self", peer, last.receipts)
+        }
+        let items = Hub.recent("live", "self")
+        assert items.len() == MAX_PENDING && !items.any({ line => line.status != .Acknowledged })
+        assert Hub.probes(ticket).is_empty()
+        Hub.finish(ticket)
         pi.kernel.Dispatcher.close()
     }
 }

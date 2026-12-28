@@ -105,6 +105,21 @@ class Activity(Tree):
             tty.wait("Activity")
             tty.send("q")
 
+    def test_completed_review_badge_clears_after_opening_the_conversation(self):
+        self.scripts = [start(launch(name="Reviewer"))]
+        with self.terminal("--no-session", "--approve", columns=105) as tty:
+            tty.send("inspect\r")
+            tty.wait("1 to review")
+            tty.send("/subagents\r")
+            tty.wait("Reviewer •")
+            tty.send("\r")
+            tty.wait("Enter resume")
+            tty.send("\x1b")
+            tty.wait("Enter Open")
+            self.assertNotIn("Reviewer •", terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace"))
+            tty.send("q")
+            tty.wait_editor()
+
     def test_filtered_conversation_keeps_its_recipient_when_the_run_finishes(self):
         self.scripts = [start(launch(name="Scout"))]
         self.wait_children = True
@@ -139,7 +154,8 @@ class Activity(Tree):
         self.wait_children = True
         with self.terminal("--no-session", "--approve", columns=108) as tty:
             tty.send("inspect\r")
-            self.assertTrue(self.arrived.wait(2))
+            # Drain repaints while waiting for the mock child request.
+            tty.until(self.arrived.is_set, "Inspector request", timeout=2)
             tty.send("/subagents\r")
             tty.wait("Main › Inspector")
             tty.wait("Edit and write disabled")

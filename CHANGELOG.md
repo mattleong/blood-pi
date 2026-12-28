@@ -21,7 +21,8 @@
 - Open `/subagents` to switch between live agent conversations. Tab hides the compact sidebar. Each agent keeps its own draft.
 - Inspect nested tool previews and review changes in isolated Git worktrees.
 - Configure OpenAI tiers, usage and image tools. Choose models per directory.
-- Read replies and message live Intercom sessions from the subagent sidebar. Review recent delivery states, including interrupted guidance.
+- Reply with `R` in Intercom. Lost receipts are checked without resending.
+- Press `a` in the dashboard to jump to the next item needing attention.
 - Bound the Intercom inbox and explain read-only agent permissions. Turning off incoming messages leaves discovery and latest replies visible.
 - Run `bpi --list-plugins` to inspect the built-ins.
 

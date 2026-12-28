@@ -7,13 +7,53 @@ pub enum Response {
     Refused(Refusal, Option<Identity>),
 }
 
-pub struct Outgoing {
-    pub id: str,
-    pub to: str,
-    pub peer: str,
-    pub excerpt: str,
-    pub status: pi.delivery.State,
-    pub dashboard: bool,
+/// Keep the wire limit independent of the number of outstanding sends.
+priv fn tracked(address: Address, to: str, record: Record, automatic: bool) -> Reply needs { Browser, Hub } fails { Fault } {
+    let ids = Hub.outstanding(address.instance, to, record.instance)
+    if ids.is_empty() && !automatic { return call(record, address.registry.uid, .ReadLast)? }
+    let last = Last {}
+    let start = 0u64
+    while start < ids.len() {
+        let end = std.num.min(start + 64, ids.len())
+        let page = call(record, address.registry.uid, .ReadTracked(ids.slice(start, end)))?
+        let .Last(value) = move page else { fail Fault.Protocol }
+        Hub.confirm(address.instance, to, record.instance, value.receipts)
+        last = move value
+        start = end
+    }
+    .Last(move last)
+}
+
+priv layer Checking(ticket: u64): pi.Progress needs { Hub } {
+    fn send(move _update: pi.Update) {}
+    fn cancelled() -> bool { !Hub.current(ticket) }
+}
+
+/// One worker per active outbox. Retry reads only, always against the
+/// original activation. The final empty check and retirement are atomic.
+pub fn reconcile(ticket: u64) needs { pi.kernel.Services } {
+    let address = Hub.address(ticket) ?? return
+    provide { Checking(ticket) } {
+        let delay = 4u64
+        while Hub.current(ticket) {
+            for _ in 0..delay {
+                if !Hub.current(ticket) { return }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            let work = Hub.probes(ticket)
+            if work.is_empty() { return }
+            for probe in work {
+                if !Hub.current(ticket) { return }
+                let .Ok(.Target(record)) = move try resolve(address, probe.to) else { continue }
+                if record.instance != probe.peer { continue }
+                // The next pass will retry a failed read. A missing
+                // acknowledgement never grants permission to redeliver.
+                if (try tracked(address, probe.to, record, true)) is .Err(.Cancelled) { return }
+            }
+            pi.kernel.Dispatcher.notify()
+            delay = std.num.min(delay * 2, 200)
+        }
+    }
 }
 
 priv fn attempt(address: Address, to: str, request: Request, expected: str) -> Response needs { Browser, Hub } fails { pi.Problem } {
@@ -23,29 +63,25 @@ priv fn attempt(address: Address, to: str, request: Request, expected: str) -> R
     }
     if !expected.is_empty() && expected != record.instance { return .Refused(.SessionUnavailable, .None) }
     let session = record.identity()
-    let ids: Vec<str> = []
-    if request is .ReadLast {
-        for item in Hub.recent(address.instance, to) {
-            if item.peer == record.instance && (item.status is .Queued | .Delivered) { ids.push(item.id.clone()) }
+    if request is .Deliver(msg) {
+        if Hub.reserve(address.instance, to, record.instance, msg, !expected.is_empty()) is .Some(code) {
+            return .Refused(code, .Some(move session))
         }
     }
-    let result = if ids.is_empty() { try call(record, address.registry.uid, request) }
-        else { try call(record, address.registry.uid, .ReadTracked(move ids)) }
+    let result = if request is .ReadLast { try tracked(address, to, record, false) }
+        else { try call(record, address.registry.uid, request) }
     if request is .Deliver(msg) {
         let status: pi.delivery.State = match result {
             .Ok(.Delivered { tracked, .. }) => if tracked { .Queued } else { .Accepted },
             .Err(fault) if fault.uncertain() => .Uncertain,
             _ => .Failed,
         }
-        if status != .Failed || expected.is_empty() && result is .Ok(.Refused(.SessionReceiveDisabled | .SessionInboxFull)) {
-            Hub.remember(address.instance, Outgoing { dashboard: !expected.is_empty(), to: to.clone(), peer: record.instance.clone(),
-                id: msg.message_id.clone(), excerpt: pi.kernel.clipped(pi.tui.line(msg.text), 120), status })
-        }
+        let keep = status != .Failed || expected.is_empty() && result is .Ok(.Refused(.SessionReceiveDisabled | .SessionInboxFull))
+        Hub.sent(address.instance, msg.message_id, if keep { .Some(status) } else { .None })
     }
     match move result {
         .Ok(.Delivered { disposition, .. }) => .Delivered(move session, disposition),
         .Ok(.Last(message)) => {
-            Hub.confirm(address.instance, to, record.instance, message.receipts)
             message.receipts.clear()
             for item in Hub.recent(address.instance, to) {
                 if item.peer == record.instance && !item.dashboard {
@@ -68,10 +104,11 @@ priv fn attempt(address: Address, to: str, request: Request, expected: str) -> R
 
 /// A reloading peer can disappear briefly. Retry once only after definite
 /// non-delivery, and resolve the id again so the new instance is challenged.
-pub fn send_or_read(address: Address, to: str, text: Option<str>, expected: str = "", message_id: str = "") -> Response needs { Browser, Hub } fails { pi.Problem } {
+pub fn send_or_read(address: Address, to: str, text: Option<str>, expected: str = "", message_id: str = "", reply_to: str = "") -> Response needs { Browser, Hub } fails { pi.Problem } {
     let request: Request = if text is .Some(body) {
         if !fits(body, MAX_MESSAGE) { return .Refused(.SessionMessageTooLong, .None) }
-        .Deliver(Inbound { from: address.me.clone(), message_id: if message_id.is_empty() { random(16)? } else { message_id.clone() }, text: body.clone() })
+        .Deliver(Inbound { from: address.me.clone(), from_instance: address.instance.clone(), reply_to: reply_to.clone(),
+            message_id: if message_id.is_empty() { random(16)? } else { message_id.clone() }, text: body.clone() })
     } else { .ReadLast }
     let first = attempt(address, to, request, expected)?
     if first is .Refused(code, _) && code is .SessionNotFound | .SessionUnreachable | .SessionUnavailable {
