@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Drive disposable Rex terminals against the checkout's local BPI fixtures."""
+import argparse
+import base64
+from contextlib import contextmanager
+import hashlib
+import html
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[3]
+sys.path.insert(0, str(ROOT / "tests"))
+from compare import gallery
+from scenarios import SCENARIOS, prepare, run_scenario
+
+REX = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+THEMES = ("system", "light", "dark", "blood", "cosmic", "minimal")
+LAYOUTS = ("rounded", "columns", "side", "single")
+SIZES = {"narrow": (38, 24), "standard": (80, 24), "ultrawide": (180, 48)}
+
+
+def cases(args):
+    def selected(value, options):
+        return options if value == "all" else [value]
+
+    if args.scenario == "gallery":
+        # Vary one axis at a time so the default review is short and comparable.
+        for theme in THEMES:
+            yield "overview", theme, "rounded", "standard"
+        for layout in LAYOUTS[1:]:
+            yield "overview", "system", layout, "standard"
+        for size in ("narrow", "ultrawide"):
+            yield "overview", "system", "rounded", size
+    else:
+        yield from itertools.product(selected(args.scenario, SCENARIOS),
+                                     selected(args.theme, THEMES), selected(args.layout, LAYOUTS),
+                                     selected(args.size, SIZES))
+
+
+def colors(theme):
+    return ("#232734", "#fafbfd") if theme == "light" else ("#e0e5ef", "#11151e")
+
+
+def document(source, theme, images=""):
+    fg, bg = colors(theme)
+    return f"""<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
+<style>
+body {{margin:20px 24px;background:{bg};color:{fg}}}
+div {{font-family:'OpenMono Nerd',Menlo,monospace!important;font-size:20px;
+     line-height:24px;font-variant-ligatures:none}}
+a {{color:inherit}}
+img {{position:absolute;object-fit:contain}}
+</style>{source}{images}"""
+
+
+def kitty_images(transcript, expected):
+    """Rex HTML omits Kitty graphics. Replay bpi's PNG and placement records only."""
+    payloads, placements = {}, {}
+    position = transfer = None
+    packets = rb"\x1b\[(\d+);(\d+)H|\x1b_G([^\x1b]*)\x1b\\"
+    for y, x, packet in re.findall(packets, transcript):
+        if y:
+            position = (int(x) - 1, int(y) - 1)
+            continue
+        header, _, data = packet.decode("ascii").partition(";")
+        fields = dict(pair.split("=", 1) for pair in header.split(","))
+        action, image = fields.get("a"), fields.get("i")
+        key = (image, fields.get("p"))
+        if action == "t":
+            transfer = image
+            payloads[transfer] = bytearray()
+        if data and transfer:
+            payloads[transfer].extend(base64.b64decode(data, validate=True))
+            if fields.get("m") == "0":
+                transfer = None
+        elif action == "p":
+            if "x" in fields or not position:
+                raise ValueError("Unsupported clipped or unpositioned Kitty image")
+            placements[key] = (*position, int(fields["c"]), int(fields["r"]))
+        elif action == "d" and fields.get("d") == "i":
+            placements.pop(key, None)
+        elif action == "d" and fields.get("d") == "I":
+            placements = {k: v for k, v in placements.items() if k[0] != image}
+    if transfer or len(placements) != expected:
+        raise RuntimeError(f"Expected {expected} complete Kitty placements, found {len(placements)}")
+    tags = []
+    for (image, _), (x, y, width, height) in placements.items():
+        encoded = base64.b64encode(payloads[image]).decode("ascii")
+        tags.append(f'<img alt="Attachment" src="data:image/png;base64,{encoded}" '
+                    f'style="left:{24+x*12}px;top:{20+y*24}px;width:{width*12}px;height:{height*24}px">')
+    return "".join(tags)
+
+
+class Terminal:
+    def __init__(self, args, case, renderer):
+        self.rex, self.renderer, self.output = args.rex, renderer, args.out
+        self.scenario, self.theme, layout, size = case
+        self.cols, self.rows = SIZES[size]
+        self.prefix = "-".join(case)
+        self.frames = []
+
+    def call(self, *args):
+        return subprocess.run([self.rex, *args], stdout=subprocess.PIPE, text=True,
+                              check=True, timeout=15).stdout
+
+    def control(self, method, **kwargs):
+        return json.loads(self.call("block", "call", "-b", self.block, method, json.dumps(kwargs)) or "{}")
+
+    @contextmanager
+    def launch(self, binary, h):
+        env = {k: h.env[k] for k in ("HOME", "PI_CODING_AGENT_DIR", "PI_OFFLINE", "TMPDIR")}
+        env.update(PATH="/usr/bin:/bin", TERM="xterm-256color", COLORTERM="truecolor",
+                   LANG="en_US.UTF-8", TERM_PROGRAM="Rex")
+        command = [binary, "--model", "lab/demo", "--no-session", "--offline", "--approve"]
+        if self.scenario == "attachments":
+            env["PI_IMAGE_PROTOCOL"] = "kitty"
+            self.transcript = h.dir / "terminal.log"
+            # The nested PTY can inherit Rex's initial 80x24 before resize arrives.
+            command = ["/usr/bin/script", "-q", "-t", "0", self.transcript, "/bin/sh", "-c",
+                       'stty cols "$1" rows "$2" || exit 1; shift 2; exec "$@"', "bpi",
+                       str(self.cols), str(self.rows), *command]
+
+        created = json.loads(self.call(
+            "new", "bpi-visual-" + secrets.token_hex(5), "--cwd", h.cwd, "--shell=none", "--json",
+            "--", "/bin/sh", "-c", 'exec /usr/bin/env -i REX_BLOCK="$REX_BLOCK" "$@"', "bpi",
+            *(f"{k}={v}" for k, v in env.items()), *command))
+        try:
+            self.block = created["initial_windows"][0]["block_ids"][0]
+            self.control("resize", columns=self.cols, rows=self.rows, cell_width_px=12, cell_height_px=24)
+            actual = self.control("size")
+            if (actual["columns"], actual["rows"]) != (self.cols, self.rows):
+                raise RuntimeError("Rex did not apply the requested terminal size")
+            self.wait("demo")
+            self.palette()
+            yield
+        finally:
+            h.release.set()
+            self.call("kill", created["session_id"])
+
+    def palette(self):
+        fg, bg = colors(self.theme)
+        self.send(f"\x1b]10;{fg}\x07\x1b]11;{bg}\x07")
+
+    def send(self, text):
+        self.call("send", "-b", self.block, "--", text)
+
+    def key(self, key):
+        self.call("send-key", "-b", self.block, key)
+
+    def screen(self):
+        return self.call("capture", "-b", self.block, "--trim")
+
+    def wait(self, marker, *, absent=False):
+        end = time.monotonic() + 10
+        while True:
+            screen = self.screen()
+            if (marker in screen) != absent:
+                return screen
+            if time.monotonic() > end:
+                raise RuntimeError(f"{self.prefix} timed out waiting for {marker!r}, absent={absent}\n{screen}")
+            time.sleep(0.08)
+
+    def row(self, marker):
+        return next(i for i, line in enumerate(self.wait(marker).splitlines(), 1) if marker in line)
+
+    def snap(self, label, marker, *, pictures=0):
+        self.wait(marker)
+        stem = self.output / f"{self.prefix}-{label}"
+        source = self.call("capture", "-b", self.block, "--format=html")
+        # Derive the text from this same frame, even when a live clock is changing.
+        text = html.unescape(re.sub(r"<[^>]*>", "", source))
+        screen = "\n".join(line.rstrip() for line in text.splitlines()).rstrip() + "\n"
+        if marker not in screen:
+            raise RuntimeError(f"{marker!r} disappeared during capture")
+        images = kitty_images(self.transcript.read_bytes(), pictures) if pictures else ""
+        stem.with_suffix(".txt").write_text(screen)
+        stem.with_suffix(".html").write_text(document(source, self.theme, images))
+        subprocess.run([self.renderer, stem, str(self.cols), str(self.rows)], check=True, timeout=15)
+        self.frames.append(stem.name)
+        print(stem.with_suffix(".png"), flush=True)
+        return stem.with_suffix(".png")
+
+
+def arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scenario", default="chat", choices=(*SCENARIOS, "all", "gallery"))
+    parser.add_argument("--theme", default="system", choices=(*THEMES, "all"))
+    parser.add_argument("--layout", default="rounded", choices=(*LAYOUTS, "all"))
+    parser.add_argument("--size", default="standard", choices=(*SIZES, "all"))
+    parser.add_argument("--binary", type=Path, default=ROOT / "bpi")
+    parser.add_argument("--rex", default=shutil.which("rex") or REX)
+    parser.add_argument("--out", type=Path, help="new or empty directory for this run")
+    parser.add_argument("--list", action="store_true", help="print planned cases without running Rex")
+    args = parser.parse_args()
+    if args.scenario == "gallery" and (args.theme, args.layout, args.size) != ("system", "rounded", "standard"):
+        parser.error("gallery uses a fixed matrix, use overview to select specific variants")
+    if args.list:
+        for case in cases(args):
+            print("-".join(case))
+        sys.exit()
+    args.binary = args.binary.resolve()
+    for program in (args.binary, args.rex, "swiftc"):
+        if not shutil.which(str(program)):
+            parser.error(f"missing executable {program}")
+    if not args.out:
+        args.out = ROOT / "build" / "visual-testing" / (time.strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(2))
+    args.out = args.out.resolve()
+    args.out.mkdir(parents=True, exist_ok=True)
+    if any(args.out.iterdir()):
+        parser.error(f"refusing to mix captures in {args.out}")
+    return args
+
+
+def main():
+    args = arguments()
+    plan = list(cases(args))
+    report = {"binary": str(args.binary), "sha256": hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+              "sizes": SIZES, "cases": plan, "frames": [], "complete": False}
+    manifest = args.out / "manifest.json"
+    manifest.write_text(json.dumps(report, indent=2))
+    with tempfile.TemporaryDirectory(prefix="bpi-render-") as tmp:
+        renderer = Path(tmp) / "render"
+        subprocess.run(["swiftc", HERE / "render.swift", "-o", renderer], check=True, timeout=120)
+        for case in plan:
+            term = Terminal(args, case, renderer)
+            with prepare(*case[:3]) as h:
+                with term.launch(args.binary, h):
+                    run_scenario(term, h)
+            report["frames"].extend(term.frames)
+            manifest.write_text(json.dumps(report, indent=2))
+    if hashlib.sha256(args.binary.read_bytes()).hexdigest() != report["sha256"]:
+        raise RuntimeError("The binary changed during capture. Repeat with a stable build.")
+    report["complete"] = True
+    manifest.write_text(json.dumps(report, indent=2))
+    gallery(args.out / "index.html", args.out)
+
+
+if __name__ == "__main__":
+    # Let context managers release the mock streams and dispose of the Rex session.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    main()
