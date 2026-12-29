@@ -1,0 +1,50 @@
+namespace pi
+
+priv linear struct ProjectionPermit { slot: kernel.Reservation }
+
+priv fn projection_permit(a: Agent) -> Option<ProjectionPermit> needs { plugins.Services } {
+    if !a.config.plugins.has(.Subagents) { return .None }
+    if move agents.Supervisor.projection(a.native.caller.ticket) is .Some(slot) {
+        return .Some(ProjectionPermit { slot: move slot })
+    }
+    .None
+}
+
+priv fn projection_ready(p: ProjectionPermit, timeout_ns: u64) -> bool { p.slot.ready(timeout_ns) }
+
+priv fn release_projection(move p: ProjectionPermit) needs { plugins.Services } {
+    let ProjectionPermit { slot } = move p
+    agents.Supervisor.projected(move slot)
+}
+
+priv fn prepare_with_affinity(a: Agent, model: ai.Model, move transcript: ai.Transcript, key: Credential)
+    -> ai.Prepared fails { Problem } {
+    if a.config.plugins.has(.Subagents) && a.native.slots.agents.affinity is .Some(link) {
+        return link.prepare(model, move transcript, key)?
+    }
+    ai.prepare_owned(model, move transcript, key)?
+}
+
+priv fn dispatch_child_turn(agent: Agent, model: ai.Model, move plan: ModelRequest, silent: bool, observe: ai.Observe)
+    -> TurnDispatch needs { Runtime } fails { Problem } {
+    if !agent.config.plugins.has(.Subagents) { return .Pump(move plan) }
+    let ModelRequest { prepared, level, timestamp } = move plan
+    let ticket = agent.native.caller.ticket
+    let answer = provide { Progress.Child(ticket) } {
+        if prepared is .Ok(input) && input.request.insertion.is_some() {
+            let source = shared_input(ticket) ?? fail problem("Inherited request data is unavailable.")
+            defer source.release()
+            let pending = Option.Some(move prepared)
+            source.with { rows =>
+                let input = std.mem.take(mut pending) ?? Result.Err(problem("Request has already been sent."))
+                ai.complete_request(model, level, move input, timestamp, silent, observe, rows)
+            }
+        } else { ai.complete_request(model, level, move prepared, timestamp, silent, observe) }
+    }
+    .Complete(move answer)
+}
+
+priv fn builtin_prompt(entry: Resource) -> Option<str> {
+    if entry.path != "builtin:pi-subagents" { return .None }
+    .Some(agents.workflow(entry.name))
+}

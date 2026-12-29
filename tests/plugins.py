@@ -49,6 +49,30 @@ class Plugins(Native):
         self.assertNotIn("--preset", self.cli("--help").stdout)
         self.cli("--preset", "classic", "--list-plugins", ok=False)
 
+    def test_disabled_and_excluded_tasks_do_not_load_or_advertise_settings(self):
+        settings = self.configure("background-task", {})
+        settings.write_text("not json")
+        for flags in (("--no-plugin", "background-task"), ("--exclude-tools", "background_task")):
+            with self.subTest(flags=flags):
+                result = self.cli("--no-session", "-p", *flags, "hi")
+                self.assertNotIn(settings.name, result.stderr)
+                request = self.requests[-1][2]
+                self.assertNotIn("background_task", [tool["function"]["name"] for tool in request["tools"]])
+                self.assertNotIn("maxWaitSeconds setting", json.dumps(request["messages"]))
+
+    def test_setting_save_cannot_bypass_code_only_admission(self):
+        self.settings({"codemode": {"mode": "only"}})
+        with self.rpc("--tools", "write,codemode") as rpc:
+            rpc.call("get_state")
+            self.settings({"bpi": {"plugins": {"codemode": False}}})
+            rpc.call("set_auto_retry", enabled=False)
+            call = self.prompt(rpc, "write", {"path": "note.txt", "content": "unapproved"})
+            self.settled(rpc)
+            self.assertTrue(call["isError"], call)
+            self.assertIn("not available as a direct tool", str(call["result"]))
+            self.assertEqual((self.cwd / "note.txt").read_text(), "a note\n")
+            self.assertEqual([t["function"]["name"] for t in self.requests[0][2]["tools"]], ["codemode"])
+
     def test_disabled_plugins_do_not_read_settings_or_contribute_commands(self):
         path = self.configure("background-task", {})
         path.write_text("bad JSON")
@@ -420,6 +444,13 @@ printf '%s\\n' '{"number":42,"url":"https://example.org/demo/42"}'
                 with self.assertRaises(ProcessLookupError):
                     os.kill(pid, 0)
             tty.send("/activity\r")
+            tty.wait("No session activity.")
+            tty.send("q")
+            tty.wait("Done ✓")
+            self.settings({})
+            tty.send("/reload\r")
+            tty.wait("Reloaded")
+            tty.send("/tasks\r")
             tty.wait("No session activity.")
             tty.send("q")
             tty.wait("Done ✓")

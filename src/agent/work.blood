@@ -85,8 +85,7 @@ priv fn plan_request(mut agent: Agent, model: ai.Model, move t: ai.Transcript, k
     let tier = t.service_tier.clone()
     let prepared = try prepare_request(agent, model, move t, key)
     if !tier.is_empty() && prepared is .Ok(_) {
-        agent.native.openai.last_model = model.key()
-        agent.native.openai.last_tier = tier
+        plugin_request_prepared(mut agent, model, tier)
     }
     ModelRequest { level, timestamp, prepared }
 }
@@ -97,26 +96,19 @@ priv fn model_turn(mut agent: Agent, model: ai.Model, move t: ai.Transcript, key
     send_turn(mut agent, model, move plan, silent)?
 }
 
+/// Inline providers consume the request or return it intact to the event pump.
+priv enum TurnDispatch { Complete(ai.Assistant), Pump(ModelRequest) }
+
 priv fn send_turn(mut agent: Agent, model: ai.Model, move plan: ModelRequest, silent: bool = false)
     -> ai.Assistant needs { Runtime, Interaction } fails { Problem } {
-    let ModelRequest { prepared, level, timestamp } = move plan
     let observe = ai.Observe { billing: agent.billing.is_some() || model.api == "pi-messages" }
     if agent.native.caller.child() && agent.tool_deadline == 0 && !agent.aborted && !agent.shutting_down {
-        let ticket = agent.native.caller.ticket
-        let answer = provide { Progress.Child(ticket) } {
-            if prepared is .Ok(input) && input.request.insertion.is_some() {
-                let source = shared_input(ticket) ?? fail problem("Inherited request data is unavailable.")
-                defer source.release()
-                let pending = Option.Some(move prepared)
-                source.with { rows =>
-                    let input = std.mem.take(mut pending) ?? Result.Err(problem("Request has already been sent."))
-                    ai.complete_request(model, level, move input, timestamp, silent, observe, rows)
-                }
-            } else { ai.complete_request(model, level, move prepared, timestamp, silent, observe) }
+        match move dispatch_child_turn(agent, model, move plan, silent, observe)? {
+            .Complete(answer) => { agent.poll()?; return answer },
+            .Pump(request) => plan = move request,
         }
-        agent.poll()?
-        return answer
     }
+    let ModelRequest { prepared, level, timestamp } = move plan
     let events = std.sync.Channel.new<Update>(128)
     defer events.release()
     let cancel = std.sync.Shared.new_atomic<bool>(false)

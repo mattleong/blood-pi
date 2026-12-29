@@ -1,0 +1,72 @@
+namespace pi
+
+priv fn match_binding(binding: Option<Delegation>, nested: bool, excluded: Vec<str>) -> Option<Toolset> {
+    if binding is .Some(group) && group.nested == nested && group.excluded == excluded {
+        return .Some(Toolset { items: group.items.share() })
+    }
+    .None
+}
+
+priv fn bind_child_tools(mut tools: Toolset, flags: ToolSelection, who: agents.Caller,
+                      policy: agents.Policy, filter: agents.Filter) -> Toolset {
+    // Filtered roles may have arbitrary allow or deny rules. Derive their
+    // selection separately, without adding an unbounded cache to the host.
+    let reuse = filter.allow.is_none() && filter.deny.is_empty()
+    let nested = who.depth < policy.limits.max_depth
+    if reuse {
+        let cached = if who.access == .ReadOnly { match_binding(tools.readers, nested, flags.exclude) }
+            else { match_binding(tools.writers, nested, flags.exclude) }
+        if move cached is .Some(group) { return group }
+    }
+    let selected = tools.items.with { active => child_tools(active, flags, who, policy, filter) }
+    let child = Toolset.new(move selected)
+    if reuse {
+        let cache = Delegation { items: child.items.share(), nested, excluded: flags.exclude.clone() }
+        let old = if who.access == .ReadOnly {
+            std.mem.replace(mut tools.readers, .Some(move cache))
+        } else { std.mem.replace(mut tools.writers, .Some(move cache)) }
+        release_binding(move old)
+    }
+    child
+}
+
+test "only siblings with the same permissions and depth share tools" {
+    let policy = agents.Policy {}
+    let flags = ToolSelection {}
+    let source = agents.declarations()
+    for name in ["bash", "edit", "read", "write"] {
+        source.push(ai.Tool { name: name.clone(), description: "test", parameters: .Null })
+    }
+    let parent = Toolset.new(move source)
+    defer parent.release()
+    let who = agents.Caller { depth: 1, access: .ReadOnly }
+    let filter = agents.Filter {}
+    let first = bind_child_tools(mut parent, flags, who, policy, filter)
+    defer first.release()
+    let sibling = bind_child_tools(mut parent, flags, who, policy, filter)
+    defer sibling.release()
+    assert first.items.strong_count() == 3
+    assert first.contains("read") && first.contains("agent_start") && !first.contains("edit") && !first.contains("write")
+    who.access = .Writer
+    let writer = bind_child_tools(mut parent, flags, who, policy, filter)
+    defer writer.release()
+    assert writer.items.strong_count() == 2 && writer.contains("write") && writer.contains("edit")
+    who.access = .ReadOnly
+    let restricted = bind_child_tools(mut parent, flags, who, policy, agents.Filter { allow: .Some(["read"]) })
+    defer restricted.release()
+    assert restricted.contains("read") && !restricted.contains("bash") && restricted.items.strong_count() == 1
+    who.depth = policy.limits.max_depth
+    let leaf = bind_child_tools(mut parent, flags, who, policy, filter)
+    defer leaf.release()
+    assert !leaf.contains("agent_start") && leaf.contains("agent_contact_parent")
+    flags.exclude.push("agent_send")
+    let excluded = bind_child_tools(mut parent, flags, who, policy, filter)
+    defer excluded.release()
+    assert !excluded.contains("agent_send") && leaf.contains("agent_send")
+    parent.replace([])
+    assert first.contains("agent_send") && sibling.contains("agent_start") && first.items.strong_count() == 2
+    assert writer.items.strong_count() == 1
+    sibling.replace([])
+    assert first.items.strong_count() == 1 && !sibling.contains("agent_start")
+    assert first.contains("agent_start") && parent.names().is_empty()
+}

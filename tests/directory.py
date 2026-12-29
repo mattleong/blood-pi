@@ -8,6 +8,7 @@ from native import Native
 from pathlib import Path
 import subprocess
 from cli import Rpc
+import terminal
 
 
 class Directory(Native):
@@ -81,6 +82,58 @@ class Directory(Native):
             self.store(thinkingLevel="medium")
             r.call("new_session")
             self.assertEqual(self.feedback(r), notes)
+
+    def test_branch_fork_and_switch_do_not_restore_or_seed_the_directory(self):
+        with self.rpc() as r:
+            r.call("prompt", message="first")
+            self.settled(r)
+            entry, = r.call("get_fork_messages")["messages"]
+            # Another session changes the preference before our branch goes
+            # empty. Neither an empty fork nor switching to an empty file is /new.
+            self.store(model="demo-alpha", thinkingLevel="off")
+            saved = self.file.read_bytes()
+            r.call("fork", entryId=entry["entryId"])
+            self.assertEqual(self.state(r), ("demo", "medium"))
+            self.assertEqual(self.file.read_bytes(), saved)
+            r.call("switch_session", sessionPath=str(self.empty_file()))
+            self.assertEqual(self.state(r), ("demo", "medium"))
+            self.assertEqual(self.file.read_bytes(), saved)
+            # The listener is active, but a no-op must not replace a newer choice.
+            r.call("set_thinking_level", level="medium")
+            self.assertEqual(self.file.read_bytes(), saved)
+            r.call("set_thinking_level", level="high")
+            self.assertEqual(json.loads(self.file.read_text()), dict(self.default, thinkingLevel="high"))
+
+    def test_model_only_change_and_combined_change_save_final_selection(self):
+        with self.rpc() as r:
+            r.call("set_thinking_level", level="off")
+            r.call("set_model", provider="lab", modelId="demo-alpha")
+            self.assertEqual(self.state(r), ("demo-alpha", "off"))
+            self.assertEqual(json.loads(self.file.read_text()), dict(self.default, model="demo-alpha", thinkingLevel="off"))
+            r.call("set_model", provider="lab", modelId="demo")
+            self.assertEqual(self.state(r), ("demo", "medium"))
+            self.assertEqual(json.loads(self.file.read_text()), self.default)
+
+    def test_reload_attaches_without_restoring_and_detaches_without_saving(self):
+        self.store(model="demo-alpha", thinkingLevel="off")
+        defaults = {"defaultProvider": "lab", "defaultModel": "demo", "defaultThinkingLevel": "medium"}
+        with terminal.TerminalTests.terminal(self, "--approve", "--no-session", model="") as tty:
+            self.settings(dict(defaults, bpi={"plugins": {"directory-models": True}}))
+            tty.send("/reload\r")
+            tty.wait("Reloaded")
+            tty.send("/directory-models status\r")
+            tty.wait("Saved: lab/demo-alpha")
+            tty.wait("Current: lab/demo · thinking medium")
+            tty.send("/thinking high\r")
+            tty.wait("Thinking level: high")
+            saved = dict(self.default, thinkingLevel="high")
+            self.assertEqual(json.loads(self.file.read_text()), saved)
+            self.settings(defaults)
+            tty.send("/reload\r")
+            tty.wait("Reloaded")
+            tty.send("/thinking low\r")
+            tty.wait("Thinking level: low")
+            self.assertEqual(json.loads(self.file.read_text()), saved)
 
     def test_case_alias_uses_canonical_preference_where_supported(self):
         alias = self.cwd.with_name("PrOjEcT")

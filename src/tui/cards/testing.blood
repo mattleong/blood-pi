@@ -1,0 +1,100 @@
+namespace pi.tui
+
+priv fn add_preview(mut chat: Chat, name: str, json: str, text: str, error: bool = false, raw: str = "{}", duration: u64 = 147) fails { std.json.Bad } {
+    let id = "call-${chat.items.len()}"
+    let args = std.json.Value.parse(json)?
+    let msg = pi.ai.Assistant {
+        model: "lab", api: "chat", provider: "mock", timestamp: 0, content: [.ToolCall { id: id.clone(), name: name.clone(), arguments: args }],
+    }
+    chat.message(.Assistant(move msg))
+    chat.message(.ToolResult(pi.ai.ToolResult {
+        tool_call_id: id, tool_name: name.clone(), content: [pi.ai.Block.text(text.clone())], details: .Some(std.json.Value.parse(raw)?),
+        duration_ms: .Some(duration), is_error: error, timestamp: 1,
+    }))
+}
+
+priv fn flat(chat: Chat) -> str { plain(std.text.join(chat.rows, "\n")) }
+
+test "replay displays bounded notice fields and no relayed procedures" {
+    if pi.plugins.Plan.base().tool("agent_read").is_none() { return }
+    let chat = Chat.new()
+    chat.policy = .Some(pi.previews.Policy {})
+    chat.message(.Custom { custom_type: "pi-subagents-completed", display: true, timestamp: 1,
+        details: .Some(std.json.Value.parse(r#"{"runs":[{"name":"Orion","state":"completed","displayReport":"Inspect **main**","runId":"agent-123"}]}"#)?),
+        content: [pi.ai.Block.text("MODEL_ONLY instructions")],
+    })
+    chat.message(.Custom { custom_type: "pi-background-task-finished", display: true, timestamp: 1,
+        content: [pi.ai.Block.text("OLD_INSTRUCTIONS")],
+    })
+    let theme = Theme.load("dark", .TrueColor, false)?
+    chat.layout(theme, 80)
+    assert !flat(chat).contains("MODEL_ONLY") && !flat(chat).contains("OLD_INSTRUCTIONS")
+    assert flat(chat).contains("Inspect main")
+    assert !flat(chat).contains("agent-123")
+    chat.toggle_all()
+    chat.layout(theme, 80)
+    assert flat(chat).contains("agent-123")
+}
+
+test "a task notice without a live plugin never prints the model's instructions" {
+    let chat = Chat.new()
+    let details = std.json.Value.parse(r#"{"task":{"id":"task-1","command":"check","name":"Build","state":"exited","exitCode":0,"cwd":"/","startedAt":123,"logCursor":0,"droppedLogBytes":0}}"#)?
+    chat.message(.Custom { custom_type: "pi-background-task-finished", display: true, timestamp: 1,
+        details: .Some(details), content: [pi.ai.Block.text("OLD_INSTRUCTIONS")],
+    })
+    chat.layout(Theme.load("dark", .TrueColor, false)?, 80)
+    assert flat(chat).contains("Build") && !flat(chat).contains("OLD_INSTRUCTIONS")
+}
+
+test "image result status requires an attachment and distinguishes recoverable failure causes" {
+    if pi.plugins.Plan.base().tool("openai_image").is_none() { return }
+    let chat = Chat.new()
+    let policy = pi.previews.Policy {}
+    policy.settings.tool_call_collapsed_style = "compact"
+    chat.policy = .Some(move policy)
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let args = r#"{"prompt":"quiet stream","action":"edit","images":["one.jpg","two.jpg"]}"#
+    let record = r#"{"id":"id","prompt":"quiet stream","status":"completed","model":"m","imageModel":"fast","mimeType":"image/png","action":"edit","outputFormat":"png"}"#
+    add_preview(mut chat, "openai_image", args, "", false, record)?
+    add_preview(mut chat, "openai_image", args, "", false, record.replace("completed", "cancelled"))?
+    add_preview(mut chat, "openai_image", args, "Missing openai-codex OAuth credentials. Run /login openai-codex.", true)?
+    add_preview(mut chat, "openai_image", args, "Image generation failed: Something broke. Try again later.", true)?
+    chat.layout(theme, 95)
+    let collapsed = flat(chat)
+    assert collapsed.contains("≈ OpenAI image edit quiet stream")
+    assert collapsed.contains("no image is attached") && collapsed.contains("⊘ OpenAI image")
+    assert collapsed.contains("✗ Sign-in required: /login openai-codex") && !collapsed.contains("Missing openai")
+    assert collapsed.contains("✗ Something broke") && !collapsed.contains("Image generation failed:")
+    chat.toggle_all()
+    chat.layout(theme, 95)
+    let full = flat(chat)
+    assert full.contains("Image generation failed:") && full.contains("rephrase the prompt")
+    assert full.contains("fast via m") && full.contains("one.jpg") && full.contains("two.jpg")
+}
+
+test "parent contacts preserve authorship and distinguish receipts from replies" {
+    if pi.plugins.Plan.base().tool("agent_contact_parent").is_none() { return }
+    let chat = Chat.new()
+    let policy = pi.previews.Policy {}
+    policy.settings.tool_call_collapsed_style = "compact"
+    chat.policy = .Some(move policy)
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let contact = "agent_contact_parent"
+    let ask = r#"{"kind":"question","message":"Which branch?"}"#
+    add_preview(mut chat, contact, ask, "Parent reply: 🦊 trunk")?
+    add_preview(mut chat, contact, r#"{"kind":"progress","message":"Build succeeded"}"#, "Parent received progress.")?
+    add_preview(mut chat, contact, r#"{"kind":"warning","message":"Dirty checkout"}"#, "Parent received warning.")?
+    add_preview(mut chat, contact, ask, "[cancelled] Parent question was cancelled.", true,
+        r#"{"message":"Parent question was cancelled."}"#)?
+    chat.layout(theme, 94)
+    let compact = flat(chat)
+    assert compact.contains("answered") && compact.contains("cancelled") && compact.contains("Dirty checkout")
+    assert !compact.contains("trunk") && !compact.contains("✗")
+    chat.toggle_all()
+    chat.layout(theme, 94)
+    let opened = flat(chat)
+    for text in ["Question", "Which branch?", "Reply", "🦊 trunk", "Progress", "Build succeeded", "✓ Received"] {
+        assert opened.contains(text)
+    }
+    assert !opened.contains("Parent received") && !opened.contains("Parent reply:")
+}

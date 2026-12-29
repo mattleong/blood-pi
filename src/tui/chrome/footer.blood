@@ -1,0 +1,204 @@
+namespace pi.chrome
+
+/// Typed contribution slots are filled by the active providers. The footer
+/// owns width allocation and caches the result until an input changes.
+@derive(std.Json)
+pub struct Footer {
+    pub model: str = "no-model",
+    pub provider: str = "",
+    pub effort: Option<pi.ai.Thinking> = .None,
+    pub location: str = "",
+    pub read_only: bool = false,
+    pub name: str = "",
+    pub billing: str = "",
+    pub tokens: pi.Tokens = pi.Tokens {},
+    pub cost: f64 = 0.0,
+    pub usage: Option<pi.ContextUsage> = .None,
+    pub routes: str = "",
+    pub fast: str = "",
+    pub quotas: Vec<pi.plugins.Quota> = [],
+}
+
+pub fn Footer.capture(a: pi.Agent, stats: pi.Stats, location: str) -> Footer {
+    let data = Footer {
+        location: pi.tui.line(location), name: pi.tui.line(a.session.name()),
+        tokens: stats.tokens, cost: stats.cost, usage: stats.context_usage,
+    }
+    data.routes = pi.plugin_routes_badge(a)
+    if a.selected is .Some(i) {
+        let model = a.registry.models[i]
+        data.model = pi.tui.line(model.id)
+        data.provider = pi.tui.line(model.provider)
+        if model.reasoning { data.effort = .Some(a.thinking) }
+        data.fast = pi.plugin_speed_mark(a, model)
+        data.billing = a.billing_label()
+    }
+    data
+}
+
+priv fn short_location(path: str) -> str {
+    let normalized = path.clone()
+    while normalized.len() > 1 && normalized.ends_with("/") { normalized = normalized[..normalized.len() - 1].clone() }
+    let parts = normalized.split("/")
+    if parts.len() <= 2 { return normalized }
+    "${parts[0]}/…/${parts[parts.len() - 1]}"
+}
+
+priv fn meter(value: pi.ContextUsage, theme: pi.tui.Theme, capacity: u64, compact: bool) -> str {
+    let label = theme.paint("accent", "▤")
+    let window = token_count(value.context_window)
+    let .Some(percent) = value.percent else {
+        let text = if value.context_window > 0 { "?/$window" } else { "?" }
+        return if pi.tui.width(text) + 2 <= capacity { "$label $text" } else { "$label ?" }
+    }
+    let pct = if percent > 100.0 { 100.0 } else if percent < 0.0 { 0.0 } else { percent }
+    let cells = if compact { 6u64 } else { 10u64 }
+    let role = if pct > 75.0 { "error" } else if pct > 50.0 { "warning" } else { "success" }
+    let bar = meter_bar(theme, pct, cells, role)
+    let percent_label = "${pct.round().to_u64()}% used"
+    let padded = "${std.text.repeat(" ", 9 - percent_label.len())}$percent_label"
+    let percentage = theme.paint(role, padded)
+    let count = token_count(value.tokens ?? (pct * value.context_window.to_f64() / 100.0).round().to_u64())
+    let numbers = "${std.text.repeat(" ", std.num.max(count.len(), 5) - count.len())}$count/$window"
+    if value.context_window > 0 && pi.tui.width(numbers) + cells + 13 <= capacity {
+        return "$label ${theme.paint("uiValue", numbers)} $bar $percentage"
+    }
+    if cells + 12 <= capacity { return "$label $bar $percentage" }
+    "$label $percentage"
+}
+
+pub struct Target {
+    pub key: str,
+    pub row: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct Rendered {
+    pub targets: Vec<Target> = [],
+    pub rows: Vec<str> = [],
+    pub omitted: Set<str> = Set.new(),
+}
+
+pub fn Rendered.target(mut out: Rendered, key: str, x: u64, cells: u64) {
+    if cells == 0 { return }
+    out.targets.push(Target { key: key.clone(), row: out.rows.len(), start: x, end: x + cells })
+}
+
+pub fn Rendered.at(out: Rendered, x: u64, y: u64) -> str {
+    for t in out.targets {
+        if t.row == y && x >= t.start && x < t.end { return t.key.clone() }
+    }
+    ""
+}
+
+priv fn identity(data: Footer, s: Settings, theme: pi.tui.Theme, width: u64, compact: bool, mut out: Rendered) {
+    let model: Vec<Piece> = []
+    let id = pi.tui.line(data.model)
+    let label = if data.provider.is_empty() { id.clone() } else { "${pi.tui.line(data.provider)} / $id" }
+    add(mut model, s, Piece { key: "model", text: label, compact: id, priority: 100, role: "uiValue" })
+    let mark = if s.visible("openai.fast") { pi.tui.line(data.fast) } else { "" }
+    if data.effort is .Some(level) && s.visible("effort") {
+        let name = if level == .Off { "thinking off" } else { level.name() }
+        add(mut model, s, Piece { key: "effort", text: "$mark$name", prefix: mark, priority: 95, role: if level == .Off { "muted" } else { "uiValue" } })
+    } else { add(mut model, s, Piece { key: "openai.fast", text: mark, priority: 80, role: "warning" }) }
+    if !data.routes.is_empty() {
+        let routes = pi.tui.line(data.routes)
+        let role = if routes.contains(" · ") { "accent" } else { "dim" }
+        add(mut model, s, Piece { key: "subagents", text: "subagents: $routes", compact: "⧉ $routes", priority: 70, role })
+    }
+    let right = ""
+    if s.visible("context") && data.usage is .Some(usage) {
+        let occupied = if model.is_empty() { 0 } else { side_width(model, .Left, compact) + 2 }
+        let context = meter(usage, theme, room_after(width, occupied), compact)
+        if pi.tui.width(pi.tui.plain(context)) <= width { right = context }
+        else { let _ = out.omitted.insert("context") }
+    }
+    let reserved = if right.is_empty() { 0 } else { pi.tui.width(pi.tui.plain(right)) + 2 }
+    if !model.is_empty() || !right.is_empty() {
+        let left = fitted(mut model, theme, room_after(width, reserved), compact, mut out)
+        if !right.is_empty() { out.target("context", room_after(width, reserved - 2), reserved - 2) }
+        out.rows.push(align(left, right, width))
+    }
+}
+
+priv fn workspace_parts(location: str, repo: Repository, s: Settings, links: bool, summarize: bool = false) -> Vec<Piece> {
+    let parts: Vec<Piece> = []
+    if !location.is_empty() {
+        let path = pi.tui.line(location)
+        add(mut parts, s, Piece { key: "location", text: "⌂ $path", compact: "⌂ ${short_location(path)}", priority: 85, role: "uiValue" })
+    }
+    if !repo.branch.is_empty() {
+        add(mut parts, s, Piece { key: "branch", text: "⎇ ${pi.tui.line(repo.branch)}", priority: 90, role: "uiValue" })
+        if repo.number > 0 {
+            let link = if links && safe_link(repo.url) { repo.url.clone() } else { "" }
+            add(mut parts, s, Piece { key: "pullRequest", text: "PR #${repo.number}", priority: 80, role: "mdLink", link })
+        }
+    }
+    let stats: Vec<(str, str)> = []
+    for (glyph, number, role) in [
+        ("≠", repo.conflicts, "error"), ("☑", repo.staged, "success"), ("✎", repo.modified, "warning"),
+        ("?", repo.untracked, "accent"), ("⇡", repo.ahead, "muted"), ("⇣", repo.behind, "muted"),
+    ] {
+        // With line counts in the prompt, leave file counts in the workspace tooltip.
+        if summarize && (repo.added > 0 || repo.removed > 0) && s.visible("git.lines") && glyph is "☑" | "✎" | "?" { continue }
+        if number > 0 { stats.push((role.clone(), "$glyph$number")) }
+    }
+    let status = std.text.join([text.clone() for (_, text) in stats], " ")
+    add(mut parts, s, Piece { key: "git", text: status, priority: 80, role: "syntaxOperator", side: .Right, spans: stats })
+    if repo.added > 0 || repo.removed > 0 {
+        let diff: Vec<(str, str)> = []
+        if repo.added > 0 { diff.push(("toolDiffAdded", "+${repo.added}")) }
+        if repo.removed > 0 { diff.push(("toolDiffRemoved", "−${repo.removed}")) }
+        let count = std.text.join([text.clone() for (_, text) in diff], " ")
+        diff.push(("dim", "lines"))
+        add(mut parts, s, Piece { key: "git.lines", text: "$count lines", compact: count, priority: 75,
+            role: "dim", side: .Right, spans: diff })
+    }
+    parts
+}
+
+pub fn Footer.render(data: Footer, s: Settings, repo: Repository, theme: pi.tui.Theme, width: u64, links: bool) -> Rendered {
+    let out = Rendered {}
+    if width == 0 { return out }
+    let compact = s.compact(width)
+    identity(data, s, theme, width, compact, mut out)
+    let parts = workspace_parts(data.location, repo, s, links)
+    let metrics = totals(data, s, theme, compact, width, mut parts)
+    if !parts.is_empty() {
+        let line = fitted(mut parts, theme, width, compact, mut out)
+        out.rows.push(move line)
+    }
+    for row in move metrics {
+        out.target("metrics.cost", 0, pi.tui.width(pi.tui.plain(row)))
+        out.rows.push(move row)
+    }
+    for quota in data.quotas {
+        if s.visible(quota.key) { usage_rows(quota, theme, width, compact, mut out.rows) }
+    }
+    out
+}
+
+test "responsive footer never exceeds the cell budget and compact paths keep their root" {
+    let data = Footer {
+        model: "二倍-width 🩸", provider: "cloud", effort: .Some(.High), location: "~/my/long/项目",
+        cost: 2.123, name: "test", tokens: pi.Tokens { input: 400, output: 17, cache_read: 456 },
+        usage: .Some(pi.ContextUsage { tokens: .Some(256), percent: .Some(100.0), context_window: 128000 }),
+    }
+    let repo = Repository { branch: "helper/🚀", staged: 2, untracked: 35, modified: 7, added: 132, number: 231, url: "https://example.org/pr/231" }
+    let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+    let s = Settings {}
+    for width in 1..200 {
+        let frame = data.render(s, repo, theme, width, true)
+        for row in frame.rows { assert pi.tui.width(pi.tui.plain(row)) <= width }
+        for target in frame.targets {
+            assert target.end <= width && target.row < frame.rows.len()
+            assert frame.at(target.start, target.row) == target.key
+            assert frame.at(target.end - 1, target.row) == target.key
+        }
+    }
+    assert short_location(data.location) == "~/…/项目"
+    let frame = data.render(s, repo, theme, 57, false)
+    assert pi.tui.plain(frame.rows[0]).contains("100% used")
+    assert pi.tui.plain(frame.rows[1]).contains("helper/🚀")
+}

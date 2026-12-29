@@ -1,0 +1,143 @@
+namespace pi.intercom
+
+priv fn state_text(state: State) -> str {
+    match state {
+        .Idle => "idle", .Busy => "busy", .Unreachable => "unreachable", .Unresponsive => "unresponsive", .Unavailable => "unavailable",
+    }
+}
+
+pub fn State.label(value: State) -> str {
+    if value == .Unresponsive { "not answering" } else { state_text(value) }
+}
+
+pub fn State.icon(value: State) -> str {
+    match value { .Idle => "✓", .Busy => "•", .Unreachable => "✗", .Unavailable | .Unresponsive => "≈" }
+}
+
+priv fn short_path(path: str, home: str) -> str {
+    let directory = pi.tui.display_path(path, home)
+    if pi.kernel.units(directory) <= 40 { return directory }
+    let root = if directory.starts_with("~/") { "~" } else { "" }
+    let components = directory.split("/")
+    let i = components.len()
+    let tail = ""
+    while i > 1 {
+        i -= 1
+        let part = if tail.is_empty() { components[i].clone() } else { "${components[i]}/$tail" }
+        if !tail.is_empty() && pi.kernel.units("$root/…/$part") > 40 { break }
+        tail = part
+    }
+    "$root/…/${pi.kernel.clipped(tail, 40)}"
+}
+
+priv fn letters(id: str) -> str {
+    let chars = ""
+    for c in pi.tui.line(id).chars() {
+        if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { std.text.push_char(mut chars, std.text.Char(c)) }
+    }
+    chars
+}
+
+priv fn suffix(id: str, count: u64 = 4) -> str {
+    let at = id.len() - std.num.min(id.len(), count)
+    "#${id[at..]}"
+}
+
+priv fn is_session_id(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if i is 8 | 13 | 18 | 23 {
+            if c != '-' { return false }
+        } else if !(std.text.is_ascii_digit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') { return false }
+    }
+    true
+}
+
+pub fn addressee(to: str) -> str {
+    let address = pi.tui.line(to)
+    if is_session_id(address) { "session ${suffix(letters(address))}" } else { pi.kernel.prose(address, 120) }
+}
+
+pub fn subject(name: str, cwd: str, id: str, limit: u64 = 120) -> str {
+    let text = pi.tui.line(name).trim()
+    if text.is_empty() {
+        let path = pi.tui.line(cwd)
+        let end = path.len()
+        while end > 0 && path.byte(end - 1) == '/' { end -= 1 }
+        if path.is_empty() { return suffix(letters(id)) }
+        if end == 0 { return "/" }
+        text = std.path.file_name(path[..end]) ?? path[..end].clone()
+    }
+    pi.kernel.prose(text, limit)
+}
+
+pub fn Identity.label(s: Identity) -> str { subject(s.name, s.cwd, s.session_id) }
+
+/// For each group sharing a visible label find the minimum length that
+/// distinguishes its distinct IDs. A duplicate ID never forces full IDs
+/// into the row. UUIDv7s are easiest to distinguish at the end.
+pub fn labels(sessions: Vec<Listed>, limit: u64 = 120) -> Vec<str> {
+    let names: Vec<str> = []
+    let groups: Map<str, Vec<u64>> = Map.new()
+    let ids: Vec<str> = []
+    for i in 0..sessions.len() {
+        let t = sessions[i]
+        let name = subject(t.name, t.cwd, t.session_id, limit)
+        let key = std.text.lower(name)
+        let set = groups.remove(key) ?? []
+        set.push(i)
+        groups.insert(move key, move set)
+        ids.push(letters(t.session_id))
+        names.push(move name)
+    }
+    for group in groups.values_view() {
+        if group.len() < 2 { continue }
+        let length: u64 = 4
+        for i in 1..group.len() {
+            let a = ids[group[i]]
+            for j in 0..i {
+                let b = ids[group[j]]
+                if a == b { continue }
+                let n: u64 = 0
+                while n < a.len() && n < b.len() && a.byte(a.len() - 1 - n) == b.byte(b.len() - 1 - n) { n += 1 }
+                length = std.num.max(length, n + 1)
+            }
+        }
+        for i in group { names[i].push(" ${suffix(ids[i], length)}") }
+    }
+    names
+}
+
+/// Names are local display hints. The address on the actual request
+/// always remains the full session id that the caller supplied.
+pub struct Names {
+    priv history: Vec<(str, str)> = [],
+}
+
+pub fn Names.new() -> Names { Names {} }
+
+pub fn Names.put(mut names: Names, id: str, label: str) {
+    names.history.retain { pair => pair.0 != id }
+    names.history.push((id.clone(), label.clone()))
+    if names.history.len() > 256 { let _ = names.history.remove(0) ?? return }
+}
+
+pub fn Names.lookup(names: Names, id: str) -> str {
+    for (key, label) in names.history { if key == id { return label.clone() } }
+    ""
+}
+
+test "names use the shortest distinguishing suffix within each case insensitive group" {
+    let a = Listed { session_id: "012-34a0c12", name: "App", state: .Idle, cwd: "/work" }
+    let b = Listed { session_id: "112-34b0c12", name: "app", state: .Busy, cwd: "/work" }
+    let c = Listed { session_id: "003-34b0c12", cwd: "/work/tests/", state: .Idle }
+    assert labels([a.clone(), b, c, a.clone()]) == ["App #a0c12", "app #b0c12", "tests", "App #a0c12"]
+    assert labels([a.clone(), a]) == ["App #0c12", "App #0c12"]
+    assert subject("", "", "0123-abc") == "#3abc"
+    assert addressee("019a2f6e-abca-4321-9012-000000000000") == "session #0000"
+    assert addressee("target text") == "target text"
+    let names = Names {}
+    for i in 0..280 { names.put("session-$i", "App $i") }
+    assert names.lookup("session-0").is_empty() && names.lookup("session-279") == "App 279"
+}

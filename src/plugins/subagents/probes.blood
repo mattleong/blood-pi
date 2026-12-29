@@ -1,0 +1,84 @@
+namespace pi
+
+/// Probes used by the alternative benchmark entry point, never by bpi.main.
+priv fn set_test_limits(mut agent: Agent) fails { Problem } {
+    let policy = agent.native.slots.agents.policy.clone() ?? fail problem("Enable subagents for the native benchmark.")
+    // Widen only this measurement host. Requests still use the public
+    // 32-item batch schema and exercise the ordinary agent_start path.
+    policy.limits = agents.Limits { max_direct_children: 128, max_active_runs: 128, max_depth: 3 }
+    agent.native.slots.agents.policy = .Some(move policy)
+}
+
+priv fn bench_supervision(mut a: Agent, op: str, args: std.json.Value)
+    -> Option<std.json.Value> needs { Runtime } fails { Problem } {
+    if op == "messages" { return .Some(bench_messages(a, wire.count(args, "count"))?) }
+    if op == "reset" {
+        stop_agents(mut a)
+        return .Some(wire.object([("sessions", wire.number(agents.Supervisor.cards(a.native.caller.root).len()))]))
+    }
+    if op == "collect" {
+        let notices = collect_notices(mut a)?
+        return .Some(wire.object([("notices", wire.number(notices.len())), ("retained", wire.number(agents.Supervisor.cards(a.native.caller.root).len()))]))
+    }
+    if op == "streams" {
+        let root = a.native.caller.root
+        let rows = std.json.object()
+        for card in agents.Supervisor.cards(root) {
+            let id = card.who.id
+            let page = agents.Supervisor.page(root, id, 128, 0) ?? fail problem("Missing supervised stream for $id")
+            let view = page ?? fail problem("Missing activity page for $id")
+            rows.push(id, wire.string(view.stream))
+        }
+        return .Some(rows.finish())
+    }
+    if op == "snapshot" {
+        let cards = agents.Supervisor.cards(a.native.caller.root)
+        let rows: Vec<std.json.Value> = []
+        for card in cards {
+            rows.push(wire.object([
+                ("id", wire.string(card.who.id)), ("state", wire.value(card.state)), ("messages", wire.number(card.messages)),
+                ("workspaceId", if card.workspace is .Some(w) { wire.string(w.workspace_id) } else { .Null }),
+                ("acceptedNs", wire.number(card.accepted_ns)), ("cancelNs", wire.number(card.cancel_ns)),
+            ]))
+        }
+        return .Some(wire.array(move rows))
+    }
+    .None
+}
+
+/// Exercise the real in-session mailbox with a registered child and a
+/// consuming parent. Delivery ends at prompt construction. Persisting
+/// 100,000 messages in the transcript would measure retained user data.
+priv fn bench_messages(a: Agent, count: u64) -> std.json.Value
+    needs { Runtime } fails { Problem } {
+    let parent = a.native.caller
+    let cards = agents.Supervisor.cards(parent.root)
+    if cards.len() != 1 || cards[0].state != .WaitingForParent { fail problem("Expected a parked sender.") }
+    let sender = cards[0].who
+    let policy = a.native.slots.agents.policy.clone() ?? fail problem("Missing agent policy.")
+    let received: u64 = 0
+    let last: u64 = 0
+    let before = std.sys.Clock.now()
+    while received < count {
+        let n = std.num.min(count - received, 12)
+        for j in 0..n {
+            let msg = agents.Letter {
+                from: sender.id.clone(), to: parent.id.clone(), root: parent.root.clone(),
+                text: "Guidance ${received + j}. Inspect the source before replying.",
+            }
+            let _ = agents.Supervisor.send(sender, move msg, policy.limits, 0) catch { e => fail problem(e.message) }
+        }
+        let batch = agents.Supervisor.drain(parent, false)
+        if batch.messages.len() != n { fail problem("Mailbox delivery count mismatch.") }
+        for item in batch.messages {
+            let prompt = item.prompt()
+            if (last != 0 && item.serial != last + 1) || item.from != sender.id || item.to != parent.id ||
+                !prompt.text.contains("Guidance $received.") { fail problem("Message missing or out of order at $received.") }
+            last = item.serial
+            received += 1
+        }
+    }
+    if !agents.Supervisor.drain(parent, false).messages.is_empty() { fail problem("Messages remained after drain.") }
+    let elapsed = std.sys.Clock.now() - before
+    wire.object([("ns", wire.number(elapsed)), ("received", wire.number(received))])
+}

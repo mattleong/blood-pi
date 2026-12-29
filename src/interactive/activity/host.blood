@@ -1,0 +1,153 @@
+namespace pi
+
+priv fn activity_items(a: Agent, brief: bool = false, dashboard: bool = false) -> Vec<activity.Item> needs { Runtime } {
+    let items: Vec<activity.Item> = []
+    // Collect forms before workers so the dashboard can retain child prompts.
+    // Task providers also need the child session mapping from this snapshot.
+    plugin_activity_forms(a, mut items)
+    let children = agent_items(a, brief, mut items)
+    if !dashboard { plugin_activity(a, children, mut items) }
+    items
+}
+
+priv fn activity_detail(a: Agent, item: activity.Item) -> activity.Detail needs { Runtime } {
+    plugin_detail(a, item) ?? activity.Detail.new()
+}
+
+priv fn activity_action(mut a: Agent, mut manager: activity.Manager, target: activity.Target) -> str needs { Runtime, Display } fails { Problem } {
+    if target.kind == .Session {
+        if manager.sessions.ticket != a.native.intercom || !manager.tree.items.any({ item => target.valid(item) }) {
+            return "That session is no longer available."
+        }
+        manager.details = true
+        manager.technical = false
+        manager.offset = 0
+        manager.loaded = ""
+        return manager.sessions.open(target.id, target.action.key)
+    }
+    // A worker may finish while a confirmation is on screen. Resolve the
+    // action against fresh state, independent of sort order or selection.
+    if !(activity_items(a).find_index { item => target.valid(item) }).is_some() { return "That action is no longer available." }
+    if target.kind == .Agent { return agent_activity(mut a, mut manager, target)? }
+    plugin_action(mut a, target)? ?? "Unavailable action."
+}
+
+priv fn manage_activity(mut a: Agent, focus: Option<activity.Kind> = .None, open: str = "") needs { Runtime, Display } fails { Problem } {
+    // /tasks and /subagents can borrow this view without installing a
+    // footer, a persistent widget, or the general /activity command.
+    let view = activity.Manager { dashboard: focus == .Some(.Agent), selection: std.mem.replace(mut a.native.activity, activity.Selection {}) }
+    let items = activity_items(a, false, view.dashboard)
+    if view.dashboard && a.native.intercom != 0 {
+        restore_desk(mut a, mut view.sessions)
+        view.sessions.rows(mut items, a.config.paths.home)
+    }
+    view.update(move items, focus, true, open)
+    if !open.is_empty() {
+        if view.selection.id == open && view.open_row(view.current) is .Invoke(target) {
+            view.message = activity_action(mut a, mut view, target) catch { e => e.message }
+        } else { view.message = "The selected agent is no longer available." }
+    }
+    a.native.manager = .Some(std.Box.new(move view))
+    Display.show_activity(true)
+    step_activity(mut a, 0)?
+}
+
+priv fn save_dashboard(mut a: Agent, move manager: activity.Manager) {
+    if manager.sessions.ticket != 0 {
+        stash_desk(mut a, move manager.sessions)
+    }
+    a.native.activity = move manager.selection
+}
+
+priv fn close_activity(mut a: Agent) needs { Display } {
+    let active = std.mem.take(mut a.native.manager) ?? return
+    let manager = active.take()
+    if manager.conversation is .Some(view) { save_agent_draft(mut a, view.view()) }
+    save_dashboard(mut a, move manager)
+    Display.show_activity(false)
+}
+
+/// Return to the provider after each input instead of owning an inner
+/// event loop. New questions and completed tools can arrive while the
+/// user is looking at the manager, even during a foreground stream.
+priv fn step_activity(mut a: Agent, wait: u64) needs { Runtime, Display } fails { Problem } {
+    let active = std.mem.take(mut a.native.manager) ?? return
+    let view = active.take()
+    let now = std.sys.Clock.now()
+    let paint = now >= view.refresh_at
+    let reading = view.conversation.is_some()
+    if paint && (!reading || view.dashboard) {
+        let items = activity_items(a, false, view.dashboard)
+        if view.sessions.ticket != 0 {
+            view.sessions.tick(view.selection.id, now, view.details && !view.technical && !view.help && !reading)
+            view.sessions.rows(mut items, a.config.paths.home)
+        }
+        view.update(move items)
+        if !reading && view.inspect() is .Some(i) {
+            let item = view.tree.items[i]
+            if view.needs_detail(item) || item.kind == .Session && view.revision != item.revision {
+                let detail = if item.kind == .Session { view.sessions.detail(item) } else { activity_detail(a, item) }
+                view.install(item.id, item.revision, move detail)
+            }
+        }
+        view.refresh_at = now + 85_000_000
+    }
+    let decision = if reading {
+        step_conversation(mut a, mut view, std.num.min(85, wait), paint) catch {
+            e => { Display.show_activity(false); fail e },
+        }
+    } else {
+        Display.activity(mut view, wait, paint) catch {
+            e => { Display.show_activity(false); fail e },
+        }
+    }
+    match move decision {
+        .Close => {
+            save_dashboard(mut a, move view)
+            Display.show_activity(false)
+            return
+        },
+        .Continue => {},
+        .Invoke(target) => {
+            let text = activity_action(mut a, mut view, target) catch { e => e.message }
+            view.message = text
+        },
+    }
+    a.native.manager = .Some(std.Box.new(move view))
+    if a.shutting_down || plugin_form_visible(a) { close_activity(mut a) }
+}
+
+pub fn Panel.refresh_activity(mut p: Panel, a: Agent) needs { Runtime } {
+    p.activity_tick = std.sys.Clock.now()
+    if p.chat.refresh_questions(a) { p.dirty = true }
+    if a.native.intercom != 0 || p.unread_messages != 0 || p.delivery_alerts != 0 {
+        let (unread, failed) = session_counts(a.native.intercom)
+        if p.unread_messages != unread || p.delivery_alerts != failed {
+            p.unread_messages = unread
+            p.delivery_alerts = failed
+            p.dirty = true
+        }
+    }
+    let questions = plugin_forms_watching(a) || plugin_form_failed(a)
+    let started = agent_activity_started(a)
+    if p.cosmic && started && !questions && p.activity.failures.is_empty() &&
+        !plugin_busy(a, true) &&
+        p.activity.seen == a.native.activity.seen.len() &&
+        agent_panel_matches(a, p.activity) { return }
+    if !p.cosmic && started {
+        let items: Vec<activity.Item> = []
+        let _ = agent_items(a, true, mut items)
+        for item in items { p.chat.agent_failure(item) }
+    }
+    let snapshot = if !p.cosmic || !started && !questions && !plugin_busy(a, false) {
+        activity.Widget {}
+    } else {
+        let items = activity_items(a, true)
+        for item in items { p.chat.agent_failure(item) }
+        activity.Widget.collect(move items, a.native.activity.seen, milliseconds(), plugin_form_visible(a))
+    }
+    if p.activity == snapshot { return }
+    p.activity = snapshot
+    p.activity_rows = activity.WidgetRows.new()
+    p.dirty = true
+}

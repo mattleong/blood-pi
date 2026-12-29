@@ -1,20 +1,9 @@
 namespace pi.intercom
 
-/// Keep the POSIX surface small. Blood's Unix listener publishes the socket
-/// atomically in a private staging directory with the requested mode.
-pub fn user() -> u32 fails { pi.Problem } {
-    std.os.current_euid() ?? fail pi.problem("Intercom needs a local Unix user.")
-}
-
 pub shareable service Unix {
     fn publisher() -> (u64, str)
     fn start_time(pid: u64) -> str
     fn pair() -> (std.os.Fd, std.os.Fd) fails { pi.Problem }
-    fn owned(path: str, stat: std.sys.Stat, uid: u32) -> bool
-    fn listen(path: str) -> std.os.Fd fails { pi.Problem }
-    fn connect(path: str) -> std.os.Fd fails { pi.Problem }
-    fn same_user(fd: std.os.Fd, uid: u32) -> bool
-    fn peer_pid(fd: std.os.Fd) -> Option<i32>
 }
 
 priv struct Publisher {
@@ -48,59 +37,15 @@ priv layer Unix.Local: Unix needs { DarwinProc, std.os.Libc, std.sys.Fs, std.sys
     fn pair() -> (std.os.Fd, std.os.Fd) fails { pi.Problem } {
         std.os.unix_pair_nonblocking() ?? fail pi.problem("Could not create a local control channel.")
     }
-    fn owned(path: str, st: std.sys.Stat, uid: u32) -> bool {
-        let raw = std.os.lstat_bytes(path) ?? return false
-        let mode = std.sys.stat_mode(raw)
-        if st.kind == .Other && mode & 0o170000 != 0o140000 { return false }
-        std.sys.stat_uid(raw) == uid && std.sys.stat_dev(raw) == st.dev && std.sys.stat_ino(raw) == st.inode && mode == st.mode
-    }
-    fn listen(path: str) -> std.os.Fd fails { pi.Problem } {
-        std.os.unix_listen_with_mode(path, 64, 0o600) ?? fail pi.problem("Could not open a private Intercom socket.")
-    }
-    fn connect(path: str) -> std.os.Fd fails { pi.Problem } {
-        std.os.unix_connect_nonblocking(path) ?? fail pi.problem("Cannot reach the session.")
-    }
-    fn peer_pid(fd: std.os.Fd) -> Option<i32> {
-        // Darwin exposes LOCAL_PEERPID separately from getpeereid.
-        if std.os.macos() { return .Some(std.os.get_option(fd, 0, 2) ?? return .None) }
-        let peer = std.os.unix_peer(fd) ?? return .None
-        peer.pid()
-    }
-    fn same_user(fd: std.os.Fd, uid: u32) -> bool {
-        let info = std.os.unix_peer(fd) ?? return false
-        info.uid() == uid
-    }
 }
 
-pub fn private_entry(path: str, kind: std.sys.FileKind, uid: u32) -> bool needs { std.sys.Fs, Unix } {
-    let st = std.sys.Fs.lstat(path) ?? return false
-    if st.kind != kind || st.mode & 0o077 != 0 || kind != .Dir && st.nlink != 1 { return false }
-    Unix.owned(path, st, uid)
-}
-
-pub fn directory(path: str, uid: u32) needs { std.sys.Fs, Unix } fails { pi.Problem } {
+pub fn directory(path: str, uid: u32) needs { std.sys.Fs, pi.ipc.Unix } fails { pi.Problem } {
     if !(std.sys.Fs.exists(path) catch { e => fail pi.io_problem(e) }) {
-        std.sys.Fs.create_dir_mode(path, 0o700) catch { e => if !private_entry(path, .Dir, uid) { fail pi.io_problem(e) } }
+        std.sys.Fs.create_dir_mode(path, 0o700) catch { e => if !pi.ipc.private_entry(path, .Dir, uid) { fail pi.io_problem(e) } }
     }
-    if !private_entry(path, .Dir, uid) {
+    if !pi.ipc.private_entry(path, .Dir, uid) {
         fail pi.problem("Intercom needs a private directory owned by your user at ${pi.tui.line(path)}.")
     }
-}
-
-pub fn listen(path: str) -> std.os.Fd needs { std.sys.Net, Unix } fails { pi.Problem } {
-    let fd = Unix.listen(path)?
-    std.sys.Net.set_nonblocking(fd, true) catch { e => { std.sys.Net.close_quiet(move fd); fail pi.io_problem(e) } }
-    fd
-}
-
-pub fn connect(path: str, uid: u32) -> std.os.Fd needs { std.sys.Net, std.sys.Fs, Unix } fails { pi.Problem } {
-    if !private_entry(path, .Other, uid) { fail pi.problem("Missing or unsafe Intercom socket.") }
-    let fd = Unix.connect(path)?
-    if !Unix.same_user(fd, uid) {
-        std.sys.Net.close_quiet(move fd)
-        fail pi.problem("Intercom socket belongs to a different user.")
-    }
-    fd
 }
 
 priv shareable extern service DarwinProc {

@@ -57,9 +57,9 @@ pub fn Agent.project_context(a: Agent, mut transcript: ai.Transcript) {
 /// as soon as the request is encoded, before any stream or retry begins.
 priv fn prepare_turn(mut agent: Agent, model: ai.Model, move history: Context, key: Credential)
     -> Option<ModelRequest> needs { Runtime, Interaction } fails { Problem } {
-    if agent.session.inherited && move agents.Supervisor.projection(agent.native.caller.ticket) is .Some(permit) {
-        defer agents.Supervisor.projected(move permit)
-        while !permit.ready(1000000) {
+    if agent.session.inherited && move projection_permit(agent) is .Some(permit) {
+        defer release_projection(move permit)
+        while !projection_ready(permit, 1000000) {
             agent.poll()?
             if agent.aborted || agent.shutting_down { return .None }
         }
@@ -75,12 +75,15 @@ priv fn project_turn(mut agent: Agent, model: ai.Model, move local: Context, key
     let prefix = inherited_input(agent, mut local, model, key)
     let history = if prefix.is_some() { move local } else { extend_history(agent, move local)? }
     let transcript = if history.checkpoint is .Some(at) {
-        openai.project(agent, model, openai.restore(agent.session, at)?, history.checkpoint, key)
+        let full = openai.restore(agent.session, at)?
+        let t = ai.Transcript.resolve(full.messages, agent.model_tools(), agent.session.header.id, agent.thinking)
+        plugin_checkpoint(agent, model, full, key, mut t)
+        t
     } else { ai.Transcript.from_history(move history.messages, agent.model_tools(), agent.session.header.id, agent.thinking) }
     transcript.encoded_history = move prefix
     agent.project_context(mut transcript)
     if std.sys.Env.var("PI_CACHE_RETENTION") is .Some("long") { transcript.cache_retention = .Long }
-    if agent.native.openai.speed != .Normal { transcript.service_tier = agent.native.openai.speed.effective(model).name() }
+    plugin_request_options(agent, model, mut transcript)
     transcript.retry = agent.config.effective.retry.provider
     transcript.thinking_budgets = agent.config.effective.thinking_budgets
     transcript.idle_ms = agent.config.effective.http_idle_timeout_ms
@@ -116,7 +119,7 @@ priv fn authenticated_turn(mut a: Agent, model: ai.Model, move history: Context)
     if a.aborted || a.shutting_down { return aborted_turn(a, model)? }
     // More precise than the first streamed event. This includes credential
     // renewal, request preparation and the wait for the first token.
-    if a.config.plugins.has(.CosmicUI) { Interaction.provider_start() }
+    plugin_provider_start(a)
     let key = a.registry.auth.for_model(model) catch {
         error => {
             let reply = ai.Assistant.begin(model, a.thinking, milliseconds())
@@ -136,7 +139,7 @@ priv fn run_turns(mut agent: Agent, move prompts: Vec<Prompt>, model: ai.Model)
     -> ai.Assistant needs { Runtime, Interaction } fails { Problem } {
     agent.connections(.Direct)?
     publish_renderers(agent)
-    if agent.native.tasks.settings.is_none() && enabled(agent, "background_task") { let _ = agent.task_settings() }
+    plugin_before_prompt(mut agent)
     let system = system_sections(agent, model)
     plugin_sections(mut agent, model, mut system)
     let emitted: Vec<ai.Message> = []
@@ -150,13 +153,7 @@ priv fn run_turns(mut agent: Agent, move prompts: Vec<Prompt>, model: ai.Model)
         if move system_update(agent.session.prior_system(), system, .Some(agent.model_tools(true))) is .Some(update) {
             save_message(mut agent, mut emitted, .System(move update))?
         }
-        // Peer changes add context to the next real turn. They must never
-        // start a turn or revive a settled assignment on their own.
-        if agent.native.caller.child() {
-            if agents.Supervisor.coordination(agent.native.caller) is .Some(peers) {
-                prompts.push(peers.prompt())
-            }
-        }
+        plugin_turn_inputs(mut agent, mut prompts)
         for prompt in move prompts {
             if !prompt.images.is_empty() { tools.prepare_prompt(mut prompt, agent.config.effective.images, model) }
             let id = std.mem.take(mut prompt.delivery_id)

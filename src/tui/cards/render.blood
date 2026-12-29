@@ -1,0 +1,95 @@
+namespace pi.tui
+
+priv fn expanded_heading(s: pi.previews.Summary, compact: bool, time: str, theme: Theme, cells: u64) -> Vec<str> {
+    let row = Rich {}
+    if compact { row.add("${s.glyph()} ", s.state.tone(), BOLD) }
+    row.add(s.action, "toolTitle", BOLD)
+    if !s.subject.is_empty() { row.add(" ${s.subject}", "toolTarget") }
+    for fact in s.facts { row.add(" · ", "dim"); row.add(fact, "muted") }
+    if !time.is_empty() { row.add(" · $time", "dim") }
+    row.rows(theme, cells)
+}
+
+priv fn render_preview(policy: pi.previews.Policy, e: pi.previews.Entry, card: ToolCard, item: Bubble,
+                       theme: Theme, cells: u64, expanded: bool, gallery: Gallery, disclosure: bool = true, expand_key: str = "") -> Vec<str> {
+    let settings = policy.settings
+    let compact = settings.tool_call_collapsed_style == "compact"
+    let framed = disclosure && !compact && !expanded && settings.tool_call_background == "border" && cells >= 8
+    let width = if framed { cells - 4 } else { cells }
+    let content = if e.name == "agent_worktree" && e.state == .Ok { plain(pi.previews.worktree_body(e.details, item.body)) }
+        else { plain(item.body) }
+    let failure = ""
+    if e.script == .Failed {
+        let (output, cause) = pi.previews.script_error(content, e.tree)
+        content = output
+        failure = cause
+    }
+    let context = pi.previews.Context { file: card.file.clone(), unsupported: card.unsupported.clone(), home: policy.home.clone() }
+    let s = e.summary(if failure.is_empty() { content } else { failure }, context)
+    if s.output_end is .Some(end) && end <= content.len() { content = content[..end].clone() }
+    if !compact {
+        if expanded && e.renderer == .Mcp && s.state == .Unconfirmed { s.facts.clear() }
+        else { s.preview(e, settings.path_icons) }
+    }
+    if e.renderer == .Image && expanded {
+        let options = pi.previews.image_options(e, policy, compact)
+        options.append_move(std.mem.take(mut s.fields))
+        s.fields = move options
+    }
+    let time = ""
+    if settings.tool_call_timing {
+        if card.duration is .Some(ms) && ms >= pi.previews.TIMING_THRESHOLD { time = pi.previews.milliseconds(ms) }
+        else if e.state == .Running && e.elapsed >= 1000 { time = pi.previews.milliseconds(e.elapsed) }
+    }
+    let unknown_question = e.renderer == .Question && s.state == .Unconfirmed
+    if compact && e.renderer == .Question {
+        if expanded && unknown_question { s.question_preview(e) }
+        else { s.fit_questions(width, expanded, time) }
+    }
+    if compact && e.name == "agent_worktree" { s.fit_worktree(width, time) }
+    let unknown_task = e.renderer == .Task && e.task.is_none() && e.state == .Ok
+    if expanded && compact && unknown_task { s.action = "background ${s.action}" }
+    let unknown_session = e.renderer == .Session && e.session.is_none() && e.state == .Ok
+    if compact && expanded && unknown_session { s.preview(e, "off") }
+    let fallback = unknown_question || unknown_task || unknown_session || e.renderer == .Program && e.script == .Missing && e.state != .Running ||
+        s.state == .Unconfirmed && e.renderer is .Mcp | .Search | .Templates | .Resources | .Resource
+    let show_marker = disclosure && s.disclose(e, settings, !item.images.is_empty())
+    let indent_width = if expanded || compact || !framed && width >= 56 { inset(width) } else { 0 }
+    let room = width - indent_width
+    let rows: Vec<str> = []
+    issue_rows(s, theme, room, expanded, mut rows)
+    if expanded && !compact && !s.observation.is_empty() && s.issues.is_empty() {
+        rows.push(theme.paint(s.state.tone(), clip("${s.state.glyph()} ${s.observation}", room)))
+    }
+    if compact && !expanded && e.renderer == .Program && (e.script != .Missing || e.state == .Running) {
+        preview_rows(e, policy, content, theme, room, false, mut rows, false, false)
+    }
+    if compact && !expanded && e.name == "agent_await" && e.state == .Running && s.agent is .Some(panel) {
+        agent_rows(panel.view(), theme, room, false, true, mut rows)
+    }
+    if !compact || expanded {
+        if s.agent is .Some(panel) {
+            agent_rows(panel.view(), theme, room, expanded, compact, mut rows)
+        } else if e.renderer == .Session {
+            if session_rows(s, e, content, policy, theme, room, expanded, mut rows) { show_marker = false }
+        } else if e.renderer == .Question {
+            question_rows(e, s, content, theme, settings, room, expanded, mut rows, expand_key)
+        } else if e.renderer != .Image || expanded { author_rows(s, theme, room, expanded, mut rows) }
+        if expanded { preview_fields(s, theme, room, mut rows) }
+        if s.agent.is_none() || e.name == "agent_worktree" && s.state != .Unconfirmed && e.state == .Ok { result_rows(e, policy, content, theme, room, expanded, mut rows, !item.images.is_empty(), !s.notes.is_empty(), expand_key) }
+        if expanded && !s.script_detail.is_empty() { display_output(s.script_detail, theme, room, "Script error", mut rows) }
+        if !s.notes.is_empty() {
+            if !compact { rows.push(theme.paint("muted", clip("Limit reached", room))) }
+            if expanded { display_output(s.notes, theme, room, "Agent notes", mut rows) }
+        }
+        if (e.renderer != .Image || expanded && (e.notice || e.image.is_none())) && (!gallery.enabled || gallery.protocol == .None) {
+            for index in item.images { rows.push(theme.paint("muted", clip(gallery.pictures[index].label, room))) }
+        }
+        if expanded { technical_rows(s, theme, room, mut rows) }
+    }
+    let label: Vec<str> = if expanded { expanded_heading(s, compact && !fallback, time, theme, width) }
+        else { [heading(s, theme, width, compact, show_marker, if framed { "" } else { time })] }
+    indent(mut label, move rows, indent_width)
+    if framed { return frame_rows(move label, theme, cells, s.state, time) }
+    label
+}

@@ -78,6 +78,34 @@ class Background(Native):
             time.sleep(.01)
         self.fail(f"Child {pid} survived cleanup")
 
+    def test_unrelated_setting_save_does_not_orphan_live_tasks(self):
+        with self.rpc() as rpc:
+            ev = self.prompt(rpc, "background_task", {"action": "start", "command": "exec sleep 15"})
+            self.settled(rpc)
+            pid = ev["result"]["details"]["snapshot"]["pid"]
+            self.settings({"bpi": {"plugins": {"background-task": False}}})
+            rpc.call("set_auto_retry", enabled=False)
+            self.assertIn("tasks", [c["name"] for c in rpc.call("get_commands")["commands"]])
+            os.kill(pid, 0)
+            rpc.call("new_session")
+            self.assert_gone(pid)
+            self.assertNotIn("tasks", [c["name"] for c in rpc.call("get_commands")["commands"]])
+
+    def test_failed_session_replacement_preserves_original_job(self):
+        with self.rpc("--plugins", "background-task") as rpc:
+            ev = self.prompt(rpc, "background_task", {"action": "start", "command": "echo ready; sleep 15"})
+            self.settled(rpc)
+            task = ev["result"]["details"]["snapshot"]
+            current = rpc.call("get_state")["sessionId"]
+            rpc.call("switch_session", sessionPath=str(self.cwd / "missing.jsonl"), ok=False)
+            self.assertEqual(rpc.call("get_state")["sessionId"], current)
+            result = self.prompt(rpc, "background_task", {"action": "status", "id": task["id"]})
+            self.settled(rpc)
+            live = result["result"]["details"]["snapshot"]
+            self.assertEqual((live["id"], live["pid"]), (task["id"], task["pid"]))
+            os.kill(live["pid"], 0)
+        self.assert_gone(task["pid"])
+
     def test_session_reset_and_eof_reap_groups(self):
         with self.rpc() as rpc:
             for mode in ("new", "close"):

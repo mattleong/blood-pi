@@ -1,0 +1,188 @@
+namespace pi.mcp
+
+pub fn Server.authorize(mut s: Server, auth: pi.Auth) needs { pi.Runtime } fails { pi.Problem } {
+    let .Http(current) = s.connection else { return }
+    if s.config.auth is .Some(spec) {
+        let provider = pi.wire.text(spec, "provider")
+        let token = auth.resolve(provider)?
+        if token.secret.is_empty() { fail pi.problem("No bearer token for $provider.") }
+        let headers = current.clone()
+        headers.insert("Authorization", "Bearer ${token.secret}")
+        s.connection = .Http(headers)
+    } else if s.config.supports_oauth() {
+        s.oauth_client = pi.mcp_client(s.config.oauth.clone() ?? .Null)?
+        let access = pi.mcp_token(s)?
+        let headers = current.clone()
+        if access.is_empty() { let _ = headers.remove("Authorization") }
+        else { headers.insert("Authorization", "Bearer $access") }
+        s.connection = .Http(headers)
+    }
+}
+
+pub fn Server.pages(mut s: Server, method: str, field: str) -> Vec<std.json.Value>
+    needs { IO } fails { pi.Problem } {
+    let data: Vec<std.json.Value> = []
+    let params = std.json.Value.Null
+    let seen: Set<str> = Set.new()
+    loop {
+        let result = s.request(method, move params)?
+        let items = pi.wire.field(result, field)
+        if !(items is .List { .. }) { fail pi.problem("Invalid MCP $method response.") }
+        data.append_move(pi.wire.items(move items))
+        let next = pi.wire.text(result, "nextCursor")
+        if next.is_empty() { break }
+        if !seen.insert(next.clone()) || seen.len() > 1024 { fail pi.problem("Invalid MCP pagination cursor.") }
+        params = pi.wire.object([("cursor", .Str(next))])
+    }
+    data
+}
+
+pub fn Server.expose(mut s: Server) {
+    for tool in mut s.tools {
+        tool.exposure = s.config.expose(tool.name)
+        if tool.exposure == .Direct && !valid_fields(tool.declaration.parameters) { tool.exposure = .Codemode }
+    }
+}
+
+pub fn Server.list_tools(mut s: Server) needs { IO } fails { pi.Problem } {
+    let items = s.pages("tools/list", "tools")?
+    let names: Set<str> = Set.new()
+    let collisions: Set<str> = Set.new()
+    for item in items {
+        let key = normalized(pi.wire.text(item, "name"))
+        if !names.insert(key.clone()) { let _ = collisions.insert(key) }
+    }
+    let tools: Vec<Tool> = []
+    for item in items {
+        let name = pi.wire.text(item, "name")
+        if name.is_empty() { continue }
+        let description = pi.wire.text(item, "description", "MCP tool $name from server ${s.name}")
+        let parameters = pi.wire.field(item, "inputSchema")
+        if !parameters.is_object() { continue }
+        if parameters.get_view("properties").is_none() {
+            parameters = pi.wire.overlay(parameters, pi.wire.object([("properties", pi.wire.object([]))]))
+        }
+        if parameters.get_view("type").is_none() { parameters = pi.wire.overlay(parameters, pi.wire.object([("type", .Str("object"))])) }
+        let exposure = s.config.expose(name)
+        if exposure == .Direct && !valid_fields(parameters) { exposure = .Codemode }
+        let declaration = pi.ai.Tool {
+            name: tool_name(s.name, name, collisions.contains(normalized(name))),
+            description, parameters,
+        }
+        let output_schema = (try item.get("outputSchema")).ok()
+        tools.push(Tool { name, exposure, declaration, output_schema })
+    }
+    s.tools = tools
+    s.dirty = false
+}
+
+priv fn establish(mut s: Server) needs { IO } fails { pi.Problem } {
+    let result = s.initialize() catch {
+        e => {
+            if !(s.connection is .Stdio(_)) || s.config.protocol == STATELESS
+                || s.protocol != STATELESS && !e.message.contains("closed its output") { fail e }
+            s.close()
+            let cmd = s.launch.clone() ?? fail e
+            s.connection = .Stdio(pi.Peers.start(cmd, .Mcp)?)
+            s.number = 0
+            let original = s.config.protocol.clone()
+            s.config.protocol = STATELESS.clone()
+            defer s.config.protocol = original
+            s.initialize()?
+        },
+    }
+    let capabilities = pi.wire.field(result, "capabilities")
+    if !capabilities.is_object() { fail pi.problem("Invalid MCP capabilities.") }
+    s.instructions = pi.wire.text(result, "instructions")
+    s.resources = capabilities.get_view("resources").is_some()
+    s.list_changed = false
+    if capabilities.get_view("tools") is .Some(tools) {
+        s.list_changed = pi.wire.flag(tools, "listChanged")
+        s.list_tools()?
+    }
+    s.state = .Connected
+}
+
+priv fn connect_with_retry(mut s: Server) needs { IO } fails { pi.Problem } {
+    for attempt in 0..3 {
+        establish(mut s) catch {
+            error => {
+                if attempt == 2 || !(s.connection is .Http(_)) || pi.Progress.cancelled() { fail error }
+                if !transient_http(s.http_status) && !(s.http_status == 0 && error.message.starts_with("curl: (")) { fail error }
+                if !s.session_id.is_empty() { s.end_session() }
+                s.protocol = ""
+                s.state = .Connecting
+                pause_retry(if attempt == 0 { 250 } else { 1000 })?
+                continue
+            },
+        }
+        return
+    }
+}
+
+pub fn Server.handshake(mut s: Server) needs { IO } {
+    if s.state == .Disconnected {
+        let cmd = s.launch.clone() ?? { s.state = .Failed; s.error = "Missing MCP launch command."; return }
+        let pid = pi.Peers.start(cmd, .Mcp) catch { e => { s.state = .Failed; s.error = e.message; return } }
+        s.connection = .Stdio(pid)
+        s.state = .Connecting
+        s.protocol = ""
+        s.error = ""
+        s.tools.clear()
+        s.number = 0
+        s.dirty = false
+    }
+    connect_with_retry(mut s) catch {
+        e => {
+            let log = if s.connection is .Stdio(pid) { pi.Peers.diagnostics(pid) } else { "" }
+            s.close()
+            if s.state != .NeedsAuth { s.state = .Failed }
+            s.error = e.message
+            if !log.is_empty() { s.error.push("\n$log") }
+        },
+    }
+}
+
+priv fn Server.prepare(mut s: Server, paths: pi.Paths, auth: pi.Auth) needs { pi.Runtime } fails { pi.Problem } {
+    s.open(paths)?
+    s.authorize(auth)?
+}
+
+pub fn Server.retire(mut s: Server) needs { Connections, pi.http.Routing, pi.Peers, std.sys.Clock, std.sys.Process } {
+    if s.job == 0 { s.close(); return }
+    Connections.cancel(s.job)
+    s.job = 0
+    s.connection = .Closed
+    if s.state == .Connected { s.state = .Disconnected }
+}
+
+pub fn Server.connect(mut s: Server, paths: pi.Paths, auth: pi.Auth, background: bool = false) needs { pi.Runtime } {
+    s.retire()
+    if !s.config.enabled { s.state = .Disabled; return }
+    s.prepare(paths, auth) catch {
+        e => {
+            s.close()
+            s.state = .Failed
+            s.error = e.message
+            return
+        },
+    }
+    if background {
+        s.job = Connections.submit(s.clone())
+        s.connection = .Closed
+        s.launch = .None
+        s.oauth_client = .None
+    } else {
+        provide { pi.Progress.Quiet } { s.handshake() }
+    }
+}
+
+pub fn Pool.connect(mut p: Pool, paths: pi.Paths, auth: pi.Auth) needs { pi.Runtime } {
+    for server in mut p.servers { server.connect(paths, auth) }
+}
+
+pub fn Pool.failed(pool: Pool) -> bool {
+    if !pool.errors.is_empty() { return true }
+    for s in pool.servers { if s.config.enabled && s.state != .Connected { return true } }
+    false
+}

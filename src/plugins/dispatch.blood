@@ -1,78 +1,18 @@
 namespace pi
 
-/// These views can be opened from inside an active turn. They only
-/// borrow the display and the scheduler, never the streaming provider.
-priv fn plugin_view(mut a: Agent, command: NativeCommand, args: str) -> bool needs { Display, Runtime } fails { Problem } {
-    match command {
-        .AskUser if offers_questions(a) => resume_question(mut a, args)?,
-        .Activity => manage_activity(mut a)?,
-        .Tasks if args.is_empty() => manage_activity(mut a, .Some(.Task))?,
-        .Agents if args.is_empty() => manage_activity(mut a, .Some(.Agent))?,
-        _ => return false,
-    }
-    true
-}
+/// Modal settings wait until the active turn ends. A view only borrows
+/// Display and Runtime; inline commands resume on the next Interaction poll.
+@derive(Copy)
+priv enum CommandTiming { Idle, Inline, ExceptSettings }
 
-/// Commands using the Interaction effect resume on the agent's next poll.
-/// Modal changes to resources or settings are deferred until the turn ends.
 priv fn plugin_during_turn(command: NativeCommand, args: str) -> bool {
-    match command {
-        .Intercom | .Directory => true,
-        .OpenAI | .Previews => !args.starts_with("settings"),
-        _ => false,
+    match command_timing(command) {
+        .Inline => true,
+        .ExceptSettings => !args.starts_with("settings"),
+        .Idle => false,
     }
 }
 
 priv fn interactive_plugin(mut a: Agent, command: NativeCommand, args: str) needs { App } fails { Problem } {
-    if plugin_view(mut a, command, args)? { return }
-    match command {
-        .Tasks => {
-            let (name, options) = split_word(args)
-            if name == "settings" {
-                if plugin_settings(a.config, background.preferences(), options)? { a.refresh_tasks() }
-            } else { manage_activity(mut a, .Some(.Task))? }
-        },
-        .OpenAI if args == "settings" => openai_menu(mut a)?,
-        .Previews => preview_command(a, args)?,
-        .Style => {
-            if args.is_empty() || args == "settings" { Display.style(a.config, true)? }
-            else if style_command(a.config, args)? { Display.style(a.config, false)? }
-        },
-        .Agents => manage_agents(mut a, args)?,
-        .Mcp => manage_mcp(mut a, args)?,
-        .Llama => manage_router(mut a)?,
-        _ => invoke_command(mut a, command, args)?,
-    }
-}
-
-/// Print, JSON, RPC, and embedded callers share exactly the same commands.
-/// Their notices travel through the host interface without a TUI dependency.
-priv fn invoke_command(mut a: Agent, command: NativeCommand, args: str) needs { Runtime, Interaction } fails { Problem } {
-    match command {
-        .AskUser => match ask.descriptor().route(args) {
-            .Run { .. } => Interaction.present(.Notify { message: ask.NO_HIDDEN })?,
-            .Report { message, level } => Interaction.present(.Notify { message, level })?,
-        },
-        .Agents => subagent_command(mut a, args)?,
-        .Tasks => {
-            let (name, options) = split_word(args)
-            if name == "settings" {
-                if settings_command(a.config, background.preferences(), options)? { a.refresh_tasks() }
-            } else { Interaction.present(.Notify { message: "Open /tasks in interactive mode to manage background tasks." })? }
-        },
-        .Intercom => {
-            let message = intercom_command(mut a, args)?
-            Interaction.present(.Notify { message })?
-        },
-        .Directory => directory.command(a, args)?,
-        .OpenAI => openai_command(mut a, args)?,
-        .Previews => {
-            let message = preview_text(a, args)?
-            Interaction.present(.Notify { message })?
-        },
-        .Style => { let _ = style_command(a.config, args)? },
-        .Activity => Interaction.present(.Notify { message: "Activity is available in interactive mode." })?,
-        .Llama => Interaction.present(.Notify { message: "/llama is available in interactive mode", level: "warning" })?,
-        .Mcp => prompt_mcp(mut a, args)?,
-    }
+    if !plugin_view(mut a, command, args)? { command_menu(mut a, command, args)? }
 }

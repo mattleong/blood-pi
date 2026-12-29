@@ -1,0 +1,112 @@
+namespace pi.previews
+
+/// Only registrations owned by this executable have semantic renderers.
+/// A replay can describe a registration, but cannot activate it.
+@derive(Copy, Eq)
+pub enum Renderer {
+    Read, Write, Edit, Bash, Grep, Find, List, Program, Search,
+    Mcp, Resources, Templates, Resource,
+    Task, Question, Agent, Image, Session,
+}
+
+@derive(std.Json)
+pub struct Remote {
+    pub server: str,
+    pub tool: str,
+}
+
+pub struct Policy {
+    pub cwd: str = "",
+    pub home: str = "",
+    pub settings: Settings = Settings {},
+    pub plan: pi.plugins.Plan = pi.plugins.Plan.base(),
+    pub aliases: Map<str, Remote> = Map.new(),
+    pub conflicts: Set<str> = Set.new(),
+}
+
+pub fn Policy.for_session(a: pi.Agent) -> Option<Policy> needs { std.sys.Fs, std.sys.Stdio } {
+    let p = Policy.from_config(a.config) ?? return .None
+    if p.plan.supports(.ToolPreviews) && p.plan.supports(.RemoteTools) { p.register(a.mcp) }
+    .Some(move p)
+}
+
+pub fn Policy.from_config(config: pi.Config) -> Option<Policy> needs { std.sys.Fs, std.sys.Stdio } {
+    let plan = config.plugins
+    let previews = plan.supports(.ToolPreviews)
+    if !previews && !plan.has_renderers() { return .None }
+    let p = Policy { plan, cwd: config.paths.cwd.clone(), home: config.paths.home.clone() }
+    if previews {
+        p.settings = preview_settings(config)
+    }
+    .Some(move p)
+}
+
+pub fn Policy.register(mut p: Policy, pool: pi.mcp.Pool) {
+    p.aliases.clear()
+    p.conflicts.clear()
+    for i in 0..pool.servers.len() {
+        let server = pool.servers[i]
+        pool.tools(i) { table =>
+            for tool in table {
+                if tool.exposure == .Hidden { continue }
+                let alias = tool.declaration.name
+                if p.aliases.contains(alias) { p.conflicts.insert(alias.clone()); continue }
+                p.aliases.insert(alias.clone(), Remote { server: server.name.clone(), tool: tool.name.clone() })
+            }
+        }
+    }
+}
+
+pub fn Policy.resolve(p: Policy, name: str) -> Option<Renderer> {
+    if p.plan.tool(name) is .Some(family) && family.renderer() is .Some(renderer) {
+        return .Some(renderer)
+    }
+    if !p.plan.supports(.ToolPreviews) { return .None }
+    resolve_preview(p, name)
+}
+
+pub fn names() -> Vec<str> { ["bash", "read", "write", "edit", "grep", "find", "ls", "codemode", "tool_search"] }
+
+/// Display values are also sent to child panes as part of the transcript
+/// protocol. Reading, validating and editing preferences belongs to the plugin.
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Settings {
+    pub shiki_theme: str = "terminal",
+    pub diff_intensity: str = "subtle",
+    pub word_emphasis: str = "all",
+    pub tool_call_background: str = "off",
+    pub tool_call_collapsed_style: str = "preview",
+    pub tool_call_timing: bool = true,
+    pub read_content_preview: bool = true,
+    pub read_collapsed_lines: u64 = 10,
+    pub write_content_preview: bool = true,
+    pub write_collapsed_lines: u64 = 10,
+    pub edit_diff_preview: bool = true,
+    pub edit_collapsed_lines: u64 = 160,
+    pub grep_result_preview: bool = true,
+    pub grep_collapsed_lines: u64 = 15,
+    pub find_result_preview: bool = true,
+    pub ls_result_preview: bool = true,
+    pub path_list_collapsed_lines: u64 = 20,
+    pub read_line_numbers: bool = true,
+    pub bash_result_preview: bool = true,
+    pub bash_warnings: bool = true,
+    pub syntax_highlighting: bool = true,
+    pub secret_warnings: bool = true,
+    pub path_icons: str = "unicode",
+    pub tools: Vec<str> = names(),
+}
+
+test "tool owners keep their own cards when code previews are unavailable" {
+    let policy = Policy {}
+    policy.plan.disable(.ToolPreviews)
+    for name in ["read", "write", "edit", "bash", "grep", "find", "ls", "codemode", "tool_search", "mcp__lab__echo"] {
+        assert Entry.begin(policy, name, .Null).is_none()
+    }
+    for name in ["background_task", "agent_read", "session_send", "ask_user", "openai_image"] {
+        if policy.plan.tool(name) is .Some(family) {
+            assert family.renderer().is_some() && policy.resolve(name) == family.renderer()
+        } else { assert policy.resolve(name).is_none() }
+    }
+}

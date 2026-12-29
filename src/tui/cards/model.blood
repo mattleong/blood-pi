@@ -1,0 +1,174 @@
+namespace pi.previews
+
+@derive(Copy, Eq)
+pub enum State { Running, Ok, Error, Cancelled, Unconfirmed, Warning, Info, Attention, Queued }
+
+pub fn State.glyph(s: State) -> str {
+    match s {
+        .Running => "…", .Ok => "✓", .Error => "✗", .Cancelled => "⊘", .Unconfirmed => "≈", .Warning => "⚠", .Info => "•", .Attention => "?", .Queued => "○",
+    }
+}
+
+pub fn State.tone(s: State) -> str {
+    match s {
+        .Ok => "success", .Error => "error", .Running | .Attention | .Unconfirmed | .Warning => "warning",
+        .Cancelled | .Info | .Queued => "muted",
+    }
+}
+
+pub struct Issue {
+    pub state: State,
+    pub message: str,
+    pub detail: str = "",
+}
+
+pub struct Child {
+    pub name: str,
+    pub state: State,
+    pub args: str,
+    pub duration: Option<u64> = .None,
+    pub cost: f64 = 0.0,
+    pub routine: bool = false,
+    pub preview: Option<Arguments> = .None,
+    pub error: str = "",
+}
+
+@derive(Copy, Eq)
+pub enum Header { Missing, Completed, Failed }
+
+pub struct Tree {
+    pub available: bool = false,
+    pub children: Vec<Child> = [],
+    pub omitted: u64 = 0,
+    pub rejected: u64 = 0,
+    pub unsettled: bool = false,
+    pub failures: u64 = 0,
+}
+
+pub struct Entry {
+    pub renderer: Renderer,
+    pub name: str,
+    pub args: std.json.Value,
+    pub aliases: Option<Remote> = .None,
+    pub confirmed: Option<Remote> = .None,
+    pub task: Option<std.Box<pi.background.Evidence>> = .None,
+    pub session: Option<std.Box<pi.intercom.Report>> = .None,
+    pub saved: str = "",
+    pub shortened: Option<Omission> = .None,
+    pub state: State = .Running,
+    pub warnings: Vec<str> = [],
+    pub file: str = "",
+    pub text_only: bool = true,
+    pub image_count: u64 = 0,
+    pub counter: str = "",
+    pub inline_omission: bool = false,
+    pub exit: Option<ShellExit> = .None,
+    pub invalid: Option<Rejection> = .None,
+    pub image: Option<std.Box<ImageView>> = .None,
+    pub secret: Vec<str> = [],
+    pub diff: Option<str> = .None,
+    pub comparison: Comparison = .Unknown,
+    /// Provisional input only. The provider's final block replaces this card.
+    pub draft: str = "",
+    pub tree: Tree = Tree {},
+    pub script: Header = .Missing,
+    pub details: std.json.Value = .Null,
+    pub loaded: Option<u64> = .None,
+    pub recorded_at: u64 = 0,
+    pub started: u64 = 0,
+    pub elapsed: u64 = 0,
+    pub discovery: Intent = Intent {},
+    pub notice: bool = false,
+}
+
+pub fn Entry.begin(p: Policy, name: str, args: std.json.Value) -> Option<Entry> {
+    let kind = p.resolve(name) ?? return .None
+    let e = Entry { renderer: kind, name: name.clone(), args: args.clone() }
+    prepare_preview(mut e, p, args)
+    .Some(move e)
+}
+
+/// Results are replacement snapshots. No count or duration is inferred
+/// from concurrent calls, source code, or a previous frame.
+pub fn Entry.result(mut e: Entry, config: Settings, state: State, body: str, details: Option<std.json.Value>) {
+    e.state = state
+    e.invalid = if state == .Error { rejection(body) } else { .None }
+    let data = if details is .Some(value) { value } else { std.json.Value.Null }
+    match e.renderer {
+        .Task => {
+            e.task = pi.background.Evidence.read(e.args, data, state == .Error)
+            if e.task is .Some(boxed) && boxed.view() is .Result(.Logs { logs, truncation, .. }) {
+                let limit: u64 = 13
+                if logs.skipped.is_some() { limit += 1 }
+                if truncation.is_some() { limit += 1 }
+                e.inline_omission = lines_of(body) > limit
+            }
+            e.details = if state == .Error { pi.wire.field(data, "failure") } else { .Null }
+        },
+        .Session => {
+            if state != .Running { e.session = pi.intercom.Report.restore(e.name, e.args, data, state == .Error) }
+        },
+        .Question | .Agent | .Image => e.details = data.clone(),
+        _ => preview_result(mut e, config, body, data),
+    }
+    if config.secret_warnings && state != .Running {
+        for kind in move secrets(body) { if !e.secret.contains(kind) { e.secret.push(move kind) } }
+        if e.renderer == .Edit && e.diff is .Some(diff) {
+            for kind in move secrets(diff) { if !e.secret.contains(kind) { e.secret.push(move kind) } }
+        }
+    }
+}
+
+/// Keep quick receipts quiet. Raw values remain available in tool details.
+pub const TIMING_THRESHOLD: u64 = 100
+
+pub fn milliseconds(ms: u64) -> str {
+    if ms < 1000 { return "${ms}ms" }
+    if ms < 60_000 { return "${std.text.fmt_f64_fixed(ms.to_f64() / 1000.0, 1)}s" }
+    if ms < 3600000 { return "${ms / 60000}m ${(ms / 1000) % 60}s" }
+    "${ms / 3600000}h ${(ms / 60000) % 60}m"
+}
+
+pub fn counted(n: u64, singular: str) -> str {
+    if n == 1 { "1 $singular" } else { "${pi.grouped_count(n)} ${singular}s" }
+}
+
+/// A disabled or compiled-out owner has no active card. Do not turn
+/// model-only task instructions into a user-facing transcript on replay.
+pub fn notice_text(name: str, content: Vec<pi.ai.Block>, details: Option<std.json.Value>) -> str {
+    if name != "pi-background-task-finished" { return pi.ai.text_content(content) }
+    if details is .Some(data) && pi.background.Evidence.event(data) is .Some(boxed) && boxed.view() is .Notice(event) {
+        let task = event.task
+        return "Task ${task_name(task.name, task.command)} · ${task_label(task.state)}"
+    }
+    "Background task finished"
+}
+
+/// Older notice records may contain model-only procedures in their text.
+/// Only structured presentation fields cross this boundary.
+pub fn Entry.message(p: Policy, name: str, details: Option<std.json.Value>) -> Option<Entry> {
+    let renderer: Renderer = match name {
+        "pi-background-task-finished" if p.resolve("background_task") == .Some(.Task) => .Task,
+        "pi-ask-user-async-answer" if p.resolve("ask_user") == .Some(.Question) => .Question,
+        "pi-subagents-completed" | "pi-subagents-question" | "pi-subagents-message" | "pi-subagents-agent-message" | "pi-subagents-peer-notice" |
+        "pi-subagents-stopped" | "pi-subagents-proxy-notification" if p.resolve("agent_read") == .Some(.Agent) => .Agent,
+        "openai-image" if p.resolve("openai_image") == .Some(.Image) => .Image,
+        "pi-intercom-message" if p.resolve("session_send") == .Some(.Session) => .Session,
+        _ => return .None,
+    }
+    let data = details.clone() ?? std.json.Value.Null
+    let e = Entry { renderer, args: .Null, name: name.clone(), state: .Ok, notice: true }
+    if renderer == .Task { e.task = pi.background.Evidence.event(data) }
+    else if renderer == .Session { e.session = pi.intercom.Report.incoming(data) }
+    else { e.details = data }
+    .Some(move e)
+}
+
+/// The final status is owned by the shell tool only on a failed receipt.
+/// Successful output can contain the same words, including copied logs.
+pub struct ShellExit {
+    pub message: str = "",
+    pub detail: str = "",
+    pub output_bytes: u64 = 0,
+    pub cancelled: bool = false,
+}

@@ -14,10 +14,10 @@ all: release
 deps:
 	./scripts/fetch.sh
 
-release: deps worker
+release: verify-bindings deps worker
 	$(BLOOD) build --release
 
-optimized: deps worker
+optimized: verify-bindings deps worker
 	$(PYTHON) bench/optimize.py
 
 test-sanitizers: deps
@@ -62,10 +62,21 @@ install-optimized: optimized
 worker:
 	./scripts/build-runtime.sh
 
-dev: deps worker
+dev: verify-bindings deps worker
 	$(BLOOD) build --dev
 
-check: deps worker
+.PHONY: compose check-plugins verify-bindings
+
+compose:
+	$(PYTHON) scripts/compose.py
+
+verify-bindings:
+	$(PYTHON) scripts/compose.py --check
+
+check-plugins: deps verify-bindings
+	$(PYTHON) -B scripts/check-plugins.py
+
+check: verify-bindings deps worker
 	$(BLOOD) check
 	$(BLOOD) lint
 	cd runtime && $(BLOOD) check && $(BLOOD) lint
@@ -97,7 +108,7 @@ examples: deps
 	$(BLOOD) build pi.example.session.main -o build/session
 	$(BLOOD) build pi.example.rpc.main -o build/rpc
 
-test: check unit examples integration
+test: check check-plugins unit examples integration
 
 install: release
 	./scripts/install.sh "$(DESTDIR)" "$(PREFIX)"

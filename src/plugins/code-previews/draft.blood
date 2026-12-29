@@ -1,0 +1,71 @@
+namespace pi.previews
+
+pub fn Entry.live_source(e: Entry, limit: u64) -> str {
+    let code = pi.tui.plain(draft_code(e))
+    // Check whole lines before cropping to the viewport: never cut off a
+    // credential label and leave the value visible on a wrapped continuation.
+    if limit != std.u64.MAX {
+        let start = code.len()
+        if code.ends_with("\n") { start -= 1 }
+        for _ in 0..limit {
+            if start == 0 { break }
+            start = code[..start].rfind("\n") ?? { start = 0; break }
+        }
+        if start > 0 { code = code[start + 1..].clone() }
+    }
+    let lines: Vec<str> = []
+    for line in code.split("\n") {
+        lines.push(if sensitive_text(line, true) || !secrets(line).is_empty() { "[REDACTED]" } else { line.clone() })
+    }
+    std.text.join(lines, "\n")
+}
+
+test "live CodeMode input waits for split escapes and filters secrets and terminal controls" {
+    let e = Entry { name: "codemode", renderer: .Program, args: .Null, draft: r#" { "code" : "return \"# }
+    assert e.live_source(4) == "return "
+    e.draft.push(r#""\uD83D\uDE"#)
+    assert e.live_source(4) == "return \""
+    e.draft.push(r#"80\"\n\u001b]52;blocked\u0007next\napi_key = 'sensitive'"#)
+    assert e.live_source(4) == "return \"🚀\"\nnext\n[REDACTED]"
+    assert e.live_source(1) == "[REDACTED]"
+    e.draft = r#"{"other":"never render this"}"#
+    assert e.live_source(4).is_empty()
+}
+
+namespace pi.tui
+
+priv const DRAFT_LIMIT: u64 = 256 * 1024
+
+/// Coalesce fragments until paint. Each provisional card is indexed by its
+/// own assistant block, even when two tool calls stream concurrently.
+priv fn preview_delta(mut chat: Chat, index: u64, delta: str) {
+    let .Some(current) = chat.items[index].card else { return }
+    let .Some(boxed) = current.native else { return }
+    if boxed.view().renderer != .Program || boxed.view().draft.len() >= DRAFT_LIMIT { return }
+    let card = std.mem.take(mut chat.items[index].card) ?? return
+    if std.mem.take(mut card.native) is .Some(native) {
+        let entries = native.view_of_mut()
+        // Allow up to three extra bytes to finish the scalar at the limit.
+        let end = std.num.min(delta.len(), DRAFT_LIMIT + 3 - entries[0].draft.len())
+        entries[0].draft.push(delta[..std.text.floor_char_boundary(delta, end)])
+        card.native = .Some(move native)
+    }
+    chat.items[index].card = .Some(move card)
+    chat.invalidate(index)
+}
+
+priv fn draft_rows(e: pi.previews.Entry, settings: pi.previews.Settings, theme: Theme, cells: u64,
+                   expanded: bool, mut rows: Vec<str>) {
+    let limit: u64 = if expanded { std.u64.MAX } else if settings.tool_call_collapsed_style == "compact" { 4 } else { 8 }
+    let source = e.live_source(limit)
+    if source.is_empty() { return }
+    let room = if expanded { inner_width(cells) } else { cells }
+    // Follow the end of long, wrapped lines as well as multiline programs.
+    let budget = if expanded { source.len() } else { room * limit * 4 }
+    let start = if source.len() > budget { std.text.floor_char_boundary(source, source.len() - budget) } else { 0 }
+    let body = source_rows(source[start..], "js", theme, room, std.u64.MAX, false, 1, settings.syntax_highlighting)
+    if body.len() > limit {
+        for i in body.len() - limit..body.len() { rows.push(body[i].clone()) }
+    } else { section(mut rows, if expanded { "Program" } else { "" }, theme, cells, move body) }
+    if e.draft.len() >= DRAFT_LIMIT { rows.push(theme.paint("dim", clip("Draft preview limit reached", cells))) }
+}

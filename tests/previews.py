@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 import unittest
 
 import terminal
@@ -129,6 +130,46 @@ class Previews(Tree):
             tty.wait("│ a note")
             tty.wait("Command")
             tty.wait("Output")
+
+    def test_codemode_source_streams_before_execution(self):
+        self.config(toolCallCollapsedStyle="compact")
+        next_fragment = threading.Event()
+        respond = self.serve_model
+
+        def stream(peer, request):
+            if len(self.requests) != 1:
+                return respond(peer, request)
+            peer.send_response(200)
+            peer.send_header("Content-Type", "text/event-stream")
+            peer.end_headers()
+            peer.chunk({"role": "assistant", "content": ""})
+            code = 'const filename = "note.txt";\nreturn await tools.read({path: filename})'
+            args = json.dumps({"code": code})
+            cut = args.index("return")
+            peer.chunk({"tool_calls": [{"index": 0, "id": "script", "type": "function",
+                                         "function": {"name": "codemode", "arguments": args[:cut]}}]})
+            next_fragment.wait(12)
+            peer.chunk({"tool_calls": [{"index": 0, "function": {"arguments": args[cut:-4]}}]})
+            self.release.wait(12)
+            peer.chunk({"tool_calls": [{"index": 0, "function": {"arguments": args[-4:]}}]})
+            peer.chunk({}, "tool_calls")
+            peer.wfile.write(b"data: [DONE]\r\n\r\n")
+
+        self.serve_model = stream
+        with self.terminal("--no-session", "--approve", "--tools", "+codemode") as tty:
+            tty.send("run a script\r")
+            try:
+                tty.wait('const filename = "note.txt"')
+                next_fragment.set()
+                tty.wait("return await tools.read")
+                self.assertNotIn("Call details are unavailable", shown(tty))
+                self.assertNotIn("✓ read note.txt", shown(tty))
+            finally:
+                next_fragment.set()
+                self.release.set()
+            tty.wait("✓ read note.txt")
+            tty.wait("Done ✓")
+            self.assertNotIn("Call details are unavailable", shown(tty))
 
     def test_direct_and_nested_mcp_call_with_progress(self):
         log = self.server("direct")

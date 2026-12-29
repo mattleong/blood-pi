@@ -112,7 +112,20 @@ priv fn api_key_login(provider: str) -> std.json.Value needs { Login } fails { P
     record.finish()
 }
 
-priv fn login(paths: Paths, provider: str, key: bool, browser: bool) -> str
+priv fn llama_login(router: bool) -> std.json.Value needs { Runtime, Login } fails { Problem } {
+    let default_url = std.sys.Env.var("LLAMA_BASE_URL") ?? llama.DEFAULT_URL.clone()
+    let entered = Login.ask("llama.cpp server URL [$default_url]", false)?
+    let url = llama.normalize(if entered.is_empty() { default_url.clone() } else { entered.clone() })?
+    let key = Login.ask("API key (optional)", true)?
+    if router { validate_router_login(url, key)? }
+    let result = std.json.object()
+    result.push("type", .Str("api_key"))
+    if !key.is_empty() { result.push("key", .Str(key)) }
+    result.push("env", wire.object([("LLAMA_BASE_URL", .Str(url))]))
+    result.finish()
+}
+
+priv fn login(paths: Paths, provider: str, key: bool, browser: bool, router: bool = true) -> str
     needs { Runtime, Login } fails { Problem } {
     let name = provider_title(provider)
     let file = paths.global("auth.json")
@@ -126,7 +139,7 @@ priv fn login(paths: Paths, provider: str, key: bool, browser: bool) -> str
     if ai.key_names(provider).is_empty() && supports_oauth(provider) {
         fail problem("$name has no API key login. Omit --api-key to sign in.")
     }
-    let credentials = if provider == llama.PROVIDER { llama_login()? } else { api_key_login(provider)? }
+    let credentials = if provider == llama.PROVIDER { llama_login(router)? } else { api_key_login(provider)? }
     store_auth(paths, provider, .Some(move credentials))?
     "Saved API key for $name. Credentials saved to $file"
 }
@@ -168,6 +181,7 @@ priv fn select_after_login(mut a: Agent, id: str, preferred: str)
 }
 
 priv fn manage_login(mut a: Agent, arg: str, remove: bool) needs { App } fails { Problem } {
+    let router = a.config.plugins.supports(.Router)
     let id = provider_id(arg)
     a.registry.materialize()?
     let registry = a.registry
@@ -177,7 +191,7 @@ priv fn manage_login(mut a: Agent, arg: str, remove: bool) needs { App } fails {
             ids = [k.clone() for k in registry.auth.stored.keys_view()]
         } else {
             for (name, _) in ai.defaults() { ids.push(name.clone()) }
-            if llama_enabled(a) { ids.push(llama.PROVIDER.clone()) }
+            if router { ids.push(llama.PROVIDER.clone()) }
             for custom in registry.auth.providers.keys_view() {
                 if !ids.contains(custom) { ids.push(custom.clone()) }
             }
@@ -200,16 +214,16 @@ priv fn manage_login(mut a: Agent, arg: str, remove: bool) needs { App } fails {
         provide { Login.Panel } {
             let key = supports_oauth(id) && !ai.key_names(id).is_empty() &&
                 Login.select("Log in to ${provider_title(id)}", ["Sign in with an account", "Enter API key"])? == 1
-            login(a.config.paths, id, key, true)?
+            login(a.config.paths, id, key, true, router)?
         }
     }
     a.warmer.stop("inactive")
     cancel_catalogs(mut a)
     a.registry.auth = read_auth(a.config.paths)?
     a.registry.refresh()
-    if id == llama.PROVIDER {
-        if remove { a.replace_models(id, cached_llama(a.config.paths, a.registry.auth))? }
-        else { refresh_llama(mut a)? }
+    if router && id == llama.PROVIDER {
+        if remove { a.replace_models(id, cached_router_models(a.config.paths, a.registry.auth))? }
+        else { refresh_router_models(mut a, true)? }
     }
     if !remove { schedule_catalogs(mut a, id) }
     notice(message)?

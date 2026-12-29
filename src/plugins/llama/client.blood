@@ -1,0 +1,124 @@
+namespace pi.llama
+
+pub struct Router {
+    pub url: str,
+    priv secret: str,
+}
+
+pub fn Router.new(url: str, key: str) -> Router fails { pi.Problem } {
+    Router { url: normalize(url)?, secret: key.clone() }
+}
+
+@derive(std.Json)
+pub struct Status {
+    pub value: str,
+    pub args: Vec<str> = [],
+    pub failed: bool = false,
+    pub exit_code: Option<i64> = .None,
+    pub progress: Map<str, Transfer> = Map.new(),
+}
+
+@derive(Copy, std.Json)
+pub struct Transfer { pub done: u64, pub total: u64 }
+
+@derive(std.Json)
+pub struct Architecture {
+    pub input_modalities: Vec<str> = [],
+    pub output_modalities: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Metadata {
+    pub n_ctx: u64 = 0,
+    pub n_ctx_train: u64 = 0,
+    pub size: u64 = 0,
+    pub ftype: str = "",
+}
+
+@derive(std.Json)
+pub struct Info {
+    pub id: str,
+    pub status: Status,
+    pub source: str = "",
+    pub architecture: Architecture = Architecture {},
+    pub meta: Metadata = Metadata {},
+    pub context_length: u64 = 0,
+}
+
+pub fn Info.loaded(info: Info) -> bool { info.status.value is "loaded" | "sleeping" }
+
+pub fn Info.decisions(info: Info) -> bool {
+    info.architecture.output_modalities.contains("decisions")
+}
+
+pub fn Info.chat(info: Info) -> bool {
+    !info.decisions() || info.architecture.output_modalities.contains("text")
+}
+
+pub fn Info.window(info: Info, cached: u64 = 0) -> u64 {
+    if info.meta.n_ctx > 0 { return info.meta.n_ctx }
+    for i in 1..info.status.args.len() {
+        if info.status.args[i - 1] is "--ctx-size" | "-c" | "-ctx" {
+            let limit = std.num.parse_u64(info.status.args[i]) ?? continue
+            if limit > 0 { return limit }
+        }
+    }
+    if cached > 0 { return cached }
+    if info.meta.n_ctx_train > 0 { return info.meta.n_ctx_train }
+    if info.context_length > 0 { return info.context_length }
+    128_000
+}
+
+@derive(std.Json)
+pub struct Template {
+    pub reasoning_effort_levels: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Props {
+    pub models_autoload: bool = false,
+    pub chat_template: str = "",
+    pub chat_template_caps: Template = Template {},
+}
+
+pub bundle Network = { pi.http.Routing, std.sys.Process, std.sys.Clock, pi.Progress }
+
+priv fn Router.request(r: Router, path: str, model: str = "") -> pi.http.Reply
+    needs { Network } fails { pi.Problem } {
+    let url = "${r.url}$path"
+    let req = if model.is_empty() { pi.http.Request { url } }
+        else { pi.http.Request.json(url, pi.wire.object([("model", pi.wire.string(model))])) }
+    req.timeout_ms = 15_000
+    if !r.secret.is_empty() { req.header("Authorization", "Bearer ${r.secret}") }
+    let response = pi.http.fetch(req)?
+    if !response.head.success() { fail pi.problem("llama.cpp returned ${response.error_message()}") }
+    response
+}
+
+pub fn Router.list(r: Router, reload: bool = false) -> Vec<Info> needs { Network } fails { pi.Problem } {
+    let data = r.request(if reload { "/models?reload=1" } else { "/models" })?.json()?
+    let rows = pi.wire.field(data, "data")
+    if !(rows is .List { .. }) { fail pi.problem("llama.cpp returned an invalid model catalog") }
+    std.json.decode<Vec<Info>>(rows.encode()) ?? fail pi.problem("Server is not running in llama.cpp router mode")
+}
+
+pub fn Router.props(r: Router, model: str = "") -> Props needs { Network } fails { pi.Problem } {
+    let path = "/props"
+    if !model.is_empty() {
+        path.push("?model=")
+        std.enc.push_percent(mut path, model, .Form)
+        path.push("&autoload=false")
+    }
+    let data = r.request(path)?.json()?
+    std.json.decode<Props>(data.encode()) ?? Props {}
+}
+
+@derive(Copy, Eq)
+pub enum Action { Load, Unload, Download }
+
+pub fn Router.start(r: Router, action: Action, id: str) needs { Network } fails { pi.Problem } {
+    let path = match action {
+        .Load => "/models/load", .Unload => "/models/unload", .Download => "/models",
+    }
+    let _ = r.request(path, id)?
+}

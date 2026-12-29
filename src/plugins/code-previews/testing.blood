@@ -1,21 +1,82 @@
 namespace pi.tui
 
-priv fn add_preview(mut chat: Chat, name: str, json: str, text: str, error: bool = false, raw: str = "{}", duration: u64 = 147) fails { std.json.Bad } {
-    let id = "call-${chat.items.len()}"
-    let args = std.json.Value.parse(json)?
-    let msg = pi.ai.Assistant {
-        model: "lab", api: "chat", provider: "mock", timestamp: 0, content: [.ToolCall { id: id.clone(), name: name.clone(), arguments: args }],
-    }
-    chat.message(.Assistant(move msg))
-    chat.message(.ToolResult(pi.ai.ToolResult {
-        tool_call_id: id, tool_name: name.clone(), content: [pi.ai.Block.text(text.clone())], details: .Some(std.json.Value.parse(raw)?),
-        duration_ms: .Some(duration), is_error: error, timestamp: 1,
-    }))
+priv fn draft_event(mut chat: Chat, move change: pi.ai.Delta) {
+    chat.event(.MessageUpdate { usage: pi.ai.Usage {}, assistant_message_event: change })
 }
 
-priv fn flat(chat: Chat) -> str { plain(std.text.join(chat.rows, "\n")) }
+test "provisional CodeMode cards follow interleaved drafts until the authoritative block arrives" {
+    if !pi.plugins.Plan.base().supports(.ScriptTools) { return }
+    let theme = Theme.load("dark", .TrueColor, false)?
+    for style in ["compact", "preview"] {
+        let chat = Chat.new()
+        let policy = pi.previews.Policy {}
+        policy.settings.tool_call_collapsed_style = style.clone()
+        chat.policy = .Some(move policy)
+        let a = pi.ai.Assistant { model: "m", api: "test", provider: "p", timestamp: 1 }
+        chat.event(.MessageStart(.Assistant(a.clone())))
+        for i in 0..2 { draft_event(mut chat, .ToolcallStart { content_index: i, id: "id-$i", tool_name: "codemode" }) }
+        chat.layout(theme, 60)
+        assert !flat(chat).contains("Call details")
+        draft_event(mut chat, .ToolcallDelta { content_index: 0, delta: r#"{"co"# })
+        draft_event(mut chat, .ToolcallDelta { content_index: 1, delta: r#"{"code": "const other = 2"# })
+        draft_event(mut chat, .ToolcallDelta { content_index: 0, delta: r#"de":"text(\"a\u26"# })
+        chat.layout(theme, 60)
+        assert flat(chat).contains("text(\"a") && flat(chat).contains("const other = 2")
+        assert !flat(chat).contains("\\u26") && !flat(chat).contains("{\"code\"")
+        draft_event(mut chat, .ToolcallDelta { content_index: 0, delta: r#"15\")\nreturn 1"# })
+        chat.layout(theme, 60)
+        assert flat(chat).contains("text(\"a☕\")") && flat(chat).contains("return 1")
+        let final = pi.ai.Block.ToolCall { id: "id-0", name: "codemode", arguments: pi.wire.object([("code", .Str("return 42"))]) }
+        draft_event(mut chat, .ToolcallEnd { content_index: 0, tool_call: final.clone() })
+        draft_event(mut chat, .ToolcallDelta { content_index: 0, delta: "ignored" })
+        chat.layout(theme, 60)
+        assert flat(chat).contains("return 42") && !flat(chat).contains("return 1") && !flat(chat).contains("ignored")
+        a.content.push(move final)
+        chat.event(.MessageEnd(.Assistant(move a)))
+        chat.layout(theme, 60)
+        assert !flat(chat).contains("const other") && flat(chat).contains("return 42")
+        let data = std.json.Value.parse(r#"{"calls":[{"id":"nested","name":"read","args":"{\"path\":\"nested.txt\"}","status":"running"}]}"#)?
+        chat.event(.ToolExecutionUpdate { tool_call_id: "id-0", tool_name: "codemode", args: .Null,
+            partial_result: pi.tools.Output { content: [], details: .Some(move data) } })
+        chat.layout(theme, 60)
+        assert flat(chat).contains("nested.txt")
+        assert flat(chat).contains("return 42") == (style != "compact")
+        chat.toggle_all()
+        chat.layout(theme, 60)
+        assert flat(chat).contains("return 42") && !flat(chat).contains("Call details")
+    }
+}
+
+test "live CodeMode previews keep the latest wrapped text and flag missing records only after completion" {
+    if !pi.plugins.Plan.base().supports(.ScriptTools) { return }
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let chat = Chat.new()
+    let policy = pi.previews.Policy {}
+    policy.settings.tool_call_collapsed_style = "compact"
+    chat.policy = .Some(move policy)
+    let code = "early\n"
+    code.push(std.text.repeat("long ", 200))
+    code.push("latest")
+    chat.event(.ToolExecutionStart {
+        tool_call_id: "id", tool_name: "codemode", args: pi.wire.object([("code", .Str(code))]),
+    })
+    chat.layout(theme, 24)
+    assert !flat(chat).contains("early") && flat(chat).contains("latest")
+    assert !flat(chat).contains("Call details") && chat.rows.len() <= 6
+    chat.toggle_all()
+    chat.layout(theme, 50)
+    assert flat(chat).contains("early") && flat(chat).contains("latest")
+    chat.event(.ToolExecutionEnd {
+        tool_call_id: "id", tool_name: "codemode", is_error: false,
+        result: pi.tools.Output.text("Script completed\nWall time 0.1 seconds\nOutput:\n"),
+    })
+    chat.layout(theme, 80)
+    assert flat(chat).contains("Call details are unavailable")
+}
 
 test "compact calls hide source, timing and child arguments until requested" {
+    let plan = pi.plugins.Plan.base()
+    if !plan.supports(.ScriptTools) || !plan.supports(.RemoteTools) { return }
     let chat = Chat.new()
     let policy = pi.previews.Policy {}
     policy.settings.tool_call_collapsed_style = "compact"
@@ -44,26 +105,6 @@ test "compact calls hide source, timing and child arguments until requested" {
     chat.toggle_all()
     chat.layout(theme, 92)
     assert flat(chat) == compact
-}
-
-test "replay displays bounded notice fields and no relayed procedures" {
-    let chat = Chat.new()
-    chat.policy = .Some(pi.previews.Policy {})
-    chat.message(.Custom { custom_type: "pi-subagents-completed", display: true, timestamp: 1,
-        details: .Some(std.json.Value.parse(r#"{"runs":[{"name":"Orion","state":"completed","displayReport":"Inspect **main**","runId":"agent-123"}]}"#)?),
-        content: [pi.ai.Block.text("MODEL_ONLY instructions")],
-    })
-    chat.message(.Custom { custom_type: "pi-background-task-finished", display: true, timestamp: 1,
-        content: [pi.ai.Block.text("OLD_INSTRUCTIONS")],
-    })
-    let theme = Theme.load("dark", .TrueColor, false)?
-    chat.layout(theme, 80)
-    assert !flat(chat).contains("MODEL_ONLY") && !flat(chat).contains("OLD_INSTRUCTIONS")
-    assert flat(chat).contains("Inspect main")
-    assert !flat(chat).contains("agent-123")
-    chat.toggle_all()
-    chat.layout(theme, 80)
-    assert flat(chat).contains("agent-123")
 }
 
 test "preview and compact renderers keep tool text and ANSI inside the viewport" {
@@ -120,61 +161,10 @@ test "replay keeps verified edits apart from plain results and redacted write ev
     assert full.contains("Diff unavailable: previous contents unknown")
 }
 
-test "image result status requires an attachment and distinguishes recoverable failure causes" {
-    let chat = Chat.new()
-    let policy = pi.previews.Policy {}
-    policy.settings.tool_call_collapsed_style = "compact"
-    chat.policy = .Some(move policy)
-    let theme = Theme.load("dark", .TrueColor, false)?
-    let args = r#"{"prompt":"quiet stream","action":"edit","images":["one.jpg","two.jpg"]}"#
-    let record = r#"{"id":"id","prompt":"quiet stream","status":"completed","model":"m","imageModel":"fast","mimeType":"image/png","action":"edit","outputFormat":"png"}"#
-    add_preview(mut chat, "openai_image", args, "", false, record)?
-    add_preview(mut chat, "openai_image", args, "", false, record.replace("completed", "cancelled"))?
-    add_preview(mut chat, "openai_image", args, "Missing openai-codex OAuth credentials. Run /login openai-codex.", true)?
-    add_preview(mut chat, "openai_image", args, "Image generation failed: Something broke. Try again later.", true)?
-    chat.layout(theme, 95)
-    let collapsed = flat(chat)
-    assert collapsed.contains("≈ OpenAI image edit quiet stream")
-    assert collapsed.contains("no image is attached") && collapsed.contains("⊘ OpenAI image")
-    assert collapsed.contains("✗ Sign-in required: /login openai-codex") && !collapsed.contains("Missing openai")
-    assert collapsed.contains("✗ Something broke") && !collapsed.contains("Image generation failed:")
-    chat.toggle_all()
-    chat.layout(theme, 95)
-    let full = flat(chat)
-    assert full.contains("Image generation failed:") && full.contains("rephrase the prompt")
-    assert full.contains("fast via m") && full.contains("one.jpg") && full.contains("two.jpg")
-}
-
-test "parent contacts preserve authorship and distinguish receipts from replies" {
-    let chat = Chat.new()
-    let policy = pi.previews.Policy {}
-    policy.settings.tool_call_collapsed_style = "compact"
-    chat.policy = .Some(move policy)
-    let theme = Theme.load("dark", .TrueColor, false)?
-    let contact = "agent_contact_parent"
-    let ask = r#"{"kind":"question","message":"Which branch?"}"#
-    add_preview(mut chat, contact, ask, "Parent reply: 🦊 trunk")?
-    add_preview(mut chat, contact, r#"{"kind":"progress","message":"Build succeeded"}"#, "Parent received progress.")?
-    add_preview(mut chat, contact, r#"{"kind":"warning","message":"Dirty checkout"}"#, "Parent received warning.")?
-    add_preview(mut chat, contact, ask, "[cancelled] Parent question was cancelled.", true,
-        r#"{"message":"Parent question was cancelled."}"#)?
-    chat.layout(theme, 94)
-    let compact = flat(chat)
-    assert compact.contains("answered") && compact.contains("cancelled") && compact.contains("Dirty checkout")
-    assert !compact.contains("trunk") && !compact.contains("✗")
-    chat.toggle_all()
-    chat.layout(theme, 94)
-    let opened = flat(chat)
-    for text in ["Question", "Which branch?", "Reply", "🦊 trunk", "Progress", "Build succeeded", "✓ Received"] {
-        assert opened.contains(text)
-    }
-    assert !opened.contains("Parent received") && !opened.contains("Parent reply:")
-}
-
 test "consecutive reads regroup during replay, resize, expand and stop at failures" {
     let chat = Chat.new()
     chat.policy = .Some(pi.previews.Policy {})
-    let theme = Theme.load("cosmic", .None, false)?
+    let theme = Theme.load("dark", .None, false)?
     for i in 0..4 {
         add_preview(mut chat, "read", r#"{"path":"sample.txt"}"#, "line $i")?
         chat.layout(theme, 80)
@@ -196,40 +186,6 @@ test "consecutive reads regroup during replay, resize, expand and stop at failur
     chat.invalidate()
     chat.layout(theme, 80)
     assert !flat(chat).contains("Explored") && flat(chat).contains("sample.txt")
-}
-
-test "successful completion bursts fold across plugins and reopen without losing evidence" {
-    let chat = Chat.new()
-    chat.policy = .Some(pi.previews.Policy {})
-    let theme = Theme.load("dark", .TrueColor, false)?
-    let reports = r#"{"version":1,"kind":"completed","total":2,"failed":0,"warnings":0,"runs":[{"name":"Orion","outcome":"completed","text":"first report"},{"name":"Luna","outcome":"completed","text":"second report"}]}"#
-    let job = r#"{"task":{"id":"task-1","command":"build","name":"Compile","state":"exited","exitCode":0,"cwd":"/","startedAt":123,"logCursor":0,"droppedLogBytes":0}}"#
-    chat.message(.Custom { custom_type: "pi-subagents-completed", display: true, timestamp: 1000,
-        details: .Some(std.json.Value.parse(reports)?), content: [] })
-    chat.layout(theme, 80)
-    assert flat(chat).contains("Completed · 2 agents")
-    chat.message(.Custom { custom_type: "pi-background-task-finished", display: true, timestamp: 1300,
-        details: .Some(std.json.Value.parse(job)?), content: [] })
-    chat.layout(theme, 80)
-    assert flat(chat).contains("Completed · 2 agents and 1 task")
-    assert !flat(chat).contains("Orion")
-    assert chat.toggle_at(1)
-    chat.layout(theme, 80)
-    assert flat(chat).contains("Orion") && flat(chat).contains("Compile")
-    assert chat.toggle_at(1)
-    chat.message(.Custom { custom_type: "pi-background-task-finished", display: true, timestamp: 1400,
-        details: .Some(std.json.Value.parse(job.replace("Code\":0", "Code\":1").replace("Compile", "Broken"))?), content: [] })
-    chat.message(.Custom { custom_type: "pi-subagents-completed", display: true, timestamp: 1500,
-        details: .Some(std.json.Value.parse(reports.replace("warnings\":0", "warnings\":1"))?), content: [] })
-    chat.message(.Custom { custom_type: "pi-background-task-finished", display: true, timestamp: 1800,
-        details: .Some(std.json.Value.parse(job)?), content: [] })
-    chat.message(.Custom { custom_type: "pi-subagents-completed", display: true, timestamp: 5000,
-        details: .Some(std.json.Value.parse(reports)?), content: [] })
-    chat.layout(theme, 80)
-    assert flat(chat).contains("Broken") && flat(chat).contains("Compile")
-    assert chat.items[3].group.is_empty()
-    assert chat.group_end(4) == 5
-    assert flat(chat).contains("Completed · 2 agents")
 }
 
 test "brief calls omit times and tools keep a single gap from the next turn" {

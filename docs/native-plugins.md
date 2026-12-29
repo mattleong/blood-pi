@@ -6,15 +6,49 @@ blood pi builds its features into the executable. Select them with [plugin setti
 
 The agent in `src/agent` owns the conversation, tool loop, session transitions and provider calls. Its `Interaction` service connects the same loop to print, JSON, RPC, terminal and [embedded](sdk.md) hosts. `pi.Local` installs the local services. `pi.supervised` scopes the scheduler and its tasks.
 
-`src/plugins/plan.blood` resolves plugin defaults, settings and command-line switches into a small set of enabled IDs. `src/plugins/composition.blood` attaches session state, tools and prompt sections. The implementations in `src/plugins/` can use direct Blood calls and declare service requirements with `needs`.
+`src/plugins/catalog.json` is the ordered list of compiled plugins and their stable bit positions. Each entry names a directory under `src/plugins/`. Its `plugin.json` binds contributions to ordinary Blood functions. These are trusted **source files**, not user configuration. Neither the installed host nor a profile reads them at runtime.
+
+`make compose` runs `scripts/compose.py` to emit `src/plugins/bindings.blood`. This checked-in file contains the closed IDs, typed dispatch, state slots, service bundles and worker jobs. Blood checks function signatures, ownership, `needs` and `fails`. There is no dynamic lookup of function names, runtime plugin loader or event serialization. `make check` and the standard Make builds reject stale bindings.
+
+`src/plugins/plan.blood` resolves defaults, settings and command-line switches into a session's enabled IDs. Session hooks test the owning bit before entering a subscriber. UI callbacks with no agent borrow an already selected surface. Process shutdown releases resources even after the session has gone away. Broadcast hooks run in catalog order. Boolean queries stop at the first true result; optional results stop at the first handler returning a value. A plugin must decline actions it does not own. Approval, tool admission and journal ordering remain host responsibilities.
 
 | Contribution | How the host uses it |
 |---|---|
-| Commands | `registry.blood` supplies names, descriptions, ownership and argument suggestions. `dispatch.blood` selects an inline action, an interactive view, or a command that waits for the current turn. |
-| Tools | `tools.blood` identifies the owning family. The active loadout and caller restrictions control execution. `execution.blood` delegates validation and calls to that family. |
-| Messages | `events.blood` delivers lifecycle changes to active subscribers. `mail.blood` collects pending notifications at turn boundaries. |
-| Provider | Better OpenAI supplies tier selection, usage, images and the request projection for a compatible compaction checkpoint. |
-| Presentation | Code Previews selects renderers from the enabled plan and the recorded call. Cosmic UI provides the footer and working row. Questions, agents and tasks contribute typed rows, details and actions to Activity. |
+| Commands | One declaration supplies the menu, completions, RPC discovery and handlers. `view` borrows the display during a turn, `menu` handles interactive commands and `run` is the shared non-modal path. |
+| Tools | `tools` associates exact names or dynamic matchers with a family, argument preparation, execution and optional renderer. The `tools` hook contributes active declarations. An optional `enabled` predicate can further restrict availability. Neither that predicate nor a renderer grants permission. |
+| Session | `session_ready` distinguishes fresh sessions, resumes and reloads. `selection_changed` sees the final model and thinking level. `branch_leaving` and `branch_ready` bracket navigation. |
+| Turns | `before_prompt`, `sections` and `turn_inputs` run on real turns, not on passive inspection. `watching` and `notices` participate in the existing session mailbox. |
+| Providers | Hooks can observe provider start, set request options, project a checkpoint, offer compaction, or record the tier of a prepared request. |
+| Messages | `saved` runs after a successful journal append. Turn, reply and delivery callbacks borrow only the session's native state. The host retains delivery order and abort handling. |
+| Display | Meter slots belong to the panel. A meter can report a deadline and publish quotas; the host polls every active meter before refreshing the display. |
+| Activity | Contributors add rows, report whether they have work, and handle details and actions. The host revalidates the target before dispatch. |
+| Lifetime | `quiesce` stops publishers and dependent workers before `retire` can retain session state. `park` releases work owned by a child before it is retained. |
+
+## Adding a built-in
+
+1. Create `src/plugins/<name>/plugin.json` and the Blood implementation. Use `directory-models` for a small stateful command or `background-task` for a tool with workers. The supported hook signatures are in `HOOKS` in `scripts/compose.py`.
+2. Add one entry to `src/plugins/catalog.json` with a unique unused bit (0–31). Keep existing bit assignments and order. Put settings paths that require project trust in `project_files`; the trust check can test existence before resolving the plan, without opening the settings.
+3. Run `make compose`, commit the generated bindings with the manifest, and run `make check` and `make check-plugins`. Add tests for selection, disabled behavior, reload and cleanup where relevant.
+
+For a small example, see `tests/fixtures/plugin-probe/`. Its session hook initializes a private counter. The `/probe` command increments it and the `probe_count` tool reads it. It has no special host code. A plugin that adds a new tool should test its declared names against its manifest using `check_declarations` and specify any restrictions on calls from CodeMode.
+
+## Removing a built-in
+
+Remove its directory and its catalog entry, then run `make compose`. No other plugin or host file should need changing. This is different from `--minimal`, which selects an empty plan in the installed binary. Both retain the ordinary file and shell tools and the provider APIs.
+
+Shared code must not name another plugin's generated ID, worker job or state slot. Use one of these interfaces instead:
+
+- **Typed subscribers** for session behavior. Declare the callback in `plugin.json`; put its implementation and positive tests inside the plugin.
+- **Capabilities** for features a host or another plugin may need to query. `Plan.supports` tests the mask of installed providers. With no providers the mask is zero. A capability is not permission to call a tool.
+- **Optional host interfaces** for operations such as preparing an inherited request or rendering an existing record. A name in `ports` selects the plugin's Blood implementation. With no compiled provider, the composer includes the corresponding `src/plugins/ports/<name>.blood.in` fallback. The fallback must preserve normal host behavior or report that the operation is unavailable. It must not simulate a live service. A compiled provider still has to respect the active session's plan.
+- **Shared records and UI primitives** for stored data. Types under `src/plugins/records/` and display support under `src/tui/` can outlive a live implementation. Rendering old messages cannot create a worker, revive a subscription or grant a tool.
+
+`make check-plugins` uses disposable source trees. It builds and exercises an empty catalog, the probe by itself, and a build with each catalog entry omitted in turn. It also type-checks each built-in alone. These checks include the alternate benchmark and example entry points. To reproduce one case with the Blood toolchain on your path:
+
+```sh
+python3 -B scripts/check-plugins.py --case core
+python3 -B scripts/check-plugins.py --case without-subagents --case only-subagents
+```
 
 User-facing protocol records keep their Pi field names. For example RPC calls a built-in command's source `extension`. It also supplies a `builtin:` source path. The host never searches that path for code.
 
@@ -24,7 +58,7 @@ User-facing protocol records keep their Pi field names. For example RPC calls a 
 - Tools and replay share ownership rules. Restoring a transcript does not grant tools or establish a connection to render an old call.
 - Services start work on demand. Starting an interactive session can publish an Intercom address or connect to a configured MCP server. Opening the tool list does not start a subagent, background command or CodeMode worker.
 - The scheduler carries typed job handles. Native calls do not travel through a plugin subprocess. Guest JavaScript runs in the separate [CodeMode worker](codemode.md). MCP servers, shell jobs, and other blood pi sessions have their own external protocols.
-- Reload validates the replacement configuration before retiring the current registrations. It releases old questionnaire drafts and stops subagents. Background tasks and their logs survive a reload when the same session keeps the plugin enabled. Disabling it or closing the session retires those jobs.
+- Saving a preference does not replace the active plugin plan or change CodeMode exposure. Reload validates the replacement configuration before retiring the current registrations. It releases old questionnaire drafts and stops subagents. Background tasks and their logs survive a reload when the same session keeps the plugin enabled. Disabling it or closing the session retires those jobs.
 
 ### Switching Intercom sessions
 
@@ -54,4 +88,4 @@ On a long branch, Blood can encode the historical message rows once for compatib
 
 A child waiting for its parent receives a dedicated reply channel. A reply that arrives before the child begins waiting stays with the run. An interrupt wakes that child. A tree stop wakes its affected descendants too.
 
-For an example of a native feature, trace `background_task` from `src/plugins/background-task/declarations.blood` through its activation, registry, worker, notices, and Activity projection. The executable tests in `tests/plugins.py` and `tests/background.py` exercise selection, settings, reload and process cleanup.
+For an example of a native feature, trace `background_task` from `src/plugins/background-task/plugin.json` through its declarations, activation, registry, worker, notices, and Activity projection. The executable tests in `tests/plugins.py` and `tests/background.py` exercise selection, settings, reload and process cleanup.

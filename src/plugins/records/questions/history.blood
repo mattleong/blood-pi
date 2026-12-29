@@ -1,0 +1,59 @@
+namespace pi.ask
+
+pub const RESULT: str = "pi-ask-user-async-answer"
+pub const RECEIPT: str = "pi-ask-user-async-delivery"
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Delivery { Pending, Sending, Sent, Failed, Waiter, None }
+
+/// A reply belongs to the branch which recorded its delivery. The writer
+/// appends that record synchronously before adding the steering message.
+/// Never use a receipt from a sibling branch, even after compaction.
+pub struct Receipts {
+    priv deliveries: Set<str> = Set.new(),
+}
+
+pub fn Receipts.new() -> Receipts { Receipts {} }
+
+priv fn pair(data: std.json.Value) -> Option<str> {
+    let generation = pi.wire.text(data, "generation")
+    let id = pi.wire.text(data, "deliveryId")
+    if generation.is_empty() || id.is_empty() || units(generation) > 100 || units(id) > 120 { return .None }
+    // Length-prefix so a slash or delimiter in either string stays literal.
+    .Some("${generation.len()}:$generation$id")
+}
+
+pub fn Receipts.record(mut r: Receipts, data: std.json.Value) {
+    if pi.wire.count(data, "version") != 1 { return }
+    let key = pair(data) ?? return
+    let _ = r.deliveries.insert(move key)
+}
+
+priv fn Receipts.delivered(r: Receipts, details: Option<std.json.Value>) -> bool {
+    let .Some(data) = details else { return false }
+    let key = pair(data) ?? return false
+    r.deliveries.contains(key)
+}
+
+pub fn Receipts.accepts(r: Receipts, record: pi.Record) -> bool {
+    match record {
+        .CustomMessage { custom_type, details, .. } |
+        .Message(.Custom { custom_type, details, .. }) if custom_type == RESULT => r.delivered(details),
+        _ => true,
+    }
+}
+
+test "async history requires a versioned receipt and an unambiguous delivery on this branch" {
+    let receipts = Receipts {}
+    let old = std.json.Value.parse(r#"{"version":1,"generation":"old","deliveryId":"a/b"}"#)?
+    let msg = pi.Record.CustomMessage { custom_type: RESULT.clone(), content: .Str("a"), display: true, details: .Some(old.clone()) }
+    assert !receipts.accepts(msg)
+    receipts.record(std.json.Value.parse(r#"{"version":"1","generation":"old","deliveryId":"a/b"}"#)?)
+    receipts.record(std.json.Value.parse(r#"{"version":1,"generation":"old/a","deliveryId":"b"}"#)?)
+    assert !receipts.accepts(msg)
+    receipts.record(old)
+    assert receipts.accepts(msg)
+    assert !receipts.accepts(.CustomMessage { custom_type: RESULT.clone(), content: .Str("bad"), display: true })
+    assert receipts.accepts(.CustomMessage { custom_type: "independent", content: .Str("valid"), display: true })
+}

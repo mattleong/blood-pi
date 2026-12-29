@@ -1,0 +1,82 @@
+namespace pi.ask
+
+/// A pane may supply edits to its own questionnaire only. The canonical
+/// questions, choice labels, validation rules and delivery stay in the parent.
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Intent { Save, Submit, Cancel, Hide, External }
+
+@derive(std.Json)
+pub struct Revision {
+    pub id: str,
+    pub intent: Intent,
+    pub drafts: Vec<Draft>,
+    pub current: u64,
+    pub edit: Edit,
+    pub buffer: str,
+    pub cancel: bool,
+    pub help: bool,
+}
+
+pub fn Form.snapshot(f: Form, id: str, intent: Intent) -> Revision {
+    Revision {
+        id: id.clone(), intent, drafts: f.drafts.clone(), current: f.current, edit: f.edit,
+        buffer: if f.edit == .None { "" } else { f.editor.value() }, cancel: f.cancel, help: f.help,
+    }
+}
+
+priv fn invalid_pane_draft() -> pi.Problem { pi.problem("The subagent pane returned an invalid draft.") }
+
+priv fn Draft.validate(d: Draft, q: Question) fails { pi.Problem } {
+    let last = q.choices.len() + if q.mode == .Multiple { 1 } else { 0 }
+    if d.cursor > last || d.selected.len() > q.choices.len() || checked(d.note, true)? != d.note {
+        fail invalid_pane_draft()
+    }
+    if d.answer is .Some(a) {
+        let answer = if d.selected.is_empty() { q.written(a.text)? } else { q.selection(d.selected)? }
+        if a != answer || answer.values.len() != d.selected.len() { fail invalid_pane_draft() }
+    } else if !d.selected.is_empty() { fail invalid_pane_draft() }
+}
+
+/// Validate the complete draft before changing anything. A malformed
+/// checkpoint cannot corrupt the local fallback or manufacture an answer.
+pub fn Form.import_revision(mut f: Form, move r: Revision) -> Action fails { pi.Problem } {
+    let n = f.request.questions.len()
+    if n == 0 || r.drafts.len() != n || r.current > n ||
+        r.current == n && (n == 1 || r.edit != .None) { fail invalid_pane_draft() }
+    if r.edit != .None {
+        let mode = f.request.questions[r.current].mode
+        if r.edit == .Custom && mode == .Text || r.edit == .Text && mode != .Text { fail invalid_pane_draft() }
+    }
+    if r.intent == .Submit && (r.edit != .None || (n > 1 && r.current != n)) { fail invalid_pane_draft() }
+    if r.intent == .External && r.edit == .None { fail invalid_pane_draft() }
+    for i in 0..n {
+        r.drafts[i].validate(f.request.questions[i])?
+        if r.intent == .Submit && r.drafts[i].answer.is_none() { fail invalid_pane_draft() }
+    }
+    f.drafts = move r.drafts
+    f.current = r.current
+    f.edit = r.edit
+    f.help = r.help
+    f.cancel = r.cancel
+    f.editor.reset(r.buffer)
+    f.dirty = true
+    f.follow = true
+    match r.intent {
+        .Save => .Stay,
+        .Submit => f.submit(),
+        .Hide => .Hide,
+        .External => .External,
+        .Cancel => .Finish(Outcome {}),
+    }
+}
+
+pub struct Offer {
+    pub id: str,
+    pub request: Request,
+    pub latest: Option<Revision> = .None,
+    pub lost: bool = false,
+}
+
+pub enum Change { Waiting, Return, Update { revision: Revision, detached: bool } }
+pub enum Surface { Show { id: str, request: Request }, Clear, Unchanged }
