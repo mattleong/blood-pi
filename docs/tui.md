@@ -2,6 +2,26 @@
 
 Start `bpi` in a terminal. Use `/help` for commands, `/hotkeys` for the resolved keyboard shortcuts, and `/settings` for preferences. The [Cosmic guide](cosmic.md) covers Activity, questions and tool previews.
 
+## Development and restart
+
+Use `/version` for the running build ID, development mode and resolved executable path. The ID stays tied to the running program even when your agent replaces the file on disk. `bpi --version` prints the release number alone for scripts.
+
+- Run `/restart` whenever you want to reopen the same session with the executable at that path. With a draft open, use Ctrl+R and select `/restart` in the command palette.
+- Launch `./bpi --dev` to watch a checkout build. Launching an installed `bpi --dev` watches the installed copy. Your agent needs to put its finished build at the path shown by `/version`. Neither command builds, installs or watches source files.
+- When the notification appears above the editor, press F4 to focus it. Move with h/l or the arrow keys, confirm with Enter and return to typing with Escape. In fullscreen you can also click an action. **Later** keeps a small F4 reminder. **Dismiss** hides this offer.
+- Choose `--dev=auto` for automatic restart after a verified change. It waits for a pause in typing and for dialogs, model turns, tools, subagents and background tasks to finish. Press F4 to cancel a pending restart. A running or paused task may keep a restart waiting until you resolve it in Activity.
+- Use `/reload` for changes to themes, skills, prompts, context files and keybindings.
+
+Only use development mode with a trusted executable and build directory. The watcher checks that the file has stabilized, rejects links and group- or world-writable files, and runs a compatibility probe on the replacement. These checks catch incomplete or incompatible builds. Anyone who can replace the watched binary can run code as you. Prefer replacing the executable atomically.
+
+Restart reopens the selected session branch and restores the model, thinking level, text cursor, pasted content, image attachments, scroll position, tool expansion and dashboard sidebar preference. Services such as MCP and Intercom reconnect on startup. Session-only trust decisions may prompt again. Live process handles, editor undo history and temporary popup menus do not carry over.
+
+### Recovery
+
+Blood pi writes a private, one-use handoff under `restarts/<id>.json` in the agent directory. It contains your draft and attachments. Saved sessions are reopened from their original file. Fresh sessions and `--no-session` conversations travel inside the handoff, which is deleted on successful restoration. Treat a leftover file as sensitive.
+
+If launch fails after shutdown, use a compatible build in the original working directory with the same profile and launch options and add `--restart-state <id>` using the file name without `.json`. Omit the original prompt, file arguments and session selection flags. Keep `--no-session` if it was in use. A changed session file can prevent recovery. Inspect it before deciding how to continue.
+
 ## Compose a message
 
 The primary prompt starts with `›`. A subagent’s name appears before it when you are writing to that agent. Change the default Rounded frame in [Footer layout](cosmic.md#choose-a-footer-layout) under `/cosmic-ui settings`.

@@ -95,6 +95,20 @@ class TreeTests(Harness):
         self.assertFalse(any(e["type"] == "branch_summary" for e in self.read()))
         self.assertIn("Reference image", json.dumps(self.requests[-1][2]["messages"]))
 
+    def test_restart_keeps_selected_branch_instead_of_latest_entry(self):
+        with self.terminal(*self.sessions, ready="Reference image") as tty:
+            self.tree(tty, "user: rejected")
+            tty.send("\r")
+            tty.wait("Navigated to selected point")
+            tty.send("\x15/restart\r")
+            tty.wait("Restarted")
+            tty.send("different answer\r")
+            tty.wait("Done ✓")
+        history = self.requests[-1][2]["messages"]
+        self.assertIn("different answer", json.dumps(history[-1]))
+        self.assertNotIn("Rejected branch", json.dumps(history))
+        self.assertNotIn("replacement only", json.dumps(history))
+
     def test_draft_is_preserved(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.session.tree": ["ctrl+y"]}))
         with self.terminal(*self.sessions, ready="Reference image") as tty:
@@ -178,7 +192,8 @@ class TreeTests(Harness):
         self.settings({"compaction": {"keepRecentTokens": 1}})
         with self.terminal(*self.sessions, ready="Reference image", rows=55) as tty:
             tty.send("/compact\r")
-            self.assertTrue(self.request_started.wait(2))
+            # Drain the PTY while the application paints its compaction status.
+            tty.until(self.request_started.is_set, "compaction request", timeout=2)
             self.tree(tty)
             tty.send("\r")
             tty.wait("Wait for the current compaction")

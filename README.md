@@ -23,6 +23,10 @@ For a profile-guided build, run `make optimized` and use `./build/.optimized/bpi
 
 You can build just the host with `make deps && blood build --release` and use `./bpi --no-plugin codemode`. The isolated CodeMode runtime is built with `make worker`. The agent and its worker run without Node.js or npm. An optional `npm:` resource source or a user-configured MCP server may need them.
 
+## Work on blood pi from inside blood pi
+
+Start `./bpi --dev` in the checkout and have your agent build the replacement at that path. Press F4, then Enter to restart when the new build is ready. Use `/restart` for a manual restart in any interactive session. Both paths resume your conversation and draft. Use `/version` to check the running build and executable path. [Development and restart](docs/tui.md#development-and-restart) covers automatic restart, recovery and the difference between a checkout and an installed copy.
+
 ## Upgrade a source installation
 
 Use the same prefix and build type as the installation you want to replace. Keep the previous checkout or a copy of its install tree for rollback. Finish active work before restarting the editor. From the updated checkout, run the following for a profile-guided installation.

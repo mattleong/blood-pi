@@ -477,7 +477,8 @@ class TerminalTests(Harness):
         self.assertFalse(self.requests)
 
     @contextlib.contextmanager
-    def terminal(self, *args, mode="fullscreen", rows=28, columns=87, ready=None, model="lab/demo"):
+    def terminal(self, *args, mode="fullscreen", rows=28, columns=87, ready=None, model="lab/demo",
+                 expected_status=0):
         master, slave = os.openpty()
         before = termios.tcgetattr(master)
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
@@ -492,7 +493,7 @@ class TerminalTests(Harness):
                 if proc.poll() is None:
                     driver.send("\x04")
                 driver.shutdown()
-                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(proc.returncode, expected_status)
                 self.assertEqual(termios.tcgetattr(master), before)
             finally:
                 self.release.set()

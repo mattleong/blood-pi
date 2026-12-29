@@ -1,0 +1,90 @@
+namespace pi
+
+// A candidate must understand the same handoff format. Run the probe before
+// loading a profile, opening the terminal or connecting to any services.
+priv const RESTART_PROBE: str = "--bpi-restart-probe"
+priv const RESTART_PROTOCOL: str = "blood-pi-restart-v2"
+
+priv struct RunningBuild {
+    priv path: str = "",
+    priv id: str = "unknown",
+    priv observed: Option<std.sys.Stat> = .None,
+    priv checking: bool = false,
+    priv next: u64 = 0,
+    priv requested: bool = false,
+    priv offered: Option<std.sys.Stat> = .None,
+    priv accepted: Option<std.sys.Stat> = .None,
+}
+
+// The linker places the build UUID in the Mach-O load commands. It survives
+// a copy or install, unlike an inode or a modification time.
+priv fn build_id(path: str) -> str needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(path, .Read) ?? return "unknown"
+    defer std.sys.Fs.close_quiet(move file)
+    let header = std.sys.Fs.read_exact_at(file, 0, 4096) ?? return "unknown"
+    let data = header.view_of()
+    if std.bytes.load_u32_le(data, 0) == 0xfeedfacf {
+        let at: u64 = 32
+        while at + 8 <= data.len() {
+            let size = std.bytes.load_u32_le(data, at + 4).to_u64()
+            if size < 8 || at + size > data.len() { break }
+            if std.bytes.load_u32_le(data, at) == 0x1b && size == 24 {
+                return std.enc.hex_32(std.crypto.sha256(data[at + 8..at + 24]))[..12].clone()
+            }
+            at += size
+        }
+    }
+    // ELF executables need not have a build ID.
+    let bytes = std.sys.Fs.read_regular_bounded(path, 268435456) ?? return "unknown"
+    std.enc.hex_32(std.crypto.sha256(bytes.view_of()))[..12].clone()
+}
+
+priv fn running_build() -> RunningBuild needs { std.sys.Fs, std.sys.Process } {
+    let executable = std.sys.Process.self_path() ?? return RunningBuild {}
+    let path = std.sys.Fs.resolve(executable) ?? return RunningBuild {}
+    let observed = try std.sys.Fs.stat(path)
+    RunningBuild { path: path.clone(), id: build_id(path), observed: observed.ok() }
+}
+
+priv fn executable(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let stat = std.sys.Fs.stat(path) ?? return .None
+    if stat.kind != .File || stat.len < 4096 || stat.mode & 0o111 == 0 || stat.mode & 0o022 != 0 { return .None }
+    if (std.sys.Fs.resolve(path) ?? return .None) != path { return .None }
+    .Some(stat)
+}
+
+priv fn validate_build(path: str, expected: std.sys.Stat) -> bool needs { std.sys.Fs, std.sys.Process } {
+    // Never search PATH, run a shell or probe scripts and unrelated binaries.
+    let bytes = std.sys.Fs.read_regular_bounded(path, 268435456) ?? return false
+    let data = bytes.view_of()
+    if data.len() != expected.len || data.len() < 4096 { return false }
+    let magic = std.bytes.load_u32_le(data, 0)
+    if magic != 0xfeedfacf && magic != 0x464c457f { return false }
+    if std.bytes.find(data, 0, data.len(), RESTART_PROTOCOL) == data.len() { return false }
+    if executable(path) != .Some(expected) { return false }
+    let cmd = std.sys.command(path)
+    cmd.args = [RESTART_PROBE]
+    cmd.env = .Some([])
+    cmd.timeout_ns = 2_000_000_000
+    let result = std.sys.Process.run_status(cmd) ?? return false
+    result.status == .Code(0) && result.stdout.trim() == RESTART_PROTOCOL && executable(path) == .Some(expected)
+}
+
+pub struct Relaunch {
+    priv path: str,
+    priv expected: std.sys.Stat,
+    priv argv: Vec<str>,
+    priv checkpoint: str,
+}
+
+pub fn Relaunch.launch(plan: Relaunch, token: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.ProcSys } {
+    if executable(plan.path) == .Some(plan.expected) {
+        let env = ["$k=$v" for (k, v) in std.sys.Env.vars()]
+        if !token.is_empty() { env.push("OSC7577_TOKEN=$token") }
+        let _ = std.sys.ProcSys.execve(plan.path, plan.argv, env) catch {
+            e => { std.sys.Stdio.eprintln("Cannot start the replacement executable (errno ${e.code})."); -1i32 },
+        }
+    }
+    std.sys.Stdio.eprintln("Restart failed. Recovery state retained at ${tui.line(plan.checkpoint)}")
+}

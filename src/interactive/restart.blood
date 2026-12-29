@@ -1,0 +1,56 @@
+namespace pi
+
+priv fn can_restart(a: Agent) -> bool needs { Runtime, Display } {
+    if a.phase != .Idle || !a.shells.is_empty() || !a.finished_shells.is_empty() ||
+        !a.steering.is_empty() || !a.follow_up.is_empty() || a.watching() ||
+        a.native.manager.is_some() || !Display.restart_ready(a.running.accepted.is_some() && a.options.development == .Auto) { return false }
+    for item in activity_items(a, true) {
+        if item.state.live() { return false }
+    }
+    true
+}
+
+// Observe a replacement twice. A rejected candidate isn't probed every tick.
+// Missing files, partial links and metadata-only changes are all common while
+// the development build is being installed.
+priv fn watch_build(mut build: RunningBuild, mode: Development) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, Display } {
+    let now = std.sys.Clock.now()
+    if now < build.next { return }
+    build.next = now + 400_000_000
+    let current = executable(build.path)
+    if current != build.observed {
+        build.observed = current
+        build.checking = current.is_some()
+        if build.offered.is_some() { Display.build_notice(.Hidden); build.offered = .None }
+        return
+    }
+    if !build.checking { return }
+    build.checking = false
+    let expected = current ?? return
+    let id = build_id(build.path)
+    if id == "unknown" || id == build.id || !validate_build(build.path, expected) { return }
+    build.offered = .Some(expected)
+    if mode == .Auto {
+        build.accepted = .Some(expected)
+        build.requested = true
+    } else { Display.build_notice(.Available(id)) }
+}
+
+priv fn restart_step(mut a: Agent) needs { Runtime, Display } fails { Problem } {
+    if !a.running.requested {
+        watch_build(mut a.running, a.options.development)
+        if !a.running.requested { return }
+    }
+    if !can_restart(a) {
+        Display.build_notice(.Waiting)
+        return
+    }
+    a.running.requested = false
+    Display.build_notice(.Hidden)
+    let target = executable(a.running.path) ?? fail problem("Restart cancelled. Check executable path and permissions.")
+    if std.mem.take(mut a.running.accepted) is .Some(accepted) {
+        if accepted != target { fail problem("The selected build changed. Waiting for the latest build.") }
+    }
+    a.relaunch = .Some(checkpoint(a, target)?)
+    a.shutting_down = true
+}

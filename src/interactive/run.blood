@@ -28,6 +28,11 @@ priv fn run_command(mut a: Agent, name: str, args: str) -> bool needs { App } fa
     if shared_command(mut a, name, args)? { return true }
     match name {
         "quit" | "exit" => a.shutting_down = true,
+        "restart" => { a.running.requested = true; a.running.accepted = .None },
+        "version" => {
+            let mode = match a.options.development { .Off => "", .Notify => " · dev", .Auto => " · dev (auto)" }
+            notice("$APP_NAME $VERSION · build ${a.running.id}$mode\n${tui.line(a.running.path)}")?
+        },
         "settings" => settings_menu(mut a)?,
         "model" => choose_model(mut a, args)?,
         "thinking" => choose_thinking(mut a, args)?,
@@ -127,6 +132,15 @@ priv fn process_key(mut agent: Agent, move action: UserAction) needs { App } fai
         .Quit => agent.shutting_down = true,
         .Submit { prompt, .. } => interactive_input(mut agent, move prompt)?,
         .Pick { kind, value } => pick_action(mut agent, kind, value)?,
+        .Command("restart-build") => {
+            agent.running.requested = true
+            agent.running.accepted = agent.running.offered
+        },
+        .Command("cancel-restart") => {
+            agent.running.requested = false
+            agent.running.accepted = .None
+            Display.build_notice(.Hidden)
+        },
         .Command(name) => { let _ = run_command(mut agent, name, "")? },
         .Shortcut(_) => {},
         .Navigate(selection) => navigate_to(mut agent, move selection)?,
@@ -174,6 +188,10 @@ priv fn run_interactive(mut a: Agent, move prompts: Vec<Prompt>, checking: bool)
             refresh = true
             continue
         }
+        if a.running.requested || a.options.development != .Off {
+            restart_step(mut a) catch { e => notice(e.message, "error")? }
+            if a.shutting_down { break }
+        }
         if refresh { Display.refresh(a, false)? }
         refresh = true
         let action = if a.native.questions.visible().is_some() {
@@ -188,12 +206,13 @@ priv fn run_interactive(mut a: Agent, move prompts: Vec<Prompt>, checking: bool)
             if !a.watching() { refresh = true }
             continue
         }
+        if action is .None && (a.running.requested || a.options.development != .Off) { refresh = false; continue }
         process_key(mut a, move action) catch { e => notice(e.message, "error")? }
     }
     0
 }
 
-priv fn interactive(mut agent: Agent, move prompts: Vec<Prompt>, move token: str, mut timing: StartupTimings)
+priv fn interactive(mut agent: Agent, move prompts: Vec<Prompt>, move token: str, mut timing: StartupTimings, move restore: Option<RestartState>, restart_id: str)
     -> u8 needs { Interactive } fails { Problem } {
     // Install command and tool contributions before constructing the first
     // editor completion list. The benchmark takes this same startup path.
@@ -201,7 +220,14 @@ priv fn interactive(mut agent: Agent, move prompts: Vec<Prompt>, move token: str
     defer retire_services(mut agent, .None)
     mark_startup(mut timing, "activatePlugins")
     if !timing.benchmark { print_timings(timing) }
+    agent.running = running_build()
     let panel = Panel.open(agent)?
+    if move restore is .Some(state) {
+        restore_restart(mut panel, mut agent, move state)
+        std.sys.Fs.remove(restart_file(agent.config.paths, restart_id)) catch {
+            e => panel.chat.note("Could not remove restart state $restart_id · ${e.kind.message()}", "warning"),
+        }
+    }
     panel.resume.token = move token
     panel.resume.update(agent)
     let ui = std.sync.Mutex.new<Panel>(move panel)

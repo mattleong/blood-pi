@@ -1,0 +1,139 @@
+namespace pi
+
+@derive(std.Json)
+priv struct RestartView {
+    priv draft: tui.ComposerDraft,
+    priv colors: Vec<tui.ColorReport>,
+    priv images: Vec<ai.Block>,
+    priv top: u64,
+    priv follow: bool,
+    priv expanded: bool,
+    priv recent: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct RestartState {
+    priv protocol: str,
+    priv cwd: str,
+    priv id: str,
+    priv leaf: Option<str>,
+    priv file: Option<str>,
+    priv size: Option<u64>,
+    priv inline: str,
+    priv current_directory: bool,
+    priv view: RestartView,
+    priv sidebar_hidden: bool,
+    priv selected: str,
+    priv folded: Vec<str>,
+}
+
+priv fn restart_file(paths: Paths, id: str) -> str { paths.global("restarts/$id.json") }
+
+priv fn load_restart(args: Args, paths: Paths) -> Option<RestartState> needs { std.sys.Fs } fails { Problem } {
+    let id = args.restart_id
+    if id.is_empty() { return .None }
+    if !valid_id(id) || id.len() != 36 || !args.files.is_empty() || !args.messages.is_empty() ||
+        args.options.session != .Fresh || !args.options.session_id.is_empty() {
+        fail problem("Invalid restart request.")
+    }
+    let path = restart_file(paths, id)
+    let info = std.sys.Fs.stat(path) ?? fail problem("Missing restart state at $path")
+    if info.kind != .File || info.mode & 0o077 != 0 { fail problem("Restart state must be a private file.") }
+    let state = std.json.decode<RestartState>(read_text(path)?) ?? fail problem("Invalid restart state at $path")
+    if state.protocol != RESTART_PROTOCOL || state.cwd != paths.cwd || state.file.is_some() != args.options.persist {
+        fail problem("Restart state does not match this workspace or session mode.")
+    }
+    .Some(move state)
+}
+
+// Resume the selected branch, including a root with no selected entry.
+// A session file can contain newer entries on an entirely different branch.
+priv fn restart_session(state: RestartState) -> Session needs { std.sys.Fs } fails { Problem } {
+    let session = if state.size.is_some() {
+        Session.open(state.file ?? fail problem("Missing restart session path."))?
+    } else { Session.parse(state.inline)? }
+    if session.header.id != state.id || session.saved_size != state.size {
+        fail problem("The session changed during restart.")
+    }
+    if state.leaf is .Some(id) { let _ = session.index(id)? }
+    session.leaf = state.leaf.clone()
+    session.file = state.file.clone()
+    session.current_directory = state.current_directory
+    session
+}
+
+priv fn restore_restart(mut panel: Panel, mut a: Agent, move state: RestartState) {
+    let view = move state.view
+    panel.tty.colors = tui.TerminalColors.from_reports(view.colors)
+    if panel.themes.adaptive() && (try panel.themes.render(panel.theme.depth, panel.tty.colors)) is .Ok(theme) {
+        apply_theme(mut panel, move theme)
+    }
+    panel.editor.restore_draft(move view.draft)
+    for image in move view.images { panel.chat.gallery.drafts.push(tui.DraftImage.restore(move image)) }
+    panel.viewport.top = view.top
+    panel.viewport.follow = view.follow
+    panel.chat.expanded = view.expanded
+    panel.recent = move view.recent
+    a.native.activity.sidebar_hidden = state.sidebar_hidden
+    a.native.activity.id = move state.selected
+    for item in move state.folded { let _ = a.native.activity.folded.insert(move item) }
+    panel.chat.note("Restarted · $APP_NAME $VERSION · build ${a.running.id}", "info")
+}
+
+// Reconstruct only persistent launch options. Replaying the original argv
+// could resend a prompt, fork again, or read an attachment twice.
+priv fn restart_args(a: Agent, id: str) -> Vec<str> {
+    let argv = [a.running.path.clone(), "--agent-dir", a.config.paths.agent.clone(), "--restart-state", id.clone()]
+    argv.append_move(resume_options(a.options))
+    if a.config.custom_sessions { argv.push("--session-dir"); argv.push(a.config.sessions.clone()) }
+    if a.session.file.is_none() { argv.push("--no-session") }
+    if a.options.offline { argv.push("--offline") }
+    if a.options.verbose { argv.push("--verbose") }
+    if !a.options.theme.is_empty() { argv.push("--use-theme"); argv.push(a.options.theme.clone()) }
+    if a.options.screen is .Some(screen) {
+        argv.push("--tui-mode")
+        argv.push(if screen == .Fullscreen { "fullscreen" } else { "regular" })
+    }
+    if a.options.development == .Notify { argv.push("--dev") }
+    if a.options.development == .Auto { argv.push("--dev=auto") }
+    if a.selected is .Some(i) {
+        let model = a.registry.models[i]
+        argv.push("--provider")
+        argv.push(model.provider.clone())
+        argv.push("--model")
+        argv.push(model.id.clone())
+        argv.push("--thinking")
+        argv.push(a.thinking.name())
+        // A provider switch must never forward a different provider's key.
+        if !a.options.api_key.is_empty() && a.registry.auth.cli_provider == model.provider {
+            argv.push("--api-key")
+            argv.push(a.options.api_key.clone())
+        }
+    }
+    argv
+}
+
+priv fn checkpoint(a: Agent, expected: std.sys.Stat) -> Relaunch needs { Runtime, Display } fails { Problem } {
+    let path = a.running.path
+    if !validate_build(path, expected) { fail problem("Restart cancelled. Could not verify the blood pi executable.") }
+    let session = a.session
+    if session.saved_size is .Some(size) && session.file is .Some(file) {
+        let info = std.sys.Fs.stat(file) ?? fail problem("Cannot reopen the current session.")
+        if info.len != size { fail problem("The session changed on disk. Restart cancelled.") }
+    }
+    let state = RestartState {
+        protocol: RESTART_PROTOCOL, cwd: a.launch_dir.clone(), id: session.header.id.clone(),
+        file: session.file.clone(), size: session.saved_size, leaf: session.leaf.clone(),
+        current_directory: session.current_directory, inline: if session.saved_size.is_none() { session.jsonl() } else { "" },
+        view: Display.restart_view(), sidebar_hidden: a.native.activity.sidebar_hidden,
+        selected: a.native.activity.id.clone(), folded: a.native.activity.folded.items(),
+    }
+    let id = uuid()?
+    let file = restart_file(a.config.paths, id)
+    write_private(file, std.json.encode(state)) catch { e => fail io_problem(e) }
+    if executable(path) != .Some(expected) {
+        std.sys.Fs.remove(file) ?? ()
+        fail problem("The executable changed. Please retry /restart.")
+    }
+    Relaunch { path: path.clone(), expected, argv: restart_args(a, id), checkpoint: file }
+}

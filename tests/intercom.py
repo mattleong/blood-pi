@@ -127,6 +127,20 @@ class Intercom(Native):
             if record["socket"].endswith("/intercom.sock"):
                 self.assertFalse(Path(record["socket"]).parent.exists())
 
+    def test_restart_reconnects_same_session_and_retires_old_endpoint(self):
+        with self.terminal("--approve", "--name", "Restart fixture") as tty:
+            tty.send("first message\r")
+            tty.wait("Done ✓")
+            before, = eventually(self.records).values()
+            tty.send("/restart\r")
+            tty.wait("Restarted")
+            after = eventually(lambda: self.records().get(before["sessionId"]))
+            self.assertEqual(before["pid"], after["pid"])
+            self.assertNotEqual(before["token"], after["token"])
+            self.assertFalse(Path(before["socket"]).exists())
+            self.assertTrue(Path(after["socket"]).is_socket())
+        self.assertFalse(self.records())
+
     def test_session_replacement_shares_only_the_publisher_identity(self):
         with self.rpc() as target:
             previous = self.registered(target)
