@@ -349,6 +349,21 @@ class CosmicReference(unittest.TestCase):
         if "cleanup" in upstream:
             self.assertEqual(upstream.pop("cleanup"), {"disposition": "pending"})
 
+    def check_resume_delivery(self, results, send_index):
+        # Blood pi additionally tracks each resumed message through delivery.
+        # Verify that contract before comparing every shared field with Cosmic.
+        tool, details, _ = results[send_index]
+        self.assertEqual(tool, "agent_send")
+        self.assertEqual(details["disposition"], "resumed")
+        self.assertEqual(details.pop("delivery"), "queued")
+        message = details.pop("messageId")
+        self.assertRegex(message, r"^message-[1-9][0-9]*$")
+        tool, details_read, content = results[send_index + 2]
+        self.assertEqual(tool, "agent_read")
+        expected = [{"id": message, "status": "acknowledged", "to": details["to"]}]
+        for payload in (details_read, content):
+            self.assertEqual(payload.pop("receipts"), expected)
+
     def test_live_provider_failure_and_partial_output_before_retry(self):
         extensions = extension_paths(Path(os.environ["PI_COSMIC_REFERENCE_DIR"]))
         for reason in ("length", "error"):
@@ -366,6 +381,7 @@ class CosmicReference(unittest.TestCase):
                     self.assertEqual(receipts[2][2]["agents"][0]["status"]["cleanup"], pending)
                 upstream_card.setdefault("cleanup", pending)
                 self.check_completed_await(reference[4], native[4], 2)
+                self.check_resume_delivery(native, 3)
                 self.assertEqual(reference, native)
 
     @staticmethod
@@ -423,6 +439,8 @@ class CosmicReference(unittest.TestCase):
         extensions = extension_paths(Path(os.environ["PI_COSMIC_REFERENCE_DIR"]))
         reference = self.assignments(os.environ["PI_REFERENCE_BINARY"], extensions)
         actual = self.assignments(cli.BIN, [])
+        self.assertEqual(len(reference), len(actual))
+        self.check_resume_delivery(actual, 4)
         for index, (expected, found) in enumerate(zip(reference, actual)):
             with self.subTest(index=index, tool=expected[0]):
                 if index in (3, 5):

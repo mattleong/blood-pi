@@ -8,8 +8,8 @@ Use `/version` for the running build ID, development mode and resolved executabl
 
 - Run `/restart` whenever you want to reopen the same session with the executable at that path. With a draft open, use Ctrl+R and select `/restart` in the command palette.
 - Launch `./bpi --dev` to watch a checkout build. Launching an installed `bpi --dev` watches the installed copy. Your agent needs to put its finished build at the path shown by `/version`. Neither command builds, installs or watches source files.
-- When the notification appears above the editor, press F4 to focus it. Move with h/l or the arrow keys, confirm with Enter and return to typing with Escape. In fullscreen you can also click an action. **Later** keeps a small F4 reminder. **Dismiss** hides this offer.
-- Choose `--dev=auto` for automatic restart after a verified change. It waits for a pause in typing and for dialogs, model turns, tools, subagents and background tasks to finish. Press F4 to cancel a pending restart. A running or paused task may keep a restart waiting until you resolve it in Activity.
+- When **Update ready** appears above the editor, press F4 to focus it. On narrow screens this reveals the actions. Move with h/l or the arrow keys, confirm with Enter and return to typing with Escape. In fullscreen you can also click an action. **Later** keeps a small F4 reminder. **Dismiss** hides this offer.
+- Choose `--dev=auto` for automatic restart after a verified change. It waits for a pause in typing and for dialogs, model turns, tools, subagents and background tasks to finish. The notice shows what is holding up the restart, including counts of active agents and tasks. Press F4 to cancel a pending restart. A running or paused task may keep a restart waiting until you resolve it in Activity.
 - Use `/reload` for changes to themes, skills, prompts, context files and keybindings.
 
 Only use development mode with a trusted executable and build directory. The watcher checks that the file has stabilized, rejects links and group- or world-writable files, and runs a compatibility probe on the replacement. These checks catch incomplete or incompatible builds. Anyone who can replace the watched binary can run code as you. Prefer replacing the executable atomically.
@@ -17,6 +17,8 @@ Only use development mode with a trusted executable and build directory. The wat
 Restart reopens the selected session branch and restores the model, thinking level, text cursor, pasted content, image attachments, scroll position, tool expansion and dashboard sidebar preference. Services such as MCP and Intercom reconnect on startup. Session-only trust decisions may prompt again. Live process handles, editor undo history and temporary popup menus do not carry over.
 
 ### Recovery
+
+Success confirmations for restart, copy, reload and saved preferences normally disappear after three seconds. Errors and warnings remain available for review.
 
 Blood pi writes a private, one-use handoff under `restarts/<id>.json` in the agent directory. It contains your draft and attachments. Saved sessions are reopened from their original file. Fresh sessions and `--no-session` conversations travel inside the handoff, which is deleted on successful restoration. Treat a leftover file as sensitive.
 
@@ -146,7 +148,7 @@ The source bars are shares of the local token estimate. Provider accounting can 
 
 The working row shows the current operation, elapsed time, and a streaming rate when available. A tilde marks a live estimate. The rate after a response uses reported output tokens. Retry delays count down. File operations show a basename and shell commands keep arguments private. Select **Reduce motion** in `/settings` for a steady marker.
 
-With code previews enabled, three or more consecutive successful inspections, file changes with diffs, matching MCP results or routine CodeMode runs can fold into a single row. MCP results indicate receipt. Errors, warnings, images and incomplete results stay separate. Press Ctrl+O to expand all results, or click a group in fullscreen. Turn off **Group tool calls** in `/settings` to show individual calls. Grouping only changes the display.
+With code previews enabled, three or more consecutive successful inspections, file changes with diffs, matching MCP results or routine CodeMode runs can fold into a single row. MCP results indicate receipt. Successful agent and background task reports share a summary when they arrive in one batch or in consecutive notices at most one second apart. A reply or other intervening message keeps the reports separate. Errors, warnings, images and incomplete results stay separate. Press Ctrl+O to expand all results, or click a group in fullscreen. Turn off **Group tool calls** in `/settings` to show individual calls. Grouping only changes the display.
 
 ## Read equations and diagrams
 
@@ -156,10 +158,11 @@ Fenced `mermaid` diagrams adapt to the terminal width. The Mermaid setting contr
 
 ## Navigate the transcript
 
-A colored vertical mark identifies each prompt. On narrow screens the prompt drops its extra padding. Related tool calls sit together with timing in the heading when space allows. Prose wraps at 104 cells on wide screens. Code blocks and tables can use the full width.
+A colored vertical mark identifies each prompt. On narrow screens the prompt drops its extra padding. Related tool calls sit together. With timing enabled, headings omit durations below 100 ms. Hover over a tool heading in fullscreen to see its exact recorded duration. Prose wraps at 104 cells on wide screens. Code blocks and tables can use the full width.
 
 `bpi --tui-mode fullscreen` uses the alternate screen. With `--tui-mode regular` the terminal keeps the normal scrollback. The defaults below apply to fullscreen.
 
+- While you read above the latest message, the view tracks the first visible message and your line within it. Incoming messages and changes to earlier tool output preserve that position when space permits. Ctrl+End resumes following the conversation.
 - Page Up and Page Down scroll a page. Ctrl+Home and Ctrl+End go to the top and bottom. Ctrl+Up and Ctrl+Down jump between prompts.
 - Ctrl+Shift+F opens search. Enter or Ctrl+G selects the next match. Shift+Enter or Ctrl+Shift+G selects the previous one. Esc closes search.
 - Use the mouse wheel to scroll. Drag to select text. `fullscreenCopyOnSelect` controls automatic copying. Click a tool heading to expand or collapse it.

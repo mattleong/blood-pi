@@ -72,7 +72,7 @@ class Recovery(Harness):
         self.responses = [(429, "rate limit\nAuthorization: Bearer sk-sensitive\nreset in 30s")]
         with self.terminal("--no-session") as tty:
             tty.send("original request\r")
-            tty.wait("[Retry now]")
+            tty.wait("Retry now ")
             tty.send("draft ]e")
             tty.wait("draft ]e")
             tty.send(NEXT + "d")
@@ -100,7 +100,7 @@ class Recovery(Harness):
         self.responses = [(429, "rate limit exceeded")]
         with self.terminal("--no-session") as tty:
             tty.send("original\r")
-            row = interaction.row_of(tty, "[Cancel retry]")
+            row = interaction.row_of(tty, "Cancel retry ")
             tty.send(interaction.click(7, row))
             tty.wait("Automatic retries stopped")
             self.assertEqual(len(self.requests), 1)
@@ -132,7 +132,7 @@ class Recovery(Harness):
         self.responses = [(429, "rate limit")]
         with self.terminal("--no-session") as tty:
             tty.send("hello\r")
-            tty.wait("[Cancel retry]")
+            tty.wait("Cancel retry ")
             tty.send(PREVIOUS + "l\r")
             tty.wait("demo-alpha")
             tty.send("demo-alpha\r")
@@ -149,7 +149,7 @@ class Recovery(Harness):
         with self.terminal("--no-session") as tty:
             tty.send("original\r")
             tty.wait("Automatic retry 1 of 1")
-            tty.wait("[Sign in]")
+            tty.wait("Sign in ")
             tty.send(PREVIOUS + "\r")
             tty.wait("API key")
             tty.send("\x1b")
@@ -160,7 +160,7 @@ class Recovery(Harness):
         self.responses = [(401, "unauthorized")]
         with self.terminal("--no-session") as tty:
             tty.send("original\r")
-            tty.wait("[Sign in]")
+            tty.wait("Sign in ")
             tty.send("draft" + PREVIOUS + "\r")
             tty.wait("API key")
             tty.send("test-fixture-only\r")
@@ -178,7 +178,7 @@ class Recovery(Harness):
         self.responses = [(401, "unauthorized")]
         with self.terminal("--no-session") as tty:
             tty.send("original\r")
-            tty.wait("[Sign in]")
+            tty.wait("Sign in ")
             tty.send("draft" + PREVIOUS + "\r")
             tty.wait("API key")
             tty.send("\x1b")
@@ -192,10 +192,10 @@ class Recovery(Harness):
         self.executable("pnpm", 'echo run >> "$HOME/runs"\necho "suite failed"\nexit 1')
         with self.terminal("--no-session", "--approve", rows=38) as tty:
             tty.send("!printf 'pnpm test'; exit 2\r")
-            tty.wait("[Full output]")
-            self.assertNotIn(b"[Rerun]", tty.log)
+            tty.wait("Full output ")
+            self.assertNotIn(b"Rerun ", tty.log)
             tty.send("!pnpm test\r")
-            tty.wait("[Rerun]")
+            tty.wait("Rerun ")
             tty.send(PREVIOUS + "h\r")
             tty.wait("Run this command")
             tty.send("\r")
@@ -217,7 +217,7 @@ class Recovery(Harness):
         self.executable("wl-paste", 'cat "$HOME/image"')
         with self.terminal("--no-session") as tty:
             tty.send("inspect\x16")
-            tty.wait("[Choose compatible model]")
+            tty.wait("Choose compatible model ")
             tty.send(PREVIOUS + "\r")
             tty.wait("Models that accept images")
             tty.send("\r")
@@ -235,7 +235,7 @@ class Recovery(Harness):
         image.write_bytes(interaction.attachments.tile())
         with self.terminal("--no-session") as tty:
             tty.send("inspect" + interaction.drop(str(image)))
-            tty.wait("[Remove images]")
+            tty.wait("Remove images ")
             tty.send(PREVIOUS + "l\r")
             tty.wait("\x1b_Ga=d")
             tty.send("\r")
@@ -297,7 +297,7 @@ class AgentRecovery(subagents.Tree):
         with self.terminal("--no-session", "--approve", rows=52) as tty:
             tty.send("launch\r")
             tty.wait("Subagent failed")
-            tty.wait("[Resume]")
+            tty.wait("Resume ")
             tty.send("main draft" + PREVIOUS + "l\r")
             tty.wait("Main › Scout")
             tty.send("\x1b")

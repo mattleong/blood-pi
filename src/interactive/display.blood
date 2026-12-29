@@ -42,7 +42,7 @@ pub service Display {
     fn style(cfg: Config, picker: bool) fails { Problem }
     fn ask(title: str, initial: str, masked: bool) -> Option<str> fails { Problem }
     fn query(query: ui.Query) -> std.json.Value fails { Problem }
-    fn restart_ready(automatic: bool) -> bool
+    fn restart_delay(automatic: bool) -> str
     fn build_notice(move update: BuildNotice)
     fn restart_view() -> RestartView
     fn editor() -> str
@@ -87,16 +87,23 @@ priv fn close_panel(move panel: std.sync.Mutex<Panel>) needs { tui.Console, kern
 
 pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Console, Runtime } {
     defer close_panel(move ui)
-    fn restart_ready(automatic: bool) -> bool {
+    fn restart_delay(automatic: bool) -> str {
         ui.with { mut p =>
-            (!automatic || std.sys.Clock.now() >= p.last_edit + 1_500_000_000) &&
-            p.paste_ticket == 0 && p.index >= p.pending.len() && p.after_turn.is_empty() && p.resume_input.is_none() &&
-                p.tree.is_none() && p.palette.is_none() && p.popup.is_none() && p.inspector.is_none() && !p.exiting
+            if p.paste_ticket != 0 { "Reading clipboard" }
+            else if p.tree.is_some() || p.palette.is_some() || p.popup.is_some() || p.inspector.is_some() { "Close the open panel" }
+            else if !p.after_turn.is_empty() || p.resume_input.is_some() { "Waiting for queued input" }
+            else if p.index < p.pending.len() || p.exiting || automatic && std.sys.Clock.now() < p.last_edit + 1_500_000_000 {
+                "Waiting for a pause in typing"
+            } else { "" }
         }
     }
     fn build_notice(move update: BuildNotice) {
         ui.with { mut p =>
-            if p.build.notice != update { p.build = BuildBar { notice: move update }; p.dirty = true }
+            if p.build.notice != update {
+                if !(update is .Hidden) { p.clear_confirmation() }
+                p.build = BuildBar { notice: move update }
+                p.dirty = true
+            }
         }
     }
     fn restart_view() -> RestartView {
@@ -200,7 +207,10 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
     fn next(busy: bool) -> UserAction fails { Problem } {
         let action = ui.with { mut p => p.next(busy)? }
         if action is .Copy(text) {
-            if (try copy_to_clipboard(text)) is .Err(e) { ui.with { mut p => p.chat.note(e.message, "error") } }
+            match try copy_to_clipboard(text) {
+                .Ok(_) => ui.with { mut p => p.confirm("Copied to clipboard") },
+                .Err(e) => ui.with { mut p => p.chat.note(e.message, "error"); p.dirty = true },
+            }
             return .None
         }
         action
@@ -340,7 +350,7 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
             if p.exiting { return activity.Decision.Close }
             let size = p.tty.size()
             if paint {
-                let frame = view.frame(p.theme, size, milliseconds())
+                let frame = view.frame(p.theme, size, milliseconds(), p.keys)
                 frame.pointer = p.full && !view.details && !view.filtering && view.sessions.composing.is_empty()
                 p.tty.draw(move frame, size)?
             }

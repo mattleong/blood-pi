@@ -1,6 +1,6 @@
 namespace pi.tui
 
-priv fn add_preview(mut chat: Chat, name: str, json: str, text: str, error: bool = false, raw: str = "{}") fails { std.json.Bad } {
+priv fn add_preview(mut chat: Chat, name: str, json: str, text: str, error: bool = false, raw: str = "{}", duration: u64 = 147) fails { std.json.Bad } {
     let id = "call-${chat.items.len()}"
     let args = std.json.Value.parse(json)?
     let msg = pi.ai.Assistant {
@@ -9,7 +9,7 @@ priv fn add_preview(mut chat: Chat, name: str, json: str, text: str, error: bool
     chat.message(.Assistant(move msg))
     chat.message(.ToolResult(pi.ai.ToolResult {
         tool_call_id: id, tool_name: name.clone(), content: [pi.ai.Block.text(text.clone())], details: .Some(std.json.Value.parse(raw)?),
-        duration_ms: .Some(147), is_error: error, timestamp: 1,
+        duration_ms: .Some(duration), is_error: error, timestamp: 1,
     }))
 }
 
@@ -196,4 +196,54 @@ test "consecutive reads regroup during replay, resize, expand and stop at failur
     chat.invalidate()
     chat.layout(theme, 80)
     assert !flat(chat).contains("Explored") && flat(chat).contains("sample.txt")
+}
+
+test "successful completion bursts fold across plugins and reopen without losing evidence" {
+    let chat = Chat.new()
+    chat.policy = .Some(pi.previews.Policy {})
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let reports = r#"{"version":1,"kind":"completed","total":2,"failed":0,"warnings":0,"runs":[{"name":"Orion","outcome":"completed","text":"first report"},{"name":"Luna","outcome":"completed","text":"second report"}]}"#
+    let job = r#"{"task":{"id":"task-1","command":"build","name":"Compile","state":"exited","exitCode":0,"cwd":"/","startedAt":123,"logCursor":0,"droppedLogBytes":0}}"#
+    chat.message(.Custom { custom_type: "pi-subagents-completed", display: true, timestamp: 1000,
+        details: .Some(std.json.Value.parse(reports)?), content: [] })
+    chat.layout(theme, 80)
+    assert flat(chat).contains("Completed · 2 agents")
+    chat.message(.Custom { custom_type: "pi-background-task-finished", display: true, timestamp: 1300,
+        details: .Some(std.json.Value.parse(job)?), content: [] })
+    chat.layout(theme, 80)
+    assert flat(chat).contains("Completed · 2 agents and 1 task")
+    assert !flat(chat).contains("Orion")
+    assert chat.toggle_at(1)
+    chat.layout(theme, 80)
+    assert flat(chat).contains("Orion") && flat(chat).contains("Compile")
+    assert chat.toggle_at(1)
+    chat.message(.Custom { custom_type: "pi-background-task-finished", display: true, timestamp: 1400,
+        details: .Some(std.json.Value.parse(job.replace("Code\":0", "Code\":1").replace("Compile", "Broken"))?), content: [] })
+    chat.message(.Custom { custom_type: "pi-subagents-completed", display: true, timestamp: 1500,
+        details: .Some(std.json.Value.parse(reports.replace("warnings\":0", "warnings\":1"))?), content: [] })
+    chat.message(.Custom { custom_type: "pi-background-task-finished", display: true, timestamp: 1800,
+        details: .Some(std.json.Value.parse(job)?), content: [] })
+    chat.message(.Custom { custom_type: "pi-subagents-completed", display: true, timestamp: 5000,
+        details: .Some(std.json.Value.parse(reports)?), content: [] })
+    chat.layout(theme, 80)
+    assert flat(chat).contains("Broken") && flat(chat).contains("Compile")
+    assert chat.items[3].group.is_empty()
+    assert chat.group_end(4) == 5
+    assert flat(chat).contains("Completed · 2 agents")
+}
+
+test "brief calls omit times and tools keep a single gap from the next turn" {
+    let chat = Chat.new()
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let policy = pi.previews.Policy {}
+    policy.settings.tool_call_timing = true
+    policy.settings.tool_call_background = "on"
+    chat.policy = .Some(move policy)
+    add_preview(mut chat, "read", r#"{"path":"first"}"#, "content", false, "{}", 0)?
+    add_preview(mut chat, "read", r#"{"path":"second"}"#, "more")?
+    chat.note("next")
+    chat.layout(theme, 90)
+    assert !flat(chat).contains("0ms") && flat(chat).contains("147ms")
+    assert !plain(chat.rows[chat.offsets[1]]).trim().is_empty()
+    assert chat.rows[chat.offsets[2]].is_empty()
 }

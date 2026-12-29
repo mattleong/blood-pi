@@ -46,7 +46,7 @@ class Restart(Harness):
             build = re.search(rb"build ([a-f0-9]{12})", terminal.CONTROL.sub(b"", tty.log))[1].decode()
             for _ in range(2):
                 tty.send("/restart\r")
-                tty.wait("Restarted · blood pi 0.0.1 · build " + build)
+                tty.wait("Restarted · Session restored · build " + build)
                 self.assert_consumed()
                 self.assertFalse(list(self.agent.rglob("*.jsonl")))
             tty.send("first prompt\r")
@@ -54,6 +54,24 @@ class Restart(Harness):
         self.assertNotIn("tools", self.requests[-1][2])
         session, = self.agent.rglob("*.jsonl")
         self.assertEqual(json.loads(session.read_text().splitlines()[0])["id"], "chosen-id")
+
+    def test_success_expires_and_failure_survives_redraw(self):
+        with self.terminal("--no-session") as tty:
+            tty.send("/restart\r")
+            tty.wait("Session restored")
+            settle(tty, 3.25)
+            tty.resize(78, 26)
+            tty.wait_editor()
+            self.assertNotIn(b"Session restored", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+        target = self.dir / "temporary-bpi"
+        deploy(BIN, target)
+        with patch.object(terminal, "BIN", target), self.terminal("--no-session") as tty:
+            target.unlink()
+            tty.send("/restart\r")
+            tty.wait("Restart cancelled")
+            settle(tty, 3.25)
+            tty.resize(78, 26)
+            tty.wait("Restart cancelled")
 
     def test_new_session_retains_running_build_and_restart_target(self):
         with self.terminal("--dev", "--no-session") as tty:
@@ -185,7 +203,7 @@ class Restart(Harness):
             bad.chmod(0o755)
             os.replace(bad, target)
             settle(tty)
-            self.assertNotIn(b"New build available", tty.log)
+            self.assertNotIn(b"Update ready", tty.log)
             tty.send("/restart\r")
             tty.wait("Restart cancelled")
             self.assertFalse((self.cwd / "ran-partial").exists())
@@ -199,6 +217,27 @@ class Restart(Harness):
             self.assert_consumed()
 
     @unittest.skipUnless(SECOND, "set BPI_RESTART_BINARY to a second compatible build")
+    def test_narrow_build_offer_keeps_the_draft_and_exposes_actions_on_focus(self):
+        target = self.dir / "bpi"
+        deploy(BIN, target)
+        with patch.object(terminal, "BIN", target), self.terminal("--dev", "--no-session", columns=38) as tty:
+            tty.send("keep draft")
+            tty.wait("keep draft")
+            deploy(SECOND, target)
+            tty.wait("Update ready")
+            tty.wait("F4 review")
+            tty.send(F4)
+            tty.wait("› Restart")
+            tty.send("h")
+            tty.wait("› Dismiss")
+            tty.send("\r")
+            tty.send(" intact")
+            tty.wait("keep draft intact")
+            tty.send("\x15")
+            tty.wait_editor()
+        self.assertFalse(self.requests)
+
+    @unittest.skipUnless(SECOND, "set BPI_RESTART_BINARY to a second compatible build")
     def test_dev_swap_and_controls(self):
         target = self.dir / "bpi"
         deploy(BIN, target)
@@ -206,17 +245,17 @@ class Restart(Harness):
             tty.send("still editing")
             tty.wait("still editing")
             deploy(SECOND, target)
-            tty.wait("New build available")
+            tty.wait("Update ready")
             tty.send(F4 + "l\r")
             tty.wait("F4 review")
             tty.send(F4)
             tty.wait("Restart now")
-            tty.send(click(42, row_of(tty, "Restart now", history=True)))
+            tty.send(click(47, row_of(tty, "Restart now", history=True)))
             tty.wait("Restarted")
             tty.wait("still editing")
             tty.send("\x15")
             deploy(BIN, target)
-            tty.wait("New build available")
+            tty.wait("Update ready")
             tty.send(F4 + "h\r")
             settle(tty)
             self.assertNotIn(b"Restarted", tty.log[tty.start:])
@@ -255,7 +294,7 @@ class BusyRestart(Tree):
             tty.until(self.arrived.is_set, "child started")
             tty.wait("Done ✓")
             tty.send("/restart\r")
-            tty.wait("Restart when idle")
+            tty.wait("Waiting for 1 agent")
             self.assertNotIn(b"Restarted", tty.log)
             self.release.set()
             tty.wait("Restarted")
@@ -268,11 +307,11 @@ class BusyRestart(Tree):
             tty.send("background\r")
             tty.wait("Done ✓")
             tty.send("/restart\r")
-            tty.wait("Restart when idle")
+            tty.wait("Waiting for 1 task")
             tty.send(F4)
             tty.wait_editor()
             tty.send("/restart\r")
-            tty.wait("Restart when idle")
+            tty.wait("Waiting for 1 task")
             self.assertNotIn(b"Restarted", tty.log)
             (self.cwd / "finish").touch()
             tty.wait("Restarted")

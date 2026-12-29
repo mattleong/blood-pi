@@ -20,25 +20,68 @@ priv fn group_key(e: pi.previews.Entry, body: str) -> str {
     key
 }
 
+/// Fold only verified successes. Keep incomplete records, errors, truncated
+/// evidence and warnings visible without a click, including on replay.
+priv fn successful_completion(e: pi.previews.Entry) -> bool {
+    if e.name == "pi-background-task-finished" {
+        let box = e.task ?? return false
+        let .Notice(notice) = box.view() else { return false }
+        let task = notice.task
+        return task.state == .Exited && task.exit_code == .Some(0) && task.dropped_log_bytes == 0 &&
+            task.error.is_empty() && task.signal.is_empty() && task.failure_cause.is_empty()
+    }
+    if e.name != "pi-subagents-completed" { return false }
+    let d = e.details
+    if pi.wire.count(d, "version") != 1 || pi.wire.text(d, "kind") != "completed" ||
+        pi.wire.count(d, "failed", 1) != 0 || pi.wire.count(d, "warnings", 1) != 0 { return false }
+    let .Some(.List { items }) = d.get_view("runs") else { return false }
+    if items.len() == 0 || items.len() != pi.wire.count(d, "total") || items.len() > 12 { return false }
+    for i in 0..items.len() {
+        let run = items[i]
+        if pi.wire.text(run, "outcome") != "completed" || pi.wire.flag(run, "textCut") { return false }
+        if run.get_view("warnings") is .Some(.List { items: issues }) && issues.len() != 0 { return false }
+    }
+    true
+}
+
+pub fn Chat.joins(chat: Chat, i: u64) -> bool {
+    let item = chat.items[i]
+    let previous = chat.items[i - 1]
+    if item.group.is_empty() || item.group != previous.group { return false }
+    if item.group != "completed" { return true }
+    item.completed_at >= previous.completed_at && item.completed_at - previous.completed_at <= 1000
+}
+
+pub fn Chat.grouped(chat: Chat, start: u64, end: u64) -> bool {
+    if chat.items[start].group != "completed" { return end - start >= 3 }
+    if end - start >= 2 { return true }
+    // The supervisor can already deliver several receipts in one message.
+    let card = chat.items[start].card ?? return false
+    let native = card.native ?? return false
+    pi.wire.count(native.view().details, "total") > 1
+}
+
 /// A changed result can split a run or join two previously distinct runs.
 /// Rewind just that run in the incremental row cache.
 pub fn Chat.group_start(chat: Chat, index: u64) -> u64 {
     if !chat.group_tools || index >= chat.items.len() || chat.items[index].group.is_empty() { return index }
     let start = index
-    while start > 0 && chat.items[start - 1].group == chat.items[index].group { start -= 1 }
+    while start > 0 && chat.joins(start) { start -= 1 }
     start
 }
 
 pub fn Chat.group_end(chat: Chat, index: u64) -> u64 {
     let end = index + 1
     if !chat.group_tools || chat.items[index].group.is_empty() { return end }
-    while end < chat.items.len() && chat.items[end].group == chat.items[index].group { end += 1 }
+    while end < chat.items.len() && chat.joins(end) { end += 1 }
     end
 }
 
 pub fn Chat.group_header(mut chat: Chat, start: u64, end: u64, open: bool, theme: Theme, cells: u64) {
     let key = chat.items[start].group
     let count = end - start
+    let agents: u64 = 0
+    let tasks: u64 = 0
     let reads: u64 = 0
     let listings: u64 = 0
     let searches: u64 = 0
@@ -54,6 +97,8 @@ pub fn Chat.group_header(mut chat: Chat, start: u64, end: u64, open: bool, theme
         let entry = box.view()
         if card.duration is .Some(ms) && ms <= std.u64.MAX - duration { duration += ms } else { timed = false }
         match entry.renderer {
+            .Agent => agents += pi.wire.count(entry.details, "total"),
+            .Task => tasks += 1,
             .Read => reads += 1,
             .List => listings += 1,
             .Find | .Grep => searches += 1,
@@ -76,13 +121,18 @@ pub fn Chat.group_header(mut chat: Chat, start: u64, end: u64, open: bool, theme
         if searches > 0 { facts.push(if searches == 1 { "1 search" } else { "$searches searches" }) }
         if listings > 0 { facts.push(if listings == 1 { "1 listing" } else { "$listings listings" }) }
         ("Explored", std.text.join(facts, " · "))
+    } else if key == "completed" {
+        let facts: Vec<str> = []
+        if agents > 0 { facts.push(pi.previews.counted(agents, "agent")) }
+        if tasks > 0 { facts.push(pi.previews.counted(tasks, "task")) }
+        ("Completed", std.text.join(facts, " and "))
     } else if key == "changes" {
         let noun = if files.len() == 1 { "file" } else { "files" }
         ("Edited ${files.len()} $noun", "$count operations")
     } else if remote { ("$count MCP results", line(pi.plugins.redact(key[4..]))) }
     else { ("$count CodeMode runs", "$nested calls") }
-    let duration_text = if timed && duration > 0 { " · ${pi.previews.milliseconds(duration)} total" } else { "" }
-    let hint = if open || chat.expand_key.is_empty() { "" } else { "  ${chat.expand_key} expand" }
+    let duration_text = if timed && duration >= pi.previews.TIMING_THRESHOLD { " · ${pi.previews.milliseconds(duration)} total" } else { "" }
+    let key_hint = if open { "" } else { binding_hint(chat.expand_key) }
     let marker = if open { "▾" } else { "▸" }
     let head = if remote { "•" } else { "✓" }
     chat.rows.push("")
@@ -99,7 +149,10 @@ pub fn Chat.group_header(mut chat: Chat, start: u64, end: u64, open: bool, theme
     }
     let total = width(row.text) + width(duration_text)
     if total <= cells { row.add(duration_text, "muted") }
-    if total + width(hint) <= cells { row.add(hint, "dim") }
+    if !key_hint.is_empty() && total + width(key_hint) + 9 <= cells {
+        row.add("  $key_hint", "accent")
+        row.add(" expand", "muted")
+    }
     chat.rows.push(row.clipped(theme, cells))
     if !open {
         for i in 0..std.num.min(files.len(), 4) {

@@ -1,6 +1,16 @@
 namespace pi.tui
 
+/// The first visible bubble survives edits to earlier rows. Remember the
+/// absolute position too, so intentional scrolling always wins on redraw.
+@derive(Copy)
+priv struct ReadingPosition {
+    priv top: u64,
+    priv item: u64,
+    priv line: u64,
+}
+
 pub struct Viewport {
+    priv reading: Option<ReadingPosition> = .None,
     pub height: u64 = 0,
     pub top: u64 = 0,
     priv total: u64 = 0,
@@ -129,27 +139,91 @@ pub fn Viewport.row(v: Viewport, chat: Chat, index: u64) -> str from {} {
     chat.rows[offset].clone()
 }
 
+priv fn Viewport.restore_reading(mut v: Viewport, chat: Chat) {
+    if v.follow { v.top = v.limit(); return }
+    if v.reading is .Some(pos) && pos.top == v.top && pos.item < chat.offsets.len() {
+        let i = pos.item
+        let first = chat.offsets[i]
+        let end = if i + 1 < chat.offsets.len() { chat.offsets[i + 1] } else { chat.rows.len() }
+        if first < end {
+            v.top = v.header.len() + std.num.min(first + pos.line, end - 1)
+        } else {
+            // A collapsed group has no rows for its hidden members.
+            v.top = v.header.len() + chat.offsets[chat.group_start(i)]
+        }
+    }
+    v.top = std.num.min(v.top, v.limit())
+}
+
+priv fn Viewport.remember_reading(mut v: Viewport, chat: Chat) {
+    v.reading = .None
+    if v.follow || v.top < v.header.len() { return }
+    let row = v.top - v.header.len()
+    let item = chat.owner_at(row) ?? return
+    v.reading = .Some(.{ top: v.top, item, line: row - chat.offsets[item] })
+}
+
 pub fn Viewport.render(mut v: Viewport, mut chat: Chat, move header: Vec<str>, theme: Theme, size: Size, mode: str) -> Vec<str> {
     v.header = move header
     v.total = v.header.len() + chat.rows.len() + 1
     v.columns = size.columns
-    v.height = size.rows
-    v.top = if v.follow { v.limit() } else { std.num.min(v.top, v.limit()) }
+    // Reserve a separate row. A floating label can obscure the very line
+    // being read when a transient notice changes the viewport height.
+    let jump = !v.follow && size.rows >= 2 && v.total > size.rows && !chat.recovery.focused() && !v.searching()
+    v.height = if jump { size.rows - 1 } else { size.rows }
+    v.restore_reading(chat)
     v.reveal(chat)
     v.reveal_issue(mut chat.recovery)
+    v.remember_reading(chat)
     let rows: Vec<str> = []
-    for i in 0..size.rows { rows.push(v.row(chat, v.top + i)) }
+    for i in 0..v.height { rows.push(v.row(chat, v.top + i)) }
     v.mark(mut rows)
     if v.selection.selected is .Some(area) {
         for i in 0..v.height { mark_range(mut rows[i], v.top + i, area, v.columns, REVERSE) }
     }
     draw_bar(v, mode, theme, mut rows)
     v.jump = .None
-    if !v.follow && size.rows >= 2 && !chat.recovery.focused() {
+    if jump {
         let label = clip(" ↓ Jump to latest message · Ctrl+End ", size.columns)
         let center = (size.columns - width(label)) / 2
-        stamp(mut rows[size.rows - 2], size.columns, center, theme.paint("accent", label))
+        rows.push("${std.text.repeat(" ", center)}${theme.paint("accent", label)}")
         v.jump = .Some(Span { start: center, end: center + width(label) })
     }
     rows
+}
+
+test "reading follows the same bubble across earlier reflow, notifications and appends" {
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let chat = Chat.new()
+    chat.note("first")
+    chat.note("anchor")
+    for _ in 0..8 { chat.note("later") }
+    chat.layout(theme, 60)
+    let view = Viewport.new()
+    let area = Size { columns: 60, rows: 5 }
+    let _ = view.render(mut chat, [], theme, area, "never")
+    view.scroll(true, view.top - chat.offsets[1] - 1)
+    let original = view.render(mut chat, [], theme, area, "never")
+    assert plain(original[0]).contains("anchor")
+    chat.invalidate(0)
+    chat.items[0].body = "first\nexpanded\nmore"
+    chat.note("incoming event")
+    chat.layout(theme, 60)
+    let smaller = view.render(mut chat, ["notice"], theme, Size { columns: 60, rows: 4 }, "never")
+    assert smaller[0] == original[0]
+    assert smaller.len() == 4 && view.height == 3
+    assert plain(smaller[2]).contains("later")
+    assert plain(smaller[3]).contains("Jump to latest")
+    assert !view.in_chat(3)
+    let back = view.render(mut chat, [], theme, area, "never")
+    assert back[0] == original[0]
+    view.scroll(false, 2)
+    let moved = view.render(mut chat, [], theme, area, "never")
+    assert plain(moved[0]).contains("later")
+    assert view.jump_at(30, 4)
+    assert view.follow
+    chat.note("newest")
+    chat.layout(theme, 60)
+    let last = view.render(mut chat, [], theme, area, "never")
+    assert last.any({ row => plain(row).contains("newest") })
 }

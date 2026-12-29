@@ -132,9 +132,9 @@ class Trust(Harness):
         with self.terminal("--no-session", model="", columns=57, rows=46, ready=self.prompt) as tty:
             tty.wait("project")
             tty.send("\x1b[B")
-            tty.wait("→ Trust parent folder")
+            tty.wait("› Trust parent folder")
             tty.send("\x1b[B")
-            tty.wait("→ Trust (this session only)")
+            tty.wait("› Trust (this session only)")
             tty.send("\r")
             tty.wait(self.editor)
             self.check_turn(tty, True)

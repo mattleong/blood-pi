@@ -36,7 +36,7 @@ class Interface(Harness):
             tty.send("group tool")
             tty.wait("Group tool calls")
             tty.send("\r")
-            tty.wait("→ Group tool calls")
+            tty.wait("› Group tool calls")
             tty.send("\x1b")
             tty.wait("draft text")
             self.assertTrue(json.loads((self.agent / "settings.json").read_text())["groupToolCalls"])
@@ -56,7 +56,7 @@ class Interface(Harness):
             tty.send("demo-alpha\r")
             tty.wait("Model: demo-alpha")
             tty.send("/palette context\r")
-            tty.wait("→ /context")
+            tty.wait("› /context")
             tty.send("\r")
             tty.wait("Context inspector")
             tty.wait("lab/demo-alpha")
@@ -120,6 +120,30 @@ class Interface(Harness):
             tty.send("\x0f")
             tty.wait("4 reads")
         self.assertEqual(len(self.requests), 2)
+
+    def test_replayed_completion_burst_keeps_all_results_and_warnings(self):
+        runs = [dict(name=name, outcome="completed", text="No defects found.") for name in ("Orion", "Luna")]
+        receipts = dict(version=1, kind="completed", total=2, failed=0, warnings=0, runs=runs)
+        task = dict(id="job-1", name="Compile", command="build", cwd="/", state="exited",
+                    exitCode=0, startedAt=100, endedAt=200, droppedLogBytes=0, logCursor=0)
+        log = fixture(self, [
+            ("@pi-subagents-completed", {}, "private instructions", receipts),
+            ("@pi-background-task-finished", {}, "private instructions", {"task": task}),
+            ("@pi-background-task-finished", {}, "private instructions",
+             {"task": dict(task, id="job-2", name="Lint failure", exitCode=1)}),
+        ])
+        with self.terminal("--session", str(log), "--approve", ready="End of items") as tty:
+            before = log.read_bytes()
+            tty.wait("Completed · 2 agents and 1 task")
+            tty.wait("Lint failure")
+            self.assertNotIn(b"private instructions", tty.log)
+            self.assertNotIn(b"No defects found.", tty.log)
+            tty.send("\x0f")
+            tty.wait("Orion")
+            tty.wait("Compile")
+            tty.wait("No defects found.")
+        self.assertEqual(before, log.read_bytes())
+        self.assertFalse(self.requests)
 
     def test_replay_respects_warning_boundaries_and_remote_provenance(self):
         base = list(sample_calls())

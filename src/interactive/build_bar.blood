@@ -1,58 +1,72 @@
 namespace pi
 
 @derive(Eq)
-priv enum BuildNotice { Hidden, Waiting, Available { id: str } }
+priv enum BuildNotice { Hidden, Waiting { reason: str }, Available { id: str } }
 
 priv struct BuildBar {
     priv notice: BuildNotice = .Hidden,
     priv row: u64 = 0,
     priv focused: bool = false,
     priv later: bool = false,
+    priv compact: bool = false,
     priv selected: u64 = 0,
     priv hits: Vec<(u64, u64)> = [],
 }
 
+priv fn build_status(theme: tui.Theme, width: u64, text: str, hint: str) -> str {
+    let keys = theme.shortcuts(hint, width)
+    let n = tui.width(tui.plain(keys))
+    if width <= n + 3 { return theme.paint("muted", tui.clip(text, width)) }
+    let status = tui.clip(text, width - n - 2)
+    let gap = std.text.repeat(" ", width - n - tui.width(status) - 1)
+    "${theme.paint("muted", status)}$gap$keys"
+}
+
 priv fn build_row(mut bar: BuildBar, theme: tui.Theme, width: u64) -> str {
     bar.hits.clear()
-    if bar.notice == .Waiting {
-        return theme.paint("muted", tui.clip(" ◷ Restart when idle  ·  F4 cancel", width))
+    if bar.notice is .Waiting(reason) {
+        let title = if width >= tui.width(reason) + 34 { " ◷ Restart pending · $reason" }
+            else if width < tui.width(reason) + 15 && reason.starts_with("Waiting for ") { " ◷ ${reason[12..]}" }
+            else { " ◷ $reason" }
+        return build_status(theme, width, title, "F4 cancel")
     }
     let .Available(id) = bar.notice else { return "" }
-    if bar.later { return theme.paint("muted", tui.clip(" ✓ Build ready  ·  F4 review", width)) }
-    if width < 36 {
-        if !bar.focused { return theme.paint("success", tui.clip(" ✓ Build ready · F4", width)) }
-        let choices = ["Restart", "Later", "Dismiss"]
-        let label = choices[bar.selected]
-        return theme.paint("accent", tui.clip(" ‹ $label ›  h/l ↵", width))
+    bar.compact = bar.later || width < 56 && !bar.focused
+    if bar.compact { return build_status(theme, width, " ↑ Update ready", "F4 review") }
+    let labels = if width >= 56 { ["Restart now", "Later", "Dismiss"] } else { ["Restart", "Later", "Dismiss"] }
+    if width < 32 {
+        return build_status(theme, width, " › ${labels[bar.selected]}", "h/l · ↵")
     }
-    let title = if width >= 64 { " ✓ New build available" } else if width >= 51 { " ✓ Build ready" } else { " ✓" }
-    let row = theme.paint("success", title)
+    let title = if width >= 56 { " ↑ Update ready" } else { "" }
+    let row = theme.paint("accent", title)
     let x = tui.width(title)
     if width >= 80 {
         row.push(theme.paint("dim", "  $id"))
         x += id.len() + 2
     }
-    let labels = if width >= 58 { ["Restart now", "Later", "Dismiss"] } else { ["Restart", "Later", "Hide"] }
+    let hint = if !bar.focused { "F4" } else if width >= 96 { "h/l move · Enter select · Esc back" }
+        else if width >= 68 { "h/l · ↵ select" } else { "h/l" }
+    let used = tui.width(hint) + 2
+    for label in labels { used += tui.width(label) + 3 }
+    if x + used < width {
+        row.push(std.text.repeat(" ", width - x - used))
+        x = width - used
+    }
     for i in 0..labels.len() {
         let selected = bar.focused && bar.selected == i
-        let word = if selected { "⟨${labels[i]}⟩" } else { "[${labels[i]}]" }
-        let role = if selected { "warning" } else if i == 0 { "accent" } else { "muted" }
-        let gap = if width >= 64 { "  " } else { " " }
-        let end = x + gap.len() + tui.width(word)
-        if end > width { break }
-        bar.hits.push((x + gap.len(), end))
-        row.push(gap)
-        row.push(theme.paint(role, word))
+        let text = if selected { "› ${labels[i]} " } else { "  ${labels[i]} " }
+        let end = x + tui.width(text)
+        bar.hits.push((x, end))
+        row.push(if selected { theme.choice(text) } else { theme.paint(if !bar.focused && i == 0 { "accent" } else { "muted" }, text) })
         x = end
     }
-    let hint = if bar.focused { "  h/l ↵" } else { "  F4" }
-    if x + tui.width(hint) <= width { row.push(theme.paint("dim", hint)) }
+    if x + 2 <= width { row.push(" ${theme.shortcuts(hint, width - x - 2)}") }
     row
 }
 
 priv fn build_key(mut p: Panel, input: tui.Input) -> Option<UserAction> {
     let key = input.name()
-    if p.build.notice == .Waiting {
+    if p.build.notice is .Waiting(_) {
         if key == "f4" { return .Some(.Command("cancel-restart")) }
         return .None
     }
@@ -64,7 +78,7 @@ priv fn build_key(mut p: Panel, input: tui.Input) -> Option<UserAction> {
     if input is .Mouse(event) && event.button == .Left {
         p.build.focused = false
         if p.local_row(event.y) != .Some(p.build.row) { return .None }
-        if p.build.later { p.build.later = false; return .Some(.None) }
+        if p.build.compact { p.build.later = false; p.build.focused = true; return .Some(.None) }
         p.build.selected = p.build.hits.find_index { span => event.x >= span.0 && event.x < span.1 } ?? return .Some(.None)
     } else if p.build.focused {
         match key {
@@ -82,4 +96,28 @@ priv fn build_key(mut p: Panel, input: tui.Input) -> Option<UserAction> {
         _ => p.build = BuildBar {},
     }
     .Some(.None)
+}
+
+test "update actions and wait reasons stay inside the terminal at each breakpoint" {
+    let theme = tui.Theme.load("dark", .TrueColor, false)?
+    for cells in 1..121 {
+        let bar = BuildBar { notice: .Available("0123456789ab") }
+        let offer = tui.plain(build_row(mut bar, theme, cells))
+        assert tui.width(offer) <= cells
+        if cells >= 32 { assert offer.contains("Update ready") }
+        bar.focused = true
+        for i in 0..3 {
+            bar.selected = i
+            let row = tui.plain(build_row(mut bar, theme, cells))
+            assert tui.width(row) <= cells
+            if cells >= 32 {
+                assert row.contains("› ") && bar.hits.len() == 3
+                assert bar.hits[2].1 <= cells
+            }
+        }
+        bar.notice = .Waiting("Waiting for 2 agents and 1 task")
+        let waiting = tui.plain(build_row(mut bar, theme, cells))
+        assert tui.width(waiting) <= cells
+        if cells >= 38 { assert waiting.contains("2 agents and 1 task") && waiting.contains("F4 cancel") }
+    }
 }

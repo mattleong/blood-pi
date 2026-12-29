@@ -298,7 +298,7 @@ class TerminalTests(Harness):
         self.assertEqual(before, {p: p.read_bytes() for p in self.agent.rglob("*.jsonl")})
         with self.terminal("--resume") as tty:
             tty.send('"copper hats"')
-            tty.wait("→ First")
+            tty.wait("› First")
             tty.send("\r")
             tty.wait("the copper hats")
             tty.send("new input\r")
@@ -331,7 +331,7 @@ class TerminalTests(Harness):
             tty.send("\x0e")
             tty.wait("· recent · paths")
             tty.send("re:^fixture-1$")
-            tty.wait("→ alpha")
+            tty.wait("› alpha")
             tty.send("\x12")
             tty.wait("Rename session")
             tty.send("New name\r")
@@ -463,7 +463,7 @@ class TerminalTests(Harness):
     def test_argument_suggestions(self):
         with self.terminal("--no-session") as tty:
             tty.send("/thinking hi")
-            tty.wait("→ high")
+            tty.wait("› high")
             tty.send("\t")
             tty.wait("/thinking high")
             tty.send("\r")
