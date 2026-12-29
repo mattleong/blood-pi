@@ -13,7 +13,7 @@
 ### Native features
 
 - Preview Rounded frame (default), Three columns, Side inspector or Single line in `/cosmic-ui settings`. Choose a theme in `/settings`.
-- Search with Ctrl+R. Inspect token usage and compaction with `/context`.
+- Ctrl+R finds settings and profiles. Ctrl+S saves a route. `/context` shows usage.
 - Paste images with Ctrl+V and manage previews above the draft with F2.
 - In fullscreen, click picker rows or right-click text to copy or quote it.
 - Track work, expand tools (Ctrl+O) and jump to errors in Normal mode (`[e`, `]e`).

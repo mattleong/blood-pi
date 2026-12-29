@@ -105,8 +105,8 @@ HOOKS = {
     # These calls have no Agent. Visibility is resolved by the caller or UI settings;
     # shutdown must reach subscribers even after the active plan changes.
     'pending': Hook('(ticket: u64) -> bool needs { kernel.Services }', 'ticket', 'false', plan=''),
-    'style': Hook('(mut p: Panel, cfg: Config, picker: bool) needs { Interactive } fails { Problem }',
-                  'mut p, cfg, picker', plan=''),
+    'style': Hook('(mut p: Panel, cfg: Config, picker: bool, field: str) needs { Interactive } fails { Problem }',
+                  'mut p, cfg, picker, field', plan=''),
     'reset_style': Hook('(mut p: Panel, cfg: Config) needs { Runtime }', 'mut p, cfg', plan=''),
     'probe_update': Hook('(mut p: Panel, now: u64) needs { kernel.Services }', 'mut p, now', plan=''),
     'footer_settings': Hook('(cfg: Config) -> chrome.Settings needs { std.sys.Fs, std.sys.Stdio }', 'cfg',
@@ -200,7 +200,9 @@ def load_catalog(root=PLUGINS):
             if hook not in HOOKS or not isinstance(handler, str) or not handler:
                 raise ValueError(f'{name}: invalid hook {hook}')
         for c in p.get('commands', []):
-            fields(c, 'key name description description_const run enabled during options view menu', name)
+            fields(c, 'key name description description_const run enabled during options view menu preferences edit_preference', name)
+            if ('preferences' in c) != ('edit_preference' in c):
+                raise ValueError(f'{name}: register preference rows and editor together')
             if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', c.get('name', '')):
                 raise ValueError(f'{name}: invalid command name')
             if not re.fullmatch(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*', c.get('run', '')):
@@ -398,6 +400,10 @@ def compose(catalog):
         ('command_available(command: NativeCommand, a: Agent) -> bool', 'enabled', '{}(a)', 'true' if commands else 'false'),
         ('command_timing(command: NativeCommand) -> CommandTiming', 'during', '.{}', '.Idle'),
         ('command_options(command: NativeCommand) -> Vec<plugins.Usage>', 'options', '{}()', '[]'),
+        ('command_preferences(a: Agent, command: NativeCommand, values: bool) -> Vec<tui.Choice> needs { std.sys.Fs, std.sys.Stdio }',
+         'preferences', '{}(a, values)', '[]'),
+        ('command_edit_preference(mut a: Agent, command: NativeCommand, key: str) needs { App } fails { Problem }',
+         'edit_preference', '{}(mut a, key)?', 'fail problem("This setting is no longer available.")'),
         ('plugin_view(mut a: Agent, command: NativeCommand, args: str) -> bool needs { Display, Runtime } fails { Problem }',
          'view', '{}(mut a, args)?', 'false'),
         ('command_menu(mut a: Agent, command: NativeCommand, args: str) needs { App } fails { Problem }',

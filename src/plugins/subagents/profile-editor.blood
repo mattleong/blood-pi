@@ -10,64 +10,18 @@ priv fn select_candidate_model(a: Agent, initial: str) -> Option<str> needs { Di
     let choices: Vec<tui.Choice> = [tui.Choice.item("parent", "Parent model", "Follow the caller")]
     for model in a.registry.models {
         if model.kind != .Chat || !a.registry.available.contains(model.provider) { continue }
-        choices.push(tui.Choice.item(model.key(), model.key(), model.name))
+        choices.push(tui.Choice { key: model.key(), title: model.key(), detail: model.name.clone(), tags: model.name.clone(), help: model.key() })
     }
     choices.push(tui.Choice.item("custom", "Other provider/model…"))
-    let selected = pick_option("Route to model", move choices, initial)? ?? return .None
+    let menu = tui.Menu.new(move choices, "Route to model", initial)
+    menu.vi = true
+    menu.settings = true
+    menu.instructions = [("", "/ filter"), ("tui.select.confirm", "choose"), ("tui.select.cancel", "back")]
+    let .Accept { key: selected, .. } = Display.choose(move menu)? else { return .None }
     if selected != "custom" { return .Some(selected) }
     let key = Display.ask("Provider/model", "", false)? ?? return .None
     if !agents.valid_selector(key) { fail problem("Expected provider/model.") }
     .Some(key)
-}
-
-priv fn edit_candidate(a: Agent, profile: agents.Profile, move c: agents.Candidate)
-    -> Option<agents.Candidate> needs { Display } fails { Problem } {
-    let selected = ""
-    let hint = "Esc cancels these edits"
-    loop {
-        let effort = if c.effort is .Some(e) { e.name() } else { "default" }
-        let speed = match c.speed { .Normal => "normal", .Priority => "fast", .Ultrafast => "ultrafast" }
-        let items: Vec<tui.Choice> = [
-            tui.Choice.item("model", "Model", c.model), tui.Choice.item("effort", "Effort", effort),
-            tui.Choice.item("context", "Context", c.context.name()), tui.Choice.item("access", "Write intent", c.access.name()),
-            tui.Choice.item("speed", "OpenAI tier", speed), tui.Choice.item("save", "Use this candidate"),
-        ]
-        let key = pick_option("${profile.name()} · candidate", move items, selected, hint)? ?? return .None
-        hint = "Esc cancels these edits"
-        selected = key.clone()
-        match key {
-            "model" => {
-                let selector = select_candidate_model(a, c.model)? ?? continue
-                if selector == c.model { continue }
-                let caps = agents.capabilities(a, selector)
-                let notice = c.change_model(move selector, caps)
-                if !notice.is_empty() { hint = notice }
-            },
-            "effort" => {
-                let levels: Vec<str> = ["default"]
-                if agents.capabilities(a, c.model) is .Some(caps) {
-                    for level in caps.efforts { levels.push(level.name()) }
-                }
-                c.effort = ai.Thinking.parse(pick_text("Thinking effort", levels, effort)? ?? continue)
-            },
-            "context" => {
-                let choice = pick_text("Context", ["auto", "fresh", "fork"], c.context.name())? ?? continue
-                c.context = match choice { "fresh" => .Fresh, "fork" => .Fork, _ => .Auto }
-            },
-            "access" => {
-                let choice = pick_text("Write intent", ["read-only", "writer"], c.access.name())? ?? continue
-                c.access = if choice == "writer" { .Writer } else { .ReadOnly }
-            },
-            "speed" => {
-                let choices: Vec<str> = if agents.capabilities(a, c.model) is .Some(caps) { caps.speeds() } else { ["normal"] }
-                let text = if !choices.contains(speed) { "$speed unavailable · Esc keeps the current setting" }
-                    else { "OpenAI tier" }
-                let choice = pick_text(text, choices, speed)? ?? continue
-                c.speed = match choice { "fast" => .Priority, "ultrafast" => .Ultrafast, _ => .Normal }
-            },
-            _ => return .Some(move c),
-        }
-    }
 }
 
 priv enum RouteEdit { Apply(agents.Route), Reset, Undo }
@@ -85,44 +39,143 @@ priv fn edit_profile(mut a: Agent, profile: agents.Profile) needs { App } fails 
     update_agents(mut a, move data)?
 }
 
+priv fn profile_efforts(caps: Option<agents.Capabilities>) -> Vec<str> {
+    let levels: Vec<str> = ["default"]
+    if caps is .Some(model) { for level in model.efforts { levels.push(level.name()) } }
+    levels
+}
+
+priv fn change_route_field(mut c: agents.Candidate, a: Agent, key: str, direction: i64)
+    needs { Display } fails { Problem } {
+    let caps = agents.capabilities(a, c.model)
+    let (title, choices, value): (str, Vec<str>, str) = match key {
+        "effort" => ("Thinking effort", profile_efforts(caps), if c.effort is .Some(level) { level.name() } else { "default" }),
+        "context" => ("Context", ["auto", "fresh", "fork"], c.context.name()),
+        "access" => ("Write intent", ["read-only", "writer"], c.access.name()),
+        _ => {
+            let tiers: Vec<str> = if caps is .Some(model) { model.speeds() } else { ["normal"] }
+            let speed = match c.speed { .Normal => "normal", .Priority => "fast", .Ultrafast => "ultrafast" }
+            let hint = if tiers.contains(speed) { "OpenAI tier" } else { "$speed unavailable · Esc keeps the current setting" }
+            (hint, tiers, speed)
+        },
+    }
+    let next = if direction == 0 { pick_text(title, choices, value)? ?? return }
+        else { cycle_setting(choices, value, direction) }
+    match key {
+        "effort" => c.effort = ai.Thinking.parse(next),
+        "context" => c.context = match next { "fresh" => .Fresh, "fork" => .Fork, _ => .Auto },
+        "access" => c.access = if next == "writer" { .Writer } else { .ReadOnly },
+        _ => c.speed = match next { "fast" => .Priority, "ultrafast" => .Ultrafast, _ => .Normal },
+    }
+}
+
+priv fn route_choices(a: Agent, profile: agents.Profile, route: agents.Resolved, target: str, undo: bool,
+    draft: Vec<agents.Candidate>, index: u64) -> (str, Vec<tui.Choice>) {
+    let session = target.is_empty()
+    let label = if session { "Session" } else { target.clone() }
+    let items: Vec<tui.Choice> = []
+    let current = if draft.is_empty() { "Disabled" } else if index == 0 { "Primary" } else { "Fallback $index" }
+    if draft.is_empty() && route.route is .Invalid { current = "Invalid" }
+    if draft.len() > 1 { current.push("  ${index + 1}/${draft.len()}") }
+    let changed = if route.route is .Candidates(list) { list != draft } else { !draft.is_empty() }
+    let mark = if changed { " *" } else { "" }
+    let title = "${profile.name()}$mark · $current · $label"
+    if !draft.is_empty() {
+        let c = draft[index]
+        let caps = agents.capabilities(a, c.model)
+        let model = if c.model == "parent" && caps is .Some(parent) { "Parent · ${parent.key}" } else { c.model.clone() }
+        let effort = if c.effort is .Some(level) { level.name() } else { "default" }
+        let tier = match c.speed { .Normal => "normal", .Priority => "fast", .Ultrafast => "ultrafast" }
+        let hint = if caps.is_none() { "Unavailable now. Choose another model or keep this route." }
+            else { "Choose a provider/model or follow the parent." }
+        items.push(tui.Choice { key: "model", title: "Model", detail: model, help: hint })
+        items.push(tui.Choice { key: "effort", title: "Effort", detail: effort, help: "Default uses the profile's reasoning policy." })
+        items.push(tui.Choice { key: "context", title: "Context", detail: c.context.name(), help: "Fresh starts empty. Fork inherits this branch. Auto follows the profile." })
+        items.push(tui.Choice { key: "access", title: "Write intent", detail: c.access.name(), help: "Writer allows edits. Read-only disables edit and write." })
+        items.push(tui.Choice { key: "speed", title: "OpenAI tier", detail: tier, help: "Available tiers depend on the selected model." })
+        let verb = if session { "Apply to this session" } else { "Save to $target" }
+        items.push(tui.Choice { key: "save", title: verb, role: "success", help: "Save the primary and all fallbacks together." })
+    }
+    if draft.len() < 32 { items.push(tui.Choice.item("add", if draft.is_empty() { "Add a model" } else { "Add fallback" })) }
+    if draft.len() > 1 {
+        if index > 0 { items.push(tui.Choice.item("earlier", "Move earlier")) }
+        if index + 1 < draft.len() { items.push(tui.Choice.item("later", "Move later")) }
+        items.push(tui.Choice.item("remove", "Remove this candidate"))
+    }
+    if !draft.is_empty() { items.push(tui.Choice.item("disable", "Disable this profile")) }
+    let reset = if session { "Clear this session's override" } else { "Inherit from the lower scope" }
+    items.push(tui.Choice.item("reset", reset))
+    if undo { items.push(tui.Choice.item("undo", "Undo edits from this visit")) }
+    (title, items)
+}
+
+/// One draft for the whole route. Switching candidates never commits a partial
+/// edit, and saved sets retain the same conflict checks as session overrides.
 priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, target: str, undo: bool)
     -> Option<RouteEdit> needs { Display } fails { Problem } {
-    let label = if target.is_empty() { route.source.clone() } else { target.clone() }
     let draft: Vec<agents.Candidate> = if route.route is .Candidates(choices) { choices.clone() } else { [] }
-    let selected = ""
+    let index: u64 = 0
+    let selected = "model"
+    let message = ""
     loop {
-        let items: Vec<tui.Choice> = []
-        for i in 0..draft.len() {
-            let type = if i == 0 { "Primary" } else { "Fallback $i" }
-            items.push(tui.Choice.item("$i", type, candidate_label(draft[i])))
+        let (title, items) = route_choices(a, profile, route, target, undo, draft, index)
+        let menu = tui.Menu.new(move items, title, selected)
+        menu.vi = true
+        menu.settings = true
+        menu.max_rows = 16
+        menu.status = std.mem.take(mut message)
+        menu.adjustable = ["effort", "context", "access", "speed"]
+        menu.instructions = [("tui.select.confirm", "edit")]
+        if !draft.is_empty() {
+            menu.shortcuts.push(("app.models.save", .Save))
+            menu.instructions.push(("app.models.save", "save"))
         }
-        if draft.len() < 32 { items.push(tui.Choice.item("add", if draft.is_empty() { "Add a model" } else { "Add fallback" })) }
-        let verb = if target.is_empty() { "Apply to this session" } else { "Save to $target" }
-        if !draft.is_empty() { items.push(tui.Choice.item("save", verb)) }
-        items.push(tui.Choice.item("disable", "Disable this profile"))
-        let reset = if target.is_empty() { "Clear this session's override" } else { "Inherit from the lower scope" }
-        items.push(tui.Choice.item("reset", reset))
-        if undo { items.push(tui.Choice.item("undo", "Undo edits from this visit")) }
-        let key = pick_option("${profile.name()} · $label", move items, selected, "Enter edit · Esc cancel")? ?? return .None
+        if draft.len() > 1 {
+            menu.tabs = true
+            menu.instructions.push(("tui.input.tab", "switch"))
+            menu.shortcuts.push(("app.models.reorderUp", .Earlier))
+            menu.shortcuts.push(("app.models.reorderDown", .Later))
+        }
+        menu.instructions.push(("", "/ find"))
+        menu.instructions.push(("tui.select.cancel", "cancel"))
+        let direction: i64 = 0
+        let key = match Display.choose(move menu)? {
+            .Accept { key, .. } => key,
+            .Shortcut("tab") => { index = (index + 1) % draft.len(); selected = "model"; continue },
+            .Run { op: .Save, .. } => "save",
+            .Run { op: .Earlier, .. } => "earlier",
+            .Run { op: .Later, .. } => "later",
+            .Run { key, op, .. } => { direction = if op == .Previous { -1 } else { 1 }; key },
+            _ => return .None,
+        }
         selected = key.clone()
-        if key == "save" { return .Some(.Apply(.Candidates(move draft))) }
-        if key == "disable" { return .Some(.Apply(.Disabled)) }
-        if key == "reset" { return .Some(.Reset) }
-        if key == "undo" { return .Some(.Undo) }
-        if key == "add" {
-            if edit_candidate(a, profile, agents.Candidate.builtin(profile))? is .Some(item) { draft.push(item.clone()) }
-            continue
-        }
-        let i = std.num.parse_u64(key) ?? continue
-        if i >= draft.len() { continue }
-        let options: Vec<str> = ["Edit", "Remove"]
-        if i > 0 { options.push("Move earlier") }
-        if i + 1 < draft.len() { options.push("Move later") }
-        match pick_text("Candidate ${i + 1}", options)? ?? continue {
-            "Edit" => draft[i] = edit_candidate(a, profile, draft[i].clone())? ?? continue,
-            "Move earlier" => draft.swap(i, i - 1),
-            "Move later" => draft.swap(i, i + 1),
-            _ => { let _ = draft.remove(i) ?? continue },
+        match key {
+            "save" => return .Some(.Apply(.Candidates(move draft))),
+            "disable" => return .Some(.Apply(.Disabled)),
+            "reset" => return .Some(.Reset),
+            "undo" => return .Some(.Undo),
+            "add" | "model" => {
+                let adding = key == "add"
+                let initial = if adding { "parent" } else { draft[index].model.clone() }
+                let selector = select_candidate_model(a, initial) catch { err => { message = err.message; continue } } ?? continue
+                if adding { index = draft.len(); draft.push(agents.Candidate.builtin(profile)) }
+                selected = "model"
+                if selector != initial {
+                    let caps = agents.capabilities(a, selector)
+                    message = draft[index].change_model(move selector, caps)
+                }
+            },
+            "earlier" | "later" => {
+                if key == "earlier" && index > 0 { draft.swap(index, index - 1); index -= 1 }
+                if key == "later" && index + 1 < draft.len() { draft.swap(index, index + 1); index += 1 }
+                selected = "model"
+            },
+            "remove" => {
+                let _ = draft.remove(index) ?? continue
+                index = std.num.min(index, draft.len() - 1)
+                selected = "model"
+            },
+            _ => change_route_field(mut draft[index], a, key, direction)?,
         }
     }
 }

@@ -4,7 +4,8 @@ priv fn agent_settings_menu(mut a: Agent) needs { App } fails { Problem } {
     let fields = agents.fields()
     let scope = "session"
     let selected = ""
-    let hint = "Enter edit · / search · Esc done"
+    let hint = ""
+    let query = ""
     loop {
         let p = a.native.slots.agents.policy ?? fail problem("Check pi-subagents.json.")
         let active = p.effective()
@@ -24,26 +25,98 @@ priv fn agent_settings_menu(mut a: Agent) needs { App } fails { Problem } {
             choices.push(.{ key: field.key.clone(), title: field.label.clone(), detail, help: field.help.clone(), tags: field.key.clone() })
         }
         choices.push(tui.Choice.item("scope", "Save changes in", scope))
-        let key = pick_option("Subagents settings · $scope", move choices, selected, hint)? ?? break
-        selected = key.clone()
-        if key == "scope" {
+        choices.push(tui.Choice.item("profiles", "Subagent profiles", p.badge()))
+        let menu = tui.Menu.new(move choices, "Subagents settings · $scope")
+        menu.vi = true
+        menu.settings = true
+        menu.tabs = true
+        menu.status = hint.clone()
+        menu.instructions = [("tui.select.confirm", "edit"), ("tui.input.tab", "scope"), ("", "/ search"), ("tui.select.cancel", "done")]
+        menu.restore(query, selected)
+        match Display.choose(move menu)? {
+            .Shortcut("tab") => { scope = next_agent_scope(a.config, scope); hint = ""; continue },
+            .Accept { key, query: filter } => { selected = key; query = filter },
+            _ => break,
+        }
+        if selected == "profiles" { agent_profiles_menu(mut a, "")?; continue }
+        if selected == "scope" {
             let scopes: Vec<str> = ["session", "global"]
             if a.config.trusted { scopes.push("project") }
             scope = pick_text("Where to save preferences", scopes, scope)? ?? continue
+            hint = ""
             continue
         }
-        let index = fields.find_index { f => f.key == key } ?? continue
+        hint = edit_agent_field(mut a, selected, scope) catch { e => e.message }
+    }
+}
+
+priv fn next_agent_scope(cfg: Config, scope: str) -> str {
+    match scope { "session" => "global", "global" if cfg.trusted => "project", _ => "session" }
+}
+
+priv fn edit_agent_field(mut a: Agent, key: str, initial: str) -> str needs { App } fails { Problem } {
+    let fields = agents.fields()
+    let index = fields.find_index { f => f.key == key } ?? return ""
+    let scope = agent_scope(a.config, initial, key)
+    let name = if key == "writerWorkspace" { "writerWorkspaceMode" } else { key.clone() }
+    loop {
+        let p = a.native.slots.agents.policy ?? fail problem("Check pi-subagents.json.")
+        let active = p.effective()
+        let user = agents.Policy.from_documents(agents.sheet(a.config.paths.global(agents.FILE)), .Null).effective()
         let target = agent_scope(a.config, scope, key)
         verify_agent_scope(a, target)?
         let expected: Option<agents.Document> = if target == "session" { .None } else { .Some(agents.Document.read(agents.path(a.config, target)?)?) }
         let data = if expected is .Some(doc) { doc.data.clone() } else { agents.latest(a.session) }
-        let name = if key == "writerWorkspace" { "writerWorkspaceMode" } else { key.clone() }
         let current = if key.starts_with("max") { wire.field(wire.field(data, "nesting"), name) } else { wire.field(data, name) }
         let fallback = if target == "session" && a.native.slots.agents.base_policy is .Some(base) { base.effective() }
             else if target == "global" { agents.Policy {}.effective() }
             else if target == "project" { user.clone() } else { active.clone() }
-        let value = setting_input(fields[index], current, wire.field(fallback, key))? ?? continue
-        hint = agent_setting(mut a, scope, fields[index], value, expected) catch { e => e.message }
+        let tabs = a.config.trusted || !(key is "sessionHost" | "writerWorkspace")
+        let input = scoped_input(fields[index], current, wire.field(fallback, key), target, tabs)? ?? return ""
+        let .Value(value) = move input else {
+            scope = next_agent_scope(a.config, scope)
+            if scope == "session" && key is "sessionHost" | "writerWorkspace" { scope = "global" }
+            continue
+        }
+        return agent_setting(mut a, scope, fields[index], value, expected)?
+    }
+}
+
+priv fn agent_preference_rows(a: Agent, values: bool) -> Vec<tui.Choice> needs { std.sys.Fs } {
+    let p = a.native.slots.agents.policy ?? return []
+    let sets = saved_set_rows(a)
+    sets.retain { item => !item.key.ends_with(" /clear") }
+    let count = if !values { "" } else if sets.len() == 1 { "1 set" } else { "${sets.len()} sets" }
+    let rows: Vec<tui.Choice> = [
+        preference_row(tui.Choice.item("profiles", "Subagent profiles", p.badge()), "Subagents", "Edit session routes, fallbacks and saved sets."),
+        preference_row(tui.Choice.item("saved", "Saved profiles", count), "Subagents", "Use, edit or copy a saved profile set."),
+    ]
+    for profile in move agents.profiles() {
+        let name = profile.name()
+        let item = profile_row(profile, p.resolve(profile), p.changed.contains(name))
+        rows.push(preference_row(tui.Choice.item("profiles $name", "Profile · $name", if values { item.detail.clone() } else { "" }), "Subagents", item.help))
+    }
+    for item in move sets {
+        rows.push(preference_row(tui.Choice.item("set ${item.key}", "Set · ${item.title}", item.detail), "Saved profiles", item.help))
+    }
+    let data = p.effective()
+    for field in move agents.fields() {
+        let value = if values { field.show(wire.field(data, field.key)) } else { "" }
+        rows.push(preference_row(tui.Choice.item(field.key, field.label, value), "Subagents", field.help))
+    }
+    rows
+}
+
+priv fn edit_agent_preference(mut a: Agent, key: str) needs { App } fails { Problem } {
+    let (verb, profile) = split_word(key)
+    match verb {
+        "profiles" => agent_profiles_menu(mut a, profile)?,
+        "saved" => manage_saved_sets(mut a)?,
+        "set" => saved_set_editor(mut a, profile)?,
+        _ => {
+            let text = edit_agent_field(mut a, key, "session")?
+            if !text.is_empty() { notice(text)? }
+        },
     }
 }
 

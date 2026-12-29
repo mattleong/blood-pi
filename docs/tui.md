@@ -100,9 +100,18 @@ In searchable pickers, type to filter, use ↑ and ↓ to move, and Page Up or P
 
 In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
-Press Ctrl+R (`app.palette`) or type `/palette`. Type a few letters, move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`. Selecting a setting focuses its row in Settings. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The five most recent selections appear first when you open the palette again in this process. Use `/resume` to search saved sessions.
+Press Ctrl+R (`app.palette`) or type `/palette`. Type a few letters, move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`. Selecting a core setting focuses its row in Settings. Search for a subagent role, saved set or plugin setting to open its editor directly. Exact command names come first. For example, `context` selects `/context` and `footer context` finds the footer setting. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The five most recent selections appear first when you open the palette again in this process. Use `/resume` to search saved sessions.
 
 The palette and inspector can open while a response streams. Commands and setting or model changes selected through the palette wait for the turn to finish. The inspector opens immediately.
+
+## Change a setting
+
+Type `/settings` to browse, or include a search such as `/settings max depth`. The list includes individual settings from enabled plugins, subagent roles and saved profile sets. Tab opens the section picker. Choose **All** to return to the full list.
+
+- Press `/` to start a new search. Spaces work inside a query. Use the arrow keys to pick a match and Enter to edit it. Returning from an editor keeps your filter and selection.
+- While browsing, use `j` and `k` to move. Where the shortcut bar shows **h/l change**, use `h` and `l` or ← and → to cycle values. Core settings save immediately. Enter or Space toggles a switch or opens the available choices.
+- Check the save destination in a scoped editor. Tab changes the destination where offered. For [subagent profiles](cosmic.md#edit-subagent-profiles), save the primary and fallbacks together with Ctrl+S.
+- Esc leaves search before closing the menu. Press `q` while browsing to go back.
 
 ## Use Vim keys
 
@@ -119,7 +128,7 @@ In fullscreen chat or a subagent conversation, press Alt+N or F3 (`app.navigatio
 | `/` | Find in the transcript. Esc closes search first |
 | `i`, Esc or `q` | Return to editing |
 
-In the command palette and searchable lists, Alt+N or F3 switches between typing and navigation without clearing the filter. In navigation, use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `/` or `i` to edit the filter, Enter or `l` to select, and `h` or `q` to go back. A confirmation still requires the confirm key. In the tree and session picker, leave navigation before using editing shortcuts such as Ctrl+D to delete a session.
+In the command palette and searchable lists, Alt+N or F3 switches between typing and navigation without clearing the filter. In navigation, use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `i` to edit the filter, Enter to select and `q` to go back. In Settings, `/` starts a fresh filter and `h` and `l` adjust values where indicated. In other lists, `l` selects and `h` goes back. A confirmation still requires the confirm key. In the tree and session picker, leave navigation before using editing shortcuts such as Ctrl+D to delete a session.
 
 ## Recover from errors
 

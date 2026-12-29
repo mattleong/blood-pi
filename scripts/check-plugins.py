@@ -25,6 +25,7 @@ def check_bad_manifests():
             ('"commands":[{"nmae":"probe"}]', 'unknown fields'),
             ('"commands":[{"name":"probe command"}]', 'invalid command name'),
             ('"commands":[{"name":"probe","description":"Probe"}]', 'command handler'),
+            ('"commands":[{"name":"probe","description":"Probe","run":"run","preferences":"rows"}]', 'register preference rows'),
             ('"capabilities":["Typo"]', 'unknown capability'),
             ('"ports":["unavailable"]', 'unknown port'),
             ('"tools":[{"names":["probe"],"matches":"matches"}]', 'specify names'),

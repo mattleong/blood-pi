@@ -86,12 +86,20 @@ priv fn notice_choices(mut a: Agent, section: str) needs { App } fails { Problem
     }
 }
 
-priv fn change_preference(mut a: Agent, item: Preference, current: str) needs { App } fails { Problem } {
+priv fn cycle_setting(choices: Vec<str>, current: str, direction: i64) -> str {
+    let i = choices.find_index { v => v == current } ?? return choices[0].clone()
+    let step = if direction < 0 { choices.len() - 1 } else { 1 }
+    choices[(i + step) % choices.len()].clone()
+}
+
+priv fn change_preference(mut a: Agent, item: Preference, current: str, direction: i64) needs { App } fails { Problem } {
     if item.path == "theme" {
         let names = tui.theme_names()
         for name in move a.library.names(.Theme) { if !names.contains(name) { names.push(move name) } }
         let choices = [tui.Choice.item(n, n, tui.theme_description(n)) for n in names]
         let menu = tui.Menu.new(move choices, "Theme", current)
+        menu.vi = true
+        menu.settings = true
         let .Accept { key, .. } = Display.choose(move menu)? else { return }
         let choice = theme_choice(a.library, key)
         if !choice.error.is_empty() { fail problem(choice.error) }
@@ -105,44 +113,103 @@ priv fn change_preference(mut a: Agent, item: Preference, current: str) needs { 
         let selection = a.registry.select(key)?
         let levels = a.registry.models[selection.index].levels()
         let choices = [tui.Choice.item(l.name(), l.name()) for l in levels]
-        let .Accept { key: level, .. } = Display.choose(tui.Menu.new(move choices, key))? else { return }
+        let menu = tui.Menu.new(move choices, key)
+        menu.vi = true
+        menu.settings = true
+        let .Accept { key: level, .. } = Display.choose(move menu)? else { return }
         save_setting(mut a, "modelThinkingLevels.$key", .Str(level.clone()))?
         if a.selected == .Some(selection.index) { choose_thinking(mut a, level)? }
         return
     }
     if item.path is "warnings" | "notices" { notice_choices(mut a, item.path)?; return }
     if item.values.is_empty() { return }
-    let selected = item.values.find_index { v => v == current } ?? 0
-    let next = item.values[(selected + 1) % item.values.len()]
+    let next = if direction == 0 && item.values.len() > 2 {
+        pick_text(item.title, item.values, current)? ?? return
+    } else { cycle_setting(item.values, current, direction) }
     let value = std.json.Value.parse(next) ?? wire.string(next)
     save_setting(mut a, item.path, move value)?
 }
 
-priv fn settings_menu(mut a: Agent, initial: str = "") needs { App } fails { Problem } {
+priv fn preference_section(path: str) -> str {
+    match path {
+        "modelThinkingLevels" | "cacheWarming" | "transport" | "httpIdleTimeoutMs" | "hideThinkingBlock" => "Models",
+        "theme" | "reducedMotion" | "groupToolCalls" | "tuiMode" | "editorPaddingX" | "outputPad" |
+            "showHardwareCursor" | "autocompleteMaxVisible" => "Interface",
+        _ if path.starts_with("images.") || path is "terminal.images" | "terminal.showImages" | "terminal.imageWidthCells" => "Images",
+        _ if path.starts_with("terminal.") || path.starts_with("fullscreen") || path.starts_with("markdown.") => "Interface",
+        _ => "General",
+    }
+}
+
+priv fn pick_section(sections: Vec<str>, current: str) -> Option<str> needs { Display } fails { Problem } {
+    let rows = [tui.Choice.item(section, section) for section in sections]
+    let menu = tui.Menu.new(move rows, "Settings · Choose section", current)
+    menu.vi = true
+    menu.settings = true
+    menu.max_rows = 16
+    let .Accept { key, .. } = Display.choose(move menu)? else { return .None }
+    .Some(key)
+}
+
+/// Keep frequently used destinations in reach without a separate category
+/// picker. The links are contributed only by enabled native commands.
+priv fn settings_menu(mut a: Agent, initial: str = "", filter: str = "") needs { App } fails { Problem } {
     let items = preferences()
     let selected = initial.clone()
-    let search = ""
+    let search = filter.trim()
+    let section = "All"
+    let message = ""
     loop {
         let values = wire.value(a.config.effective)
         let rows: Vec<tui.Choice> = []
+        let adjustable: Vec<str> = []
         for item in items {
             let v = setting_value(values, item.path)
             let text = if v.is_object() { "…" } else { v.as_str() ?? v.encode() }
-            rows.push(tui.Choice { key: item.path.clone(), title: item.title.clone(), detail: text, help: item.help.clone() })
+            rows.push(preference_row(tui.Choice.item(item.path, item.title, text), preference_section(item.path), item.help))
+            if !item.values.is_empty() && item.path != "defaultProjectTrust" { adjustable.push(item.path.clone()) }
         }
-        let menu = tui.Menu.new(move rows, "Settings", selected)
+        rows.append_move(preference_links(a, true))
+        let first: Vec<str> = ["compaction.enabled", "@subagents profiles", "@subagents saved", "theme", "@cosmic-ui layout",
+            "groupToolCalls", "reducedMotion", "modelThinkingLevels", "@subagents delegation"]
+        rows.sort_by_key { item => first.find_index { key => key == item.key } ?? first.len() }
+        let sections: Vec<str> = ["All"]
+        for item in rows { if !sections.contains(item.section) { sections.push(item.section.clone()) } }
+        if section != "All" { rows.retain { item => item.section == section } }
+        let menu = tui.Menu.new(move rows, "Settings · $section")
+        menu.shortcuts = [("tui.input.tab", .Sections)]
         menu.settings = true
-        menu.instructions = [
-            ("", "Type to search"), ("tui.select.confirm", "or Space to change"), ("tui.select.cancel", "to cancel"),
-        ]
+        menu.vi = true
+        menu.max_rows = 24
+        menu.adjustable = adjustable
+        menu.status = std.mem.take(mut message)
+        menu.status_role = "warning"
+        menu.instructions = [("", "/ search"), ("tui.input.tab", "section"), ("tui.select.confirm", "edit"), ("tui.select.cancel", "done")]
         menu.restore(search, selected)
-        let .Accept { key, query, .. } = Display.choose(move menu)? else { break }
-        search = query
-        selected = key
+        let direction: i64 = 0
+        match Display.choose(move menu)? {
+            .Accept { key, query } => { search = query; selected = key },
+            .Run { op: .Sections, key, query } => {
+                selected = key
+                search = query
+                if pick_section(sections, section)? is .Some(next) {
+                    section = next.clone()
+                    selected = ""
+                    search = ""
+                }
+                continue
+            },
+            .Run { op, key, query } => { search = query; selected = key; direction = if op == .Previous { -1 } else { 1 } },
+            _ => break,
+        }
+        if selected.starts_with("@") {
+            edit_preference_link(mut a, selected) catch { e => message = e.message }
+            continue
+        }
         let i = items.find_index { item => item.path == selected } ?? continue
         let value = setting_value(values, selected)
         let current = value.as_str() ?? value.encode()
-        change_preference(mut a, items[i], current)?
+        change_preference(mut a, items[i], current, direction) catch { e => { message = e.message; continue } }
         if selected == "notices" { Display.refresh(a, true)? } else { Display.configure(a)? }
     }
 }

@@ -108,8 +108,17 @@ In Activity use `o` to open a conversation, `m` to send a message, `e` to rename
 
 Esc in a conversation returns to Activity or hides a Rex reader pane. The worker keeps running. Ctrl+C clears a nonempty reply. With an empty reply it interrupts an active worker.
 
-- `/subagents profiles` opens the five routes. Edit the primary candidate, reorder fallbacks or disable a profile. A star marks a session override that changes a route. Clearing it restores the selected set.
-- **Save as a set** takes a snapshot of all five routes. **Saved profiles** lets you preview, use, edit, copy, rename or remove a saved set. Editing a saved route updates its file. You can undo changes to that route while the editor is open. Selecting **Use in this session** pins a snapshot to the current branch. Returning to configured defaults drops both the snapshot and your session route edits.
+### Edit subagent profiles
+
+- `/subagents profiles` lists the five roles. A star here marks a session override. Open a role directly with `/subagents profiles reviewer` or search for it with Ctrl+R.
+- In the editor, press Enter on **Model** to choose a model. Use `j` and `k` to move, then `h` and `l` or ← and → to adjust effort, context, write intent and OpenAI tier. **Add fallback** starts with a model picker. Tab switches candidates. Use Alt+↑ or Alt+↓ to reorder them.
+- A star in the editor heading marks unsaved changes. Check the destination, then press Ctrl+S or choose the apply or save row to commit the primary and all fallbacks together. Esc backs out without saving a draft. Disable, reset and undo are immediate actions.
+- **Save as a set** snapshots all five routes. From the role list, press Tab for saved sets or use `/subagents profiles saved` with an optional filter such as `project Studio`. This list includes global and trusted project sets. Enter edits the highlighted set. Tab opens actions such as preview, copy, rename, change default and delete.
+- Editing a saved role updates its file. You can undo that change while the set stays open. To use the saved routes now, press Tab on the set’s role list and confirm. This replaces the current branch’s route overrides with a snapshot of the set. Returning to configured defaults drops both the snapshot and your session route edits.
+
+### Change subagent settings
+
+- `/subagents settings` opens the other subagent preferences. Tab switches between session, global and trusted project settings. The session host and writer workspace are file preferences for future launches. Try `/settings max depth` to find a field directly.
 - `/subagents doctor` checks the current configuration. If another process edits the file while a form is open, reopen it to review the new values.
 - `/subagents settings session delegation encouraged` adjusts the current branch. Choose `normal`, `encouraged` or `orchestration`.
 - `/subagents settings global maxDirectChildren 8` updates the limit for later sessions. `maxDepth` and `maxActiveRuns` bound nesting and total concurrency. Use `/reload` after global or project changes. Configuration lives in `pi-subagents.json`.

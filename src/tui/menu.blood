@@ -8,6 +8,8 @@ pub struct Choice {
     pub indent: str = "",
     pub help: str = "",
     pub tags: str = "",
+    pub command_name: str = "",
+    pub section: str = "",
     pub scope: str = "",
     pub checked: Option<bool> = .None,
     pub model: Option<ModelRank> = .None,
@@ -21,7 +23,7 @@ pub fn Choice.item(key: str, title: str, detail: str = "") -> Choice {
 pub enum MenuOp {
     Projects, Paths, Sort, Names, Rename, Delete,
     Search, Copy, Label, Timestamps, Fold, Unfold, Default, NoTools, User, Labeled, All, Next, Previous,
-    EnableAll, Clear, Save, Provider, Earlier, Later,
+    EnableAll, Clear, Save, Provider, Earlier, Later, Actions, Sections,
 }
 
 pub enum Decision {
@@ -58,6 +60,8 @@ pub struct Menu {
     pub vi: bool = false,
     pub search_active: bool = false,
     pub settings: bool = false,
+    /// Only enumerable fields opt into inline changes while browsing.
+    pub adjustable: Vec<str> = [],
     pub tabs: bool = false,
     pub tree: bool = false,
     pub shortcuts: Vec<(str, MenuOp)> = [],
@@ -133,6 +137,15 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         return .Pending
     }
     if menu.browsing() {
+        if !menu.adjustable.is_empty() && name is "h" | "l" | "left" | "right" {
+            let item = menu.current() ?? return .Pending
+            if menu.adjustable.contains(item.key) {
+                let op: MenuOp = if name is "h" | "left" { .Previous } else { .Next }
+                return .Run { op, key: item.key.clone(), query: menu.query.text.clone() }
+            }
+            if name is "h" | "left" { return .Pending }
+            if name == "right" { return .Accept { key: item.key.clone(), query: menu.query.text.clone() } }
+        }
         let half = std.num.max(1, page / 2).to_i64()
         match name {
             "j" => { menu.step(1); return .Pending },
@@ -145,6 +158,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
             "q" | "h" => return .Cancel,
             "/" | "i" if menu.searchable => {
                 menu.normal = false
+                if menu.settings && name == "/" { menu.query.reset(""); menu.filter("") }
                 menu.search_active = true
                 return .Pending
             },
@@ -173,7 +187,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
     }
     if keys.matches("tui.input.tab", name) && menu.tabs { return .Shortcut("tab") }
     if name == "eof" || action == "cancel" { return .Cancel }
-    if action == "confirm" || name == "l" && menu.browsing() && menu.searchable || menu.settings && name == "space" {
+    if action == "confirm" || name == "l" && menu.browsing() && menu.searchable || menu.settings && name == "space" && !menu.search_active {
         let choice = menu.current() ?? return .Pending
         return .Accept { key: choice.key, query: menu.query.text.clone() }
     }
@@ -264,11 +278,13 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64) -> Vec<str> {
     let lines: Vec<str> = []
     let start = menu.start(max)
     let end = std.num.min(start + max, menu.visible.len())
-    let title_width: u64 = if menu.settings { 32 } else { 0 }
+    let title_width: u64 = 0
     for i in start..end {
         let item = menu.choices[menu.visible[i]]
         let indent = if menu.query.text.trim().is_empty() { std.text.str_width(item.indent) } else { 0 }
-        title_width = std.num.max(title_width, std.text.str_width(item.title) + indent)
+        if !menu.settings || !item.detail.is_empty() || !item.section.is_empty() {
+            title_width = std.num.max(title_width, std.text.str_width(item.title) + indent)
+        }
     }
     title_width = std.num.min(title_width, width / 2)
     for i in start..end {
@@ -277,14 +293,24 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64) -> Vec<str> {
         let lead = if menu.query.text.trim().is_empty() { choice.indent.clone() } else { "" }
         let title = "$marker$lead${line(choice.title)}"
         let row = if i == menu.selected { "› " } else { "  " }
-        let show_detail = !choice.detail.is_empty() && width >= title_width + 6
+        let show_detail = (!choice.detail.is_empty() || !choice.section.is_empty()) && width >= title_width + 6
         row.push(if show_detail { pad(title, title_width) } else { clip(title, width - 2) })
         // Weight and the arrow keep the selection clear even without color.
         let label = if i == menu.selected { theme.choice(row) }
             else { theme.paint(choice.role, row) }
         if show_detail {
             let detail = clip(line(choice.detail), width - title_width - 4)
-            label.push("  ${theme.paint("muted", detail)}")
+            let role = if !menu.settings { "muted" }
+                else if detail is "false" | "off" | "disabled" { "muted" }
+                else if detail is "true" | "on" { "success" } else { "uiValue" }
+            label.push("  ${theme.paint(role, detail)}")
+            if menu.settings && width >= 56 && !choice.section.is_empty() {
+                let used = title_width + 4 + pi.tui.width(detail) + pi.tui.width(choice.section)
+                if width >= used + 3 {
+                    label.push(std.text.repeat(" ", width - used - 1))
+                    label.push(theme.paint("muted", choice.section))
+                }
+            }
         }
         lines.push(move label)
     }
@@ -376,7 +402,50 @@ pub fn Menu.palette_rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     rows
 }
 
+/// Keep the cursor and shortcut hints in the same place as values change.
+/// Account for the actual available height after the editor and footer.
+priv fn Menu.form_rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
+    let width = size.columns
+    let room = std.num.max(2, width) - 2
+    let rule = theme.paint("border", std.text.repeat("─", width))
+    let rows: Vec<str> = [rule.clone()]
+    let title = line(menu.title)
+    let body = std.num.max(5, width) - 4
+    if size.rows >= 12 && pi.tui.width(title) > body {
+        let spans = wrap_ranges(title, body)
+        for i in 0..std.num.min(2, spans.len()) {
+            let span = spans[i]
+            let lead = if i == 0 { " ◆ " } else { "   " }
+            rows.push(theme.paint("accent", clip("$lead${title[span.start..span.end]}", width)))
+        }
+    } else {
+        rows.push(theme.paint("accent", "$BOLD${clip(" ◆ $title", width)}\x1b[22m"))
+    }
+    if menu.searchable && (menu.search_active || !menu.query.text.is_empty()) {
+        rows.push(menu.search_line(theme, width))
+    }
+    let hints = theme.shortcut_rows(menu.hint, room)
+    let help = if menu.current() is .Some(item) { item.help.clone() } else { "" }
+    let message = if menu.status.is_empty() { help } else { menu.status.clone() }
+    let role = if menu.status.is_empty() { "muted" } else { menu.status_role.clone() }
+    let reserved = rows.len() + hints.len() + 4
+    let count = std.num.min(menu.max_rows, std.num.max(reserved + 1, size.rows) - reserved)
+    if size.rows > reserved + count { rows.push("") }
+    menu.list(theme, width, count, mut rows)
+    if rows.len() + hints.len() + 2 < size.rows { rows.push("") }
+    if !message.is_empty() && rows.len() + hints.len() + 1 < size.rows {
+        rows.push("  ${theme.paint(role, clip(line(message), room))}")
+    }
+    for hint in hints {
+        if rows.len() + 1 >= size.rows { break }
+        rows.push("  $hint")
+    }
+    rows.push(rule)
+    rows
+}
+
 pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
+    if menu.settings && menu.vi && menu.sample.is_none() { return menu.form_rows(theme, size) }
     let width = size.columns
     let rule = theme.paint("border", std.text.repeat("─", width))
     let rows: Vec<str> = [rule.clone()]
@@ -521,5 +590,38 @@ test "picker normal mode leaves filters intact and hover never confirms" {
         assert menu.query.text == "jk"
         menu.searchable = false
         assert menu.handle(.Text("l"), keys, 50) is .Pending
+    }
+}
+
+test "settings navigation changes only the selected adjustable field outside search" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let menu = Menu.new([Choice.item("motion", "Reduce motion", "false"), Choice.item("profile", "Profile")])
+        menu.settings = true
+        menu.vi = true
+        menu.adjustable = ["motion"]
+        assert menu.handle(.Text("l"), keys, 50) is .Run { op: .Next, key: "motion", .. }
+        assert menu.handle(.Key("left"), keys, 50) is .Run { op: .Previous, key: "motion", .. }
+        let _ = menu.handle(.Text("j"), keys, 50)
+        assert menu.handle(.Text("l"), keys, 50) is .Accept { key: "profile", .. }
+        let _ = menu.handle(.Text("/"), keys, 50)
+        for text in ["r", "e", "d", " ", "m"] { assert menu.handle(.Text(text.clone()), keys, 50) is .Pending }
+        assert menu.query.text == "red m" && menu.current() is .Some(choice) && choice.key == "motion"
+        assert menu.handle(.Text("l"), keys, 50) is .Pending && menu.query.text == "red ml"
+        assert menu.handle(.Key("escape"), keys, 50) is .Pending && menu.query.text.is_empty()
+    }
+}
+
+test "settings layout keeps long scoped headings and unicode values within the terminal" {
+    let theme = Theme.load("cosmic", .None, false)?
+    for columns in [12u64, 38, 56, 80, 180] {
+        let menu = Menu.new([Choice { key: "effort", title: "Effort", detail: "模型 · high", section: "Subagents" }],
+            "reviewer · Fallback 1 · project · Performance")
+        menu.vi = true
+        menu.settings = true
+        menu.hint = "Enter choose · Ctrl+S save · Esc back"
+        let rows = menu.rows(theme, .{ columns, rows: 17 })
+        for row in rows { assert width(plain(row)) <= columns }
+        assert rows.len() <= 17 && rows.any { row => plain(row).contains("Effort") }
     }
 }

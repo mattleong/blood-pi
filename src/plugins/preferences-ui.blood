@@ -48,6 +48,14 @@ priv fn settings_command(cfg: Config, sheet: plugins.Sheet, args: str) -> bool n
 }
 
 priv fn setting_input(field: plugins.Field, own: std.json.Value, fallback: std.json.Value) -> Option<str> needs { Display } fails { Problem } {
+    if scoped_input(field, own, fallback, "", false)? is .Some(.Value(raw)) { return .Some(raw.clone()) }
+    .None
+}
+
+priv enum SettingInput { Scope, Value(str) }
+
+priv fn scoped_input(field: plugins.Field, own: std.json.Value, fallback: std.json.Value, scope: str, tabs: bool)
+    -> Option<SettingInput> needs { Display } fails { Problem } {
     let items: Vec<tui.Choice> = [tui.Choice.item("inherit", "Inherit", field.show(fallback))]
     let value = field.show(own)
     for preset in field.values {
@@ -56,14 +64,24 @@ priv fn setting_input(field: plugins.Field, own: std.json.Value, fallback: std.j
     }
     if field.format is .Quantity { .. } | .Text { items.push(tui.Choice.item("custom", "Custom…")) }
     let selected = items.find_index { item => item.title == value } ?? 0
-    let menu = tui.Menu.new(move items, field.label)
+    let title = if scope.is_empty() { field.label.clone() } else { "${field.label} · $scope" }
+    let menu = tui.Menu.new(move items, title)
     menu.selected = selected
-    menu.searchable = menu.choices.len() > 5
     menu.vi = true
-    menu.hint = field.help.clone()
-    let .Accept { key, .. } = Display.choose(move menu)? else { return .None }
-    if key != "custom" { return .Some(key) }
-    Display.ask(field.label, if own is .Null { "" } else { value }, false)?
+    menu.settings = true
+    menu.tabs = tabs
+    menu.status = field.help.clone()
+    menu.status_role = "muted"
+    menu.instructions = [("tui.select.confirm", "save")]
+    if tabs { menu.instructions.push(("tui.input.tab", "scope")) }
+    menu.instructions.push(("tui.select.cancel", "back"))
+    let key = match Display.choose(move menu)? {
+        .Shortcut("tab") => return .Some(.Scope),
+        .Accept { key, .. } => key.clone(),
+        _ => return .None,
+    }
+    if key != "custom" { return .Some(.Value(key)) }
+    .Some(.Value(Display.ask(field.label, if own is .Null { "" } else { value }, false)? ?? return .None))
 }
 
 priv fn plugin_scope(cfg: Config, sheet: plugins.Sheet, project: bool) -> bool needs { App } fails { Problem } {
@@ -135,4 +153,31 @@ priv fn pick_option(title: str, move choices: Vec<tui.Choice>, initial: str = ""
 
 priv fn pick_text(title: str, items: Vec<str>, initial: str = "") -> Option<str> needs { Display } fails { Problem } {
     pick_option(title, [tui.Choice.item(i, i) for i in items], initial)?
+}
+
+priv fn preference_row(move row: tui.Choice, group: str, help: str) -> tui.Choice {
+    row.help = help.clone()
+    row.section = group.clone()
+    row.tags = "$group ${row.key}"
+    row
+}
+
+/// Only stable identifiers enter the palette queue. Re-check the command at
+/// selection time in case a reload changed the set of enabled plugins.
+priv fn preference_links(a: Agent, values: bool) -> Vec<tui.Choice> needs { std.sys.Fs, std.sys.Stdio } {
+    let rows: Vec<tui.Choice> = []
+    for slot in move bundled_commands(a) {
+        for row in move command_preferences(a, slot.handler, values) {
+            row.tags.push(" ${slot.name}")
+            row.key = "@${slot.name} ${row.key}"
+            rows.push(move row)
+        }
+    }
+    rows
+}
+
+priv fn edit_preference_link(mut a: Agent, id: str) needs { App } fails { Problem } {
+    let (name, key) = split_word(id[1..].clone())
+    let command = command_named(a, name) ?? fail problem("This setting is no longer available.")
+    command_edit_preference(mut a, command, key)?
 }

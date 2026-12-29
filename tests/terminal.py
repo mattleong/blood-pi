@@ -651,10 +651,12 @@ class TerminalTests(Harness):
             tty.wait("Mermaid diagrams")
             tty.send("\r")
             tty.wait("off")
+            tty.send("/off\r")
             tty.wait("~~~mermaid")
             self.assertEqual(json.loads((self.agent / "settings.json").read_text())["markdown"]["mermaid"], "off")
-            tty.send("\x1b")
-            tty.wait("─")
+            tty.wait("Settings · All")
+            tty.send("q")
+            tty.wait_editor(rows=42)
 
     def test_subscription_warning_static_stored_and_disabled(self):
         token = "sk-ant-oat-test-fixture"

@@ -15,6 +15,7 @@ The agent in `src/agent` owns the conversation, tool loop, session transitions a
 | Contribution | How the host uses it |
 |---|---|
 | Commands | One declaration supplies the menu, completions, RPC discovery and handlers. `view` borrows the display during a turn, `menu` handles interactive commands and `run` is the shared non-modal path. |
+| Settings | Register `preferences` and `edit_preference` together on a command. Settings and the command palette share its stable row keys. The host checks availability again before opening the editor. |
 | Tools | `tools` associates exact names or dynamic matchers with a family, argument preparation, execution and optional renderer. The `tools` hook contributes active declarations. An optional `enabled` predicate can further restrict availability. Neither that predicate nor a renderer grants permission. |
 | Session | `session_ready` distinguishes fresh sessions, resumes and reloads. `selection_changed` sees the final model and thinking level. `branch_leaving` and `branch_ready` bracket navigation. |
 | Turns | `before_prompt`, `sections` and `turn_inputs` run on real turns, not on passive inspection. `watching` and `notices` participate in the existing session mailbox. |
