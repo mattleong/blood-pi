@@ -154,22 +154,29 @@ def check_anthropic_snapshots(first, deltas, final, *, upstream):
             raise AssertionError("Unexpected Anthropic usage transition")
 
 
-def check_openai_snapshots(first, deltas, final, *, upstream):
-    # The SSE fixtures send usage after the last text/tool delta. Chat
-    # Completions closes blocks after that packet. Responses closes them
-    # before it. Pi's queued events reference one mutable provider message,
-    # so an upstream suffix may already contain the final usage. Require
-    # the exact endpoints (including costs) and never rewrite bpi's trace.
+def check_completion_snapshots(first, deltas, final, *, upstream):
+    # Pi queues a mutable message. The Mistral header can reach the start
+    # snapshot before it drains, but its ID must match the completed turn.
+    api = first["api"]
+    if api == "mistral-conversations" and "responseId" in first:
+        if not upstream or not first["responseId"] or first["responseId"] != final.get("responseId"):
+            raise AssertionError("Unexpected pending Mistral response ID")
+        del first["responseId"]
+
+    # The fixtures send usage after the last text/tool delta. Completions
+    # closes all blocks after that packet, Mistral only the last block and
+    # Responses none. Only a suffix of upstream snapshots can settle early.
     start, end = first["usage"], final["usage"]
     settled = False
-    for delta in deltas:
+    for i, delta in enumerate(deltas):
         closes = delta["assistantMessageEvent"]["type"].endswith("_end")
-        expected = end if closes and first["api"] == "openai-completions" else start
+        after_usage = api == "openai-completions" or (api == "mistral-conversations" and i == len(deltas) - 1)
+        expected = end if closes and after_usage else start
         if upstream and delta["usage"] == end:
             settled = True
             delta["usage"] = expected
         elif settled or delta["usage"] != expected:
-            raise AssertionError("Unexpected OpenAI usage transition")
+            raise AssertionError(f"Unexpected {api} usage transition")
 
 
 def normalize_pending(events, *, upstream=False):
@@ -196,8 +203,8 @@ def normalize_pending(events, *, upstream=False):
                 first["content"] = []
             if first.get("api") == "anthropic-messages" and deltas:
                 check_anthropic_snapshots(first, deltas, message, upstream=upstream)
-            if first.get("api") in ("openai-completions", "openai-responses") and deltas:
-                check_openai_snapshots(first, deltas, message, upstream=upstream)
+            if first.get("api") in ("openai-completions", "openai-responses", "mistral-conversations") and deltas:
+                check_completion_snapshots(first, deltas, message, upstream=upstream)
             # A WebSocket burst can publish final usage before the queued
             # deltas drain. Both snapshots still have to match the endpoints.
             if first.get("api") == "openai-codex-responses":
@@ -320,6 +327,38 @@ class PendingSnapshots(unittest.TestCase):
                     normalize_pending(events(api, [end, bad, end]), upstream=True)
         with self.assertRaises(AssertionError):
             normalize_pending(events("openai-completions", [start] * 3), upstream=True)
+
+    def test_mistral_accepts_only_the_upstream_final_id_and_usage_suffix(self):
+        start = dict(input=0, output=0, totalTokens=0, cost={"total": 0})
+        end = dict(input=100, output=19, totalTokens=119, cost={"total": 0.01})
+
+        def events(usage, **early):
+            types = ("thinking_end", "text_start", "text_delta", "text_end")
+            self.assertEqual(len(usage), len(types))
+            return [
+                dict(type="message_start", message=dict(stopReason="pending", content=[], api="mistral-conversations",
+                                                        usage=start, **early)),
+                *(dict(type="message_update", assistantMessageEvent=dict(type=kind), usage=value)
+                  for kind, value in zip(types, usage)),
+                dict(type="message_end", message=dict(stopReason="stop", content=[], usage=end, responseId="resp_4")),
+            ]
+
+        normal = [start, start, start, end]
+        normalize_pending(events(normal))
+        for n in range(4):
+            early = events([start] * n + [end] * (4 - n), responseId="resp_4")
+            normalize_pending(early, upstream=True)
+            self.assertEqual(early, events(normal))
+        for wrong in ("", "resp_5", None):
+            with self.assertRaises(AssertionError):
+                normalize_pending(events(normal, responseId=wrong), upstream=True)
+        for invalid in ([start] * 4, [start, end, start, end], [start, start, dict(end, cost={"total": 0.02}), end]):
+            with self.assertRaises(AssertionError):
+                normalize_pending(events(invalid), upstream=True)
+        with self.assertRaises(AssertionError):
+            normalize_pending(events(normal, responseId="resp_4"))
+        with self.assertRaises(AssertionError):
+            normalize_pending(events([start, start, end, end]))
 
     def test_pending_tool_identity_and_output_are_checked(self):
         tool = dict(type="toolCall", id="c", name="read", arguments={"path": "a"})

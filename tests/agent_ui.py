@@ -478,13 +478,17 @@ class Activity(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("start\r")
             tty.wait("Which file?")
+            # The notification adds a row below the switcher. A click at
+            # the earlier heading's position would open Scout instead.
+            tty.wait_draft("waiting for reply")
             shortcut = "Option+H switch" if sys.platform == "darwin" else "Alt+H switch"
             tty.wait(shortcut)
             tty.send("hold\x1bh")
             tty.wait("1 dashboard")
             tty.wait("hold")
             tty.send("\x1bh")
-            tty.wait(shortcut)
+            tty.wait_frame(shortcut)
+            tty.wait_frame("1 question")
             tty.send(click(38, row_of(tty, shortcut, history=True)))
             actions = row_of(tty, "Ctrl+Y open")
             tty.wait("Ctrl+T draft")
