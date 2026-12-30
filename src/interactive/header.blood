@@ -2,13 +2,36 @@ namespace pi
 
 priv struct Startup {
     compact: str = "",
-    actions: Vec<(str, str)> = [],
+    actions: Vec<(str, str, str)> = [],
+    invitation: str = "",
+    target: Option<tui.Span> = .None,
     scope: str = "",
     resources: Vec<str> = [],
     paint: Option<TitleRows> = .None,
 }
 
 priv struct TitleRows { size: tui.Size, expanded: bool, rows: Vec<str> }
+
+priv fn empty_start(p: Panel) -> bool {
+    !p.header.invitation.is_empty() && p.full && p.cosmic && !p.composer.standalone &&
+        !p.finished && !p.exiting && p.login.is_none() && !p.presenting_form && !p.presenting_activity &&
+        p.editor.text.is_empty() && p.paste_ticket == 0 && p.busy.is_empty() && p.queued.is_empty() &&
+        p.chat.rows.is_empty() && !p.chat.needs_layout() && !p.chat.recovery.focused() &&
+        p.chat.gallery.drafts.is_empty() && p.image_focus.is_none() && !p.completion.active() &&
+        !p.browse.active && !p.viewport.searching() && !p.viewport.visual() && p.viewport.selection(p.chat).is_none()
+}
+
+/// Decorate the painted field only. The editor's text, caret and hit testing
+/// keep their original coordinates, including with a software cursor.
+priv fn palette_invitation(mut window: tui.EditorWindow, area: chrome.InputArea, theme: tui.Theme, text: str) -> Option<tui.Span> {
+    if text.is_empty() || window.frame.rows.len() != 1 { return .None }
+    let used = tui.width(tui.plain(window.frame.rows[0]))
+    let cells = tui.width(text)
+    if used + cells + 8 > area.cells { return .None }
+    let start = area.cells - cells
+    window.frame.rows[0].push("${std.text.repeat(" ", start - used)}${theme.paint("muted", text)}")
+    .Some(tui.Span { start: area.left + start, end: area.left + area.cells })
+}
 
 priv fn shortcut(keys: tui.Bindings, id: str) -> str {
     let label = tui.line(keys.label(id)).replace("ctrl+shift+", "shift+ctrl+")
@@ -17,7 +40,9 @@ priv fn shortcut(keys: tui.Bindings, id: str) -> str {
 
 priv fn startup(a: Agent, keys: tui.Bindings, full: bool) -> Startup {
     let quiet = a.config.effective.quiet_startup
-    if !a.options.verbose && quiet == .Bool(true) { return Startup {} }
+    if !a.options.verbose && quiet == .Bool(true) {
+        return Startup { invitation: if full { keys.hint("app.palette", "palette") } else { "" } }
+    }
     let details = a.options.verbose || quiet != .Str("header")
     let head = Startup {
         compact: binding_hints(keys, [
@@ -25,26 +50,7 @@ priv fn startup(a: Agent, keys: tui.Bindings, full: bool) -> Startup {
             ("", "! shell"), ("app.tools.expand", "shortcuts"),
         ]),
     }
-    // Build the long guide once per session. Use the same labels and
-    // unbinding rules as menus so it stays accurate after a keymap reload.
-    for (action, verb) in [
-        ("app.interrupt", "interrupt"), ("app.clear", "clear · twice to exit"),
-        ("app.palette", "command palette"), ("app.model.select", "select model"),
-        ("app.navigation", if full { "normal mode" } else { "latest error" }), ("app.tools.expand", "toggle details"),
-        ("app.thinking.cycle", "thinking level"), ("app.thinking.toggle", "show thinking"),
-        ("app.model.cycleForward", "next model"), ("app.model.cycleBackward", "previous model"),
-        ("app.editor.external", "external editor"), ("app.message.followUp", "queue follow-up"),
-        ("app.message.dequeue", "edit queue"), ("app.clipboard.pasteImage", "paste or attach"),
-        ("app.attachments", "inspect images"), ("app.suspend", "suspend"), ("app.exit", "exit when empty"),
-        ("tui.editor.deleteToLineEnd", "delete to line end"),
-    ] {
-        let key = keys.hint(action)
-        if !key.is_empty() { head.actions.push((key, verb.clone())) }
-    }
-    head.actions.push(("/", "commands"))
-    head.actions.push(("!", "run shell"))
-    head.actions.push(("!!", "shell outside context"))
-    head.actions.push(("/hotkeys", "all keys"))
+    head.actions = startup_actions(keys, full)
     if details && !a.scope.is_empty() {
         let names: Vec<str> = []
         for s in a.scope {
@@ -73,31 +79,78 @@ priv fn startup(a: Agent, keys: tui.Bindings, full: bool) -> Startup {
     move head
 }
 
-priv fn shortcut_guide(theme: tui.Theme, actions: Vec<(str, str)>, cells: u64, height: u64, mut rows: Vec<str>) {
-    let key_width: u64 = 0
-    let text_width: u64 = 0
-    for (key, verb) in actions {
-        key_width = std.num.max(key_width, tui.width(key))
-        text_width = std.num.max(text_width, tui.width(verb))
+/// Build the guide once using the active keymap. Keep the reference last
+/// in the first column so the shortest layouts still have a way to find it.
+priv fn startup_actions(keys: tui.Bindings, full: bool) -> Vec<(str, str, str)> {
+    let actions: Vec<(str, str, str)> = []
+    for (group, action, verb) in [
+        ("Chat", "app.palette", "command palette"),
+        ("Chat", "app.navigation", if full { "browse chat" } else { "latest error" }),
+        ("Chat", "app.interrupt", "interrupt"), ("Chat", "/", "commands"),
+        ("Model", "app.model.select", "select model"), ("Model", "app.thinking.cycle", "thinking level"),
+        ("Model", "app.thinking.toggle", "show thinking"), ("Model", "app.model.cycleForward", "next model"),
+        ("Model", "app.model.cycleBackward", "previous model"),
+        ("Help", "app.tools.expand", "hide shortcuts"), ("Help", "/hotkeys", "all shortcuts"),
+        ("Draft", "app.message.followUp", "queue follow-up"), ("Draft", "app.message.dequeue", "edit queue"),
+        ("Draft", "app.clipboard.pasteImage", "paste or attach"), ("Draft", "app.attachments", "inspect images"),
+        ("Draft", "app.editor.external", "external editor"), ("Draft", "tui.editor.deleteToLineEnd", "delete to line end"),
+        ("Shell", "!", "run shell"), ("Shell", "!!", "shell outside context"),
+        ("Exit", "app.clear", "clear · twice to exit"), ("Exit", "app.exit", "exit when empty"),
+        ("Exit", "app.suspend", "suspend"),
+    ] {
+        let key = if action.starts_with("/") || action.starts_with("!") { action.clone() } else { keys.hint(action) }
+        if !key.is_empty() { actions.push((group.clone(), move key, verb.clone())) }
     }
-    let col = key_width + 2 + text_width
-    let split = col * 2 + 6 <= cells
-    // Keep the full reference within reach when only a few keys fit.
-    let count = std.num.min(actions.len(), height * (if split { 2 } else { 1 }))
-    let paired = if split { (count + 1) / 2 } else { count }
-    for i in 0..paired {
+    actions
+}
+
+priv fn shortcut_guide(theme: tui.Theme, actions: Vec<(str, str, str)>, cells: u64, height: u64, mut rows: Vec<str>) {
+    if height == 0 || actions.is_empty() { return }
+    let split = cells >= 78
+    let room = if split { (cells - 6) / 2 } else { cells }
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    let help: Vec<u64> = []
+    for i in 0..actions.len() {
+        let (group, _, _) = actions[i]
+        if group == "Help" { help.push(i) }
+        else if group is "Chat" | "Model" { left.push(i) }
+        else { right.push(i) }
+    }
+    let reserved = std.num.min(height, help.len())
+    left.truncate(std.num.min(left.len(), height - reserved))
+    for i in help.len() - reserved..help.len() { left.push(help[i]) }
+    if !split {
+        for i in right {
+            if left.len() >= height { break }
+            left.push(i)
+        }
+        right.clear()
+    }
+    right.truncate(std.num.min(height, right.len()))
+    let count = std.num.max(left.len(), right.len())
+    let columns: Vec<Vec<u64>> = [left, right]
+    let key_width: u64 = 0
+    for column in columns {
+        for i in column { key_width = std.num.max(key_width, tui.width(actions[i].1)) }
+    }
+    let grouped = room >= 32 && key_width + 16 <= room
+    let indent = if grouped { 7u64 } else { 0u64 }
+    for i in 0..count {
         let row = ""
-        for j in [i, i + paired] {
-            if j >= count { break }
-            let (key, verb) = actions[if j + 1 == count { actions.len() - 1 } else { j }]
-            if !row.is_empty() {
-                row.push(std.text.repeat(" ", col + 6 - tui.width(tui.plain(row))))
+        for j in 0..columns.len() {
+            let column = columns[j]
+            if i >= column.len() { continue }
+            if j == 1 { row.push(std.text.repeat(" ", room + 6 - tui.width(tui.plain(row)))) }
+            let (group, key, verb) = actions[column[i]]
+            if grouped {
+                let label = if i == 0 || actions[column[i - 1]].0 != group { group.clone() } else { "" }
+                row.push(theme.paint("uiValue", tui.pad(label, indent)))
             }
-            let aligned = if col <= cells { tui.pad(key, key_width) } else { key }
-            let sep = if col <= cells { "  " } else { " " }
-            row.push(theme.paint("accent", tui.clip(aligned, cells)))
-            let used = tui.width(aligned) + sep.len()
-            if used < cells { row.push("$sep${theme.paint("muted", tui.end_elide(verb, cells - used))}") }
+            let aligned = if key_width + indent + 6 <= room { tui.pad(key, key_width) } else { tui.clip(key, room - indent) }
+            row.push(theme.paint("accent", aligned))
+            let used = indent + tui.width(aligned) + 2
+            if used < room { row.push("  ${theme.paint("muted", tui.end_elide(verb, room - used))}") }
         }
         rows.push(" $row")
     }
@@ -149,4 +202,50 @@ priv fn render_title(p: Panel, size: tui.Size) -> Vec<str> {
         }
     }
     rows
+}
+
+test "startup shortcut groups fit the viewport and retain remapped routes and the full reference" {
+    let theme = tui.Theme.load("cosmic", .TrueColor, false)?
+    let keys = tui.Bindings.load(std.json.Value.parse(r#"{"app.palette":"ctrl+w","app.message.followUp":[]}"#)?)
+    let actions = startup_actions(keys, true)
+    for cells in [1u64, 8, 21, 31, 36, 77, 78, 102] {
+        for height in [1u64, 8, 12, 24] {
+            let rows: Vec<str> = []
+            shortcut_guide(theme, actions, cells, height, mut rows)
+            assert rows.len() <= height
+            for row in rows { assert tui.width(tui.plain(row)) <= cells + 1 }
+            let text = tui.plain(std.text.join(rows, "\n"))
+            if cells >= 8 { assert text.contains("/hotkeys") }
+            if cells >= 36 && height >= 8 {
+                for label in ["Chat", "Ctrl+W", "command palette", "browse chat", "Model", "Help", "all shortcuts"] {
+                    std.test.assert_msg(text.contains(label), "Missing $label at $cells x $height: $text")
+                }
+            }
+            if cells >= 102 && height >= 12 {
+                assert text.contains("Draft") && text.contains("Shell") && text.contains("Exit")
+                assert !text.contains("queue follow-up") && !text.contains("Ctrl+R")
+            }
+        }
+    }
+}
+
+test "quiet startup palette hint has an exact painted range and never changes an empty draft" {
+    let theme = tui.Theme.load("cosmic", .TrueColor, false)?
+    let editor = tui.Editor.new()
+    let hint = "Ctrl+R palette"
+    for hardware in [true, false] {
+        for width in [16u64, 38, 104] {
+            let composer = chrome.Composer { width, shape: .Rounded }
+            let area = composer.area(0)
+            let window = editor.prompt(area.cells, 24, hardware)
+            let hit = palette_invitation(mut window, area, theme, hint)
+            assert editor.text.is_empty() && editor.at == 0 && editor.value().is_empty()
+            assert window.frame.cursor.x == 0 && window.frame.cursor.y == 0 && window.frame.cursor.hardware == hardware
+            assert window.frame.rows.len() == 1
+            if width == 16 { assert hit.is_none(); continue }
+            let span = hit ?? fail problem("missing quiet startup hint")
+            assert span.end == width - 3 && span.start == span.end - hint.len()
+            assert tui.plain(window.frame.rows[0]) == "${std.text.repeat(" ", span.start - area.left)}$hint"
+        }
+    }
 }

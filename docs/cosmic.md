@@ -31,7 +31,7 @@ The live rows above your draft show what each agent is doing. **Responding** mea
 
 In the quick switcher, move with `j`/`k`, the arrow keys or the wheel. Press Enter or click a row to chat. Press `1` or click **1 Agents** to preview the selected agent in the full list. Esc returns to the switcher while the selected assignment is still live. Esc, `a` or `q` closes the switcher. Press `i` to return to editing your main draft.
 
-On phones, a shared **Thinking** or **Responding** heading applies to all visible agents. With different states, each agent shows its own status. The switcher shows individual activity and adds roles when both the name and status fit. Wider terminals show the model, elapsed time and a trace of model and tool events. Each cell represents one second, up to eight seconds, with the latest at the right. A dot means a quiet second.
+Each row pairs an agent’s name with its current activity. A **Task** row shows the latest output of a background process. On wider screens, an agent using a different model or provider shows its route when space permits. The switcher adds roles when both the name and status fit. On wide terminals it also shows the model, elapsed time and a trace of model and tool events. Each cell represents one second, up to eight seconds, with the latest at the right. A dot means a quiet second.
 
 A subagent's explicit progress note or message to the primary agent can appear above the editor. Ordinary reads, tool calls and streaming text stay in the activity display. Updates appear one at a time, with room for up to 32 queued notices. Click the update or press Alt+O to open its conversation. Alt+X dismisses it. Findings disappear after five visible seconds. Hover pauses the timer. You can review recent progress in Activity or reopen the conversation.
 
@@ -129,7 +129,7 @@ A finished child can remain available for another message. Its saved status can 
 
 In Activity press Enter or `o` on a live agent to open its conversation. Use `l` to inspect it, `m` to send a message, `e` to rename, `i` to interrupt a run, `u` to resume it or `x` to stop the agent and its descendants. Interrupting one agent leaves its children running. A saved transcript can preserve results, while live workers belong to the running parent.
 
-Esc in a conversation returns to Agents or Activity, or hides a Rex reader pane. The worker keeps running. Ctrl+C clears a nonempty reply. With an empty reply it interrupts an active worker.
+Esc returns to the view that opened the conversation. Clicking a live row takes you back to your draft with one Esc. Opening from the switcher, Agents or Activity returns to that view. Esc hides a Rex reader pane. The worker keeps running. Ctrl+C clears a nonempty reply. With an empty reply it interrupts an active worker.
 
 ### Edit subagent profiles
 

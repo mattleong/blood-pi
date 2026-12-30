@@ -13,23 +13,24 @@ priv fn sample_flipbook() -> Flipbook fails { pi.Problem } {
     b.pixels[4 * 64 * 32 - 1] = 255
     let pair = align_pair(move a, move b)?
     Flipbook { index: 0, sources: [.File("before.png"), .File("after.png")],
-        gallery: Gallery { protocol: .Kitty }, pair: .Some(move pair) }
+        gallery: Gallery { protocol: .Kitty }, page: .Some(move pair) }
 }
 
 test "comparison counts each changed RGBA pixel once and clusters nearby edits without mutating the originals" {
     let f = sample_flipbook()?
-    let pair = f.pair ?? fail pi.problem("missing pair")
+    let pair = f.page ?? fail pi.problem("missing pair")
+    let after = pair.alternate ?? fail pi.problem("missing second image")
     assert pair.changes == 3
-    let areas = regions(pair.before, pair.after)
+    let areas = regions(pair.original, after)
     assert areas.len() == 2
     assert areas[0].left == 0 && areas[0].top == 0 && areas[0].right < 32
     assert areas[1].bottom == 32 && areas[1].right == 64
     let full = comparison_area(f, pair)
-    let pixels = crop_pixels(pair.after, full)
+    let pixels = crop_pixels(after, full)
     outline(mut pixels, full, areas, Rgb { r: 222, g: 111, b: 0 })
     assert pixels.pixels[0] == 222 && pixels.pixels[1] == 111
-    assert pixels.pixels != pair.after.pixels && pair.after.pixels[0] == 0
-    assert regions(pair.before, pair.before).is_empty()
+    assert pixels.pixels != after.pixels && after.pixels[0] == 0
+    assert regions(pair.original, pair.original).is_empty()
 }
 
 test "comparison aligns different dimensions to the top left with transparent padding and bounds their union" {
@@ -40,15 +41,16 @@ test "comparison aligns different dimensions to the top left with transparent pa
     b.pixels[15] = 126
     let pair = align_pair(move a, move b)?
     assert pair.dimensions == "3×1 → 1×4" && pair.changes == 1
-    assert pair.after.pixels[39] == 126 && pair.before.pixels.len() == 48
-    let partial = crop_pixels(pair.after, .{ left: 0, top: 2, right: 2, bottom: 4 })
+    let after = pair.alternate ?? fail pi.problem("missing second image")
+    assert after.pixels[39] == 126 && pair.original.pixels.len() == 48
+    let partial = crop_pixels(after, .{ left: 0, top: 2, right: 2, bottom: 4 })
     assert partial.w == 2 && partial.h == 2 && partial.pixels[11] == 126
     assert (try align_pair(blank_shot(5000, 1), blank_shot(1, 5000))) is .Err(_)
 }
 
 test "a transparent size change stays visible and a monochrome terminal distinguishes the active tab" {
     let f = sample_flipbook()?
-    f.pair = .Some(align_pair(blank_shot(4, 1), blank_shot(1, 4))?)
+    f.page = .Some(align_pair(blank_shot(4, 1), blank_shot(1, 4))?)
     let theme = Theme.load("system", .None, false)?
     let frame = f.render(Gallery { protocol: .Kitty }, theme, .{ columns: 92, rows: 20 })
     assert plain(frame.rows[18]).contains("Size changed")
@@ -99,9 +101,45 @@ test "flipbook aligns both sides at every grid size, preserves focus and never o
     f.zoom = 4
     f.x = 48
     f.y = 24
-    let pair = f.pair ?? fail pi.problem("missing pair")
+    let pair = f.page ?? fail pi.problem("missing pair")
     let area = comparison_area(f, pair)
     assert area.left == 48 && area.top == 24 && area.right == 64 && area.bottom == 32
+}
+
+test "single image zoom uses one placement and stays clear of comparison controls" {
+    let page = ImagePage { original: blank_shot(64, 32), dimensions: "64×32" }
+    let f = Flipbook { index: 0, sources: [.Draft(0)], zoom: 2, page: .Some(move page),
+        gallery: Gallery { protocol: .Kitty } }
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let source = Gallery { protocol: .Kitty }
+    for columns in 0..105 {
+        let frame = f.render(source, theme, .{ columns, rows: 24 })
+        assert !frame.report_space && frame.standby.is_none()
+        assert frame.rows.all { row => width(plain(row)) <= columns }
+        if columns < 16 { continue }
+        assert frame.pictures.len() == 1 && f.gallery.pictures.len() == 1
+        assert frame.pictures[0].y + frame.pictures[0].rows <= 22
+        assert f.targets.all { t => t.action is "escape" | "q" | "-" | "+" | "0" }
+        let text = plain(std.text.join(frame.rows, "\n"))
+        assert !text.contains("Identical") && !text.contains("Diff") && !text.contains("Space")
+        if columns >= 38 {
+            assert text.contains("Preview  Image 1") && text.contains("arrows/hjkl pan")
+            assert text.contains("+/− zoom · 0 fit") && text.contains("Esc back")
+        }
+    }
+}
+
+test "phone preview preserves three digit pan coordinates" {
+    let page = ImagePage { original: blank_shot(256, 256), dimensions: "256×256" }
+    let f = Flipbook { index: 0, sources: [.Draft(0)], zoom: 2, page: .Some(move page),
+        gallery: Gallery { protocol: .Kitty } }
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let source = Gallery { protocol: .Kitty }
+    f.x = 100
+    f.y = 123
+    let frame = f.render(source, theme, .{ columns: 38, rows: 24 })
+    let header = plain(frame.rows[0])
+    assert header.contains("Preview  Image 1") && header.contains("x 100  y 123") && width(header) == 38
 }
 
 test "Kitty flipbook reuses uploads, releases both pictures on exit and recovers after a modal" {
@@ -135,9 +173,9 @@ test "comparison keeps Back, flip and zoom in place across narrow change counts"
     let f = sample_flipbook()?
     let theme = Theme.load("cosmic", .TrueColor, false)?
     let g = Gallery { protocol: .Kitty }
-    let pair = std.mem.take(mut f.pair) ?? fail pi.problem("missing comparison pair")
+    let pair = std.mem.take(mut f.page) ?? fail pi.problem("missing comparison pair")
     pair.changes = 16_000_000
-    f.pair = .Some(move pair)
+    f.page = .Some(move pair)
     for cols in 16..76 {
         let size = Size { columns: cols, rows: 5 }
         f.marks = false
@@ -169,7 +207,8 @@ test "comparison keeps Back, flip and zoom in place across narrow change counts"
             assert plain(marked.rows[3]).contains("− 8× ")
             assert plain(regular.rows[3]).contains("d Diff  ")
             assert plain(marked.rows[3]).contains("d Diff ✓")
-            assert plain(regular.rows[4]).contains("h/l pin")
+            assert plain(regular.rows[4]).contains("+/− zoom")
+            assert plain(marked.rows[2]).contains("0 fit")
             assert plain(marked.rows[4]).contains("pan")
             assert f.targets.any { t => t.action == "escape" && t.row == 4 && t.left == 14 }
         }

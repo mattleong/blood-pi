@@ -146,13 +146,15 @@ priv fn Widget.plan(w: Widget, size: pi.tui.Size) -> Allocation {
 
 /// Schedule only visible activity. A fixed answer or an untimed
 /// questionnaire does not need a clock while the user is thinking.
-pub fn Widget.redraw_at(w: Widget, size: pi.tui.Size, now: u64) -> u64 {
+pub fn Widget.redraw_at(w: Widget, size: pi.tui.Size, now: u64, interactive: bool = false) -> u64 {
     let plan = w.plan(size)
     if plan.overflow { return std.u64.MAX }
     let next = std.u64.MAX
     for g in 0..w.groups.len() {
         for i in 0..plan.slots[g] {
-            let row = w.live[w.groups[g].members[i].index]
+            let member = w.groups[g].members[i]
+            let row = w.live[member.index]
+            if interactive && row.uses_columns(member.trail, size.columns) { continue }
             if row.kind != .Agent && (row.state == .Running || row.state == .Pending && row.started > 0 && row.kind != .Question) {
                 next = std.num.min(next, now + 160 - now % 160)
             }
@@ -207,28 +209,88 @@ pub fn Widget.rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64) 
     widget_rows(w, theme, size, now, false, mut pictures, mut question)
 }
 
+/// Align ordinary work with the draft. Keep the tree, waits, failures and
+/// notices on their full renderer, including their original hit targets.
+priv fn Item.uses_columns(item: Item, trail: Vec<bool>, width: u64) -> bool {
+    width >= 27 && trail.is_empty() && item.parent.is_empty() && (item.kind is .Agent | .Task) &&
+        item.state.live() && !item.awaited && !item.stalled && !item.delivery_issue && item.unread == 0 &&
+        !item.extra.contains("(fallback)")
+}
+
+priv fn Allocation.name_cells(plan: Allocation, w: Widget, width: u64) -> u64 {
+    let cells: u64 = 0
+    for g in 0..w.groups.len() {
+        for i in 0..plan.slots[g] {
+            let member = w.groups[g].members[i]
+            let item = w.live[member.index]
+            if item.uses_columns(member.trail, width) {
+                cells = std.num.max(cells, pi.tui.width(pi.tui.line(item.title)))
+            }
+        }
+    }
+    // Five cells before the name, two between columns and one at the end.
+    std.num.min(cells, std.num.min(24, remaining(width, 8) / 2))
+}
+
+priv fn Item.live_row(item: Item, theme: pi.tui.Theme, width: u64, name: u64, parent_model: str) -> str {
+    let row = if item.kind == .Task { theme.paint("muted", "Task ") }
+        else { "  ${pi.tui.avatar(theme, item.profile)} " }
+    row.push(theme.paint("text", pi.tui.pad(item.caption(name), name)))
+    let cells = width - name - 8
+    let work = item.work()
+    let label = if !work.is_empty() { brief_work(work, cells) }
+        else if item.kind == .Task && item.state == .Running && !item.summary.trim().is_empty() { pi.tui.line(item.summary).trim() }
+        else if item.state == .Parent && cells < 17 { "needs reply" }
+        else if item.state == .User && cells < 16 { "needs input" }
+        else { item.state.label() }
+    let role = if item.state == .Running { "muted" } else { item.state.role() }
+    row.push(theme.paint(role, "  ${shortened(label, cells)}"))
+    // Don't repeat the draft's model. A different route is useful only
+    // if the complete model and provider fit after the current operation.
+    if width >= 52 && item.kind == .Agent && !item.model.is_empty() && item.model != parent_model {
+        let model = pi.tui.line(item.model)
+        let column = std.num.max(22, pi.tui.width(label) + 3)
+        let room = remaining(cells, column)
+        let route = model.clone()
+        if (try std.text.split_once(model, "/")) is .Ok(pair) &&
+                !pair.before.is_empty() && !pair.after.is_empty() && pi.tui.width(model) + 4 <= room {
+            route = "${pair.after} via ${pair.before}"
+        }
+        if pi.tui.width(route) <= room {
+            row.push(std.text.repeat(" ", column - pi.tui.width(label)))
+            row.push(theme.paint("muted", route))
+        }
+    }
+    move row
+}
+
 priv fn widget_rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64, avatars: bool,
-                    mut pictures: Vec<pi.tui.Placement>, mut question: Option<(str, u64)>, header: str = "") -> Vec<str> {
+                    mut pictures: Vec<pi.tui.Placement>, mut question: Option<(str, u64)>,
+                    header: str = "", parent_model: str = "") -> Vec<str> {
     let rows: Vec<str> = []
     let width = size.columns
     if width == 0 || size.rows == 0 { return rows }
     let plan = w.plan(size)
-    let (title, shared) = w.lane_title(theme, width, header)
-    if !title.is_empty() { rows.push(move title) }
+    if !header.is_empty() {
+        let room = remaining(width, pi.tui.width(header) + 1)
+        let title = theme.paint("muted", pi.tui.pad(if room >= 12 { "  Live work" } else { "  Work" }, room))
+        rows.push("$title${theme.shortcuts(header, width - room)}")
+    }
     if plan.heading { rows.push(theme.paint("warning", w.needs_input(plan, width))) }
     if plan.overflow {
         let summary = plan.summary(w)
         if summary.total != 0 { rows.push(theme.paint("muted", summary.overflow(summary.total, width))) }
     } else {
+        let name = if avatars { plan.name_cells(w, width) } else { 0 }
         for g in 0..w.groups.len() {
             let group = w.groups[g]
             let shown = plan.slots[g]
             for i in 0..shown {
                 let member = group.members[i]
                 let item = w.live[member.index]
-                if !header.is_empty() && item.kind == .Agent && item.state.live() && !item.awaited && member.trail.is_empty() {
-                    pictures.push(pi.tui.avatar_placement(item.profile, 2, rows.len()))
-                    rows.push(item.lane(theme, width, now, false, shared))
+                if avatars && item.uses_columns(member.trail, width) {
+                    if item.kind == .Agent { pictures.push(pi.tui.avatar_placement(item.profile, 2, rows.len())) }
+                    rows.push(item.live_row(theme, width, name, parent_model))
                     continue
                 }
                 if item.kind == .Question && item.state == .User && !item.in_pane {
@@ -285,6 +347,7 @@ test "redraw depends only on visible progress and the clock resolution the user 
 pub struct WidgetRows {
     priv size: Option<pi.tui.Size> = .None,
     priv header: str = "",
+    priv parent_model: str = "",
     priv at: u64 = 0,
     priv lines: Vec<str> = [],
     priv pictures: Vec<pi.tui.Placement> = [],
@@ -327,21 +390,23 @@ pub fn WidgetRows.agent_at(painted: WidgetRows, widget: Widget, row: u64) -> Opt
 }
 
 pub fn WidgetRows.render(mut painted: WidgetRows, widget: Widget, theme: pi.tui.Theme,
-                         size: pi.tui.Size, now: u64, header: str = "") -> Vec<str> {
-    if painted.size != .Some(size) || painted.header != header || now < painted.at || now >= painted.due {
+                         size: pi.tui.Size, now: u64, header: str = "", parent_model: str = "") -> Vec<str> {
+    if painted.size != .Some(size) || painted.header != header || painted.parent_model != parent_model ||
+            now < painted.at || now >= painted.due {
         painted.size = .Some(size)
         painted.header = header.clone()
+        painted.parent_model = parent_model.clone()
         painted.at = now
-        painted.due = widget.redraw_at(size, now)
+        painted.due = widget.redraw_at(size, now, true)
         painted.pictures.clear()
         painted.question = .None
-        painted.lines = widget_rows(widget, theme, size, now, true, mut painted.pictures, mut painted.question, header)
+        painted.lines = widget_rows(widget, theme, size, now, true, mut painted.pictures, mut painted.question, header, parent_model)
     }
     painted.lines.clone()
 }
 
-test "redraw at the first changing tick, on resize and after clock adjustment" {
-    let item = Item { kind: .Agent, owner: "root", id: "worker", title: "Build", state: .Running, started: 200, revision: 1 }
+test "a stalled worker still redraws at the first changing tick, on resize and after clock adjustment" {
+    let item = Item { kind: .Agent, owner: "root", id: "worker", title: "Build", state: .Running, started: 200, stalled: true, revision: 1 }
     let widget = Widget.collect([item], Set.new(), 900)
     let rendered = WidgetRows {}
     let colors = pi.tui.Theme.load("dark", .TrueColor, false)?

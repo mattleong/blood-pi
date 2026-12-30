@@ -1,6 +1,6 @@
 namespace pi.tui
 
-/// A local comparison owns one decoded pair. Refer back to the gallery for
+/// The viewer owns one decoded page. Refer back to the gallery for
 /// everything else. Neither tool output nor unsent attachments are rewritten.
 priv enum ComparisonSource {
     File(str),
@@ -51,16 +51,16 @@ priv fn source_name(source: ComparisonSource, gallery: Gallery) -> str {
     }
 }
 
-priv struct ComparisonPair {
-    before: image.Image,
-    after: image.Image,
+priv struct ImagePage {
+    original: image.Image,
+    alternate: Option<image.Image> = .None,
     dimensions: str,
-    resized: bool,
-    changes: u64,
+    resized: bool = false,
+    changes: u64 = 0,
     boxes: Option<Vec<PixelBox>> = .None,
 }
 
-priv fn align_pair(move a: image.Image, move b: image.Image) -> ComparisonPair fails { pi.Problem } {
+priv fn align_pair(move a: image.Image, move b: image.Image) -> ImagePage fails { pi.Problem } {
     let w = std.num.max(a.w, b.w).to_u64()
     let h = std.num.max(a.h, b.h).to_u64()
     if w == 0 || h == 0 || w * h > COMPARE_PIXELS {
@@ -71,7 +71,7 @@ priv fn align_pair(move a: image.Image, move b: image.Image) -> ComparisonPair f
     let before = canvas(move a, w, h)
     let after = canvas(move b, w, h)
     let report = image.diff(before, after, image.DiffOptions.exact()) ?? fail pi.problem("Cannot compare these images.")
-    ComparisonPair { before, after, dimensions, resized, changes: report.mismatched }
+    ImagePage { original: move before, alternate: .Some(move after), dimensions, resized, changes: report.mismatched }
 }
 
 priv struct ComparisonTarget {
@@ -88,7 +88,7 @@ priv enum SpaceAction { Unknown, Hold, Toggle }
 pub struct Flipbook {
     priv sources: Vec<ComparisonSource>,
     priv index: u64,
-    priv pair: Option<ComparisonPair> = .None,
+    priv page: Option<ImagePage> = .None,
     priv error: str = "",
     priv after: bool = true,
     priv marks: bool = false,
@@ -114,14 +114,27 @@ priv fn Flipbook.flush(mut f: Flipbook) {
 priv fn Flipbook.select(mut f: Flipbook, gallery: Gallery, index: u64) needs { std.sys.Fs } fails { pi.Problem } {
     f.index = index
     f.flush()
-    f.pair = .None
+    f.page = .None
     f.error = ""
     f.zoom = 1
     f.x = 0
     f.y = 0
     let a = f.sources[index * 2].load(gallery)?
     let b = f.sources[index * 2 + 1].load(gallery)?
-    f.pair = .Some(align_pair(move a, move b)?)
+    f.page = .Some(align_pair(move a, move b)?)
+}
+
+pub fn Flipbook.single(f: Flipbook) -> bool { f.sources.len() == 1 }
+
+/// Decode the original only on explicit inspection. A single image opens
+/// on the first lines, without computing a diff or copying another raster.
+pub fn Gallery.zoom_draft(g: Gallery, index: u64) -> Flipbook needs { std.sys.Fs } fails { pi.Problem } {
+    if !g.enabled || g.protocol == .None { fail pi.problem("Image preview unavailable.") }
+    let source = ComparisonSource.Draft(index)
+    let original = source.load(g)?
+    let dimensions = "${original.w}×${original.h}"
+    let page = ImagePage { original: move original, dimensions }
+    Flipbook { sources: [move source], index: 0, page: .Some(move page), zoom: 2, gallery: Gallery { protocol: g.protocol } }
 }
 
 pub fn Gallery.can_compare(g: Gallery) -> bool {
@@ -195,9 +208,9 @@ pub fn Chat.compare(chat: Chat, move files: Vec<str>, focus: Option<u64>, result
     flip
 }
 
-priv fn comparison_area(f: Flipbook, pair: ComparisonPair) -> PixelBox {
-    let w = pair.before.w.to_u64()
-    let h = pair.before.h.to_u64()
+priv fn comparison_area(f: Flipbook, page: ImagePage) -> PixelBox {
+    let w = page.original.w.to_u64()
+    let h = page.original.h.to_u64()
     let dx = (w + f.zoom - 1) / f.zoom
     let dy = (h + f.zoom - 1) / f.zoom
     let left = std.num.min(f.x, w - dx)
@@ -206,10 +219,10 @@ priv fn comparison_area(f: Flipbook, pair: ComparisonPair) -> PixelBox {
 }
 
 priv fn Flipbook.pan(mut f: Flipbook, key: str) {
-    let .Some(pair) = f.pair else { return }
-    let w = pair.before.w.to_u64()
-    let h = pair.before.h.to_u64()
-    let area: PixelBox = comparison_area(f, pair)
+    let .Some(page) = f.page else { return }
+    let w = page.original.w.to_u64()
+    let h = page.original.h.to_u64()
+    let area: PixelBox = comparison_area(f, page)
     let step_x = std.num.max(1, pixel_width(area) / 5)
     let step_y = std.num.max(1, pixel_height(area) / 5)
     let zoom = f.zoom
@@ -232,7 +245,7 @@ priv fn Flipbook.pan(mut f: Flipbook, key: str) {
         f.x = std.num.min(w - dx, center_x - std.num.min(center_x, dx / 2))
         f.y = std.num.min(h - dy, center_y - std.num.min(center_y, dy / 2))
     }
-    if comparison_area(f, pair) != area { f.flush() }
+    if comparison_area(f, page) != area { f.flush() }
 }
 
 pub fn Flipbook.release(mut f: Flipbook) {
@@ -240,7 +253,7 @@ pub fn Flipbook.release(mut f: Flipbook) {
     f.pointer = false
 }
 
-priv fn show_after(f: Flipbook) -> bool { f.after != (f.space || f.pointer) }
+priv fn show_after(f: Flipbook) -> bool { !f.single() && f.after != (f.space || f.pointer) }
 
 /// Report whether the viewer should remain open. Unknown keys, paste and
 /// repeat events never escape into the editor behind it.
@@ -250,15 +263,17 @@ pub fn Flipbook.handle(mut f: Flipbook, input: Input, gallery: Gallery) -> bool 
         if m.button == .Release { f.pointer = false; return true }
         if m.button != .Left { return true }
         if m.y >= f.viewport.top && m.y < f.viewport.bottom && m.x >= f.viewport.left && m.x < f.viewport.right {
-            f.pointer = true
+            f.pointer = !f.single()
             return true
         }
         let i = f.targets.find_index { t => t.row == m.y && m.x >= t.left && m.x < t.right } ?? return true
         key = f.targets[i].action.clone()
     }
+    if f.single() && key is "h" | "j" | "k" | "l" { key = std.text.upper(key) }
     if input.repeated() && !(key is "up" | "down" | "left" | "right" | "H" | "J" | "K" | "L") { return true }
     match key {
         "q" | "escape" | "ctrl+c" => return false,
+        _ if f.single() => f.pan(key),
         "space:press" => f.space = true,
         "space:release" => { f.space = false; f.space_action = .Hold },
         "space" => {

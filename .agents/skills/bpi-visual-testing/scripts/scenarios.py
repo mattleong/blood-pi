@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 import shutil
+import struct
 import time
 
 from interaction import drop, hover
@@ -246,6 +247,19 @@ def attachments(t, h):
     t.snap("dismissed", "Review this screenshot.", pictures=1)
     t.send("\x1ba")
     t.snap("keyboard", "▼", pictures=1)
+    t.wait("z zoom")
+    t.update_picture("z")
+    t.wait("2×")
+    t.snap("zoom", "Preview  Review.png", pictures=1)
+    t.update_picture("l")
+    t.update_picture("j")
+    with image.open("rb") as original:
+        original.seek(16)
+        width, height = struct.unpack(">II", original.read(8))
+    t.snap("pan", f"x {(width + 1) // 10}  y {(height + 1) // 10}", pictures=1)
+    t.key("escape")
+    t.wait("z zoom")
+    t.wait("▼")
     t.key("escape")
     t.wait("▼", absent=True)
 
@@ -440,7 +454,7 @@ def run_scenario(t, h):
         send_line(t, "hotkeys")
         t.snap("guide", "Keyboard Shortcuts")
         t.send("quote")
-        t.snap("results", "Select rows")
+        t.snap("results", "Copy or quote lines")
         t.key("escape")
         t.snap("back", "Command palette")
         t.key("escape")
@@ -450,9 +464,9 @@ def run_scenario(t, h):
         t.send("\x12")
         t.wait("Command palette")
         send_line(t, "quote lines")
-        t.snap("select", "Esc edit" if t.cols >= 37 else "VISUAL")
+        t.snap("select", "Draft › Select" if t.cols >= 37 else "VISUAL")
         t.key("escape")
-        t.wait("VISUAL", absent=True)
+        t.wait("Draft › Select" if t.cols >= 37 else "VISUAL", absent=True)
         t.wait("NORMAL", absent=True)
         t.send("\x1bn")
         t.wait("NORMAL")
@@ -460,7 +474,7 @@ def run_scenario(t, h):
         t.wait("In this chat")
         t.snap("reading", "Copy or quote lines")
         send_line(t, "quote lines")
-        t.snap("reader", "Esc Normal" if t.cols >= 37 else "VISUAL")
+        t.snap("reader", "Normal › Select" if t.cols >= 37 else "VISUAL")
         t.key("escape")
         t.wait("NORMAL")
         t.send("i")
@@ -563,7 +577,7 @@ def run_scenario(t, h):
         t.send("q")
         t.wait("Type label")
         t.send("qvkkk")
-        t.snap("visual", "VISUAL")
+        t.snap("visual", "Normal › Select" if t.cols >= 37 else "VISUAL")
         t.key("enter")
         t.snap("quote", "> - 500")
         return

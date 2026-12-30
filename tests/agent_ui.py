@@ -15,9 +15,6 @@ from subagents import Tree, content, launch, start, tools
 SWITCH = "Option+J Agents" if sys.platform == "darwin" else "Alt+J Agents"
 
 
-PHONE_SWITCH = "Option+J switch" if sys.platform == "darwin" else "Alt+J switch"
-
-
 class Activity(Tree):
     terminal = terminal.TerminalTests.terminal
 
@@ -70,7 +67,7 @@ class Activity(Tree):
             tty.wait("main draft")
             # The working row has the same shortcut until the parent
             # settles. Click only its final position on the Alpha row.
-            ready = re.compile("waiting for reply(?: · [0-9]+s)?  ".encode() + re.escape(SWITCH.encode()))
+            ready = re.compile(rb"Alpha  waiting for reply +" + re.escape(SWITCH.encode()))
             tty.until(lambda: ready.search(terminal.CONTROL.sub(b"", tty.log[tty.start:])), "inline switcher")
             tty.send(click(102, row_of(tty, SWITCH, history=True)))
             header = row_of(tty, "Quick switch  1/2")
@@ -133,7 +130,7 @@ class Activity(Tree):
             tty.send("\x1b")
             tty.wait("› ⡯⢽ Beta")
             tty.send("\x1b")
-            tty.wait(PHONE_SWITCH)
+            tty.wait(SWITCH)
             tty.send(" intact")
             tty.wait("main 12 intact")
             tty.send("\x15")
@@ -146,7 +143,7 @@ class Activity(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("start\r")
             tty.wait("Which file?")
-            tty.wait(PHONE_SWITCH)
+            tty.wait(SWITCH)
             tty.send("held\x12")
             tty.wait("Command palette")
             tty.send("switch agents")
@@ -154,6 +151,15 @@ class Activity(Tree):
             tty.send("\r")
             tty.wait("Enter chat")
             tty.send("q draft")
+            tty.wait("held draft")
+            tty.resize(39, 24)
+            tty.wait("Live work")
+            row = row_of(tty, "⡯⢽ Scout  waiting for reply")
+            tty.send(click(9, row))
+            tty.wait("Scout")
+            tty.wait("Enter reply")
+            tty.wait("Esc chat")
+            tty.send("\x1b")
             tty.wait("held draft")
             tty.send("\x15")
             self.assertFalse(any("Parent reply:" in content(child) for child in self.children))
@@ -168,7 +174,7 @@ class Activity(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("start\r")
             tty.wait("Which file?")
-            shortcut = "Option+H switch" if sys.platform == "darwin" else "Alt+H switch"
+            shortcut = "Option+H Agents" if sys.platform == "darwin" else "Alt+H Agents"
             tty.wait(shortcut)
             tty.send("hold\x1bh")
             tty.wait("1 Agents")
@@ -249,7 +255,7 @@ class Activity(Tree):
         self.scripts = [start(launch(name="Waiter", task="Review docs."))]
         with self.terminal("--no-session", "--approve", columns=104, rows=24) as tty:
             tty.send("launch\r")
-            tty.wait("Waiter · Thinking")
+            tty.wait("⡯⢽ Waiter  Thinking")
             tty.send("main 12\x1bj")
             tty.wait("Enter chat")
             tty.send("\r")
@@ -283,7 +289,7 @@ class Activity(Tree):
             tty.send("launch\r")
             tty.wait("Editor asks: Which file?")
             tty.wait("waiting for reply")
-            tty.wait("⡯⢽ ? Editor")
+            tty.wait("⡯⢽ Editor  waiting for reply")
             tty.send("main draft")
             tty.wait("main draft")
             tty.send(click(4, row_of(tty, "waiting for reply", history=True)))
@@ -913,8 +919,9 @@ class Activity(Tree):
         self.scripts = [start(launch(name="Token audit", task="Review the token cache."))]
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("launch\r")
-            tty.wait(PHONE_SWITCH)
-            tty.wait("Responding")
+            tty.wait(SWITCH)
+            tty.wait("Live work")
+            tty.wait("⡯⢽ Token audit  Responding")
             self.assertRegex(terminal.CONTROL.sub(b"", tty.log[tty.start:]), rb"Token audit +Responding")
             tty.send("\x1bj")
             tty.wait("Quick switch")
@@ -924,7 +931,7 @@ class Activity(Tree):
             tty.wait("Responding")
             self.assertRegex(terminal.CONTROL.sub(b"", tty.log[tty.start:]), rb"Token audit +Responding")
             tty.send("\x1b")
-            tty.wait(PHONE_SWITCH)
+            tty.wait(SWITCH)
             tty.send("/activity\r")
             tty.wait("2 All work")
             tty.wait("Responding")

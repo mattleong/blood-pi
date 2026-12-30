@@ -268,6 +268,38 @@ class Interaction(Harness):
             tty.send("\x03")
         self.assertFalse(self.requests)
 
+    def test_quiet_start_palette_hint_uses_only_its_painted_cells_and_vanishes_on_input(self):
+        self.settings({"quietStartup": True, "editorPaddingX": 0})
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w"}))
+        hint = "Ctrl+W palette"
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows, ready=hint) as tty:
+                y = row_of(tty, hint)
+                # The rounded frame leaves three cells after the input area.
+                last = columns - 3
+                first = last - len(hint) + 1
+                tty.send(hover(first, y))
+                tty.wait("Find an action")
+                for x in (first, last):
+                    tty.send(click(x, y))
+                    tty.wait("Command palette")
+                    tty.send("\x1b")
+                    tty.wait(hint)
+                # A fresh edit can precede a click on the old label in the
+                # same input batch. Only the editor may handle that click.
+                tty.send(click(first - 1, y) + "keep" + click(last, y) + " this")
+                tty.wait("keep this")
+                current = terminal.CONTROL.sub(b"", tty.log[tty.start:])
+                self.assertNotIn(b"Command palette", current)
+                self.assertNotIn(hint.encode(), current.split(b"keep this", 1)[1])
+                tty.send("\r")
+                tty.wait("Done ✓")
+                self.assertEqual(self.content(-1)[0]["text"], "keep this")
+                self.assertNotIn(hint.encode(), terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": []}))
+        with self.terminal("--no-session", ready="demo") as tty:
+            self.assertNotIn(b"palette", terminal.CONTROL.sub(b"", tty.log))
+
     def test_layout_hit_targets_follow_the_editor_and_provider(self):
         folder = self.agent / "extensions"
         folder.mkdir(exist_ok=True)
@@ -738,7 +770,7 @@ class Interaction(Harness):
                 tty.wait("Type to search keys")
                 tty.wait("Tab section")
                 tty.send("quote")
-                tty.wait("Select rows")
+                tty.wait("Copy or quote lines")
                 tty.send("\x1b[27u")
                 tty.wait("Command palette")
                 tty.wait("/ hotkeys")
@@ -773,9 +805,9 @@ class Interaction(Harness):
         for columns, rows in ((38, 24), (104, 28)):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
                 tty.send("/hotkeys quote\r")
-                tty.wait("Select rows")
+                tty.wait("Copy or quote lines")
                 extend = row_of(tty, "j/k extend")
-                self.assertEqual(row_of(tty, "y copy · Enter quote"), extend + 1)
+                self.assertEqual(row_of(tty, "y copy · Enter quote"), extend)
                 tty.wait("Esc back · ? more")
                 tty.send("\x1b[27u")
                 tty.wait_editor(rows)

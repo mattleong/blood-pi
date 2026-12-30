@@ -120,6 +120,7 @@ priv struct Peek {
 pub struct Jump {
     pub active: bool = false,
     pub hint_row: u64 = 0,
+    pub hint_rows: u64 = 1,
     priv from_draft: bool = false,
     priv more: bool = false,
     priv painted: bool = false,
@@ -145,10 +146,8 @@ priv fn Browse.finish_jump(mut b: Browse) {
 
 /// Explain the available targets using their actual, stable labels. The
 /// hint row is reserved by Browse, never stamped over the editor.
-priv fn jump_help(j: Jump, theme: Theme, size: Size) -> str {
-    let columns = size.columns
-    let indent = if columns >= 38 { 8u64 } else { 1u64 }
-    let room = columns - std.num.min(columns, indent)
+priv fn jump_help(j: Jump, theme: Theme, columns: u64, compact: bool = false) -> str {
+    let room = columns - std.num.min(columns, 2)
     let hints: Vec<str> = []
     if j.detail is .Some(d) {
         if d.file is .Some(file) && file.expanded {
@@ -161,7 +160,9 @@ priv fn jump_help(j: Jump, theme: Theme, size: Size) -> str {
         for tag in j.tags {
             if !tag.label.starts_with(j.prefix) { continue }
             let action = match tag.target {
-                .Tool { .. } => "toggle tool", .Reference(_) => "preview", .Agent { .. } => "agent",
+                .Tool { .. } => if compact { "tool" } else { "toggle tool" },
+                .Reference(_) => "preview",
+                .Agent { .. } => "agent",
             }
             if kinds.contains(action) { continue }
             hints.push("${tag.label} $action")
@@ -169,7 +170,39 @@ priv fn jump_help(j: Jump, theme: Theme, size: Size) -> str {
         }
         if !j.prefix.is_empty() { hints.insert(0, "Backspace reset") ?? return "" }
     }
-    "${std.text.repeat(" ", indent)}${theme.shortcuts(std.text.join(hints, " · "), room)}"
+    if hints.is_empty() { hints.push("i edit") }
+    " ${theme.shortcuts(std.text.join(hints, " · "), room)}"
+}
+
+/// Use the same route as selection. On packed pages the label legend
+/// takes precedence and uses the compact cue instead.
+priv fn Jump.path(j: Jump, theme: Theme, cells: u64) -> (str, str) {
+    let file = j.detail is .Some(d) && d.file is .Some(f) && f.expanded
+    let origin = if file { "Preview" } else if j.detail.is_some() { "Jump" }
+        else if j.from_draft { "Draft" } else { "Normal" }
+    let action = if file { "Read" } else if j.detail is .Some(d) {
+        if d.web { "Link" } else if d.file.is_some() { "Preview" } else { "Path" }
+    } else { "Jump" }
+    let exit = if j.more { "Esc back" } else if file { "Esc preview" }
+        else if j.detail.is_some() { "Esc labels" } else if j.from_draft { "Esc edit" } else { "Esc Normal" }
+    let controls = if file { "j/k scroll · h/l pan · y copy path" }
+        else if j.detail is .Some(d) {
+            if d.file.is_some() { "Enter view · y copy path" }
+            else if d.open { "Enter open · y copy link" }
+            else if d.web { "y copy link" } else { "y copy path" }
+        } else { "Type label" }
+    let inline = cells >= 80
+    let header = reader_path(theme, cells, .{
+        origin, action, exit, more: j.more, controls: if inline { controls.clone() } else { "" },
+    })
+    let detail = if j.more { jump_help(j, theme, cells) }
+        else if inline { "" }
+        else if j.detail.is_none() {
+            let examples = jump_help(j, theme, cells - 13, true)
+            " ${theme.paint("muted", controls)}${theme.paint("dim", " ·")}${examples}"
+        }
+        else { " ${theme.shortcuts(controls, cells - 2)}" }
+    (move header, move detail)
 }
 
 priv fn Jump.hint(j: Jump, theme: Theme, cells: u64, legend: Vec<str>) -> str {
@@ -383,7 +416,17 @@ pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: F
     }
     let legend = if j.detail.is_none() { paint_jumps(j, theme, mut frame, size.columns, left, room) } else { [] }
     if j.hint_row < frame.rows.len() && left < size.columns {
-        stamp(mut frame.rows[j.hint_row], size.columns, left, j.hint(theme, size.columns - left, legend))
+        let cells = size.columns - left
+        let second = j.hint_rows >= 2 && j.hint_row + 1 < frame.rows.len()
+        let simple = j.prefix.is_empty() && !j.tags.is_empty() && legend.is_empty() &&
+            !(j.detail is .Some(d) && d.failed)
+        let (header, detail) = if simple && (cells >= 80 || cells >= 37 && second) {
+            j.path(theme, cells)
+        } else {
+            (j.hint(theme, cells, legend), if second && j.more { jump_help(j, theme, cells) } else { "" })
+        }
+        stamp(mut frame.rows[j.hint_row], size.columns, left, header)
+        if second && !detail.is_empty() { stamp(mut frame.rows[j.hint_row + 1], size.columns, left, detail) }
     }
 }
 
@@ -479,6 +522,26 @@ test "jump labels are prefix free for every supported target count" {
             assert label.len() == 1 || label.len() == 2 && count > JUMP_KEYS.len()
             for old in labels { assert !label.starts_with(old) && !old.starts_with(label) }
             labels.push(move label)
+        }
+    }
+}
+
+test "jump controls give the actual keys and keep their way back at every reading width" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let j = Jump { active: true, tags: [
+        .{ x: 0, y: 0, label: "s", target: .Tool { item: 0, title: "Search" } },
+        .{ x: 0, y: 2, label: "f", target: .Reference("session.ts:4") },
+    ] }
+    for columns in 37u64..129 {
+        for more in [false, true] {
+            j.more = more
+            let (route, keys) = j.path(theme, columns)
+            let line = plain(route)
+            assert width(line) <= columns && width(plain(keys)) <= columns
+            assert line.contains("Normal › Jump") && line.contains(if more { "Esc back" } else { "Esc Normal" })
+            if more { assert plain(keys).contains("s toggle tool · f preview") }
+            else if columns < 80 { assert plain(keys).contains("Type label · s tool · f preview") }
+            else { assert line.contains("Type label") }
         }
     }
 }

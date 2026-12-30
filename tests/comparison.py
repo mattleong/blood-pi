@@ -140,6 +140,7 @@ class Comparison(Harness):
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             tty.send(self.command + "\r")
             tty.wait("Space flip · Esc back")
+            tty.wait("+/− zoom")
             tty.wait("− Fit +")
             tty.wait("2,048 pixels changed")
             tty.send(click(21, 23))
@@ -147,6 +148,7 @@ class Comparison(Harness):
             tty.send(click(37, 23))
             tty.wait("2×")
             tty.wait("pan")
+            tty.wait("0 fit")
             tty.wait("Space flip · Esc back")
             tty.send(click(3, 24))
             tty.wait("Compare  before 1.png")
@@ -159,6 +161,63 @@ class Comparison(Harness):
             tty.wait("− Fit +")
             tty.send(click(16, 24))
             tty.wait_editor(24)
+        self.assertFalse(self.requests)
+
+    def test_phone_draft_zoom_click_pan_and_escape_keep_original_and_caret(self):
+        with self.terminal("--no-session", columns=38, rows=24, model="lab/demo-alpha") as tty:
+            tty.send("check!\x1b[D" + drop(f"'{self.a}'"))
+            tty.wait("Image 1")
+            tty.send("\x1ba")
+            y = row_of(tty, "z zoom")
+            tty.send(click(4, y))
+            tty.wait("Preview  before 1.png")
+            tty.wait("2×")
+            tty.wait("arrows/hjkl pan")
+            tty.wait("+/− zoom · 0 fit")
+            self.assertNotIn(b"\x1b[>11u", tty.log[tty.start:])
+            tty.send("l")
+            tty.wait("x 6  y 0")
+            tty.send("\x1b[B")
+            tty.wait("x 6  y 3")
+            tty.send("+")
+            tty.wait("4×")
+            tty.send("0")
+            tty.wait("− Fit +")
+            tty.send(drop("ignored") + " dcx\r\x1b")
+            tty.wait("z zoom")
+            tty.wait("▼")
+            tty.send("z")
+            tty.wait("x 0  y 0")
+            tty.send("\x1b")
+            tty.wait("z zoom")
+            self.assertFalse(self.requests)
+            tty.send("i?\r")
+            tty.wait("Done ✓")
+        text, image = self.requests[0][2]["messages"][-1]["content"]
+        self.assertEqual(text["text"], "check?!")
+        self.assertEqual(base64.b64decode(image["image_url"]["url"].split(",")[1]), attachments.tile())
+
+    def test_draft_zoom_preserves_remapped_cancel_and_skips_text_terminals(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"tui.select.cancel": "z"}))
+        for protocol in ("iterm2", "none"):
+            self.env["PI_IMAGE_PROTOCOL"] = protocol
+            with self.terminal("--no-session", columns=104, model="lab/demo-alpha") as tty:
+                tty.send("draft" + drop(f"'{self.a}'"))
+                tty.wait("Image 1")
+                tty.send("\x1ba")
+                tty.wait("x remove")
+                if protocol == "iterm2":
+                    tty.wait("+ zoom")
+                    tty.send("+")
+                    tty.wait("Preview  before 1.png")
+                    tty.wait("File=inline=1")
+                    tty.send("z")
+                    tty.wait("+ zoom")
+                else:
+                    self.assertNotIn(b" zoom", tty.log[tty.start:])
+                tty.send("z")
+                tty.wait("Image 1")
+                tty.send("\x03")
         self.assertFalse(self.requests)
 
     def test_remapped_back_and_emergency_escape_including_small_windows(self):

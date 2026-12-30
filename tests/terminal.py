@@ -388,11 +388,15 @@ class TerminalTests(Harness):
             tty.send("\x0f")
             tty.wait("interrupt")
             tty.wait("/hotkeys")
+            tty.wait("browse chat")
+            tty.wait("hide shortcuts")
+            tty.wait("queue follow-up")
             self.assertIn(large[1].encode(), tty.log)
         self.settings({"quietStartup": True})
         with self.terminal("--no-session", ready="demo") as tty:
             self.assertNotIn(large[0].encode(), tty.log)
             self.assertNotIn(b"v0.0.1", tty.log)
+            self.assertNotIn(b"Ctrl+R palette", CONTROL.sub(b"", tty.log))
 
     def test_drag_select_and_scrollbar(self):
         path = self.dir / "pbcopy"

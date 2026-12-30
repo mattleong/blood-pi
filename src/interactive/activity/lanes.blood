@@ -222,42 +222,15 @@ priv fn Lanes.bars(mut lanes: Lanes, theme: pi.tui.Theme, keys: pi.tui.Bindings,
     (move heading, move controls)
 }
 
-/// The idle phone heading may carry a single status for peers doing the
-/// same work. Never fold a question, tool name, nested or stalled run.
-pub fn Widget.lane_title(w: Widget, theme: pi.tui.Theme, width: u64, shortcut: str) -> (str, str) {
-    if shortcut.is_empty() { return ("", "") }
-    let title = theme.paint("accent", " Agents")
-    let room = remaining(width, pi.tui.width(shortcut) + 1)
-    let shared = ""
-    let count: u64 = 0
-    for item in w.live {
-        if item.kind != .Agent { continue }
-        let work = item.work()
-        if item.state != .Running || !item.parent.is_empty() || item.stalled || item.awaited ||
-                !(work is "Responding" | "Thinking") || !shared.is_empty() && shared != work {
-            shared = ""
-            break
-        }
-        shared = work
-        count += 1
-    }
-    if count < 2 || pi.tui.width(shared) + 12 > room { shared = "" }
-    if !shared.is_empty() { title.push("${theme.paint("dim", " · ")}${theme.paint("uiValue", shared)}") }
-    title.push(std.text.repeat(" ", remaining(room, pi.tui.width(pi.tui.plain(title)))))
-    title.push(theme.shortcuts(shortcut, remaining(width, room)))
-    (move title, move shared)
-}
-
 /// A role only earns a column after both primary labels fit. Anchor
 /// status at the right edge so longer names can use every spare cell.
-priv fn Item.phone_lane(item: Item, theme: pi.tui.Theme, columns: u64, shared: str) -> str {
+priv fn Item.phone_lane(item: Item, theme: pi.tui.Theme, columns: u64) -> str {
     let cells = columns - 6
     let title = pi.tui.width(pi.tui.line(item.title))
     let role = pi.tui.line(item.profile)
     let work = item.work()
     let limit = remaining(cells, std.num.min(title, 8) + 2)
-    let label = if !shared.is_empty() && shared == work { "" }
-        else if !work.is_empty() { brief_work(work, limit) }
+    let label = if !work.is_empty() { brief_work(work, limit) }
         else if item.state == .Parent && limit < 17 { "needs reply" }
         else if item.state == .User && limit < 16 { "needs input" }
         else { item.state.label() }
@@ -274,12 +247,12 @@ priv fn Item.phone_lane(item: Item, theme: pi.tui.Theme, columns: u64, shared: s
     row
 }
 
-pub fn Item.lane(item: Item, theme: pi.tui.Theme, columns: u64, now: u64, selected: bool, shared: str = "") -> str {
+pub fn Item.lane(item: Item, theme: pi.tui.Theme, columns: u64, now: u64, selected: bool) -> str {
     let prefix = if selected { "› " } else { "  " }
     if columns < 18 { return theme.paint("text", pi.tui.clip("$prefix${pi.tui.line(item.title)}", columns)) }
     let row = "${theme.paint("accent", prefix)}${pi.tui.avatar(theme, item.profile)} "
     if columns < 52 {
-        row.push(item.phone_lane(theme, columns, shared))
+        row.push(item.phone_lane(theme, columns))
         return if selected { theme.focused(row) } else { row }
     }
     let time: u64 = 10
@@ -462,7 +435,7 @@ test "agent lanes fit desktop and phone, retain questions and failures and wake 
     }
 }
 
-test "idle phones share only repeated routine state and leave room for names before roles" {
+test "resting rows align each name and status with tasks, while the switcher keeps its detail" {
     let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
     let scout = example("Token audit", .Agent, .Running)
     scout.task = "Review token handling"
@@ -472,16 +445,34 @@ test "idle phones share only repeated routine state and leave room for names bef
     reviewer.task = "Find races"
     reviewer.summary = "Responding"
     reviewer.profile = "reviewer"
-    let widget = Widget.collect([scout.clone(), reviewer.clone()], Set.new(), 1000)
+    scout.model = "lab/demo"
+    reviewer.model = "lab/other"
+    scout.started = 100
+    let task = example("Retry tests", .Task, .Running)
+    task.summary = "Running retry cases"
+    let widget = Widget.collect([scout.clone(), reviewer.clone(), task], Set.new(), 1000)
     let narrow = pi.tui.Size { columns: 38, rows: 24 }
     let rendered = WidgetRows.new()
-    let lines = rendered.render(widget, theme, narrow, 1000, "Option+J switch")
-    let plain = pi.tui.plain(std.text.join(lines, "\n"))
-    assert lines.len() == 3 && plain.starts_with(" Agents · Responding")
-    assert plain.split("Responding").len() == 2 && plain.contains("Option+J switch")
-    assert plain.contains("Token audit") && plain.contains("explorer") && plain.contains("Race review") && plain.contains("reviewer")
+    let lines = rendered.render(widget, theme, narrow, 1000, "Option+J Agents", "lab/demo")
+    assert lines.len() == 4 && rendered.due == std.u64.MAX
+    assert pi.tui.plain(lines[0]).starts_with("  Live work") && pi.tui.plain(lines[0]).contains("Option+J Agents")
+    assert pi.tui.plain(lines[1]) == "  ⡯⢽ Token audit  Responding"
+    assert pi.tui.plain(lines[2]) == "  ⣗⣺ Race review  Responding"
+    assert pi.tui.plain(lines[3]) == "Task Retry tests  Running retry cases"
     assert rendered.agent_at(widget, 0).is_none() && rendered.agent_at(widget, 2) == .Some("Race review")
-    for line in lines { assert pi.tui.width(pi.tui.plain(line)) <= narrow.columns }
+    assert rendered.agent_at(widget, 3).is_none() && rendered.avatars()[0].x == 2 && rendered.avatars()[1].y == 2
+    for columns in 27..109 {
+        let rows = rendered.render(widget, theme, .{ columns, rows: 24 }, 1300, "", "lab/demo")
+        for line in rows { assert pi.tui.width(pi.tui.plain(line)) <= columns }
+        assert rendered.agent_at(widget, 0) == .Some("Token audit")
+        if columns == 104 {
+            assert pi.tui.plain(rows[0]) == "  ⡯⢽ Token audit  Responding"
+            assert pi.tui.plain(rows[1]).contains("other via lab")
+            let changed = rendered.render(widget, theme, .{ columns, rows: 24 }, 1300, "", "lab/other")
+            assert pi.tui.plain(changed[0]).contains("demo via lab")
+            assert !pi.tui.plain(changed[1]).contains("other via lab")
+        }
+    }
     for worker in [scout.clone(), reviewer.clone()] {
         let focused = pi.tui.plain(worker.lane(theme, 38, 1000, true))
         assert focused.contains(worker.title) && focused.contains("Responding") && !focused.contains(worker.profile)
@@ -490,8 +481,9 @@ test "idle phones share only repeated routine state and leave room for names bef
     }
     reviewer.summary = "Thinking"
     let different = Widget.collect([scout, reviewer], Set.new(), 1000)
-    let (_, shared) = different.lane_title(theme, 38, "Option+J switch")
-    assert shared.is_empty()
+    let mixed = WidgetRows.new()
+    let rows = mixed.render(different, theme, narrow, 1000, "Option+J Agents")
+    assert pi.tui.plain(rows[1]).ends_with("Responding") && pi.tui.plain(rows[2]).ends_with("Thinking")
 }
 
 test "lane controls reserve back on short phones and hit test the actual remapped controls" {
