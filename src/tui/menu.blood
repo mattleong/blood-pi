@@ -108,7 +108,7 @@ pub struct Menu {
     /// The last painted field, excluding the movement hint and any legend.
     priv query_field: Option<QueryField> = .None,
     priv headers: Vec<u64> = [],
-    /// Descriptions in a short mobile search belong to the preceding result.
+    /// A description belongs to the result immediately above it.
     priv continuations: Vec<u64> = [],
     /// The All page keeps the frequent fields first, then groups by section.
     pub quick_count: Option<u64> = .None,
@@ -209,7 +209,10 @@ pub fn Menu.filter(mut menu: Menu, pattern: str) {
     menu.selected = 0
     menu.visible = if menu.session_order is .Some(order) { filter_sessions(menu.sessions, pattern, order) }
         else if menu.tree { tree_filter(menu.choices, pattern) }
-        else { fuzzy_filter(menu.choices, pattern, menu.palette || menu.settings || menu.key_guide) }
+        // On an empty palette the first slash focuses search without
+        // entering the query. Preserve that command intent while typing.
+        else { fuzzy_filter(menu.choices, pattern, menu.palette || menu.settings || menu.key_guide,
+            menu.palette && !menu.local_actions && menu.search_active) }
     if menu.model_picker && pattern.is_empty() && !menu.visible.is_empty() {
         menu.selected = std.num.min(previous, menu.visible.len() - 1)
     }
@@ -335,24 +338,19 @@ priv fn Menu.leave_search(mut menu: Menu) -> Decision {
     .Pending
 }
 
-/// A search accelerator must not take over the user's selection, section
-/// or menu shortcuts. The query row uses this same rule for its hints.
+/// A fallback key must be available in the list and its editor. Check
+/// both before offering the key as a hint or handling it as a shortcut.
 pub fn Menu.search_available(menu: Menu, keys: Bindings, key: str) -> bool {
-    menu.searchable && keys.action("tui.select", key).is_empty() &&
+    menu.searchable && menu.suggestions == .None && keys.action("tui.select", key).is_empty() &&
         !keys.matches("app.menu.help", key) && !keys.matches("tui.input.tab", key) &&
-        !menu.shortcuts.any({ pair => keys.matches(pair.0, key) })
-}
-
-/// The punctuation shortcuts are fallbacks. An existing binding gets
-/// the key, both in the editor and when choosing which cue to display.
-priv fn Menu.filter_key(menu: Menu, keys: Bindings, key: str) -> bool {
-    menu.suggestions == .None && menu.search_available(keys, key) &&
+        !menu.shortcuts.any({ pair => keys.matches(pair.0, key) }) &&
+        !(menu.clear_query && keys.matches("app.clear", key)) &&
         !((menu.palette || menu.key_guide) && keys.matches("app.palette", key)) &&
         !keys.matches("app.navigation", key) && keys.action("tui.editor", key).is_empty() &&
         !keys.matches("tui.input.newLine", key)
 }
 
-pub fn Menu.slash_search(menu: Menu, keys: Bindings) -> bool { menu.filter_key(keys, "/") }
+pub fn Menu.slash_search(menu: Menu, keys: Bindings) -> bool { menu.search_available(keys, "/") }
 
 priv fn Menu.regex_search(menu: Menu) -> bool {
     menu.session_order.is_some() && menu.query.text.trim().starts_with("re:")
@@ -362,7 +360,7 @@ priv fn Menu.regex_search(menu: Menu) -> bool {
 /// custom help chord also leaves ? free for the search itself.
 pub fn Menu.question_help(menu: Menu, keys: Bindings) -> bool {
     (menu.browsing() || keys.matches("app.menu.help", "alt+k") && !menu.regex_search()) &&
-        menu.filter_key(keys, "?")
+        menu.search_available(keys, "?")
 }
 
 priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
@@ -520,12 +518,17 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         _ => {
             if menu.browsing() {
                 if !menu.searchable || menu.normal && !(input is .Paste(_)) { return .Pending }
-                // Unknown terminal events must not silently change how
-                // the next j/k or Enter will be interpreted.
-                if !(input is .Text(_) | .RepeatText(_) | .Paste(_)) && keys.action("tui.editor", name).is_empty() {
-                    return .Pending
+                // Shortcuts above have first refusal. An editor binding
+                // resumes the retained filter like i. A new term or paste
+                // starts from scratch like /, with Esc to restore the list.
+                let edit = !keys.action("tui.editor", name).is_empty() || keys.matches("tui.input.newLine", name)
+                let term = match input {
+                    .Text(text) | .RepeatText(text) => !plain(text).is_empty(),
+                    .Paste(text) => !text.is_empty(),
+                    _ => false,
                 }
-                menu.edit_query()
+                if !edit && !term { return .Pending }
+                menu.edit_query(!edit)
             }
             let before = menu.query.text.clone()
             let path = name == "/" && menu.session_path() && menu.slash_search(keys)
@@ -696,7 +699,7 @@ pub fn Menu.hover(mut menu: Menu, y: u64, x: u64 = 0) -> bool {
 }
 
 pub fn Menu.hit(menu: Menu, y: u64) -> Option<u64> {
-    if y < menu.list_top || y >= menu.list_top + menu.page + menu.headers.len() { return .None }
+    if y < menu.list_top || y >= menu.list_top + menu.page + menu.headers.len() + menu.continuations.len() { return .None }
     let index = menu.list_first + y - menu.list_top
     for header in menu.headers {
         if y == header { return .None }
@@ -1105,6 +1108,50 @@ test "menu search restores a filtered list and original cursor after editing or 
         assert menu.handle(.Text("a"), keys, 38) is .Pending
         assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.query.text.is_empty()
         assert menu.visible.len() == 3 && menu.selected == 0 && menu.browsing()
+    }
+}
+
+test "typing a term or pasting from a Vim picker starts a reversible search" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let menu = Menu.options([Choice.item("a", "Alpha"), Choice.item("b", "Blue"), Choice.item("c", "Black")], "Colors")
+        menu.restore("bl", "c")
+        menu.query.at = 1
+        assert menu.handle(.Paste(""), keys, 38) is .Pending && menu.browsing()
+        assert menu.handle(.Ignored, keys, 38) is .Pending && menu.browsing()
+        assert menu.handle(.Text("a"), keys, 38) is .Pending && menu.query.text == "a"
+        assert menu.handle(.Text("l"), keys, 38) is .Pending && menu.query.text == "al"
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing()
+        assert menu.query.text == "bl" && menu.query.at == 1 && menu.current() is .Some(row) && row.key == "c"
+        assert menu.handle(.Paste("j/k?"), keys, 38) is .Pending && menu.query.text == "j/k?" && !menu.more
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing()
+        assert menu.query.text == "bl" && menu.query.at == 1 && menu.current() is .Some(back) && back.key == "c"
+        assert menu.handle(.Text("/"), keys, 38) is .Pending
+        for letter in ["i", "j", "k", "q", "g", "h", "l"] {
+            assert menu.handle(.Text(letter.clone()), keys, 38) is .Pending
+        }
+        assert menu.query.text == "ijkqghl" && !menu.browsing()
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.query.text == "bl"
+        menu.searchable = false
+        assert menu.handle(.Paste("Alpha"), keys, 38) is .Pending && menu.query.text == "bl"
+        assert menu.handle(.Text("a"), keys, 38) is .Pending && menu.query.text == "bl"
+    }
+}
+
+test "picker accelerators and immediate typing respect editor and action remaps" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load(std.json.Value.parse(r#"{"tui.editor.cursorLeft":"/","tui.editor.cursorRight":"i","app.models.save":"s"}"#)?)
+        let menu = Menu.options([Choice.item("a", "Alpha")], "Letters")
+        menu.shortcuts.push(("app.models.save", .Save))
+        menu.restore("al", "a")
+        menu.query.at = 1
+        pi.menu_controls(mut menu, keys, 38)
+        assert menu.search_key != "/" && menu.edit_key != "i"
+        assert menu.handle(.Text("s"), keys, 38) is .Run { op: .Save, query: "al", .. } && menu.browsing()
+        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.query.text == "al" && menu.query.at == 0
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing() && menu.query.at == 1
+        assert menu.handle(.Text("i"), keys, 38) is .Pending && menu.query.text == "al" && menu.query.at == 2
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing() && menu.query.at == 1
     }
 }
 

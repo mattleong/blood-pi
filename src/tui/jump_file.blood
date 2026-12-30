@@ -17,6 +17,7 @@ priv struct PreviewSource {
     start: u64,
     top: SourceRow,
     page: u64 = 1,
+    whole: bool = false,
     room: u64 = 1,
     column: u64 = 0,
     right: u64 = 0,
@@ -31,20 +32,45 @@ priv fn safe_source_line(file: PreviewSource, i: u64) -> str {
 
 priv fn PreviewSource.wrapped(file: PreviewSource) -> bool { file.wrap && file.column == 0 }
 
-priv fn PreviewSource.ranges(file: PreviewSource, text: str) -> Vec<Span> {
-    if !file.wrapped() || width(text) <= file.room { return [Span { start: 0, end: text.len() }] }
-    let rows = wrap_ranges(text, file.room)
+priv fn source_ranges(text: str, room: u64, wrapped: bool) -> Vec<Span> {
+    if !wrapped || width(text) <= room { return [Span { start: 0, end: text.len() }] }
+    let rows = wrap_ranges(text, room)
     // A continuation can borrow the selection column. Reflow only if
     // doing so actually saves a row, keeping the numbered line anchored.
-    if rows.len() > 2 && file.room >= 16 && file.room < 48 {
+    if rows.len() > 2 && room >= 16 && room < 48 {
         let start = rows[0].end
-        let rest = wrap_ranges(text[start..], file.room + 1)
+        let rest = wrap_ranges(text[start..], room + 1)
         if rest.len() + 1 < rows.len() {
             rows.truncate(1)
             for span in rest { rows.push(.{ start: start + span.start, end: start + span.end }) }
         }
     }
     rows
+}
+
+priv fn PreviewSource.ranges(file: PreviewSource, text: str) -> Vec<Span> {
+    source_ranges(text, file.room, file.wrapped())
+}
+
+/// Count only snapshots that could fit on a single page. Measure the
+/// same sanitized continuations as the viewer, including at a new width.
+priv fn short_source(file: PreviewSource, columns: u64, page: u64) -> Option<(u64, bool)> {
+    if file.lines.len() > page { return .None }
+    let gutter = "${file.lines.len()}".len() + if columns < 48 { 3u64 } else { 4u64 }
+    let room = columns - std.num.min(gutter, columns)
+    if room == 0 { return .None }
+    let rows: u64 = 0
+    let wide = !file.wrapped()
+    for i in 0..file.lines.len() {
+        let text = safe_source_line(file, i)
+        if width(text) <= room { rows += 1 }
+        else {
+            wide = true
+            rows += source_ranges(text, room, file.wrapped()).len()
+        }
+        if rows > page { return .None }
+    }
+    .Some((rows, wide))
 }
 
 priv fn source_part(ranges: Vec<Span>, byte: u64) -> u64 {
@@ -136,6 +162,7 @@ priv fn PreviewSource.rows(mut file: PreviewSource, theme: Theme, columns: u64, 
     let widest: u64 = 0
     let rows: Vec<str> = [""]
     let end = top.line
+    let clipped = false
     while end < file.lines.len() && rows.len() <= file.page {
         let selected = end == file.start
         let marker = if selected { "›" } else { " " }
@@ -146,7 +173,7 @@ priv fn PreviewSource.rows(mut file: PreviewSource, theme: Theme, columns: u64, 
         let start = if end == top.line && top.byte > 0 { source_part(spans, top.byte) } else { 0 }
         let part: u64 = 0
         for i in start..spans.len() {
-            if rows.len() > file.page { break }
+            if rows.len() > file.page { clipped = true; break }
             let body = if file.wrapped() { paint_range(text, theme, spans[i], mut part) }
                 else if file.column == 0 { text.clipped(theme, file.room) }
                 else { styled_cells(text.clipped(theme, file.column + file.room), file.column, file.column + file.room) }
@@ -161,6 +188,7 @@ priv fn PreviewSource.rows(mut file: PreviewSource, theme: Theme, columns: u64, 
         }
         end += 1
     }
+    file.whole = top.line == 0 && top.byte == 0 && end == file.lines.len() && !clipped
     file.right = widest - std.num.min(widest, file.room)
     rows[0] = file.title(theme, columns, top.line, end)
     rows
@@ -199,6 +227,22 @@ priv fn show_source(mut file: PreviewSource, theme: Theme, mut frame: Frame, siz
         frame.rows[y] = move prefix
     }
     frame.pictures.retain { box => box.y >= height || box.x + box.columns <= left }
+}
+
+test "source guide counts wrapped rows and never treats a clipped line as complete" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let file = PreviewSource { name: "long.txt", lang: "", start: 0, top: .{ line: 0 },
+        lines: [std.text.repeat("x", 70)] }
+    assert short_source(file, 38, 2).is_none()
+    assert short_source(file, 38, 3) == .Some((3, true))
+    assert short_source(file, 104, 1) == .Some((1, false))
+    let frame = Frame { rows: ["", "", "", ""] }
+    show_source(mut file, theme, mut frame, .{ columns: 38, rows: 4 }, 0, 3)
+    assert !file.whole
+    show_source(mut file, theme, mut frame, .{ columns: 38, rows: 4 }, 0, 4)
+    assert file.whole
+    navigate_source(mut file, .Text("w"))
+    assert short_source(file, 38, 1) == .Some((1, true))
 }
 
 test "file jumps page through a snapshot, redact secrets and keep the sidebar and editor intact" {

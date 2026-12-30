@@ -65,9 +65,11 @@ class QuestionUI(Tree):
             self.assertEqual(row_of(tty, "Esc cancel   ? more"), guide)
             tty.send(click(35, guide))
             tty.wait_frame("Enter sends #2      Esc back   ? less")
-            tty.wait("j/k/↑↓, 1–3 or tap to focus")
-            # Help only repaints the guide. Use the stable answer rows
-            # from the completed narrow frame, then verify a tap there.
+            tty.wait("↑↓ move   b later (/ask-user resumes)")
+            self.assertEqual(row_of(tty, "Retry policy"), row_of(tty, "Shortcuts"))
+            self.assertEqual(row_of(tty, "? less"), guide)
+            # Help repaints the divider and guide. Reuse the stable answer
+            # rows from the completed narrow frame, then verify a tap there.
             self.assertEqual(row_of(tty, "Retry timeouts", history=True), network - 2)
             y = row_of(tty, "caller.", history=True)
             self.assertEqual(row_of(tty, "Write a custom answer", history=True), y + 2)
@@ -160,6 +162,7 @@ class QuestionUI(Tree):
         with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             tty.send("choose\r")
             tty.wait("Preview only · Main")
+            self.assertEqual(row_of(tty, "Write a custom answer"), row_of(tty, "[n] Add a note"))
             send = label_cell(tty, "Enter sends #1")
             cancel = label_cell(tty, "Esc cancel request")
             note = label_cell(tty, "[n] Add a note")

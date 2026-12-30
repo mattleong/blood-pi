@@ -165,11 +165,14 @@ priv fn bubble_key(mut p: Panel, input: tui.Input, now: u64) -> Option<UserActio
 }
 
 /// Questions keep the same visual cue when deferred.
-priv fn question_action_hint(theme: tui.Theme, subject: str, hint: str, marked: bool = true, status: str = "") -> str {
+priv fn question_action_hint(theme: tui.Theme, subject: str, hint: str, marked: bool = true) -> str {
     let row = tui.Rich.new()
     if marked { row.add("? $subject", "warning", tui.BOLD) }
-    if !status.is_empty() { row.add(status, "muted") }
-    row.add(hint, "accent", tui.BOLD)
+    // Emphasize the action. A full chord or palette shortcut is secondary.
+    if !hint.starts_with("/") && (try std.text.split_once(hint, " ")) is .Ok(pair) && !pair.after.trim().is_empty() {
+        row.add("${pair.before} ", "muted")
+        row.add(pair.after, "accent", tui.BOLD)
+    } else { row.add(hint, "accent", tui.BOLD) }
     row.clipped(theme, tui.width(row.text))
 }
 
@@ -237,8 +240,8 @@ priv fn question_heading(theme: tui.Theme, keys: tui.Bindings, update: agents.Up
     if update.name.is_empty() || answer.is_empty() || later.is_empty() { return .None }
     let icon = " ${tui.avatar(theme, update.profile)}"
     let sender = theme.paint("warning", update.name)
-    // Share the decision surface with its sender. Reserve two cells each
-    // for padding and the two gaps, plus the final column.
+    // Keep the sender and both actions together. Only the primary
+    // action gets a button, as it does on the deferred reminder.
     let fixed = tui.width(tui.plain(icon)) + tui.width(tui.plain(sender)) + 7
     if std.os.macos() && fixed + tui.width(answer) + tui.width(later) > width {
         answer = answer.replace("Option+", "⌥")
@@ -246,16 +249,16 @@ priv fn question_heading(theme: tui.Theme, keys: tui.Bindings, update: agents.Up
     }
     let used = fixed + tui.width(answer) + tui.width(later)
     if used > width { return .None }
-    let gap = width - used + 2
-    if gap > 6 {
+    let gap = width - used + 1
+    if gap > 5 {
         sender.push(theme.paint("muted", " asks"))
         gap -= 5
     }
     let action = question_action_hint(theme, "", answer, false)
-    let open = question_button(theme, "$sender${std.text.repeat(" ", gap)}$action", hover == .Open)
+    let open = question_button(theme, action, hover == .Open)
     let secondary = theme.paint("muted", later)
     if hover == .Dismiss { secondary = theme.focused(secondary) }
-    .Some(("$icon$open  $secondary", width - 2 - tui.width(later)))
+    .Some(("$icon $sender${std.text.repeat(" ", gap)}$open  $secondary", width - 2 - tui.width(later)))
 }
 
 pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size: tui.Size, now: u64,
@@ -412,20 +415,42 @@ pub fn Bubbles.question_detail(b: Bubbles, w: activity.Widget, id: str) -> str {
     }
     let i = w.live.find_index { item => item.id == id && local_question(item) } ?? return "Pending question"
     let q = w.live[i]
-    reminder_identity(w, q, reminder_subject(q.title))
+    let title = reminder_subject(q.title)
+    let name = reminder_sender(w, q)
+    if name.is_empty() { move title } else { "$title · $name" }
 }
 
 /// Only the request's actual parent can lend its name to a reminder.
-priv fn reminder_identity(w: activity.Widget, q: activity.Item, title: str) -> str {
+priv fn reminder_sender(w: activity.Widget, q: activity.Item) -> str {
     if !q.parent.is_empty() {
         for sender in w.live {
             if sender.kind != .Agent || sender.id != q.parent { continue }
             let name = tui.line(plugins.redact(sender.title)).trim()
-            if !name.is_empty() && !name.contains("[REDACTED]") { return "$title · $name" }
+            if !name.is_empty() && !name.contains("[REDACTED]") { return name }
             break
         }
     }
-    title.clone()
+    ""
+}
+
+/// The form, palette and reminder share the same public topic and owner.
+/// The entire row remains one tap target, with just Resume on a button.
+/// Reserve the unabridged shortcut before adding optional context.
+priv fn reminder_row(theme: tui.Theme, topic: str, sender: str, hint: str, room: u64, waiting: bool) -> str {
+    let label = tui.Rich.new()
+    label.add("? $topic", "warning", tui.BOLD)
+    if !sender.is_empty() { label.add(" · $sender", "muted") }
+    let free = room - tui.width(label.text) - tui.width(hint) - 3
+    if !sender.is_empty() && free >= 7 {
+        label.add(" asks", "muted")
+        free -= 5
+    } else if waiting && free >= 10 {
+        label.add("  Waiting", "muted")
+        free -= 9
+    }
+    let gap = std.text.repeat(" ", if room < 47 { free } else { std.num.min(3, free) })
+    let action = question_button(theme, question_action_hint(theme, "", hint, false))
+    " ${label.clipped(theme, tui.width(label.text))}$gap$action"
 }
 
 /// If other work is still visible, keep the switcher and interrupt shortcut
@@ -487,17 +512,17 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
     let aside = root && holding && width >= tui.width(context) + question_cells
     let stacked = root && holding && !aside && size.rows >= 22 &&
         width >= question_cells && width >= tui.width(context) + 2
-    let identity = reminder_identity(w, q, detail)
-    let named = identity != detail && tui.width(identity) + tui.width(route) + 7 <= width
-    if named { detail = move identity }
+    let origin = reminder_sender(w, q)
+    let named = !origin.is_empty() && tui.width(detail) + tui.width(origin) + tui.width(route) + 10 <= width
     let interrupt = if aside { context.clone() } else if stacked { "" } else { stop_key.clone() }
     let right = width - tui.width(interrupt) - 1
     let target = Reminder { id: q.id.clone(), row, right, review }
     // Keep an unmistakable gap before the keyboard-only stop action.
     let sender_cells = if named { 5u64 } else { 12u64 }
-    let report = if review { "Report ready ›" } else { "Open chat ›" }
-    if right < sender_cells + tui.width(report) { report = if review { "Report ›" } else { "Chat ›" } }
-    let separate_stop = folded && !interrupt.is_empty() && right >= tui.width(report) + sender_cells
+    let report = if review { "Report ready" } else { "Open chat" }
+    if right < sender_cells + tui.width(report) + 2 { report = if review { "Report" } else { "Chat" } }
+    let report_cells = tui.width(report) + 2
+    let separate_stop = folded && !interrupt.is_empty() && right >= report_cells + sender_cells
     if !separate_stop && !interrupt.is_empty() { route = question_resume_hint(p, right - 3) }
     let grouped = separate_stop && tui.width(route) + topic_cells + 7 <= width
     if grouped { target.right = width - 1 }
@@ -507,7 +532,7 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
         let sender = w.live[1 - i]
         let text = tui.avatar(p.theme, sender.profile)
         if !named {
-            let room = if grouped { right - tui.width(report) - 7 } else { width - tui.width(report) - 6 }
+            let room = if grouped { right - report_cells - 7 } else { width - report_cells - 6 }
             let reserve = if above { 3 + std.num.min(tui.width(detail), (room - 3) / 2) } else { 0 }
             let name = tui.end_elide(tui.line(plugins.redact(sender.title)), room - reserve)
             text.push(" ${p.theme.paint("muted", name)}")
@@ -522,8 +547,9 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
             }
         }
         let gap = if named { 1u64 } else if grouped { 2u64 }
-            else { width - 1 - tui.width(report) - tui.width(tui.plain(text)) }
-        text.push("${std.text.repeat(" ", gap)}${p.theme.paint(if review { "success" } else { "muted" }, report)}")
+            else { width - 1 - report_cells - tui.width(tui.plain(text)) }
+        text.push("${std.text.repeat(" ", gap)}${p.theme.paint("muted", report)}")
+        text.push(p.theme.paint(if review { "success" } else { "accent" }, " ›"))
         let end = tui.width(tui.plain(text))
         // Neither the blank gap nor the stop hint opens the report.
         target.interrupt = .Some((0, end))
@@ -533,19 +559,8 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
         }
         rows[0] = move text
     }
-    let label = if !above && reserved + 3 <= target.right {
-        "${tui.end_elide(detail, target.right - reserved)}  "
-    } else { "" }
-    let space = target.right - 3 - tui.width(label)
-    let hint = tui.clip(route, space)
-    let stop = if grouped { "" } else { p.theme.paint("dim", interrupt) }
-    if !above && !label.is_empty() && (grouped || interrupt.is_empty()) {
-        // Only the current turn actually awaiting this answer is paused.
-        // Never shorten the subject or a custom shortcut to make room.
-        let status = if root && holding && !aside && !stacked { "Waiting  " } else { "" }
-        if tui.width(label) + tui.width(hint) + tui.width(status) + 4 > target.right { status = "" }
-        let fixed = 4 + tui.width(status) + tui.width(hint)
-        if width < 48 { label = tui.pad(label, target.right - fixed) }
+    let topic = if !above && reserved + 3 <= target.right { tui.end_elide(detail, target.right - reserved) } else { "" }
+    if !topic.is_empty() && (grouped || interrupt.is_empty()) {
         if stacked {
             let context_line = tui.pad(" Waiting for you", width - 1 - tui.width(stop_key))
             rows[row] = p.theme.paint("dim", "$context_line$stop_key")
@@ -553,14 +568,37 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
             target.row = rows.len()
             rows.push("")
         }
-        target.right = tui.width(label) + fixed
-        rows[target.row] = question_button(p.theme, question_action_hint(p.theme, label, hint, true, status))
+        let owner = if named { move origin } else { "" }
+        let line = reminder_row(p.theme, topic, owner, route, target.right, root && holding && !aside && !stacked)
+        target.right = tui.width(tui.plain(line))
+        rows[target.row] = move line
     } else {
         let lead = if above { "   " } else { " " }
-        rows[row] = "$lead${question_action_hint(p.theme, label, tui.pad(hint, space), !above)}$stop"
+        let label = if topic.is_empty() { "" } else { "$topic  " }
+        let hint = tui.pad(route, target.right - 3 - tui.width(label))
+        let stop = if grouped { "" } else { p.theme.paint("dim", interrupt) }
+        rows[row] = "$lead${question_action_hint(p.theme, label, hint, !above)}$stop"
     }
     p.bubbles.reminder = .Some(move target)
     folded || root
+}
+
+test "a deferred decision separates the sender and keeps its full resume action" {
+    let theme = tui.Theme.load("cosmic", .TrueColor, false)?
+    let phone = reminder_row(theme, "Refresh", "Scout", "Option+O Resume", 37, false)
+    let wide = reminder_row(theme, "Refresh", "Scout", "Option+O Resume", 103, false)
+    assert tui.plain(phone) == " ? Refresh · Scout   Option+O Resume "
+    assert tui.plain(wide) == " ? Refresh · Scout asks    Option+O Resume "
+    assert phone.contains(theme.paint("warning", "? Refresh"))
+    assert phone.contains(theme.paint("muted", " · Scout"))
+    assert wide.contains(theme.paint("muted", " · Scout asks"))
+    for label in ["Ctrl+Q Resume", "Ctrl+R → Resume", "Alt+O Resume"] {
+        for cells in 36..54 {
+            let text = tui.plain(reminder_row(theme, "再試行", "監査", label, cells, false))
+            assert text.starts_with(" ? 再試行 · 監査") && text.ends_with(" $label ")
+            assert tui.width(text) <= cells
+        }
+    }
 }
 
 test "a deferred subject is safe to shorten and keeps the adjacent report clickable" {
@@ -731,8 +769,9 @@ test "a compact question keeps its sender and puts Later only on the painted con
         assert rows.all { row => tui.width(tui.plain(row)) <= columns }
         let bar = tui.plain(rows[actions])
         if paired {
-            // The whole sender and primary action share one background.
-            assert rows[1].starts_with(" ${tui.avatar(theme, "explorer")}\x1b[48;")
+            // Only Answer has the button surface. The sender remains tappable.
+            assert rows[1].starts_with(" ${tui.avatar(theme, "explorer")} ${theme.paint("warning", "Scout")}")
+            assert rows[1].contains("\x1b[48;")
             assert b.hit(.Some(actions), 4) == .Open
         }
         if paired && std.os.macos() && columns < 44 {

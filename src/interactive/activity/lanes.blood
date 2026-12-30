@@ -263,9 +263,28 @@ pub fn Item.lane_role(item: Item, prominent: bool) -> str {
     item.state.role()
 }
 
-/// Reserve the name and actual activity first. Use the middle column
-/// for elapsed run time, or for a role when comparing fresh agents.
-pub fn Item.phone_lane(item: Item, theme: pi.tui.Theme, columns: u64, selected: bool, now: u64, profile: str = "") -> str {
+/// The latest observed model or tool event, at the trace's one-second
+/// resolution. Silence alone never changes the supervisor's run state.
+priv fn Item.event_age(item: Item, now: u64) -> (str, u64) {
+    let pulse = item.pulse ?? return ("", std.u64.MAX)
+    let second = now / 1000
+    if item.kind != .Agent || item.state != .Running || item.stalled || item.ended != 0 || item.started > now ||
+        pulse.samples == 0 || pulse.second < item.started / 1000 || pulse.second > second {
+        return ("", std.u64.MAX)
+    }
+    let age = second - pulse.second
+    if age > 604800 { return ("", std.u64.MAX) }
+    let scale: (u64, str) = if age < 60 { (1, "s") } else if age < 3600 { (60, "m") }
+        else if age < 86400 { (3600, "h") } else { (86400, "d") }
+    let (unit, suffix) = scale
+    let label = if age == 0 { "now" } else { "${age / unit}$suffix ago" }
+    (move label, (second + unit - age % unit) * 1000)
+}
+
+/// Reserve the full name and status before adding a fixed time column.
+/// A hidden clock requests no repaint as its value changes.
+pub fn Item.phone_lane(item: Item, theme: pi.tui.Theme, columns: u64, selected: bool, now: u64,
+                       profile: str = "") -> (str, u64) {
     let cells = columns - 6
     let title = pi.tui.width(pi.tui.line(item.title))
     let age = if columns >= 32 { item.run_age(now) } else { "" }
@@ -277,29 +296,36 @@ pub fn Item.phone_lane(item: Item, theme: pi.tui.Theme, columns: u64, selected: 
         state = shortened(if item.parent.is_empty() { "needs reply" } else { "needs parent" }, limit)
     }
     let status = if state.is_empty() { 0 } else { pi.tui.width(state) + 2 }
-    let hint = if !age.is_empty() { age } else if columns >= 41 { pi.tui.line(profile) } else { "" }
     let spare = remaining(cells, title + status)
+    let (event, due) = if columns >= 32 && spare >= 9 { item.event_age(now) } else { ("", std.u64.MAX) }
+    let clock: u64 = if event.is_empty() { 0 } else { 9 }
+    let elapsed = event.is_empty() && !age.is_empty()
+    let hint = if elapsed { age }
+        else if columns >= 41 { pi.tui.line(profile) } else { "" }
     let middle = pi.tui.width(hint)
     // Keep a margin between role and activity. An elapsed time can
     // still occupy a shorter gap without merging two text labels.
-    let roomy = middle + 4 <= spare
-    let show = !hint.is_empty() && (roomy || !age.is_empty() && middle + 2 <= spare)
-    let name = cells - status - if show { middle + if roomy { 4 } else { 2 } } else { 0 }
+    let roomy = middle + clock + 4 <= spare
+    let show = !hint.is_empty() && (roomy || elapsed && middle + 2 <= spare)
+    let name = cells - status - clock - if show { middle + if roomy { 4 } else { 2 } } else { 0 }
     let row = theme.paint("text", pi.tui.pad(item.caption(name), name))
     if show { row.push(theme.paint("muted", if roomy { "   $hint " } else { "  $hint" })) }
     if status > 0 { row.push(theme.paint(item.lane_role(selected), "  $state")) }
+    if clock > 0 { row.push(theme.paint("muted", "${std.text.repeat(" ", clock - event.len())}$event")) }
     row.push(" ")
-    row
+    (move row, due)
 }
 
 pub fn Item.lane(item: Item, theme: pi.tui.Theme, columns: u64, now: u64, selected: bool,
-                 parent_model: str = "") -> str {
+                 parent_model: str = "") -> (str, u64) {
     let prefix = if selected { "› " } else { "  " }
-    if columns < 18 { return theme.paint("text", pi.tui.clip("$prefix${pi.tui.line(item.title)}", columns)) }
+    if columns < 18 { return (theme.paint("text", pi.tui.clip("$prefix${pi.tui.line(item.title)}", columns)), std.u64.MAX) }
     let row = "${theme.paint("accent", prefix)}${pi.tui.avatar(theme, item.profile)} "
     if columns < 52 {
-        row.push(item.phone_lane(theme, columns, selected, now, item.profile))
-        return if selected { theme.focused(row) } else { row }
+        let (body, due) = item.phone_lane(theme, columns, selected, now, item.profile)
+        row.push(body)
+        if selected { row = theme.focused(row) }
+        return (move row, due)
     }
     let time: u64 = 10
     let trace: u64 = 8
@@ -334,7 +360,9 @@ pub fn Item.lane(item: Item, theme: pi.tui.Theme, columns: u64, now: u64, select
     row.push(theme.paint("muted", "  ${pulse.trace(now, trace)}"))
     let elapsed = pi.tui.clip(item.elapsed(now), time - 1)
     row.push(theme.paint("muted", "${std.text.repeat(" ", time - pi.tui.width(elapsed))}$elapsed"))
-    if selected { theme.focused(row) } else { row }
+    let due = if pulse.history(now) != 0 { now + 1000 - now % 1000 } else { std.u64.MAX }
+    if selected { row = theme.focused(row) }
+    (move row, due)
 }
 
 /// Keep task and input notices even when their agent scrolls out of the
@@ -391,12 +419,11 @@ pub fn Lanes.render(mut lanes: Lanes, w: Widget, theme: pi.tui.Theme, size: pi.t
         let item = w.live[order[i]]
         lanes.targets.push(item.lane_assignment())
         if width >= 18 { lanes.icons.push((item.profile.clone(), 2, rows.len())) }
-        rows.push(item.lane(theme, width, now, current == i, parent_model))
-        // No animation loop. Refresh only when a visible sample will age
-        // out or an elapsed-time value must change.
-        if width >= 52 && item.pulse is .Some(pulse) && pulse.history(now) != 0 {
-            due = std.num.min(due, now + 1000 - now % 1000)
-        }
+        let (line, next) = item.lane(theme, width, now, current == i, parent_model)
+        rows.push(move line)
+        due = std.num.min(due, next)
+        // A compact event time replaces the assignment clock.
+        if width < 52 && next != std.u64.MAX { continue }
         if width >= 32 && item.started > 0 && item.started <= now && item.ended == 0 && now - item.started <= 604800000 {
             let elapsed = now - item.started
             let unit: u64 = if width < 52 {
@@ -517,11 +544,11 @@ test "agent lanes fit desktop and phone, retain questions and failures and wake 
                     assert controls.ends_with("Esc draft") && lanes.button(2, 98) == .Back
                 }
             }
-            if columns < 52 { assert due == std.u64.MAX } else { assert due == 3000 }
+            if columns < 38 { assert due == std.u64.MAX } else { assert due == 3000 }
         }
         let narrow = pi.tui.Size { columns: 38, rows: 24 }
-        let _ = lanes.render(widget, theme, narrow, 7000, keys, mut due)
-        assert due == std.u64.MAX
+        let quiet = lanes.render(widget, theme, narrow, 7000, keys, mut due)
+        assert due == 8000 && pi.tui.plain(quiet[1]).contains("Running codemode   5s ago")
         let all = Widget.collect([agent, example("Approve", .Question, .User, "Scout"),
             example("Build", .Task, .Running), example("Audit", .Agent, .Failed)], Set.new(), 2222)
         let rows = lanes.render(all, theme, narrow, 2222, keys, mut due)
@@ -533,6 +560,46 @@ test "agent lanes fit desktop and phone, retain questions and failures and wake 
             example("Child", .Agent, .Running, "Failed owner"), example("Other", .Agent, .Failed)], Set.new(), 2222)
         assert branch.rest().failures.len() == 2
     }
+}
+
+test "compact event age keeps the status fixed, respects wide names and never infers a stall" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let agent = example("Token audit", .Agent, .Running)
+    agent.profile = "explorer"
+    agent.started = 100
+    agent.task = "Review the cache"
+    agent.summary = "Responding"
+    let pulse = Pulse.new()
+    agent.pulse = .Some(pulse)
+    assert agent.event_age(1200).0.is_empty()
+    pulse.record(1100)
+    agent.pulse = .Some(pulse)
+    assert agent.event_age(999).0.is_empty()
+    let times: Vec<(u64, str, u64)> = [(1500, "now", 2000), (5300, "4s ago", 6000),
+        (11200, "10s ago", 12000), (61000, "1m ago", 121000), (3601000, "1h ago", 7201000)]
+    for (now, label, next) in times {
+        let (line, due) = agent.lane(theme, 38, now, true)
+        let plain = pi.tui.plain(line)
+        assert plain.starts_with("› ⡯⢽ Token audit  Responding  ") && plain.ends_with("$label ")
+        assert due == next && pi.tui.width(plain) == 38
+    }
+    agent.title = "令牌审查"
+    let brief = pi.tui.plain(agent.lane(theme, 38, 5300, true).0)
+    assert brief.contains("令牌审查") && brief.ends_with("Responding   4s ago ") && pi.tui.width(brief) == 38
+    agent.title = "令牌缓存并发验证"
+    let (wide, due) = agent.lane(theme, 38, 5300, true)
+    let text = pi.tui.plain(wide)
+    assert text.contains(agent.title) && text.contains("Responding") && !text.contains("ago")
+    assert due == std.u64.MAX && pi.tui.width(text) == 38
+    agent.title = "Scout"
+    agent.stalled = true
+    assert agent.event_age(5300).0.is_empty()
+    agent.stalled = false
+    agent.state = .Parent
+    assert agent.event_age(5300).0.is_empty()
+    agent.state = .Running
+    agent.started = 2100
+    assert agent.event_age(5300).0.is_empty()
 }
 
 test "compact switcher shows real assignment age without replacing a waiting state or running a seconds timer" {
@@ -554,10 +621,10 @@ test "compact switcher shows real assignment age without replacing a waiting sta
     assert agent.run_age(0).is_empty() && agent.run_age(60099).is_empty()
     assert agent.run_age(3600100) == "1h" && agent.run_age(604800101).is_empty()
     agent.state = .Parent
-    assert pi.tui.plain(agent.lane(theme, 38, 366100, false)).contains("needs reply")
+    assert pi.tui.plain(agent.lane(theme, 38, 366100, false).0).contains("needs reply")
     agent.parent = "Lead"
     for width in [38u64, 52, 104] {
-        let child = pi.tui.plain(agent.lane(theme, width, 366100, false))
+        let child = pi.tui.plain(agent.lane(theme, width, 366100, false).0)
         assert child.contains("parent") && child.contains("6m") && !child.contains("Responding")
         assert pi.tui.width(child) <= width
     }
@@ -659,11 +726,11 @@ test "resting rows align each name and status with tasks, while the switcher kee
         }
     }
     for worker in [scout.clone(), reviewer.clone()] {
-        let focused = pi.tui.plain(worker.lane(theme, 38, 1000, true))
+        let focused = pi.tui.plain(worker.lane(theme, 38, 1000, true).0)
         assert focused.contains("${worker.title}           Responding") && pi.tui.width(focused) == 38
-        let smaller = pi.tui.plain(worker.lane(theme, 40, 1000, true))
+        let smaller = pi.tui.plain(worker.lane(theme, 40, 1000, true).0)
         assert smaller.contains(worker.title) && smaller.contains("Responding") && !smaller.contains(worker.profile)
-        let wide = pi.tui.plain(worker.lane(theme, 41, 1000, true))
+        let wide = pi.tui.plain(worker.lane(theme, 41, 1000, true).0)
         assert wide.contains("${worker.title}   ${worker.profile}   Responding") && pi.tui.width(wide) == 41
     }
     reviewer.summary = "Thinking"

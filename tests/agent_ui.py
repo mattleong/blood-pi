@@ -1160,6 +1160,11 @@ class Activity(Tree):
 
     def test_read_only_stream_shows_response_and_recent_work_before_model(self):
         original = self.serve_model
+        recent = re.compile(rb"Token audit +Responding +(?:now|[0-9]+s ago)")
+
+        def check_observed_event(tty):
+            tty.until(lambda: recent.search(terminal.CONTROL.sub(b"", tty.log[tty.start:])),
+                      "latest model or tool event beside the active worker")
 
         def stream(peer, request):
             if "agent_contact_parent" not in tools(request):
@@ -1190,16 +1195,20 @@ class Activity(Tree):
             tty.wait("1 Agents")
             tty.wait("Switch agents  1/1")
             self.assertNotIn(b"j/k move", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
-            tty.wait("› ⡯⢽ Token audit           Responding")
+            tty.wait("› ⡯⢽ Token audit  Responding")
+            check_observed_event(tty)
             tty.resize(41, 24)
+            check_observed_event(tty)
+            tty.resize(50, 24)
             tty.wait("Token audit   explorer   Responding")
             tty.resize(38, 24)
-            tty.wait("› ⡯⢽ Token audit           Responding")
+            check_observed_event(tty)
             tty.send("\x1b")
             tty.wait(SWITCH)
             tty.send("/activity\r")
             tty.wait("2 All work")
             tty.wait("Responding")
+            check_observed_event(tty)
             tty.wait("Review the token cache.")
             tty.wait("Checking the refresh path.")
             tty.wait("Edit/write tools off")

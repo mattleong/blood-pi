@@ -50,7 +50,7 @@ class BrowseActions(Harness):
                 tap(tty, "Esc browse")
                 tty.wait_frame("v select")
                 tap(tty, "v select", history=True, offset=7)
-                tty.wait("Enter quote line")
+                tty.wait("Enter quote" if columns == 38 else "Enter quote line")
                 tap(tty, "? more", history=True)
                 tty.wait_frame("Esc close help")
                 if columns == 38:
@@ -82,7 +82,8 @@ class BrowseActions(Harness):
                 tty.wait("Copy or quote lines")
                 tty.send("\r")
                 tty.wait_frame("Esc draft")
-                self.assertIn("Enter quote line", tty.painted_rows())
+                self.assertIn("Enter quote" if columns == 38 else "Enter quote line", tty.painted_rows())
+                self.assertIn("j/k", tty.painted_rows())
                 tap(tty, "Esc draft", history=True, offset=7)
                 tty.send("o")
                 tty.wait("probe!")
@@ -90,7 +91,7 @@ class BrowseActions(Harness):
                 tty.wait_frame("Esc browse")
                 if columns == 38:
                     self.assertIn("i edit draft", tty.painted_rows())
-                    self.assertEqual(interaction.row_of(tty, "Enter quote line", history=True),
+                    self.assertEqual(interaction.row_of(tty, "Enter quote", history=True),
                                      interaction.row_of(tty, "y copy", history=True))
                 tap(tty, "Esc browse", history=True, offset=7)
                 tty.wait_frame("BROWSE")
@@ -243,7 +244,7 @@ class BrowseActions(Harness):
                 tty.send("inspect probe.py:2\r")
                 tty.wait("Done ✓")
                 tty.send("held\x1bns")
-                tty.wait("Type label or tap")
+                tty.wait("Files on disk" if columns == 38 else "Files open from disk")
                 painted = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
                 badge = re.search(r"a(?:[↓↑]| probe\.py:2)", painted)
                 self.assertIsNotNone(badge, painted)
@@ -254,16 +255,13 @@ class BrowseActions(Harness):
                 self.assertNotIn(b"Enter view", tty.log[tty.start:])
                 tap(tty, "? more", history=True)
                 tty.wait_frame("Esc close help")
-                travel = ("0 edge", "Ctrl+U/D half", "Ctrl+B/F page") if columns == 38 else (
-                    "0 left edge", "Ctrl+U half up", "Ctrl+D half down", "Ctrl+B page up", "Ctrl+F page down")
-                for label in ("Source", "s labels", "h/l pan", "gg first", "G last",
-                              "w toggle wrap", "y copy path", *travel):
-                    self.assertIn(label, tty.painted_rows())
-                if columns == 38:
-                    self.assertLessEqual(interaction.row_of(tty, "? less", history=True) -
-                                         interaction.row_of(tty, "Source", history=True), 5)
+                frame = tty.painted_rows()
+                for label in ("first = 0", "second = 1", "s labels", "y copy path", "Copy returns to Browse."):
+                    self.assertIn(label, frame)
+                for label in ("j/k scroll", "h/l pan", "Ctrl+U", "Ctrl+B", "gg first", "w toggle wrap"):
+                    self.assertNotIn(label, frame)
                 tap(tty, "s labels", history=True, offset=6)
-                tty.wait("Type label or tap")
+                tty.wait("Files on disk" if columns == 38 else "Files open from disk")
                 tap(tty, badge.group(), history=True, offset=0)
                 tty.wait("READ")
                 tap(tty, "Esc browse", history=True, offset=8)

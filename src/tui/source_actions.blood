@@ -8,6 +8,14 @@ priv fn preview_name(name: str) -> bool {
     !lower.contains("secret") && !lower.contains("credential") && !lower.contains("password") && !lower.contains("auth.json")
 }
 
+/// A candidate only. The reader still checks the canonical location and
+/// contents at activation. Jump labels and search do no filesystem work.
+priv fn project_source(file: str) -> bool {
+    let name = if file.starts_with("./") { file[2..].clone() } else { file.clone() }
+    !name.starts_with("/") && !name.starts_with("~") && !name.contains(":") && !name.contains("\\") &&
+        preview_name(name) && !(source_language(name) is "" | "env")
+}
+
 // Jump can preview arbitrary text and link destinations. Palette entries
 // require the actual visible label to be an indexed local source link.
 priv fn source_references(chat: Chat, paths: pi.Paths, row: u64) -> Vec<str> {
@@ -23,9 +31,7 @@ priv fn source_references(chat: Chat, paths: pi.Paths, row: u64) -> Vec<str> {
         // Jump may reserve a blank cell immediately before the label.
         if link_at(text, tag.x + 1) != uri { continue }
         let file = file_part(value)
-        let name = if file.starts_with("./") { file[2..].clone() } else { file.clone() }
-        if name.starts_with("/") || name.starts_with("~") || name.contains(":") || name.contains("\\") ||
-            !preview_name(name) || source_language(name) is "" | "env" { continue }
+        if !project_source(file) { continue }
         let absolute = paths.resolve(file)
         if !absolute.starts_with("${paths.cwd}/") { continue }
         let expected = "file://"
@@ -39,6 +45,21 @@ priv fn completed_reply(chat: Chat, item: u64) -> bool {
     item < chat.items.len() && item < (chat.streaming ?? chat.items.len()) && chat.items[item].kind == .Assistant
 }
 
+priv const SOURCE_TITLE: str = "View "
+
+/// Only an offered, still actionable file can outrank a command. Match
+/// the leaf or its final stem, never a directory, tag or partial word.
+priv fn exact_source(choice: Choice, query: str) -> bool {
+    if choice.verb != "view" || !choice.key.starts_with("source ") || !choice.title.starts_with(SOURCE_TITLE) { return false }
+    let reference = choice.title[SOURCE_TITLE.len()..].clone()
+    let path = file_part(reference)
+    let name = std.path.file_name(path) ?? return false
+    let leaf = std.text.lower(name)
+    if query == leaf || query == std.text.lower(path) || query == std.text.lower(reference) { return true }
+    let dot = leaf.rfind(".") ?? return false
+    dot > 0 && query == leaf[..dot]
+}
+
 /// Only the transcript as it stood before opening the palette. No path
 /// probes, file reads, or guesses based on the user's search query.
 priv fn linked_sources(viewport: Viewport, chat: Chat, paths: pi.Paths) -> Vec<Choice> {
@@ -50,10 +71,11 @@ priv fn linked_sources(viewport: Viewport, chat: Chat, paths: pi.Paths) -> Vec<C
         let item = chat.owner_at(row) ?? continue
         if !completed_reply(chat, item) { continue }
         for value in source_references(chat, paths, row) {
-            let title = "View $value"
+            let title = "$SOURCE_TITLE$value"
             if choices.any({ c => c.title == title }) { continue }
             choices.push(.{ key: "source $item $value", title, section: "Action", group: "In this chat",
-                detail: "Read only", role: "uiValue", tags: "file source open read", verb: "view" })
+                detail: "Current", compact_detail: "Current file on disk", role: "uiValue",
+                tags: "file source open read current disk", verb: "view" })
             if choices.len() == 6 { return choices }
         }
     }
@@ -67,8 +89,9 @@ pub fn source_choices(viewport: Viewport, chat: Chat, paths: pi.Paths) -> Vec<Ch
     for i in first..chat.read_headers.len() {
         let h = chat.read_headers[i]
         if viewport.header.len() + h.row >= viewport.top + viewport.height { break }
-        choices.push(.{ key: read_key(h), title: "View ${h.name}", section: "Action", group: "In this chat",
-            detail: "Captured result", role: "uiValue", tags: "file source read snapshot", verb: "view" })
+        choices.push(.{ key: read_key(h), title: "$SOURCE_TITLE${h.name}", section: "Action", group: "In this chat",
+            detail: "Snapshot", compact_detail: "Saved read result", role: "uiValue",
+            tags: "file source read snapshot captured saved", verb: "view" })
     }
     choices
 }
@@ -104,7 +127,7 @@ pub fn accept_source(move menu: Menu, key: str, mut browse: Browse, chat: Chat, 
     if key.starts_with("source read ") {
         if !chat.needs_layout() {
             for h in chat.read_headers {
-                if read_key(h) == key && menu.choices[i].title == "View ${h.name}" {
+                if read_key(h) == key && menu.choices[i].title == "$SOURCE_TITLE${h.name}" {
                     open_captured_read(h, chat, mut browse)
                     return .None
                 }
@@ -117,6 +140,8 @@ pub fn accept_source(move menu: Menu, key: str, mut browse: Browse, chat: Chat, 
     menu.choices[i].title = "File unavailable · reopen actions"
     menu.choices[i].role = "warning"
     menu.choices[i].detail = ""
+    menu.choices[i].compact_detail = ""
+    menu.choices[i].tags = ""
     menu.choices[i].verb = ""
     .Some(move menu)
 }
@@ -135,6 +160,8 @@ test "captured read choices reject stale output in the same slot" {
         let _ = v.render(mut chat, [], theme, .{ columns: 38, rows: 12 }, "never", true)
         let menu = Menu.new(source_choices(v, chat, paths))
         assert menu.choices.len() == 1 && menu.choices[0].title == "View a.ts"
+        assert menu.choices[0].detail == "Snapshot" && menu.choices[0].compact_detail == "Saved read result"
+        assert exact_source(menu.choices[0], "a")
         let key = menu.choices[0].key.clone()
         chat.preview("New output")
         chat.layout(theme, 38)
@@ -148,6 +175,7 @@ test "captured read choices reject stale output in the same slot" {
         let browse = Browse {}
         let stale = accept_source(move menu, key, mut browse, chat, paths) ?? fail pi.problem("retargeted a stale snapshot")
         assert stale.choices[0].role == "warning" && !browse.labels.active
+        assert stale.choices[0].compact_detail.is_empty() && !exact_source(stale.choices[0], "a")
         assert accept_source(move stale, key, mut browse, chat, paths).is_some()
     }
 }
@@ -177,6 +205,7 @@ test "palette files require a visible indexed project link in a completed assist
     let choices = source_choices(viewport, chat, paths)
     assert choices.len() == 2 && choices[0].title == "View session.ts:1" && choices[1].title == "View retry.ts:2"
     assert choices.all { c => c.verb == "view" && c.group == "In this chat" && c.section == "Action" }
+    assert choices.all { c => c.detail == "Current" && c.compact_detail == "Current file on disk" }
     let menu = Menu.new(move choices)
     menu.palette = true
     menu.filter("file retry.ts")
@@ -186,6 +215,37 @@ test "palette files require a visible indexed project link in a completed assist
     viewport.top = 0
     viewport.height = chat.offsets[2]
     assert source_choices(viewport, chat, paths).is_empty()
+}
+
+test "an exact file stem selects the visible source and one slash selects the command" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        for columns in [38u64, 104] {
+            let menu = Menu.new([
+                Choice.item("setting", "Session"),
+                Choice { key: "command session", title: "/session", command_name: "session" },
+                Choice { key: "source 1 src/session.ts:23", title: "View src/session.ts:23", verb: "view", detail: "Current" },
+                Choice { key: "source read 2 0", title: "View session.ts", verb: "view", detail: "Snapshot" },
+                Choice { key: "source 1 session/util.ts", title: "View session/util.ts", verb: "view" },
+                Choice { key: "source 1 session.test.ts", title: "View session.test.ts", verb: "view" },
+            ])
+            menu.palette = true
+            assert menu.handle(.Text("session"), keys, columns) is .Pending
+            assert menu.visible[0] == 2 && menu.visible[1] == 1 && menu.visible[2] == 3 && menu.visible[3] == 0
+            assert menu.handle(.Key("enter"), keys, columns) is .Accept { key: "source 1 src/session.ts:23", .. }
+            assert menu.handle(.Key("ctrl+u"), keys, columns) is .Pending && menu.query.text.is_empty()
+            assert menu.handle(.Text("/"), keys, columns) is .Pending && menu.search_active
+            assert menu.handle(.Text("session"), keys, columns) is .Pending && menu.visible[0] == 1
+            assert menu.handle(.Key("enter"), keys, columns) is .Accept { key: "command session", .. }
+            assert menu.handle(.Key("ctrl+u"), keys, columns) is .Pending && !menu.search_active
+            assert menu.handle(.Text("SESSION"), keys, columns) is .Pending && menu.visible[0] == 2
+            menu.restore("", "")
+            assert menu.handle(.Paste("/session"), keys, columns) is .Pending && menu.visible[0] == 1
+            assert exact_source(menu.choices[2], "session.ts") && exact_source(menu.choices[2], "src/session.ts")
+            assert !exact_source(menu.choices[2], "sess") && !exact_source(menu.choices[2], "src")
+            assert !exact_source(menu.choices[4], "session") && !exact_source(menu.choices[5], "session")
+        }
+    }
 }
 
 test "palette source selection survives reflow and opens only the selected snapshot" {

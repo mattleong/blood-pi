@@ -40,7 +40,9 @@ priv fn reader_badge(theme: Theme, name: str, role: str = "accent") -> str {
 /// Two short commands can share a cell. Keep both key targets distinct.
 priv fn reader_shortcuts(theme: Theme, hint: str, cells: u64) -> str {
     if width(hint) <= cells && (try std.text.split_once(hint, "  ")) is .Ok(pair) {
-        return "${theme.shortcuts(pair.before, cells)}  ${theme.shortcuts(pair.after, cells)}"
+        let first = if pair.before == "j/k" { theme.paint("accent", pair.before) }
+            else { theme.shortcuts(pair.before, cells) }
+        return "$first  ${theme.shortcuts(pair.after, cells)}"
     }
     theme.shortcuts(hint, cells)
 }
@@ -63,7 +65,7 @@ priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath) -> (str, str) 
     let room = columns - 1 - width(plain(task))
     if split {
         let extra = if path.extra == "v select lines" && room < 16 { "v select" } else { path.extra.clone() }
-        let secondary = theme.shortcuts(extra, room - std.num.min(2, room))
+        let secondary = reader_shortcuts(theme, extra, room - std.num.min(2, room))
         if !secondary.is_empty() {
             task.push(std.text.repeat(" ", room - width(plain(secondary))))
             task.push(secondary)
@@ -74,7 +76,7 @@ priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath) -> (str, str) 
     let right = "$edit   $exits"
     room -= width(plain(right))
     if !path.extra.is_empty() && room >= width(path.extra) + 6 {
-        task.push("   ${theme.shortcuts(path.extra, room)}")
+        task.push("   ${reader_shortcuts(theme, path.extra, room)}")
         room -= 3 + width(path.extra)
     }
     ("$task${std.text.repeat(" ", room)}$right", "")
@@ -201,6 +203,25 @@ priv fn normal_strip(theme: Theme, size: Size, first: str, choices: Vec<str>, mo
     rows
 }
 
+/// These routes have priority over ordinary motions in the main reader.
+/// The live switcher owns a even when its global binding is disabled.
+priv fn reader_reserved(keys: Bindings, key: str, live: bool, errors: bool) -> bool {
+    live && (key == "a" || keys.matches("app.agent.switcher", key)) ||
+        errors && keys.matches("app.recovery.focus", key)
+}
+
+priv fn reader_command(keys: Bindings, name: str, verb: str, live: bool, errors: bool) -> str {
+    let binding = keys.keys.get_view(name) ?? return ""
+    let key = binding.keys.get(0) ?? return ""
+    if reader_reserved(keys, key, live, errors) || keys.matches("app.navigation", key) { return "" }
+    // Match Browse.handle and the incoming editor's command priority.
+    if key is "j" | "k" | "h" | "l" | "J" | "K" | "g" | "G" | "s" | "v" | "i" | "q" | "?" |
+        "/" | "[" | "]" | "c" | "enter" | "escape" | "ctrl+u" | "ctrl+d" | "ctrl+b" | "ctrl+f" |
+        "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" { return "" }
+    if name == "app.palette" && keys.matches("app.tools.expand", key) { return "" }
+    keys.hint(name, verb)
+}
+
 /// Put navigation, selection and the current destination on the first
 /// screen. The optional guide explains the rest without moving the caret.
 pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindings,
@@ -235,75 +256,87 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
         return normal_strip(theme, size, action, choices, false)
     }
     if size.rows < 8 { return normal_strip(theme, size, action, choices, true) }
+    let errors = main && chat.recovery.pending()
+    let next_error = errors && !reader_reserved(keys, "]", live, errors) && !reader_reserved(keys, "e", live, errors)
     let show_scroll = columns < 37 || action != scroll
     let bar: Vec<str> = []
     if columns >= 37 {
-        let extra = if live { "a agents" } else if select { "v select lines" } else { "" }
+        let extra = if select { "v select lines" } else { "" }
         bar = reader_rows(theme, columns, .{ action: "BROWSE", controls: action, extra, exit: "Esc close help", more: true })
     } else {
         bar.push(mode_row(theme, columns, .{ mode: "BROWSE", primary: "? less", exit: "Esc close", middle: "i edit" }))
     }
 
+    // Place time-sensitive destinations first. They survive even when a
+    // small split can only display one row of additional actions.
     let text = ReaderGroup { title: "Chat" }
-    if select && (columns < 37 || live) { text.commands.push("v select lines") }
-    if (!chat.rows.is_empty() || live) && !keys.matches("app.navigation", "s") { text.commands.push("s jump to item") }
-    if !keys.matches("app.navigation", "/") { text.commands.push("/ find text") }
+    let movement = ReaderGroup { title: "Move" }
+    if live { text.commands.push("a agents") }
+    if next_error {
+        if columns >= 37 { movement.commands.push("]e next error") }
+        else { text.commands.push("]e next error") }
+    }
+    if select && !bar.any({ row => plain(row).contains("v select") }) { text.commands.push("v select lines") }
+    if (!chat.rows.is_empty() || live) && !keys.matches("app.navigation", "s") &&
+        !reader_reserved(keys, "s", live, errors) { text.commands.push("s jump to item") }
+    if !keys.matches("app.navigation", "/") && !reader_reserved(keys, "/", live, errors) { text.commands.push("/ find text") }
     if main || surface == .Agent && !chat.rows.is_empty() {
-        let menu = keys.hint("app.palette", "actions")
+        let menu = reader_command(keys, "app.palette", "actions", live, errors)
         if !menu.is_empty() { text.commands.push(menu) }
     }
-    if live && columns < 37 { text.commands.push("a agents") }
-    if main && chat.has_pair() { text.commands.push("c compare") }
+    if main && chat.has_pair() && !reader_reserved(keys, "c", live, errors) { text.commands.push("c compare") }
 
-    let tools = chat.policy.is_some() && chat.items.any({ item => item.card is .Some(card) && card.native.is_some() })
     let compact = columns < 80
+    // When Enter already operates the only group in the conversation,
+    // the phone need not repeat that task as global and next/prev keys.
+    let single = if compact && target is .Some(i) && i < chat.items.len() && !chat.tools.is_empty() {
+        let (start, end) = chat.tool_span(i)
+        chat.tools.len() == end - start
+    } else { false }
+    let tools = chat.policy.is_some() && chat.items.any({ item => item.card is .Some(card) && card.native.is_some() })
     let cards = ReaderGroup { title: "Tools" }
-    if tools {
-        let forward = !keys.matches("app.navigation", "J")
-        let backward = !keys.matches("app.navigation", "K")
+    if tools && !single {
+        let forward = !keys.matches("app.navigation", "J") && !reader_reserved(keys, "J", live, errors)
+        let backward = !keys.matches("app.navigation", "K") && !reader_reserved(keys, "K", live, errors)
         if compact && forward && backward { cards.commands.push("J/K tools") }
         else {
             if forward { cards.commands.push("J next tool") }
             if backward { cards.commands.push("K prev tool") }
         }
     }
-    if tools || !chat.tools.is_empty() {
-        let all = keys.hint("app.tools.expand", "all tools")
+    if !single && (tools || !chat.tools.is_empty()) {
+        let all = reader_command(keys, "app.tools.expand", "all tools", live, errors)
         if !all.is_empty() {
             if compact { text.commands.push(all) } else { cards.commands.push(all) }
         }
     }
-    let movement = ReaderGroup { title: "Move" }
     if show_scroll { movement.commands.push(move scroll) }
-    let prev = !keys.matches("app.navigation", "h")
-    let next = !keys.matches("app.navigation", "l")
+    let prev = !keys.matches("app.navigation", "h") && !reader_reserved(keys, "h", live, errors)
+    let next = !keys.matches("app.navigation", "l") && !reader_reserved(keys, "l", live, errors)
     if compact && prev && next { movement.commands.push("h/l prompts") }
     else {
         if prev { movement.commands.push("h prev prompt") }
         if next { movement.commands.push("l next prompt") }
     }
-    let first = !keys.matches("app.navigation", "g")
-    let last = !keys.matches("app.navigation", "G")
+    let first = !keys.matches("app.navigation", "g") && !reader_reserved(keys, "g", live, errors)
+    let last = !keys.matches("app.navigation", "G") && !reader_reserved(keys, "G", live, errors)
     if first && last { movement.commands.push(if compact { "gg first  G last" } else { "gg first  G latest" }) }
     else {
         if first { movement.commands.push("gg first") }
         if last { movement.commands.push("G latest") }
     }
-    // The two phone columns retain both chat and movement, even with a
-    // tool focused. Put the global tool toggle with the other actions.
     if compact {
         for hint in cards.commands { movement.commands.push(hint.clone()) }
     }
-    if !compact || cards.commands.is_empty() {
-        let up = !keys.matches("app.navigation", "ctrl+u")
-        let down = !keys.matches("app.navigation", "ctrl+d")
+    if !compact || cards.commands.is_empty() && !single {
+        let up = !keys.matches("app.navigation", "ctrl+u") && !reader_reserved(keys, "ctrl+u", live, errors)
+        let down = !keys.matches("app.navigation", "ctrl+d") && !reader_reserved(keys, "ctrl+d", live, errors)
         if compact && up && down { movement.commands.push("Ctrl+U/D half") }
         else {
             if up { movement.commands.push("Ctrl+U half up") }
             if down { movement.commands.push("Ctrl+D half down") }
         }
     }
-    if main && !chat.recovery.active.is_empty() { movement.commands.push("]e next error") }
     let groups: Vec<ReaderGroup> = []
     if !text.commands.is_empty() { groups.push(move text) }
     if !movement.commands.is_empty() { groups.push(move movement) }
@@ -725,6 +758,54 @@ test "normal mode highlights the title through every preview frame style" {
         b.mark(v, chat, fallback, mut plain_rows)
         assert plain_rows[title].starts_with(REVERSE)
     }
+}
+
+test "live agents and recovery retain separate tap targets in a short phone guide" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load(std.json.Value.parse(r#"{"app.agent.switcher":[],"app.palette":"ctrl+w"}"#)?)
+    let b = Browse { active: true, more: true }
+    let chat = Chat.new()
+    chat.recovery.live = true
+    chat.issue(Issue { key: "failed", title: "Failed", actions: [.Retry] })
+    chat.layout(theme, 38)
+    let rows = b.hints(theme, .{ columns: 38, rows: 8 }, chat, keys, .ChatWithAgents)
+    let first = plain(rows[0])
+    assert first.contains("a agents") && first.contains("]e next error")
+    let v = Viewport.new()
+    v.reader_bar(4, rows)
+    assert v.press_reader(mut b, mut chat, 1, 4, keys) is .Some(.Agents)
+    assert v.press_reader(mut b, mut chat, 8, 4, keys) is .Some(.Agents)
+    assert v.press_reader(mut b, mut chat, 9, 4, keys) is .Some(.Stay)
+    assert v.press_reader(mut b, mut chat, 20, 4, keys) is .Some(.NextError)
+    assert v.press_reader(mut b, mut chat, 32, 4, keys) is .Some(.NextError)
+    assert v.press_reader(mut b, mut chat, 33, 4, keys) is .Some(.Stay)
+    let remap = Bindings.load(std.json.Value.parse(r#"{"app.recovery.focus":"e","app.navigation":"ctrl+r"}"#)?)
+    let hints = b.hints(theme, .{ columns: 38, rows: 24 }, chat, remap, .ChatWithAgents)
+    let text = plain(std.text.join(hints, "\n"))
+    assert !text.contains("]e next error") && !text.contains("Ctrl+R actions") && text.contains("a agents")
+}
+
+test "a single focused tool group needs only Enter on a phone" {
+    if !pi.plugins.Plan.base().supports(.ToolPreviews) { return }
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load()
+    let b = Browse { active: true, more: true, tool: .Some(0) }
+    let chat = Chat.new()
+    chat.policy = .Some(pi.previews.Policy {})
+    for _ in 0..3 { add_preview(mut chat, "read", r#"{"path":"hello.txt"}"#, "body")? }
+    let phone = Size { columns: 38, rows: 24 }
+    chat.layout(theme, phone.columns)
+    let slim = b.hints(theme, phone, chat, keys)
+    let text = plain(std.text.join(slim, "\n"))
+    assert slim.len() <= 6 && text.contains("Enter expand")
+    assert !text.contains("J/K tools") && !text.contains("Ctrl+O all tools")
+    let wide = plain(std.text.join(b.hints(theme, .{ columns: 104, rows: 32 }, chat, keys), "\n"))
+    assert wide.contains("J next tool") && wide.contains("Ctrl+O all tools")
+    chat.note("Another task")
+    add_preview(mut chat, "read", r#"{"path":"other.txt"}"#, "body")?
+    chat.layout(theme, phone.columns)
+    let multiple = plain(std.text.join(b.hints(theme, phone, chat, keys), "\n"))
+    assert multiple.contains("J/K tools") && multiple.contains("Ctrl+O all tools")
 }
 
 test "normal help fits a live agent, a comparison and quoted text beside remapped tools" {

@@ -295,6 +295,11 @@ test "a short questionnaire leaves space between its choices actions and shortcu
             assert pi.tui.plain(frame.rows[footer]).ends_with("? more")
             assert pi.tui.plain(guide.rows[footer]).ends_with("? less")
             assert guide.rows[footer + 1] == frame.rows[footer + 1]
+            assert pi.tui.plain(guide.rows[0]).ends_with("Shortcuts")
+            assert pi.tui.plain(guide.rows[footer - 1]) == " ↑↓ move   b later (/ask-user resumes)"
+            assert guide.rows[footer - 2].is_empty()
+            assert pi.tui.plain(guide.rows[footer - 3]).contains("[n] Note")
+            assert !pi.tui.plain(std.text.join(guide.rows, "\n")).contains("n note")
             f.help = false
         } else {
             assert text.contains("5xx responses.\n\n  2.") && text.contains("HTTP response.\n\n  3.")
@@ -302,6 +307,14 @@ test "a short questionnaire leaves space between its choices actions and shortcu
             assert text.contains("  2. Network errors only\n     Stop on any HTTP response.")
             assert text.contains("caller.\n\n  ✎")
             assert text.contains("b later   Esc cancel request   ? more")
+            f.help = true
+            let guide = f.frame(theme, .{ columns, rows }, false, keys)
+            assert guide.rows.len() == frame.rows.len()
+            let all = pi.tui.plain(std.text.join(guide.rows, "\n"))
+            assert all.contains("[n] Add a note\n\n Enter sends #1   ↑↓ also move focus")
+            assert all.contains("b later (/ask-user resumes)   Esc back   ? less")
+            assert !all.contains("n note")
+            f.help = false
         }
     }
 }
@@ -356,6 +369,9 @@ test "a compact preview leaves space for the held draft without squeezing a desk
     let wide = f.frame(theme, .{ columns: 104, rows: 17 }, false, keys)
     let text = pi.tui.plain(std.text.join(wide.rows, "\n"))
     assert text.contains("Preview only · Local") && text.contains("[n] Add a note") && !text.contains("[n] Note")
+    let actions = wide.rows.find_index { row => pi.tui.plain(row).contains("Write a custom answer") } ?? fail pi.problem("Missing actions")
+    assert pi.tui.plain(wide.rows[actions]).contains("[n] Add a note")
+    assert pi.tui.plain(wide.rows[actions - 1]).trim().is_empty()
 }
 
 test "phone guide taps preserve every description without committing, cancelling or hiding the preview" {
@@ -385,10 +401,15 @@ test "phone guide taps preserve every description without committing, cancelling
         let all = pi.tui.plain(std.text.join(guide.rows, "\n"))
         assert all.contains("Run on this machine") && all.contains("Deploy to staging")
         assert all.contains("Preview only  Private checkout") && all.contains("Esc back   ? less")
-        assert all.contains("j/k/↑↓, 1–2 or tap to focus    n note")
-        assert all.contains("b later (/ask-user to resume)\n Enter sends #1      Esc back   ? less")
+        assert all.contains("↑↓ move   b later (/ask-user resumes)\n Enter sends #1      Esc back   ? less")
+        assert !all.contains("n note") && all.contains("[n] Note")
         let less = guide.rows.find_index { line => pi.tui.plain(line).contains("? less") } ?? fail pi.problem("Missing less")
         let back = f.origin + less - f.cut
+        // The resume command explains how to return. Only the Later
+        // label is a tap target, and Back lands on the same action row.
+        assert back == y
+        assert f.handle(.Mouse(.{ button: .Left, x: 24, y: back - 1 }), keys) is .Stay && f.help
+        assert f.handle(.Mouse(.{ button: .Left, x: 13, y: back - 1 }), keys) is .Hide
         assert f.handle(.Mouse(.{ button: .Left, x: 35, y: back }), keys) is .Stay && !f.help
         let _ = f.frame(theme, dock, false, keys)
         assert f.handle(.Mouse(.{ button: .Left, x: 34, y: y - 1 }), keys) is .Hide
@@ -404,6 +425,33 @@ test "phone guide taps preserve every description without committing, cancelling
     }
 }
 
+test "single-question help keeps one note target when the note scrolls out of view" {
+    provide { pi.tui.SystemDictionary } {
+        let original = fixture_form()
+        let f = Form.new(Request { questions: [original.request.questions[0].clone()] })
+        for i in 0..24 { f.request.questions[0].choices[0].description.push("\nDetail $i") }
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let keys = pi.tui.Bindings.load()
+        let dock = pi.tui.Size { columns: 38, rows: 19 }
+        f.queued = 2
+        let _ = f.handle(.Text("?"), keys)
+        let start = f.frame(theme, dock, false, keys)
+        let source = pi.tui.plain(std.text.join(start.rows, "\n"))
+        assert source.contains("2 queued") && source.contains("b later (/activity queue)")
+        assert !source.contains("[n] Add a note") && !source.contains("n note")
+        let y = start.rows.find_index { row => pi.tui.plain(row).ends_with("[n] Note") } ?? fail pi.problem("Missing note shortcut")
+        assert f.handle(.Mouse(.{ button: .Left, x: 29, y }), keys) is .Stay && f.edit == .None
+        let _ = f.handle(.Text("G"), keys)
+        let end = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
+        assert end.contains("[n] Add a note") && !end.contains("[n] Note")
+        assert f.handle(.Mouse(.{ button: .Left, x: 30, y }), keys) is .Stay && f.edit == .None
+        let _ = f.handle(.Key("home"), keys)
+        let _ = f.frame(theme, dock, false, keys)
+        assert f.handle(.Mouse(.{ button: .Left, x: 30, y }), keys) is .Stay && f.edit == .Note
+        assert f.completed() == 0 && f.drafts[0].cursor == 0
+    }
+}
+
 test "note and back taps follow the painted label and preserve a draft across a resize" {
     provide { pi.tui.SystemDictionary } {
         let original = fixture_form()
@@ -414,10 +462,12 @@ test "note and back taps follow the painted label and preserve a draft across a 
         let wide = pi.tui.Size { columns: 104, rows: 18 }
         let phone = pi.tui.Size { columns: 38, rows: 19 }
         let frame = f.frame(theme, wide, false, keys)
-        let y = frame.rows.find_index { row => pi.tui.plain(row).starts_with("  [n] Add a note") } ?? fail pi.problem("Missing note")
+        let y = frame.rows.find_index { row => pi.tui.plain(row).contains("Write a custom answer") } ?? fail pi.problem("Missing note")
+        assert pi.tui.plain(frame.rows[y]).contains("[n] Add a note")
         assert f.handle(.Mouse(.{ button: .Left, x: 57, y: 3 }), keys) is .Stay && f.edit == .None
-        assert f.handle(.Mouse(.{ button: .Left, x: 16, y }), keys) is .Stay && f.edit == .None
-        assert f.handle(.Mouse(.{ button: .Left, x: 3, y }), keys) is .Stay && f.edit == .Note
+        assert f.handle(.Mouse(.{ button: .Left, x: 30, y }), keys) is .Stay && f.edit == .None
+        assert f.drafts[0].cursor == 0
+        assert f.handle(.Mouse(.{ button: .Left, x: 35, y }), keys) is .Stay && f.edit == .Note
         let _ = f.handle(.Text("still editing"), keys)
         let editor = f.frame(theme, phone, false, keys)
         let text = pi.tui.plain(std.text.join(editor.rows, "\n"))

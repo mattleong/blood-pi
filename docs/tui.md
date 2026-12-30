@@ -136,7 +136,9 @@ To look up a key, press Ctrl+R and type `keys`, then Enter. You can also open `/
 
 When you see **Type to search** and a caret, start typing. In the palette, `/model` and `model` both find the model command. To include a literal leading slash in a new search, type it twice or paste the text. Esc closes the palette in one step.
 
-With **/ search** or **BROWSE** and no caret, `j` and `k` move through the list. Press `/` or tap the slash to start a fresh search. Esc returns to the previous list, including the original filter, caret position and selected result. Press `i` to continue editing a retained filter, or click inside the text to position the caret. If you’ve reassigned `/`, follow the displayed search key.
+With **/ search** or **BROWSE** and no caret, `j` and `k` move through the list. Press `/`, tap the slash or paste a term to start a fresh search. If you’ve reassigned `/`, follow the displayed search key. Esc returns to the previous list, including the original filter, caret position and selected result. Press `i` to continue editing a retained filter, or click inside the text to position the caret.
+
+In lists that open with **/ search**, typing a letter that has no shortcut also starts a fresh search. For a word beginning with a shortcut, press `/` first. For example, type `/image` because `i` alone edits the current filter. Pasted text goes straight into the search, even if it starts with a shortcut.
 
 Use ↑ and ↓ to move, and Page Up or Page Down to move by the visible list height. Home and End move to the first and last item when the filter is empty. Use Ctrl+Home and Ctrl+End while editing a filter. Enter chooses the highlighted item. The Esc hint tells you where you’ll return. **Esc show all** removes the filter, **Esc restore** restores the previous filter and **Esc palette** returns to the palette with your search intact.
 
@@ -144,7 +146,7 @@ Press `?` or Alt+K (`app.menu.help`) to see picker controls. When `?` opens help
 
 In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
-In a searchable picker, the footer names the highlighted action. When space permits, **Tab section** appears on a section divider and **Tab scope** or **Ctrl+S save** appears beside the title. On narrower screens, look in the footer for these shortcuts. When the palette shows one section at a time, **1–7 of 9** means the first seven actions in this section are visible. Use ↓ to see the rest. **Tab → Quick access** names the next section. Press Tab or tap that label to go there.
+In a searchable picker, the footer names the highlighted action. When space permits, **Tab section** appears on a section divider and **Tab scope** or **Ctrl+S save** appears beside the title. On narrower screens, look in the footer for these shortcuts. When the palette shows one section at a time, **1–5 of 9** means the first five actions in this section are visible. Use ↓ to see the rest. **Tab → Quick access** names the next section. Press Tab or tap that label to go there.
 
 Click or tap **? more** or **? less** to toggle the guide. Tap a return shortcut such as **Esc back**, **Esc close** or **Esc restore** to follow it. **Tab section** and **Tab scope** work in their displayed positions. These targets follow your remapped keys. Shortcuts for changing, saving, discarding or deleting data are keyboard-only.
 
@@ -152,7 +154,9 @@ Press Ctrl+R (`app.palette`) or type `/palette`. With an empty filter, Tab jumps
 
 On a narrow screen, highlight an action to see its shortcut. Open **? more** to compare shortcuts across the visible choices in the palette or an agent’s chat actions. A long shortcut moves into the highlighted action’s description. Wider screens show the shortcut column by default.
 
-On narrow screens, look just below the search field for a description of the highlighted item. The vertical line marks this description, which follows the selection as you scroll. With one palette match, the description appears below it. You can click that description to focus the match. Other short lists can also show the selected description below the choices.
+On a phone, the palette over a conversation shows one section at a time. The row marked `╰` explains the highlighted action. You can tap either row to select the action and tap again to run it. Open **? more** for longer descriptions and shortcuts.
+
+When you filter the list, look for the vertical line below the search field. It marks the description of the highlighted match. A single match has its description directly below it.
 
 The model picker uses `model via provider` when it fits, with `provider/model` as the shorter reference. In `/resume`, check the project, message count and age below the selected session. Ctrl+P switches that line to the session filename.
 
@@ -170,7 +174,7 @@ The palette and inspector can open while a response streams. Commands and settin
 
 Type `/settings` to browse, or include a search such as `/settings max depth`. The list includes individual settings from enabled plugins, subagent roles and saved profile sets. Tab opens the section picker. Choose **All** to browse settings grouped by section. Start typing a search with `/` to see a single ranked list. Each section remembers its filter and selection until you close settings. Switches show **On** or **Off**. **Configure ›** opens a group of options.
 
-- Press `/` to start a new search or `i` to edit the current filter. Spaces work inside a query. Underlines show where your query matches a visible label. You can also find items by their section or internal setting name. Use the arrow keys to pick a match and Enter to edit it. Returning from an editor keeps your filter and selection.
+- Press `/` to start a new search or `i` to edit the current filter. You can also type `theme` directly or paste a setting name. Spaces work inside a query. Underlines show where your query matches a visible label. You can also find items by their section or internal setting name. Use the arrow keys to pick a match and Enter to edit it. Returning from an editor keeps your filter and selection.
 - While browsing, use `j` and `k` to move. **Global · Saves now** means a toggle changes your global setting immediately. An active project override stays in effect. Enter or Space toggles a switch or opens the available choices. In core settings, `h` and `l` or ← and → cycle and save values immediately where the guide shows **h/l change**.
 - **Thinking per model** opens a model picker. Choose a model to see the available effort levels. A checkmark identifies its saved global preference, if any. Saving a level for the active model also updates this session. A project preference for that model stays in place.
 - Check the save destination in a scoped editor. Tab changes the destination where offered. For [subagent profiles](cosmic.md#edit-subagent-profiles), save the primary and fallbacks together with Ctrl+S.
@@ -193,7 +197,9 @@ The badge above your draft shows the current task. On a narrow screen, the first
 
 Esc takes one step back. **Esc close help** keeps your place, then the label beside **? more** shows your next destination. For example, selecting lines from the command palette while editing gives you **Esc draft**. Starting with `v` in Browse gives you **Esc browse**. Press or tap **i edit** to resume typing from either route.
 
-In a read-only file, Esc or `q` returns to the draft or Browse mode in one step. If you opened the file through Jump, use `s` to choose another label. **? more** shows **s labels** while the original targets are still available.
+In Browse, **? more** puts **a agents** and **]e next error** first when live agents or unresolved errors are available. If Enter controls the only tool group in the chat, the phone guide leaves out the other tool shortcuts. Their keys still work.
+
+In a read-only file, Esc or `q` returns to the draft or Browse mode in one step. If you opened the file through Jump, use `s` to choose another label. **? more** shows **s labels** while the original targets are still available. When the entire file fits, **y copy path** replaces the scroll hint. Copying takes you back to your draft or Browse. The guide shows page controls for longer files and pan and wrap controls for wide lines when space permits.
 
 Esc in Browse mode returns to the draft, even during streaming. To stop a running turn from the reader, press `i` then Esc. A separately bound interrupt key such as Ctrl+G still works in Browse mode.
 
@@ -228,7 +234,7 @@ On terminals with pointer reporting, tap **? more**, **? less**, **Esc** or **i 
 
 **Inspect other destinations.** For web links and files the reader cannot display, Jump shows the destination first. Press `y` to copy the reference or Esc to return to the labels. Links open in the browser only when you press Enter with **Enter open** visible. The destination must fit in the preview and pass the URL checks.
 
-**Select and ask.** Press `v` on a focused tool or on the current page. In Markdown prose, `v` selects a whole line even when it wraps. Press `j` or `k` to extend by one line. Explicit line breaks and separate list items stay separate. Code, tables and tool output use screen rows. For a line taller than the screen, use the half-page or page keys to inspect it before extending further. Use `gg` or `G` to select to the beginning or end.
+**Select and ask.** Press `v` on a focused tool or on the current page. In Markdown prose, `v` selects a whole line even when it wraps. A `›` in the left margin marks the end you’re moving. Copied text and quotes omit that marker. Press `j` or `k` to extend by one line. Explicit line breaks and separate list items stay separate. Code, tables and tool output use screen rows. For a line taller than the screen, use the half-page or page keys to inspect it before extending further. Use `gg` or `G` to select to the beginning or end.
 
 Press `y` to copy, or Enter to insert a Markdown quote at the draft cursor for review. The quote is one undoable edit and works in a subagent reply too. Esc retraces one step to the draft or Browse mode. Press `i` to resume typing from either route. In the draft, `↳` marks a wrapped quotation. The arrow stays out of the message. If the selected text changes during streaming or reflow, press `v` to reselect it.
 
@@ -285,7 +291,9 @@ A colored vertical mark identifies each prompt. On narrow screens the prompt dro
 
 On narrow screens, expanded source previews put the line number beside the code. A subtle tint marks each new line in color themes with plain tool backgrounds. A `↳` in place of a number continues the same source line. The original indentation stays visible.
 
-In fullscreen, tap **View** beside an expanded read or press Ctrl+R and search for the filename. **Captured** identifies the result saved in the conversation. You can scroll and unwrap it even if the file has changed or disappeared. The reader filters common credentials. The action appears when a complete source read fits the preview limits and the heading has room. Esc returns you to the draft or Browse mode.
+In fullscreen, tap **View snapshot** beside an expanded read to inspect the result saved in the conversation. The button shortens to **Snapshot** or **Saved** on crowded rows. **Captured** identifies the saved text in the reader. You can scroll and unwrap it even if the file has changed or disappeared. The reader filters common credentials. The action appears when a complete source read fits the preview limits and the heading has room. Esc returns you to the draft or Browse mode.
+
+Press Ctrl+R and type a visible filename to see **Current** for a file linked in a reply or **Snapshot** for a saved read. For example, type `session` and press Enter to inspect `session.ts`. The first exact filename or stem match comes first, with a current file taking precedence over a snapshot. Type `/session` for the command instead. Jump and file hover inspect the current project file. Jump shows the file destination once below the labels.
 
 For a short capture, the reader can keep the next assistant reply above the code when the whole reply is visible and fits in the spare space. This text is for context. Return to the conversation to follow a link.
 

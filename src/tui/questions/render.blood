@@ -56,7 +56,7 @@ priv fn Lines.tabs(mut l: Lines, theme: pi.tui.Theme, f: Form) -> bool {
 
 /// Fit the title and any queue count into the divider. Arriving questions
 /// must never push the prompt, its click targets or the editor down a row.
-priv fn Lines.divider(mut l: Lines, theme: pi.tui.Theme, title: str, queued: u64, asker: str = "") {
+priv fn Lines.divider(mut l: Lines, theme: pi.tui.Theme, title: str, queued: u64, asker: str = "", help: bool = false) {
     let tail = if queued > 0 && l.width >= 22 { " $queued queued " } else { "" }
     let cells = l.width - pi.tui.width(tail)
     let row = pi.tui.Rich.new()
@@ -65,7 +65,10 @@ priv fn Lines.divider(mut l: Lines, theme: pi.tui.Theme, title: str, queued: u64
         row.add(" ? $label ", "warning", pi.tui.BOLD)
         if !asker.is_empty() { row.add("· $asker ", "muted") }
     }
-    row.add(std.text.repeat("─", cells - pi.tui.width(row.text)), "borderMuted")
+    let space = cells - pi.tui.width(row.text)
+    let context = if help && queued == 0 && space >= 13 { " Shortcuts" } else { "" }
+    row.add(std.text.repeat("─", space - pi.tui.width(context)), "borderMuted")
+    row.add(context, "muted")
     row.add(tail, "muted")
     l.rows.push(row.clipped(theme, l.width))
 }
@@ -83,7 +86,7 @@ priv fn Lines.heading(mut l: Lines, theme: pi.tui.Theme, f: Form, height: u64, r
         let title = pi.tui.line(f.request.questions[0].title)
         // Reserve a two-digit backlog even before the next request arrives.
         let shared = !title.is_empty() && !asker.is_empty() && pi.tui.width(" ? $title · $asker  15 queued ") <= l.width
-        l.divider(theme, title, f.queued, if shared { asker } else { "" })
+        l.divider(theme, title, f.queued, if shared { asker } else { "" }, f.help && !f.request.questions[0].choices.is_empty())
         if shared { return }
     } else if height >= 10 {
         if f.queued > 0 { l.divider(theme, "", f.queued) }
@@ -114,8 +117,13 @@ priv fn Lines.option(mut l: Lines, theme: pi.tui.Theme, active: bool, label: str
     // Wrap only the label. Its marker occupies the same gutter on each line.
     let prefix = if l.width > pi.tui.width(icon) + 2 { "$lead$icon" } else { lead.clone() }
     l.add(theme, role, label, 0, 0, theme.paint(role, prefix))
-    if active { for i in start..l.rows.len() { l.rows[i] = theme.choice(pi.tui.plain(l.rows[i])) } }
-    if active { l.focus_end = l.rows.len() }
+    if active {
+        for i in start..l.rows.len() {
+            let item = theme.choice(pi.tui.plain(l.rows[i]))
+            l.rows[i] = if theme.depth == .None { move item } else { "${pi.tui.BOLD}$item\x1b[22m" }
+        }
+        l.focus_end = l.rows.len()
+    }
     l.targets.push((start, l.rows.len()))
 }
 
@@ -182,7 +190,7 @@ priv fn Lines.preview_choice(mut l: Lines, theme: pi.tui.Theme, item: Choice, nu
 }
 
 priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, single: bool,
-                      height: u64, room: u64, short: bool, focused_only: bool) {
+                      height: u64, room: u64, short: bool, focused_only: bool, split: bool = false) {
     l.add(theme, "text", q.prompt, if single && l.width >= 14 { 3 } else { 1 })
     if height >= 12 { l.rows.push("") }
     // The arrow is focus. A single choice takes effect on confirmation,
@@ -213,18 +221,21 @@ priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, 
         else if q.mode == .Text { "Write an answer" } else { "Write a custom answer" }
     let summary = d.buffer.clone() ?? d.saved_text()
     if !summary.is_empty() { label.push(" — ${pi.tui.end_elide(pi.tui.line(summary), 48)}") }
-    // On a short phone dock, keep the answers together and leave a gap
-    // before their secondary actions. Drafts always get their own lines.
-    if short && l.rows.len() + 5 <= height &&
+    // Beside a preview, spend the row saved by pairing the actions on a
+    // gap above them. Drafts and saved answers always get their own lines.
+    let paired = short || split && single && q.mode == .Single
+    let note_action = if short { "Note" } else { "Add a note" }
+    if paired && l.rows.len() + 5 <= height &&
             d.buffer.is_none() && d.answer.is_none() && d.note_buffer.is_none() && d.note.is_empty() &&
-            pi.tui.width("  ✎  $label   [n] Note ") <= l.width {
+            pi.tui.width("  ✎  $label   [n] $note_action ") <= l.width {
+        if split { l.rows.push("") }
         l.option(theme, d.cursor == q.choices.len(), label, "✎  ", "muted")
         let row = l.rows.len() - 1
         let end = pi.tui.width(pi.tui.plain(l.rows[row]))
-        let note = l.width - pi.tui.width("[n] Note ")
+        let note = l.width - pi.tui.width("[n] $note_action ")
         l.paired_note = .Some((end, note))
         l.rows[row].push(std.text.repeat(" ", note - end))
-        l.rows[row].push("${theme.paint("accent", "[n]")} ${theme.paint("muted", "Note")}")
+        l.rows[row].push("${theme.paint("accent", "[n]")} ${theme.paint("muted", note_action)}")
         l.space_choices(q.choices.len(), room)
         return
     }
@@ -289,7 +300,7 @@ priv fn Lines.question(mut lines: Lines, theme: pi.tui.Theme, f: Form, height: u
     // Measure the complete comparison first. Keep every option and its
     // target in place while navigating whenever the descriptions fit.
     let spacing = if preview { 0 } else { room }
-    left.choices(theme, q, d, f.drafts.len() == 1, height, spacing, short, false)
+    left.choices(theme, q, d, f.drafts.len() == 1, height, spacing, short, false, split)
     if short && lines.width >= 32 && height >= 12 && !f.help && left.rows.len() > room {
         left = Lines { width: lines.width }
         left.choices(theme, q, d, true, height, spacing, short, true)
@@ -374,17 +385,28 @@ priv fn Lines.input_rows(mut l: Lines, theme: pi.tui.Theme, f: Form, height: u64
     l.add(theme, role, count, 1)
 }
 
-priv fn Form.status(f: Form, l: Lines) -> str {
+priv fn Form.status(f: Form, l: Lines, cells: u64) -> str {
     let end = f.top + f.height
     let range = if l.preview_end > 0 && l.preview_start >= end { "Preview below" }
         else if l.preview_end > 0 && l.preview_end <= f.top { "Preview above" }
         else { "${f.top + 1}–$end of ${l.rows.len()}" }
     let status = " $range"
-    if f.edit == .None && l.width < 52 && pi.tui.width(status) + 18 <= l.width { status.push(" · Ctrl+U/D scroll") }
-    else if pi.tui.width(status) + 19 <= l.width { status.push(" · PgUp/PgDn scroll") }
-    else if f.edit != .None && pi.tui.width(status) + 12 <= l.width { status.push(" · PgUp/PgDn") }
-    if f.edit == .None && pi.tui.width(status) + 12 <= l.width { status.push(" · gg/G jump") }
-    pi.tui.clip(status, l.width)
+    if f.edit == .None && l.width < 52 && pi.tui.width(status) + 18 <= cells { status.push(" · Ctrl+U/D scroll") }
+    else if pi.tui.width(status) + 19 <= cells { status.push(" · PgUp/PgDn scroll") }
+    else if f.edit != .None && pi.tui.width(status) + 12 <= cells { status.push(" · PgUp/PgDn") }
+    if f.edit == .None && pi.tui.width(status) + 12 <= cells { status.push(" · gg/G jump") }
+    pi.tui.clip(status, cells)
+}
+
+/// Keep the Note shortcut available in help when a long list has scrolled
+/// its own note action out of view. Never put a second one beside it.
+priv fn Form.note_offscreen(f: Form, lines: Lines) -> bool {
+    if !f.help || f.edit != .None || f.drafts.len() != 1 || f.current != 0 ||
+        f.request.questions[0].choices.is_empty() || lines.width < 26 { return false }
+    let row = if lines.note is .Some((y, _)) { y }
+        else if lines.paired_note.is_some() && !lines.targets.is_empty() { lines.targets[lines.targets.len() - 1].0 }
+        else { return false }
+    row < f.top || row >= f.top + f.height
 }
 
 /// A dock and a routed pane use the same viewport. Status and keyboard
@@ -429,14 +451,21 @@ pub fn Form.frame(mut f: Form, theme: pi.tui.Theme, size: pi.tui.Size, hardware:
         if pi.tui.width(plain) > width { frame.rows.push(pi.tui.clip(plain, width, "")) }
         else { frame.rows.push(row.clone()) }
     }
-    if status { frame.rows.push(theme.paint("dim", f.status(lines))) }
+    let status_row = frame.rows.len()
+    let note_shortcut = status && f.note_offscreen(lines)
+    if note_shortcut {
+        let value = f.status(lines, width - 10)
+        let gap = std.text.repeat(" ", width - 8 - pi.tui.width(value))
+        frame.rows.push("${theme.paint("dim", value)}$gap${theme.paint("accent", "[n]")} ${theme.paint("muted", "Note")}")
+    } else if status { frame.rows.push(theme.paint("dim", f.status(lines, width))) }
     for i in 0..count { frame.rows.push(feedback.rows[i].clone()) }
-    // A narrow choice guide expands from two rows to three. Use its
-    // spacer for the extra line so the answers do not shift under a tap.
+    // Very narrow guides can still need an extra row for a long binding.
     let expanded = f.help && hints.len() > 2
     if !expanded && remaining > lines.rows.len() + 1 { frame.rows.push("") }
     for control in mut f.controls { control.row += frame.rows.len() }
-    if lines.note is .Some((row, right)) && row >= f.top && row < f.top + f.height {
+    if note_shortcut {
+        f.controls.push(GuideTarget { row: status_row, left: width - 8, right: width, action: .Note })
+    } else if lines.note is .Some((row, right)) && row >= f.top && row < f.top + f.height {
         f.controls.push(GuideTarget { row: f.header + row - f.top, left: 2, right, action: .Note })
     }
     frame.rows.append_move(move hints)

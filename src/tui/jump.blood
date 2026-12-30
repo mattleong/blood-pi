@@ -176,11 +176,10 @@ priv fn Jump.can_relabel(j: Jump) -> bool {
 priv fn jump_keys(j: Jump, compact: bool = false) -> str {
     let hints: Vec<str> = []
     if j.detail is .Some(d) {
-        if d.file.is_some() {
+        if d.file is .Some(file) {
             if j.can_relabel() { hints.push("s labels") }
-            hints.push("h/l pan")
-            hints.push("gg/G ends")
-            hints.push("0 left edge")
+            if file.right > 0 || file.column > 0 { hints.push("h/l pan"); hints.push("0 left edge") }
+            if !file.whole { hints.push("gg/G ends") }
         } else { hints.push("q jump") }
     } else {
         let kinds: Vec<str> = []
@@ -212,11 +211,12 @@ priv fn Jump.route(j: Jump) -> ReaderPath {
     let action = if file { "READ" } else if j.detail is .Some(d) {
         if d.web { "LINK" } else { "PATH" }
     } else { "JUMP" }
-    let controls = if file { "j/k scroll" }
+    let whole = j.detail is .Some(detail) && detail.file is .Some(source) && source.whole
+    let controls = if whole { "y copy path" } else if file { "j/k scroll" }
         else if j.detail is .Some(d) {
             if d.open { "Enter open" } else if d.web { "y copy link" } else { "y copy path" }
         } else { "Type label" }
-    let extra = if file { "y copy path" }
+    let extra = if file && !whole { "y copy path" }
         else if controls == "Enter open" { "y copy link" } else { "" }
     let exit = if j.more { "Esc close" } else if file { reader_exit(j.from_draft) }
         else if j.detail.is_some() || !j.prefix.is_empty() { "Esc jump" }
@@ -224,31 +224,70 @@ priv fn Jump.route(j: Jump) -> ReaderPath {
     ReaderPath { action, controls, extra, exit, more: j.more }
 }
 
-/// A snapshot has its own motion keys. Keep file actions, horizontal
-/// movement and page travel visible together, including on a phone.
-priv fn file_guide(j: Jump, theme: Theme, size: Size) -> Vec<str> {
+/// Include the reserved rows when measuring the source. Otherwise the
+/// guide itself could turn a short file into a scrolling file and keep
+/// growing on each redraw. Never count the reply above a captured read.
+priv fn file_guide(j: Jump, theme: Theme, size: Size, available: u64 = 0) -> Vec<str> {
+    let detail = j.detail ?? return []
+    let source = detail.file ?? return []
+    let route = j.route()
+    let base = reader_rows(theme, size.columns, route).len()
+    let capacity = if source.room > 1 { source.page + j.hint_rows }
+        else { size.rows - std.num.min(size.rows, 3) }
+    let page = capacity - std.num.min(capacity, base)
+    let horizontal = source.right > 0 || source.column > 0 || !source.wrap
+    if short_source(source, size.columns, page) is .Some((rows, wide)) {
+        route.controls = "y copy path"
+        route.extra = if j.can_relabel() { "s labels" } else { "" }
+        let bar = reader_rows(theme, size.columns, route)
+        if rows < page && (available == 0 || available > bar.len()) {
+            let hint = if wide { theme.shortcuts("w toggle wrap · h/l pan · 0 edge", size.columns - 2) }
+                else { theme.paint("muted", if j.from_draft { "Copy returns to your draft." } else { "Copy returns to Browse." }) }
+            bar.insert(0, " $hint") ?? return move bar
+        }
+        return move bar
+    }
     let file = ReaderGroup { title: "Source" }
     if j.can_relabel() { file.commands.push("s labels") }
-    file.commands.push("w toggle wrap")
+    if horizontal { file.commands.push("w toggle wrap") }
     let groups: Vec<ReaderGroup> = []
     if size.columns >= 80 {
-        groups.push(move file)
-        groups.push(ReaderGroup { title: "Move", commands: ["gg first", "G last", "h/l pan", "0 left edge"] })
+        if !file.commands.is_empty() { groups.push(move file) }
+        let movement = ReaderGroup { title: "Move", commands: ["gg first", "G last"] }
+        if horizontal { movement.commands.push("h/l pan"); movement.commands.push("0 left edge") }
+        groups.push(move movement)
         groups.push(ReaderGroup { title: "Page", commands: [
             "Ctrl+U half up", "Ctrl+D half down", "Ctrl+B page up", "Ctrl+F page down",
         ] })
     } else {
-        file.commands.push("h/l pan  0 edge")
+        let movement = ReaderGroup { title: "Move" }
+        if horizontal {
+            file.commands.push("h/l pan  0 edge")
+            movement.commands.push("gg first  G last")
+        } else { file.commands.push("gg first  G last") }
+        movement.commands.push("Ctrl+U/D half")
+        movement.commands.push("Ctrl+B/F page")
         groups.push(move file)
-        groups.push(ReaderGroup { title: "Move", commands: ["gg first  G last", "Ctrl+U/D half", "Ctrl+B/F page"] })
+        groups.push(move movement)
     }
-    let bar = reader_rows(theme, size.columns, j.route())
-    reader_guide(theme, size, groups, move bar)
+    let bar = reader_rows(theme, size.columns, route)
+    let height = if available > 0 { std.num.min(size.rows, available * 2) } else { size.rows }
+    reader_guide(theme, .{ columns: size.columns, rows: height }, groups, move bar)
 }
 
 priv fn Jump.path(j: Jump, theme: Theme, cells: u64) -> (str, str) {
     let route = j.route()
-    if j.detail.is_none() { route.controls = "Type label or tap" }
+    if j.detail.is_none() {
+        // State the file destination once. Repeating it at every label
+        // obscures the tool and the references a user needs to compare.
+        let files = !j.more && j.tags.any { tag =>
+            tag.target is .Reference(value) && project_source(file_part(value))
+        }
+        route.controls = if !files { "Type label or tap" }
+            else if cells >= 88 { "Type label or tap · Files open from disk" }
+            else if cells >= 44 { "Type label or tap · Files on disk" }
+            else { "Type label · Files on disk" }
+    }
     if !j.more { return reader_path(theme, cells, route) }
     if cells >= 80 {
         let (header, _) = reader_path(theme, cells, route)
@@ -287,7 +326,7 @@ priv fn Jump.hint(j: Jump, theme: Theme, cells: u64, legend: Vec<str>) -> str {
     }
     if legend.is_empty() && (prompt.is_empty() || prompt == "Type label") {
         let first = route.controls.clone()
-        let extra = if j.more { "" } else if route.action == "READ" { "y copy path" }
+        let extra = if j.more { "" } else if route.action == "READ" { route.extra.clone() }
             else if first.starts_with("Enter ") { "y copy" } else { "" }
         let toggle = if j.more { "? less" } else { "? more" }
         let exit = if cells >= 28 { controls } else { route.exit.clone() }
@@ -430,9 +469,9 @@ priv fn paint_jumps(mut j: Jump, theme: Theme, mut frame: Frame, columns: u64, l
                 j.tags[mark.index].hit = .Some(.{ x, end: start, y })
                 continue
             }
-            j.tags[mark.index].hit = .Some(.{ x, end: end + shift, y })
             row.push(mark.text)
             row.push(RESET)
+            j.tags[mark.index].hit = .Some(.{ x, end: end + shift, y })
             if mark.reference {
                 row.push(" ")
                 start = mark.x
@@ -484,9 +523,8 @@ pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: F
         let simple = j.prefix.is_empty() && (reading_file(j) || !j.tags.is_empty()) && legend.is_empty() &&
             !(j.detail is .Some(d) && d.failed)
         let available = std.num.min(j.hint_rows, frame.rows.len() - j.hint_row)
-        if j.more && reading_file(j) && cells >= 37 && available > 2 {
-            let height = if available >= 9 { size.rows } else { available * 2 }
-            j.controls.rows = file_guide(j, theme, .{ columns: cells, rows: height })
+        if j.more && reading_file(j) && cells >= 37 && (cells >= 80 || available >= 2) {
+            j.controls.rows = file_guide(j, theme, .{ columns: cells, rows: size.rows }, available)
             j.controls.first += available - j.controls.rows.len()
         } else {
             let (header, detail) = if simple && (cells >= 80 || cells >= 37 && second) {
@@ -703,7 +741,7 @@ test "a direct source returns to its caller without an intermediate preview or l
                 let text = plain(std.text.join(frame.rows, "\n"))
                 let back = if from_draft { "Esc draft" } else { "Esc browse" }
                 assert text.contains("READ") && text.contains(back) && text.contains("i edit")
-                assert text.contains("j/k scroll") && text.contains("y copy path") && !text.contains("Esc preview")
+                assert !text.contains("j/k scroll") && text.contains("y copy path") && !text.contains("Esc preview")
                 assert frame.rows[6] == "draft" && !jump_keys(b.labels).contains("q jump")
                 assert plain(b.labels.hint(theme, columns, [])).contains(back)
                 let _ = b.jump_key(mut v, mut chat, .Key("enter"), paths)
@@ -742,7 +780,10 @@ test "jump controls give the actual keys and keep their way back at every readin
             let back = if columns < 80 { plain(keys) } else { line.clone() }
             assert line.contains("JUMP") && back.contains("i edit")
             assert back.ends_with(if more { "Esc close help   ? less" } else { "Esc browse   ? more" })
-            if columns >= 80 || !more { assert line.contains("Type label or tap") }
+            if columns >= 80 || !more && columns >= 44 { assert line.contains("Type label or tap") }
+            if !more {
+                assert line.contains("Type label") && line.contains(if columns >= 88 { "Files open from disk" } else { "Files on disk" })
+            }
             if more && columns >= 80 { assert text.contains("s toggle tool") && text.contains("f inspect") }
             else if more { assert text.contains("s tool") && text.contains("f inspect") }
             else { assert !text.contains("s tool") && !text.contains("f inspect") }
@@ -758,7 +799,7 @@ test "files return to the caller and unavailable paths keep their destination pr
         b.labels.tags = [.{ x: 0, y: 0, target: .Reference("app.ts"), label: "s" }]
         let origin = reader_exit(!active)
         let (prompt, exits) = b.labels.path(theme, 38)
-        assert plain(prompt).contains("Type label or tap") && plain(exits).ends_with("$origin   ? more")
+        assert plain(prompt).contains("Type label · Files on disk") && plain(exits).ends_with("$origin   ? more")
         assert plain(exits).contains("i edit")
         b.labels.more = true
         let (example, _) = b.labels.path(theme, 38)
@@ -826,7 +867,8 @@ test "the source guide keeps the caller's labels and the complete movement contr
     let keys = Bindings.load()
     let chat = Chat.new()
     for columns in [37u64, 38, 42, 79, 80, 104] {
-        let file = PreviewSource { name: "app.ts", lang: "ts", start: 0, top: .{ line: 0 }, lines: ["first"] }
+        let file = PreviewSource { name: "app.ts", lang: "ts", start: 0, top: .{ line: 0 },
+            lines: [std.text.repeat("code ", 24) for _ in 0..100] }
         let b = Browse { active: true, labels: .{ active: true, painted: true, more: true,
             tags: [.{ x: 0, y: 0, label: "s", target: .Reference("app.ts") }],
             detail: .Some(Peek { value: "app.ts", file: .Some(move file), web: false }),
@@ -857,6 +899,36 @@ test "the source guide keeps the caller's labels and the complete movement contr
         b.labels.detail = .None
         b.labels.paint(JumpTargets {}, theme, mut frame, .{ columns: columns + 4, rows: 24 }, 23 - count, 4)
         assert b.labels.tags.is_empty()
+    }
+}
+
+test "short source help keeps every line and only offers useful motion" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    for columns in [38u64, 104] {
+        let file = PreviewSource { name: "app.ts", lang: "ts", start: 0, top: .{ line: 0 },
+            lines: ["visible $i" for i in 1..17] }
+        let j = Jump { active: true, painted: true, more: true,
+            tags: [.{ x: 0, y: 0, label: "s", target: .Reference("app.ts") }],
+            detail: .Some(Peek { value: "app.ts", file: .Some(move file), web: false }),
+        }
+        let size = Size { columns, rows: 24 }
+        let count = file_guide(j, theme, size).len()
+        assert count <= 3
+        j.hint_rows = count
+        j.hint_row = 22 - count
+        let frame = Frame { rows: ["" for _ in 0..24] }
+        j.paint(JumpTargets {}, theme, mut frame, size, 22 - count)
+        let text = plain(std.text.join(frame.rows, "\n"))
+        assert text.contains("visible 16") && text.contains("s labels") && text.contains("y copy path")
+        for absent in ["j/k scroll", "Ctrl+", "w toggle wrap", "h/l pan", "gg first", "0 edge"] {
+            assert !text.contains(absent)
+        }
+        assert file_guide(j, theme, size).len() == count
+        let label = j.controls.rows.find_index { row => plain(row).contains("s labels") } ?? fail pi.problem("missing labels")
+        let row = plain(j.controls.rows[label])
+        let left = width(row.split("s labels")[0])
+        assert j.guide_key(.{ button: .Left, x: left + 7, y: j.controls.first + label }) == "s"
+        assert j.guide_key(.{ button: .Left, x: left + 8, y: j.controls.first + label }).is_empty()
     }
 }
 
@@ -967,6 +1039,10 @@ test "jump labels use blank rows and preserve the words, links and draft at both
         assert j.tags.len() == 5 && j.tags[3].target == .Reference("https://example.org/source")
         for mark in ["a↓", "s↓", "d↓"] { assert plain(frame.rows[0]).contains(mark) }
         for mark in ["f↓", "j↓"] { assert plain(frame.rows[2]).contains(mark) }
+        let (label, _) = j.path(theme, columns)
+        assert plain(label).contains(if columns >= 80 { "Files open from disk" } else { "Files on disk" })
+        assert !plain(frame.rows[0]).contains("Current") && !plain(frame.rows[2]).contains("Current")
+        assert j.badge_key(.{ button: .Left, x: j.tags[1].x + 1, y: 0 }) == "s"
         assert j.badge_key(.{ button: .Left, x: 0, y: 0 }) == "a"
         assert j.badge_key(.{ button: .Left, x: 1, y: 0 }) == "a"
         assert j.badge_key(.{ button: .Left, x: 2, y: 0 }).is_empty()

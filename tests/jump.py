@@ -46,17 +46,23 @@ class JumpTests(Harness):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
                 tty.send("inspect\r")
                 tty.wait("\x1b]8;;" + first.resolve().as_uri())
-                tty.send("draft!\x1b[D\x12file session.ts")
-                tty.wait("View session.ts:2")
+                tty.send("draft!\x1b[D\x12session")
+                tty.wait_frame("› View session.ts:2")
+                frame = tty.painted_rows()
+                self.assertRegex(frame, r"View session\.ts:2 +Current")
+                if columns == 38:
+                    self.assertIn("Current file on disk", frame)
                 self.assertNotIn(b"selected_line", tty.log)
                 tty.send("\r")
-                tty.wait("j/k scroll")
+                tty.wait("y copy path")
                 tty.wait("Esc draft")
                 tty.wait("selected_line")
                 tty.wait("[REDACTED]")
                 tty.send("\x1b[27ux")
                 tty.wait("draftx!")
-                tty.send("\x1bn\x12retry.ts")
+                tty.send("\x1bn\x12/session")
+                tty.wait_frame("› /session")
+                tty.send("\x15retry.ts")
                 tty.wait("View retry.ts:1")
                 tty.send("\r")
                 tty.wait("retry_code")
@@ -136,8 +142,8 @@ class JumpTests(Harness):
             tty.send("draft!\x1b[D")
             for steps, cue, destination, addition in (
                 ("", "Type label", "browse", "1"),
-                ("a", "j/k scroll", "browse", "2"),
-                ("a\r", "j/k scroll", "browse", "3"),
+                ("a", "y copy path", "browse", "2"),
+                ("a\r", "y copy path", "browse", "3"),
             ):
                 tty.send("\x1bns" + steps)
                 tty.wait(cue)
@@ -188,8 +194,8 @@ class JumpTests(Harness):
                 tty.send("\x12jump file\r")
                 tty.wait("Type label")
                 tty.send("a")
-                tty.wait("READ")
-                tty.wait("Esc draft")
+                tty.wait_frame("READ")
+                self.assertIn("Esc draft", tty.painted_rows())
                 tty.send("\x1b[27u here")
                 tty.wait("keep me here!")
                 tty.send("\x15\x0b")
@@ -238,10 +244,10 @@ class JumpTests(Harness):
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("draft!\x1b[D\x0f")
                 tty.wait("2 reads")
-                x, _ = label_cell(tty, "View")
+                x, _ = label_cell(tty, "View snapshot")
                 _, y = label_cell(tty, "read b.ts")
                 tty.send(hover(x, y))
-                tty.wait("Captured result")
+                tty.wait("View saved read result")
                 tty.wait("View b.ts")
                 tty.send(click(x, y))
                 tty.wait("Captured · b.ts")
@@ -257,11 +263,17 @@ class JumpTests(Harness):
                 x, y = label_cell(tty, "End of items")
                 tty.send(hover(x, y) + click(x, y) + "w")
                 tty.wait("w wrap")
-                self.assertNotIn(b"Captured result", tty.log[tty.start:])
+                self.assertNotIn(b"View saved read result", tty.log[tty.start:])
                 tty.send("\x1b[27ux")
                 tty.wait("draftx!")
                 tty.send("\x1bn\x12file a.ts")
-                tty.wait("View a.ts")
+                # View a.ts can also appear in the unfiltered list.
+                tty.wait_frame("file a.ts")
+                frame = tty.painted_rows()
+                self.assertIn("› View a.ts", frame)
+                self.assertRegex(frame, r"View a\.ts +Snapshot")
+                if columns == 38:
+                    self.assertIn("Saved read result", frame)
                 tty.send("\r")
                 tty.wait("Captured · a.ts")
                 tty.wait_frame("Esc browse")

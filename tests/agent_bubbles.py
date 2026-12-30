@@ -162,6 +162,8 @@ class AgentBubbles(Tree):
             resume = row_of(tty, "+O Resume")
             self.assertEqual(report, row_of(tty, "Esc interrupt"))
             self.assertEqual(resume, row_of(tty, "? Refresh · Scout"))
+            shortcut = "Option+O Resume" if sys.platform == "darwin" else "Alt+O Resume"
+            self.assertEqual(resume, row_of(tty, shortcut))
             self.assertEqual(resume, report + 1)
             # Both the blank gap and interrupt shortcut are inert. The
             # sender inside the decision opens the form, not the report.
@@ -201,7 +203,7 @@ class AgentBubbles(Tree):
             self.assertIn("Report ready ›".encode(), screen)
             self.assertIn(b"+O Resume", screen)
             self.assertNotIn(b"+O Resume question", screen)
-            self.assertIn("? Refresh · Scout  ".encode(), screen)
+            self.assertIn(f"? Refresh · Scout asks    {shortcut}".encode(), screen)
             self.assertNotIn(b"Waiting", screen)
             self.assertEqual(row_of(tty, "Report ready ›"), row_of(tty, "Esc interrupt"))
             self.assertNotEqual(row_of(tty, "Report ready ›"), row_of(tty, "? Refresh"))

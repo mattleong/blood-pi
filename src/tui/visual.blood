@@ -15,6 +15,24 @@ pub enum VisualAction { Pass, Handled, Copy { text: str }, Quote { text: str } }
 
 pub fn Viewport.visual(v: Viewport) -> bool { v.selection.visual.is_some() }
 
+/// The moving end of a selection can cross its anchor. Mark the line
+/// that j/k will move, using only the transcript's empty left margin.
+/// Keep the indicator out of the frozen text, copy and quote paths.
+priv fn mark_visual_head(v: Viewport, chat: Chat, theme: Theme, mut rows: Vec<str>) {
+    let s = v.selection.visual ?? return
+    let inset = chat.inset(v.columns)
+    if inset == 0 || s.lines.is_empty() { return }
+    let line = s.lines[s.lines.len() - 1]
+    let at = std.num.max(v.top, v.header.len() + s.head)
+    if at >= v.top + rows.len() || at >= v.header.len() + line.rows.end { return }
+    let index = at - v.top
+    let offset = inset - 1
+    let text = plain(rows[index])
+    if !text.starts_with(std.text.repeat(" ", inset)) { return }
+    let marker = theme.paint("accent", "$BOLD›\x1b[22m")
+    stamp(mut rows[index], v.columns, offset, marker)
+}
+
 pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> {
     let columns = size.columns
     let selection = v.selection.visual ?? return []
@@ -30,13 +48,21 @@ pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> 
     let height = range.end.row - range.start.row + 1
     let toggle = if selection.more { "? less" } else { "? more" }
     if columns >= 37 && size.rows >= 8 {
-        let reserve = if columns < 80 { 19u64 } else { 63u64 }
+        let compact = columns < 80
+        // Keep the motion next to the action. The open guide already
+        // explains both keys and can use the room for a longer label.
+        let motion = if selection.more { "" }
+            else if compact && columns < 47 && width("Enter quote $count") + 24 <= columns { "j/k  " }
+            else if (compact && columns >= 47) || columns >= 95 { "j/k extend  " }
+            else { "" }
+        let reserve = if compact { 19u64 } else { 63u64 }
+        reserve += width(motion)
         let first = if width(quote) + reserve <= columns { quote.clone() }
-            else if width("Enter quote $count") + reserve <= columns { "Enter quote $count" }
+            else if count > 1 && width("Enter quote $count") + reserve <= columns { "Enter quote $count" }
             else { "Enter quote" }
         let rows = reader_rows(theme, columns, .{
             action: "SELECT", exit: back, more: selection.more, controls: first,
-            extra: "y copy",
+            extra: "${motion}y copy",
         })
         if height > v.height && height > count {
             let unit = if count == 1 { "line" } else { "lines" }
@@ -497,6 +523,36 @@ test "visual mode quote at the caret is one undoable insertion" {
         assert editor.value() == "begin\n> one\n> \n> two\n猫"
         assert editor.handle(.Key("ctrl+-"), keys, 40)
         assert editor.value() == "begin猫" && editor.at == 5
+    }
+}
+
+test "the moving line stays visible without modifying the range or replacing a double width glyph" {
+    let keys = Bindings.load()
+    let area = Size { columns: 38, rows: 8 }
+    for depth in [Depth.TrueColor, Depth.Indexed, Depth.None] {
+        let theme = Theme.load("cosmic", depth, false)?
+        let chat = Chat.new()
+        chat.rows = ["猫", " middle", " last"]
+        let v = Viewport.new()
+        let b = Browse { active: true }
+        let _ = v.render(mut chat, ["Header"], theme, area, "never")
+        v.begin_visual(mut b, chat)
+        let first = v.render(mut chat, ["Header"], theme, area, "never")
+        assert plain(first[3]).starts_with("›last")
+        let bar = v.visual_hints(theme, area)
+        let split = std.text.split_once(plain(bar[0]), "j/k") ?? fail pi.problem("direction keys missing")
+        let cell = width(split.before)
+        v.reader_bar(8, bar)
+        assert v.press_reader(mut b, mut chat, cell + 2, 8, keys) is .Some(.Stay)
+        let moved = v.render(mut chat, [], theme, area, "never")
+        assert plain(moved[1]).starts_with("›middle") && plain(moved[2]).starts_with(" last")
+        assert v.selection(chat) == .Some("middle\nlast") && chat.rows[1] == " middle"
+        assert v.press_reader(mut b, mut chat, cell, 8, keys) is .Some(.Stay)
+        assert v.selection(chat) == .Some("last")
+        assert v.visual_key(mut b, chat, .Text("gg"), keys) is .Handled
+        let top = v.render(mut chat, [], theme, area, "never")
+        assert plain(top[0]).starts_with("猫") && width(plain(top[0])) == area.columns
+        assert v.visual_key(mut b, chat, .Key("enter"), keys) is .Quote(text) && text == "猫\nmiddle\nlast"
     }
 }
 

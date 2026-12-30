@@ -193,6 +193,25 @@ class PaletteActions(Harness):
                 tty.wait_editor(24)
         self.assertEqual(len(self.requests), 2)
 
+    def test_phone_palette_hover_and_double_tap_hit_the_same_action(self):
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("question\r")
+            tty.wait("Omega")
+            tty.send("draft")
+            tty.wait("Esc browse")
+            tty.send("\x12")
+            target = row_of(tty, "Copy or quote lines")
+            tty.send(hover(5, target))
+            tty.wait_frame("› Copy or quote lines")
+            self.assertEqual(row_of(tty, "╰ Copy text or add to your draft"), target)
+            tty.send(hover(5, target) + click(5, target) * 2)
+            tty.wait("SELECT")
+            tty.send("\x1b[27u!")
+            tty.wait("draft!")
+            tty.send("\x03")
+            tty.wait_editor(24)
+        self.assertEqual(len(self.requests), 1)
+
     def test_cancel_rejoins_the_original_editor_or_reader_at_both_widths(self):
         for columns in (38, 104):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
