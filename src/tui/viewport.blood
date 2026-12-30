@@ -117,25 +117,40 @@ priv fn find_controls(mut search: Search, theme: Theme, keys: Bindings, browse: 
                       split: bool, y: u64) -> str {
     search.controls.clear()
     search.control_row = y
-    let room = if split { cells - 2 } else if cells >= 84 { cells - 30 } else { 0 }
-    let close = keys.hint("tui.altScreen.searchClose", if browse { "browse" } else { "draft" })
-    if close.is_empty() { close = keys.hint("app.clear", "close") }
+    let room = if split { cells - 2 } else if cells >= 84 { cells - 34 } else { 0 }
+    if room == 0 { return "" }
+    let destination = if browse { "browse" } else { "draft" }
+    let close = keys.hint("tui.altScreen.searchClose", destination)
+    if close.is_empty() { close = keys.hint("app.clear", destination) }
+    if width(close) > room { close = close.split(" ")[0].clone() }
+    if width(close) > room { close = "" }
     let next = keys.hint("tui.altScreen.searchNext", "next")
     let previous = keys.hint("tui.altScreen.searchPrevious", "previous")
     if width(next) + width(previous) + width(close) + 4 > room {
         next = keys.hint("tui.altScreen.searchNext", "↓")
         previous = keys.hint("tui.altScreen.searchPrevious", "↑")
     }
-    let used: u64 = 0
+    // The query owns printable keys, including ? and i. Keep both
+    // directions visible and reserve the actual close binding first.
+    if !split { room = std.num.min(room, width(next) + width(previous) + width(close) + 5) }
+    let left = cells - 1 - room
+    let right = cells - 1 - width(close)
+    let cursor = left
     let text = ""
-    for (action, label) in [(FindAction.Close, close), (FindAction.Previous, previous), (FindAction.Next, next)] {
+    for (action, label) in [(FindAction.Next, next), (FindAction.Previous, previous)] {
         let n = width(label)
-        let gap = if used == 0 { 0u64 } else { 2u64 }
-        if n == 0 || used + gap + n > room { continue }
-        let end = cells - 1 - used - gap
-        search.controls.push((Span { start: end - n, end }, action))
-        text = "${theme.shortcuts(label, n)}${std.text.repeat(" ", gap)}$text"
-        used += gap + n
+        let gap = if cursor == left { 0u64 } else { 2u64 }
+        let start = cursor + gap
+        if n == 0 || start + n + 2 > right { continue }
+        if gap > 0 { text.push("  ") }
+        text.push(theme.shortcuts(label, n, action == .Next))
+        cursor = start + n
+        search.controls.push((Span { start, end: cursor }, action))
+    }
+    text.push(std.text.repeat(" ", right - cursor))
+    if !close.is_empty() {
+        text.push(theme.shortcuts(close, width(close)))
+        search.controls.push((Span { start: right, end: cells - 1 }, FindAction.Close))
     }
     text
 }
@@ -149,20 +164,22 @@ pub fn Viewport.draw_search(mut v: Viewport, theme: Theme, mut frame: Frame, key
     let split = v.find_height == 2 && y + 1 < frame.rows.len()
     let controls = find_controls(mut search, theme, keys, browse, v.columns, split, if split { y + 1 } else { y })
     let used = width(plain(controls))
-    let cells = if split || used == 0 { v.columns } else { v.columns - used - 2 }
-    let label = clip(search.label(), cells - 6)
-    let room = cells - 5 - width(label)
+    let cells = if split || used == 0 { v.columns - 1 } else { v.columns - used - 3 }
+    let task = if cells >= 24 { reader_task(theme, "Find") } else if cells >= 12 { reader_task(theme, "Find", 6) }
+        else { theme.paint("accent", " / ") }
+    let inset = width(plain(task))
+    let label = clip(search.label(), cells - inset - 2)
+    let room = cells - inset - 1 - width(label)
     let query = search.editor.render(room, 1, .{ hardware: true })
-    let value = if search.editor.text.is_empty() { theme.paint("muted", clip("Find in transcript", room)) }
+    let value = if search.editor.text.is_empty() { theme.paint("muted", clip("Type to search", room)) }
         else { query.rows[0].clone() }
     let space = std.text.repeat(" ", room - std.num.min(room, width(plain(value))))
     let count = theme.paint(if search.matches.is_empty() { "warning" } else { "uiValue" }, label)
-    let line = "${theme.paint("accent", "/ ")}$value$space $count"
-    let row = " ${theme.background("userMessageBg", line)}"
-    if split { frame.rows[y + 1] = "${std.text.repeat(" ", v.columns - 1 - used)}$controls" }
+    let row = "$task${theme.background("userMessageBg", "$value$space $count")}"
+    if split { frame.rows[y + 1] = " $controls" }
     else if used > 0 { row.push("  $controls") }
     frame.rows[y] = move row
-    frame.cursor = Cursor { x: 3 + query.cursor.x, y, hardware: true }
+    frame.cursor = Cursor { x: inset + query.cursor.x, y, hardware: true }
     v.search = .Some(move search)
 }
 
@@ -232,10 +249,15 @@ priv fn Viewport.remember_reading(mut v: Viewport, chat: Chat) {
     v.reading = .Some(.{ top: v.top, item, line: row - chat.offsets[item] })
 }
 
+@derive(Copy, Eq)
+pub enum TranscriptEdge { Gap, Divider }
+
 pub fn Viewport.render(mut v: Viewport, mut chat: Chat, move header: Vec<str>, theme: Theme, size: Size, mode: str,
-                       reads: bool = false) -> Vec<str> {
+                       reads: bool = false, edge: TranscriptEdge = .Gap) -> Vec<str> {
     v.header = move header
-    v.total = v.header.len() + chat.rows.len() + 1
+    // A palette divider already separates the latest reply from its
+    // controls. Keep the normal scroll extent when reading older turns.
+    v.total = v.header.len() + chat.rows.len() + if edge == .Gap || !v.follow { 1 } else { 0 }
     v.columns = size.columns
     // Reserve a separate row. A floating label can obscure the very line
     // being read when a transient notice changes the viewport height.
@@ -292,10 +314,36 @@ test "a search never paints over its first result, including a narrow split with
         assert y + view.find_height == panel.rows.len() && y == panel.cursor.y
         for i in 0..y { assert panel.rows[i] == before[i] }
         assert plain(panel.rows[y]).contains("1/2")
+        if columns >= 37 {
+            let controls = plain(panel.rows[panel.rows.len() - 1])
+            assert plain(panel.rows[y]).starts_with(" Find     refresh")
+            assert controls.ends_with("Esc browse") && controls.contains("Shift+Enter")
+            if columns == 38 { assert controls.starts_with(" Enter ↓") }
+            assert panel.cursor.x >= 10 && panel.cursor.x < columns
+        }
         assert panel.rows.any { row => plain(row).contains("refresh this token") }
         for row in panel.rows { assert width(plain(row)) <= columns }
         assert view.press_search(columns - 2, panel.rows.len() - 1)
         assert !view.searching()
+    }
+}
+
+test "Find targets follow remaps and preserve the printable question mark" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load(std.json.Value.parse(r#"{"tui.altScreen.searchClose":"ctrl+t","tui.altScreen.searchNext":"alt+n","tui.altScreen.searchPrevious":"alt+p"}"#)?)
+    for columns in [38u64, 104] {
+        let search = Search.open(0)
+        let line = plain(find_controls(mut search, theme, keys, false, columns, columns == 38, 4))
+        assert line.ends_with("Ctrl+T draft") && !line.contains("Esc") && !line.contains("? more")
+        assert search.controls.len() == 3
+        for (range, action) in search.controls {
+            let text = cells(line, range.start - (columns - 1 - width(line)), range.end - (columns - 1 - width(line)))
+            let binding = match action {
+                .Close => "tui.altScreen.searchClose", .Next => "tui.altScreen.searchNext",
+                .Previous => "tui.altScreen.searchPrevious",
+            }
+            assert text.starts_with(keys.hint(binding))
+        }
     }
 }
 

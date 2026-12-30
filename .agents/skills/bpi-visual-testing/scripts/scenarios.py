@@ -384,7 +384,7 @@ def run_scenario(t, h):
     if t.scenario == "home":
         t.snap("welcome", "0.0.1")
         t.send("\x0f")
-        t.snap("shortcuts", "/hotkeys")
+        t.snap("shortcuts", "hide this guide")
         return
     if t.scenario == "empty":
         t.snap("idle", "demo")
@@ -497,11 +497,11 @@ def run_scenario(t, h):
         t.wait(" Browse   ", absent=True)
         t.wait("timeout.")
         t.send("\x1bn/")
-        t.wait("Find in transcript")
+        t.wait(" Find     Type to search")
         t.send("refresh")
         t.snap("find", "1/2")
         t.key("escape")
-        t.wait("Find in transcript", absent=True)
+        t.wait(" Find     ", absent=True)
         t.send("i")
         t.wait("timeout.")
         return
@@ -513,6 +513,10 @@ def run_scenario(t, h):
         t.wait("Enter open")
         time.sleep(1.6)
         t.snap("live", "Enter open", pictures=None)
+        t.send("?")
+        t.snap("events", "? less", pictures=None)
+        t.send("?")
+        t.wait("? more")
         t.send("j")
         # The narrow switcher keeps room for the open and back keys.
         # Verify the actual cursor beside the second agent in that layout.

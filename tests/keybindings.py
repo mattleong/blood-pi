@@ -99,6 +99,33 @@ class Keybindings(Harness):
             tty.wait_editor(24)
         self.assertFalse(self.requests)
 
+    def test_the_leading_slash_opens_the_same_field_in_both_picker_styles(self):
+        from interaction import click, label_cell
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
+                tty.send("/settings\r")
+                slash = label_cell(tty, "/ search settings")
+                tty.send(click(*slash))
+                tty.wait_frame("/ ▏ Search settings")
+                self.assertIn("Esc browse", tty.painted_rows())
+                tty.send("ijk")
+                tty.wait("/ ijk▏")
+                tty.send("\x1b[27u")
+                tty.wait_frame("/ search settings")
+                self.assertIn("j/k move", tty.painted_rows())
+                tty.send("q")
+                tty.wait_editor(rows)
+                tty.send("/model\r")
+                slash = label_cell(tty, "/ ▏ Type to search models")
+                tty.send(click(*slash))
+                tty.wait_frame("/ ▏ Search models")
+                tty.send("lab/demo-alpha")
+                tty.wait_frame("/ lab/demo-alpha▏")
+                self.assertIn("demo-alpha via lab", tty.painted_rows())
+                tty.send("\x1b[27u")
+                tty.wait_editor(rows)
+        self.assertFalse(self.requests)
+
     def test_browse_target_moves_focus_back_to_matches_and_preserves_the_filter(self):
         from interaction import click, label_cell
         self.path.write_text(json.dumps({"app.navigation": "ctrl+q"}))
@@ -222,12 +249,12 @@ class Keybindings(Harness):
         self.path.write_text(json.dumps({"expandTools": "ctrl+y", "app.tools.expand": "ctrl+e",
                                         "toggleThinking": "ctrl+h", "unrelated": "alt+d"}))
         with self.terminal("--no-session", columns=120, rows=100) as tty:
-            tty.wait("Ctrl+R  Find actions and shortcuts")
+            tty.wait("Ctrl+R    Find actions")
             tty.send("\x05")
             tty.wait("hide this guide")
             tty.wait("Ctrl+E")
             tty.send("\x05")
-            tty.wait("Ctrl+R  Find actions and shortcuts")
+            tty.wait("Ctrl+R    Find actions")
             tty.send("/hotkeys\r")
             tty.wait("Ctrl+E")
             tty.wait("Select model")
@@ -278,6 +305,25 @@ class Keybindings(Harness):
             tty.send("\x1b[27ua")
             tty.wait("my draft")
             tty.send("\x03")
+            tty.wait_editor(24)
+        self.assertFalse(self.requests)
+
+    def test_phone_key_guide_names_every_section_and_cycles_in_both_directions(self):
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("/hotkeys\r")
+            tty.wait_frame("Essentials 1/8")
+            for number, name in enumerate(("Agents", "Browse", "Transcript", "Compose",
+                                           "Command prefixes", "Editing", "Session"), start=2):
+                tty.send("\t")
+                tty.wait_frame(f"{number}/8")
+                frame = tty.painted_rows()
+                self.assertRegex(frame, rf"{name}[^\n]* {number}/8")
+                self.assertRegex(frame, r"Tab (→|next)")
+            tty.send("\t")
+            tty.wait_frame("Essentials 1/8")
+            tty.send("\x1b[Z")
+            tty.wait_frame("Session 8/8")
+            tty.send("\x1b[27u")
             tty.wait_editor(24)
         self.assertFalse(self.requests)
 

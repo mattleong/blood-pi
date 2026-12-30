@@ -227,7 +227,7 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, c
             }
             targets.push(.{ row, left, right: end + 1, action })
         }
-        text.push(theme.shortcuts(hint, width, used == 0 && !header.title.is_empty()))
+        text.push(theme.shortcuts(hint, width, used == 0 && submit_width > 0 && !header.title.is_empty()))
         used = end
     }
     if edge < cells {
@@ -298,6 +298,16 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     if compact && status == .Running && pi.tui.width(state) + pi.tui.width(role) + 2 > room {
         state = owner.clone()
     }
+    // A reply may be directed to a named parent. Never turn that into
+    // a generic prompt for the user just to save space.
+    if compact && status == .Parent && pi.tui.width(state) + pi.tui.width(role) > room {
+        let space = edge - std.num.min(edge, pi.tui.width(title) + pi.tui.width(role) + 1)
+        let brief = "${status.glyph()} needs reply"
+        if pi.tui.width(state) > space && owner == status.label() && pi.tui.width(brief) <= space {
+            state = move brief
+        }
+        if pi.tui.width(state) <= space { room = space + pi.tui.width(role) }
+    }
     let notice = access_rows(card.footer, size)
     let details = if notice.is_empty() { "$role · $access" } else { role.clone() }
     let full = dashboard && !compact && size.rows > 3 && pi.tui.width(state) + pi.tui.width(details) <= room
@@ -353,11 +363,21 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let field = view.editor.prompt(area.cells, height, hide_cursor)
     // Keep the same list target for one agent or many. The count is
     // part of that target and never displaces workspace information.
-    let list = if editing && !view.quick && !header.list.is_empty() {
+    let list = if editing && view.actions.is_none() && !view.quick && !header.list.is_empty() {
         let label = if header.list_position.is_empty() { header.list.clone() } else { "${header.list} ${header.list_position}" }
         keys.hint("tui.input.tab", label)
     } else { "" }
-    let list_at = composer.rail_hint(theme, list)
+    // Put the list control beside its recipient. Only routine activity
+    // can yield that space, and only when the entire status fits beside
+    // the workspace. Waiting and error states stay by the name.
+    let list_cells = pi.tui.width(list)
+    let identity = pi.tui.width(title) + if full { pi.tui.width(details) } else { pi.tui.width(role) }
+    let beside = inline && !header.status_above && list_cells > 0 && identity + list_cells + 2 <= edge
+    let together = beside && identity + pi.tui.width(state) + list_cells + 6 <= edge
+    let on_rail = beside && !together && compact && status == .Running &&
+        composer.rail_hint(theme, pi.tui.line(state), status.role()).is_some()
+    let list_above = together || on_rail
+    let list_at: Option<u64> = if list_above { .None } else { composer.rail_hint(theme, list) }
     let prompt = composer.draw(theme, area, field, height, false, view.pulse)
     let rows: Vec<str> = []
     if size.rows > 3 {
@@ -373,11 +393,13 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
                     pi.tui.width(profile) + pi.tui.width(state) + 9 <= edge {
                 line = "${theme.paint("muted", " Role  ")}${theme.paint("text", profile)}"
             } else if full { line.push(theme.paint("muted", details)) }
-            else if pi.tui.width(state) + pi.tui.width(role) <= room { line.push(theme.paint("muted", role)) }
-            let mark = pi.tui.clip(pi.tui.line(state), room)
-            let used = pi.tui.width(pi.tui.plain(line)) + pi.tui.width(mark)
+            else if on_rail || pi.tui.width(state) + pi.tui.width(role) <= room { line.push(theme.paint("muted", role)) }
+            if together { line.push("   ${theme.paint(status.role(), pi.tui.line(state))}") }
+            let mark = if list_above { theme.shortcuts(list, list_cells) }
+                else { theme.paint(status.role(), pi.tui.clip(pi.tui.line(state), room)) }
+            let used = pi.tui.width(pi.tui.plain(line)) + pi.tui.width(pi.tui.plain(mark))
             line.push(std.text.repeat(" ", edge - std.num.min(used, edge)))
-            line.push(theme.paint(status.role(), mark))
+            line.push(mark)
         }
         rows.push(move line)
     }
@@ -393,6 +415,37 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         else if !dashboard && status != .Running && !card.activity.is_empty() { card.activity.clone() }
         else { std.text.join(facts, " · ") }
     let show_status = !inline || !instruction.is_empty()
+    // The action list takes the composer's place. Size the transcript
+    // for the actual list before following the latest streamed reply.
+    if std.mem.take(mut view.actions) is .Some(menu) {
+        pi.menu_controls(mut menu, keys, width)
+        let start = rows.len()
+        let height = size.rows - std.num.min(size.rows, start)
+        let footer = if height >= 12 { card.footer.menu_rows(view.style, view.repository, theme, width) } else { [] }
+        view.actions_draft = .None
+        if height >= 18 && width >= 24 && !view.editor.text.is_empty() &&
+            composer.draft_row(theme, field) is .Some(row) {
+            view.actions_draft = .Some(size.rows - footer.len() - 1)
+            footer.insert(0, move row) ?? ()
+        }
+        let available = height - footer.len()
+        menu.max_rows = pi.tui.chat_action_rows(width, available)
+        let actions = menu.rows(theme, .{ columns: width, rows: available })
+        actions.append_move(move footer)
+        let room = height - std.num.min(height, actions.len())
+        view.chat.layout(theme, width, room)
+        if room > 0 {
+            rows.append_move(view.viewport.render(mut view.chat, [], theme, .{ columns: width, rows: room }, "auto", false, .Divider))
+        } else { view.viewport.height = 0 }
+        let pictures = view.chat.gallery.visible(view.viewport.top, std.num.min(room, view.viewport.height), start)
+        view.actions_top = rows.len()
+        rows.append_move(move actions)
+        view.actions = .Some(move menu)
+        view.targets.clear()
+        view.size = size
+        view.dirty = false
+        return pi.tui.Frame { rows, pictures }
+    }
     let reserved = rows.len() + prompt.rows.len() + hints.len() + if show_status { 1 } else { 0 }
     // A long workspace can occupy the entire rail. Keep access visible
     // even when a confirmation or message receipt owns the status line.
@@ -448,7 +501,9 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     cursor.x += area.left
     cursor.y += view.editor_top
     let targets: Vec<ChatTarget> = []
-    if list_at is .Some(left) && !prompt.positions.is_empty() {
+    if list_above {
+        targets.push(.{ row: 0, left: edge - list_cells, right: edge, action: .List })
+    } else if list_at is .Some(left) && !prompt.positions.is_empty() {
         let row = rows.len() + prompt.positions[0]
         if row < size.rows { targets.push(.{ row, left, right: left + pi.tui.width(list), action: .List }) }
     }
@@ -472,21 +527,6 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     if !dashboard && view.browse.labels.active {
         let map = pi.tui.JumpTargets.chat(view.viewport, view.chat, 0, start)
         view.browse.labels.paint(move map, theme, mut frame, size, start + view.viewport.height)
-    }
-    if std.mem.take(mut view.actions) is .Some(menu) {
-        pi.menu_controls(mut menu, keys, width)
-        let height = size.rows - std.num.min(size.rows, start)
-        let footer = if height >= 12 { card.footer.menu_rows(view.style, view.repository, theme, width) } else { [] }
-        view.actions_draft = .None
-        if height >= 18 && width >= 24 && !view.editor.text.is_empty() &&
-            composer.draft_row(theme, field) is .Some(row) {
-            view.actions_draft = .Some(size.rows - footer.len() - 1)
-            footer.insert(0, move row) ?? ()
-        }
-        let rows = menu.rows(theme, .{ columns: width, rows: height - footer.len() })
-        rows.append_move(move footer)
-        view.actions_top = frame.cover_bottom(move rows)
-        view.actions = .Some(move menu)
     }
     frame
 }
@@ -676,4 +716,43 @@ pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Binding
         if view.destination.is_none() && !view.editor.text.is_empty() { view.destination = .Some(view.card.address) }
     }
     .Continue
+}
+
+test "agent actions keep the reply tail above the list and preserve an older reading position" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let keys = pi.tui.Bindings.load()
+    for columns in [38u64, 104] {
+        let size = pi.tui.Size { columns, rows: 24 }
+        let view = Viewer { home: "", card: .{
+            id: "worker", name: "Scout", root: "main", profile: "explorer", cwd: "project",
+            route: "lab/demo", state: .Running, tokens: 0, resumable: false, question: "", error: "",
+            activity: "Checking", revision: 1, address: .{ ticket: 1, epoch: 1, question: 0, state: .Running },
+        } }
+        view.editor.reset("keep draft")
+        for i in 0..30 { view.chat.note("Inspection $i") }
+        let _ = view.frame(theme, size, true, keys)
+        let initial = view.viewport.top
+        view.open_actions(keys)
+        let active = view.frame(theme, size, true, keys)
+        let draft = view.actions_draft ?? fail pi.problem("missing parked draft")
+        assert active.rows.len() == size.rows && view.actions_top > 1
+        assert pi.tui.plain(active.rows[view.actions_top - 1]).contains("Inspection 29")
+        assert pi.tui.plain(active.rows[view.actions_top]).contains("Actions · Scout")
+        assert pi.tui.plain(active.rows[draft]).contains("keep draft")
+        view.chat.note("Latest line")
+        let updated = view.frame(theme, size, true, keys)
+        assert pi.tui.plain(updated.rows[view.actions_top - 1]).contains("Latest line")
+        view.actions = .None
+        let _ = view.frame(theme, size, true, keys)
+        assert view.viewport.follow && view.viewport.top > initial && view.editor.text == "keep draft"
+        view.viewport.scroll(true, 6)
+        let before = view.frame(theme, size, true, keys)
+        let anchor = view.viewport.top
+        view.open_actions(keys)
+        let reading = view.frame(theme, size, true, keys)
+        assert view.viewport.top == anchor && pi.tui.plain(reading.rows[1]) == pi.tui.plain(before.rows[1])
+        view.actions = .None
+        let _ = view.frame(theme, size, true, keys)
+        assert !view.viewport.follow && view.viewport.top == anchor
+    }
 }

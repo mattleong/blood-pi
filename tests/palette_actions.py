@@ -118,7 +118,7 @@ class PaletteActions(Harness):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w"}))
         for width in (38, 104):
             with self.subTest(width=width), self.terminal("--no-session", columns=width, rows=24) as tty:
-                tty.wait("Ctrl+W  Find actions and shortcuts")
+                tty.wait("Ctrl+W    Find actions")
                 for query in ("k", "ke", "keys", "shortcuts", "/hotkeys"):
                     tty.send("my drft\x1b[D\x1b[D\x17")
                     tty.wait("Command palette")
@@ -210,7 +210,7 @@ class PaletteActions(Harness):
                 self.assertIn("› Copy or quote lines", tty.painted_rows())
                 self.assertGreaterEqual(tty.painted_rows().count(route), 2)
                 tty.send("\r")
-                tty.wait_frame(" 1 line   ")
+                tty.wait_frame(" Select   ")
                 tty.wait("Esc draft")
                 tty.send("kk\r")
                 tty.wait("> Alpha")
@@ -244,12 +244,57 @@ class PaletteActions(Harness):
             tty.wait_frame("› Copy or quote lines")
             self.assertEqual(row_of(tty, "╰ Select rendered lines"), target)
             tty.send(hover(5, target) + click(5, target) * 2)
-            tty.wait_frame(" 1 line   ")
+            tty.wait_frame(" Select   ")
             tty.send("\x1b[27u!")
             tty.wait("draft!")
             tty.send("\x03")
             tty.wait_editor(24)
         self.assertEqual(len(self.requests), 1)
+
+    def test_chat_palette_keeps_the_turn_and_draft_while_scrolling_and_toggling_help(self):
+        from preview_cosmic_reference import fixture
+
+        log = fixture(self, [
+            ("read", {"path": "session.ts"}, "export const retryLimit = 2;"),
+            ("read", {"path": "retry.ts"}, "export const shouldRetry = (status: number) => status >= 500;"),
+        ])
+        reply = "Refresh retries twice on server errors. A 401 ends the session immediately."
+        log.write_text(log.read_text().replace("End of items", reply))
+        for columns, rows, count in ((38, 24, 4), (104, 28, 6)):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=rows, ready="immediately.") as tty:
+                tty.send("keep!\x1b[D\x0f")
+                tty.wait_frame("read retry.ts")
+                tty.send("\x12")
+                tty.wait_frame("› Quote last reply")
+                frame = tty.painted_rows()
+                self.assertIn("Preview probes", frame)
+                self.assertIn("Refresh retries twice", frame)
+                self.assertIn("immediately.", frame)
+                self.assertIn("View session.ts", frame)
+                self.assertIn("View retry.ts", frame)
+                self.assertIn("Copy or quote lines", frame)
+                self.assertIn(f"1–{count} of ", frame)
+                self.assertIn("Tab → Quick access", frame)
+                self.assertRegex(frame, r"Draft +keep!")
+                if columns == 38:
+                    self.assertEqual(row_of(tty, "Command palette"), row_of(tty, "immediately.", history=True) + 1)
+                else:
+                    self.assertIn("Select text as shown", frame)
+                    self.assertEqual(frame.count("Insert full Markdown at cursor"), 1)
+                tty.send("\x1b[B" * 4)
+                tty.wait_frame("› Collapse 2 reads")
+                focus = label_cell(tty, "› Collapse 2 reads")
+                tty.send("?")
+                tty.wait_frame("? less")
+                self.assertIn("› Collapse 2 reads", tty.painted_rows())
+                tty.send("\x1b[27u")
+                tty.wait_frame("? more")
+                self.assertEqual(label_cell(tty, "› Collapse 2 reads", history=True), focus)
+                tty.send("\x1b[27ux")
+                tty.wait("keepx!")
+                tty.send("\x15\x0b")
+        self.assertFalse(self.requests)
 
     def test_remapped_return_taps_distinguish_temporary_search_and_browse_origin(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"tui.select.cancel": "ctrl+t"}))
@@ -287,7 +332,7 @@ class PaletteActions(Harness):
                 tty.send("question\r")
                 tty.wait("Omega")
                 tty.send("drft\x1b[D\x1b[D\x12quote lines\r")
-                tty.wait_frame(" 1 line   ")
+                tty.wait_frame(" Select   ")
                 tty.wait("Esc draft")
                 tty.send("?")
                 tty.wait_frame("? less")
@@ -310,7 +355,7 @@ class PaletteActions(Harness):
                 self.assertLess(row_of(tty, "In this chat"), row_of(tty, "Find in chat"))
                 tty.wait("Copy or quote lines")
                 tty.send("quote lines\r")
-                tty.wait_frame(" 1 line   ")
+                tty.wait_frame(" Select   ")
                 tty.wait("Esc browse")
                 tty.wait("i edit")
                 tty.send("\x1b[27u")
@@ -335,7 +380,7 @@ class PaletteActions(Harness):
             tty.send("drft\x1b[D\x1b[D\x12")
             tty.wait("Command palette")
             tty.send("/find in chat\r")
-            tty.wait("Find in transcript")
+            tty.wait_frame(" Find     Type to search")
             self.assertFalse(self.release.is_set())
             tty.send("Partial")
             tty.wait("1/1")
@@ -464,19 +509,19 @@ class AgentActions(subagents.Tree):
             tty.wait_frame("╰ Select rendered lines")
             self.assertIn("Esc chat", tty.painted_rows())
             tty.send("\r")
-            tty.wait_frame(" 1 line   ")
+            tty.wait_frame(" Select   ")
             tty.wait("Esc draft")
             tty.send("\x1b[27u-")
             tty.wait("dra-ft")
             tty.send("\x7f\x12quote lines\r")
-            tty.wait_frame(" 1 line   ")
+            tty.wait_frame(" Select   ")
             tty.send("\r")
             # The selected line is inserted at the original caret, not at
             # the end of the draft. Both halves must survive the quote.
             tty.wait("> Waiting for reply")
             tty.wait("ft")
             tty.send("\x12find in chat\r")
-            tty.wait("Find in transcript")
+            tty.wait_frame(" Find     Type to search")
             tty.send("branch")
             tty.wait("1/1")
             tty.send("\x1b[27u!")
@@ -500,7 +545,7 @@ class AgentActions(subagents.Tree):
             tty.send(click(32, row))
             tty.wait("Copy or quote lines")
             tty.send(click(32, row))
-            tty.wait_frame(" 1 line   ")
+            tty.wait_frame(" Select   ")
             tty.send("i!")
             tty.wait("held!")
             tty.send("\x11")

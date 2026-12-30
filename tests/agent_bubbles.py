@@ -74,7 +74,7 @@ class AgentBubbles(Tree):
                 self.assertNotIn("Scout · Thinking".encode(), screen)
                 self.assertIn(b"+J ", screen)
             tty.send(click(98, row_of(tty, "Scout · Finding")))
-            tty.wait("1 details")
+            tty.wait("1 → details")
             tty.send("\x1b")
             tty.wait("Scout · Finding")
             self.release.set()

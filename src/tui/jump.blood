@@ -222,7 +222,8 @@ priv fn Jump.route(j: Jump) -> ReaderPath {
     let exit = if j.more { "Esc close" } else if file { reader_exit(j.from_draft) }
         else if j.detail.is_some() || !j.prefix.is_empty() { "Esc jump" }
         else { reader_exit(j.from_draft) }
-    ReaderPath { action, controls, extra, exit, more: j.more }
+    let note = if j.detail is .Some(d) && d.failed { "Open failed" } else { "" }
+    ReaderPath { action, controls, extra, exit, note, more: j.more }
 }
 
 /// A short source opened from the draft already has a title. Keep
@@ -289,16 +290,35 @@ priv fn file_guide(j: Jump, theme: Theme, size: Size, available: u64 = 0) -> Vec
 priv fn Jump.path(j: Jump, theme: Theme, cells: u64) -> (str, str) {
     let route = j.route()
     if j.detail.is_none() {
+        route.prompt = true
+        if !j.prefix.is_empty() {
+            route.controls = if j.tags.any({ tag => tag.label.starts_with(j.prefix) }) { "Next letter" }
+                else { "Targets changed" }
+            route.note = "First key ${j.prefix}"
+            if j.more {
+                if cells >= 80 {
+                    let (header, _) = reader_path(theme, cells, route)
+                    return (move header, jump_help(j, theme, cells))
+                }
+                route.note = ""
+                route.extra = "Backspace reset"
+            }
+            return reader_path(theme, cells, route)
+        }
+        if j.tags.is_empty() {
+            route.controls = "No visible targets"
+            route.shorter = "No targets"
+            if j.more { route.note = "Try another page" }
+            return reader_path(theme, cells, route)
+        }
         // State the file destination once. Repeating it at every label
         // obscures the tool and the references a user needs to compare.
         let files = !j.more && j.tags.any { tag =>
             tag.target is .Reference(value) && project_source(file_part(value))
         }
-        if files && cells < 80 { route.note = "Files on disk" }
+        if files { route.note = if cells >= 88 { "Files open from disk" } else { "Files on disk" } }
         route.shorter = "Tap or type"
-        route.controls = if !files || cells < 80 { "Type or tap label" }
-            else if cells >= 88 { "Type or tap label · Files open from disk" }
-            else { "Type or tap label · Files on disk" }
+        route.controls = "Type or tap label"
     }
     if !j.more { return reader_path(theme, cells, route) }
     if cells >= 80 {
@@ -312,7 +332,11 @@ priv fn Jump.path(j: Jump, theme: Theme, cells: u64) -> (str, str) {
     if j.detail.is_none() && j.prefix.is_empty() {
         let examples = route.extra.split(" · ")
         if examples.len() == 1 { route.controls = "Type or tap label" }
-        if examples.len() >= 2 { route.extra = examples[0].clone(); route.controls = examples[1].clone() }
+        if examples.len() >= 2 {
+            route.extra = examples[0].clone()
+            route.controls = examples[1].clone()
+            route.prompt = false
+        }
     }
     reader_path(theme, cells, route)
 }
@@ -530,8 +554,7 @@ pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: F
     if j.hint_row < frame.rows.len() && left < size.columns {
         let cells = size.columns - left
         let second = j.hint_rows >= 2 && j.hint_row + 1 < frame.rows.len()
-        let simple = j.prefix.is_empty() && (reading_file(j) || !j.tags.is_empty()) && legend.is_empty() &&
-            !(j.detail is .Some(d) && d.failed)
+        let simple = legend.is_empty()
         let available = std.num.min(j.hint_rows, frame.rows.len() - j.hint_row)
         if j.more && reading_file(j) && cells >= 37 && (cells >= 80 || available >= 2) {
             j.controls.rows = file_guide(j, theme, .{ columns: cells, rows: size.rows }, available)
@@ -539,8 +562,7 @@ pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: F
         } else {
             let (header, detail) = if simple && !second && cells >= 37 && cells < 80 &&
                 j.direct && j.from_draft && !j.more && reading_file(j) {
-                let (_, actions) = j.path(theme, cells)
-                (move actions, "")
+                reader_path(theme, cells, j.route(), true)
             } else if simple && (cells >= 80 || cells >= 37 && second) {
                 j.path(theme, cells)
             } else {
@@ -951,6 +973,42 @@ test "short source help keeps every line and only offers useful motion" {
     }
 }
 
+test "a failed link keeps its warning and copy action beside the actual return" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let j = Jump { active: true, detail: .Some(Peek {
+        web: true, failed: true, value: "https://example.org", file: .None,
+    }) }
+    for columns in [38u64, 104] {
+        let (task, detail) = j.path(theme, columns)
+        let row = plain("$task$detail")
+        assert row.starts_with(" Link     ") && row.contains("Open failed") && row.contains("y copy link")
+        assert !row.contains("Enter open") && row.ends_with("Esc jump   ? more")
+    }
+}
+
+test "a short direct file keeps its task and return targets on one phone row" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    for columns in [37u64, 38, 39, 48, 79] {
+        let file = PreviewSource { name: "app.ts", lang: "ts", start: 0, top: .{ line: 0 }, lines: ["first"] }
+        let j = Jump { active: true, direct: true, from_draft: true, hint_row: 9, hint_rows: 1,
+            detail: .Some(Peek { value: "app.ts", web: false, file: .Some(move file) }) }
+        let size = Size { columns, rows: 12 }
+        let frame = Frame { rows: ["" for _ in 0..12] }
+        assert folded_source(j, size)
+        j.paint(JumpTargets {}, theme, mut frame, size, 9)
+        let row = plain(j.controls.rows[0])
+        assert plain(frame.rows[9]) == "$row "
+        assert width(row) == columns - 1 && row.starts_with(" File ") && row.ends_with("Esc draft   ? more")
+        let copy = width(row.split("y copy path")[0])
+        assert pressed_reader_button(j.controls, copy + 10, 9, "") == .Some(.Copy)
+        assert pressed_reader_button(j.controls, copy + 11, 9, "").is_none()
+        assert pressed_reader_button(j.controls, columns - 11, 9, "") == .Some(.Back)
+        assert pressed_reader_button(j.controls, columns - 2, 9, "") == .Some(.Help)
+        j.more = true
+        assert !folded_source(j, size)
+    }
+}
+
 test "a partial jump keeps Escape visible beside the next letter prompt" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     let j = Jump { active: true, prefix: "h", tags: [
@@ -959,6 +1017,10 @@ test "a partial jump keeps Escape visible beside the next letter prompt" {
     for columns in [38u64, 104] {
         let line = plain(j.hint(theme, columns, []))
         assert line.contains("Next letter") && line.contains("Esc jump") && width(line) <= columns
+        let (header, detail) = j.path(theme, columns)
+        let task = plain("$header$detail")
+        assert task.starts_with(" Jump     ") && task.contains("First key h") && task.contains("Next letter")
+        assert task.ends_with("Esc jump   ? more") && task.contains("i edit")
     }
 }
 

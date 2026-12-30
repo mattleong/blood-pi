@@ -47,7 +47,7 @@ class BrowseActions(Harness):
                                 "h/l prompts" if columns == 38 else "h prev prompt"):
                     self.assertLess(interaction.row_of(tty, command, history=True), before[1])
                 tap(tty, "/ find text", history=True, offset=9)
-                tty.wait("Find in transcript")
+                tty.wait_frame(" Find     Type to search")
                 tap(tty, "Esc browse")
                 tty.wait_frame("v select")
                 tap(tty, "v select", history=True, offset=7)
@@ -85,7 +85,8 @@ class BrowseActions(Harness):
                 tty.send("\r")
                 tty.wait_frame("Enter quote")
                 self.assertIn("Esc draft", tty.painted_rows())
-                self.assertIn(" 1 line   ", tty.painted_rows())
+                self.assertIn(" Select   ", tty.painted_rows())
+                self.assertIn(" 1 line ", tty.painted_rows())
                 self.assertNotIn("i edit", tty.painted_rows())
                 self.assertIn("j/k extend", tty.painted_rows())
                 tap(tty, "Esc draft", history=True, offset=7)
@@ -95,13 +96,13 @@ class BrowseActions(Harness):
                 tty.wait_frame("Esc browse")
                 if columns == 38:
                     self.assertIn("i edit", tty.painted_rows())
-                    self.assertIn("j/k extend", tty.painted_rows())
+                    self.assertIn(" Select   1 line  y copy", tty.painted_rows())
                     self.assertEqual(interaction.row_of(tty, "Enter quote", history=True),
                                      interaction.row_of(tty, "y copy", history=True) + 1)
                 tap(tty, "Esc browse", history=True, offset=7)
                 tty.wait_frame(" Browse   ")
                 tap(tty, "v select", history=True)
-                tty.wait_frame(" 1 line   ")
+                tty.wait_frame(" Select   ")
                 tap(tty, "i edit", history=True, offset=5)
                 tty.send("x")
                 tty.wait("proxbe!")
@@ -115,7 +116,7 @@ class BrowseActions(Harness):
             with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("drft\x1b[D\x1b[D\x1bn/")
-                tty.wait("Find in transcript")
+                tty.wait_frame(" Find     Type to search")
                 tty.send("needle")
                 tty.wait("1/2")
                 first = interaction.row_of(tty, "needle1", history=True)
@@ -127,8 +128,10 @@ class BrowseActions(Harness):
                 tty.wait("1/2")
                 tap(tty, "Esc browse", history=True)
                 tty.wait_frame(" Browse   ")
-                tty.send("/never-matches")
-                tty.wait("No matches")
+                tty.send("/never?matches")
+                tty.wait_frame(" Find     never?matches")
+                self.assertIn("No matches", tty.painted_rows())
+                self.assertNotIn("? less", tty.painted_rows())
                 tap(tty, "Draft  drft", history=True)
                 tty.send("a")
                 tty.wait("draft")
@@ -142,7 +145,7 @@ class BrowseActions(Harness):
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("\x1b[200~first\nlast!\x1b[201~\x1b[D")
                 tty.wait("last!")
-                for mode, marker, char in [("", " Browse   ", "1"), ("v", " 1 line   ", "2"), ("s", " Jump   ", "3")]:
+                for mode, marker, char in [("", " Browse   ", "1"), ("v", " Select   ", "2"), ("s", " Jump   ", "3")]:
                     tty.send("\x1bn" + mode)
                     tty.wait(marker)
                     tap(tty, "Draft  first…", history=True)
@@ -201,7 +204,7 @@ class BrowseActions(Harness):
                 tty.send("drft\x1b[D\x1b[D\x1b[27u")
                 tty.wait("Enter expand")
                 tap(tty, "v select", history=True)
-                tty.wait_frame(" 1 line   ")
+                tty.wait_frame(" Select   ")
                 tap(tty, "i edit", history=True)
                 tty.send("a\x1b[27u")
                 tty.wait("Enter expand")
@@ -329,7 +332,7 @@ class AgentReaderActions(subagents.Tree):
             tty.send("o")
             tty.wait("Enter reply")
             tty.send("draft\x1bnv")
-            tty.wait_frame(" 1 line   ")
+            tty.wait_frame(" Select   ")
             tap(tty, "Enter quote", history=True, offset=6)
             tty.wait("> ")
             tty.send("kept")

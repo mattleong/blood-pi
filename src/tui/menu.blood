@@ -90,7 +90,14 @@ priv struct QueryField {
     clear_width: u64,
 }
 
-priv struct FilterOrigin { query: Editor, selected: u64 = 0, key: str = "" }
+priv struct FilterOrigin {
+    query: Editor,
+    selected: u64 = 0,
+    key: str = "",
+    /// A leading slash can affect ranking or be the first separator
+    /// in a Resume path without being part of the visible query.
+    slash: bool = false,
+}
 
 pub struct Menu {
     pub reply: Option<str> = .None,
@@ -205,7 +212,7 @@ pub fn Menu.options(move choices: Vec<Choice>, title: str, current: str = "") ->
 
 pub fn Menu.filter(mut menu: Menu, pattern: str) {
     menu.click = 0
-    if !menu.vi && menu.origin.is_none() && pattern.is_empty() { menu.search_active = false }
+    if !menu.vi && pattern.is_empty() { menu.search_active = false }
     menu.targets.clear()
     let previous = menu.selected
     menu.selected = 0
@@ -296,8 +303,8 @@ pub fn Menu.step(mut menu: Menu, delta: i64) {
     else { menu.selected = std.num.clamp(menu.selected.to_i64() + delta, 0, n.to_i64() - 1).to_u64() }
 }
 
-/// Slash from the list is reversible. A slash typed into a live, empty
-/// field remains ordinary type-ahead, with one Escape to close.
+/// A search started from the list is reversible. A slash typed into a
+/// live field remains ordinary type-ahead, with one Escape to close.
 pub fn Menu.temporary_filter(menu: Menu) -> bool {
     menu.vi && menu.search_active || menu.origin.is_some()
 }
@@ -326,9 +333,9 @@ priv fn Menu.query_changed(mut menu: Menu) -> Decision {
 }
 
 priv fn Menu.leave_search(mut menu: Menu) -> Decision {
-    menu.search_active = false
     menu.normal = !menu.vi
     let previous = std.mem.take(mut menu.origin) ?? FilterOrigin { query: Editor.new() }
+    menu.search_active = previous.slash
     menu.query = move previous.query
     let pattern = menu.query.text.clone()
     if menu.tree { return .Run { op: .Search, key: move previous.key, query: move pattern } }
@@ -368,30 +375,31 @@ pub fn Menu.question_help(menu: Menu, keys: Bindings) -> bool {
 priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
     // An empty result has no previous selection to restore. Leave a way
     // back to the complete list after a failed command-line filter.
-    if menu.vi && !menu.search_active || fresh && menu.normal {
+    if menu.browsing() {
         let key = if menu.selected < menu.visible.len() { menu.choices[menu.visible[menu.selected]].key.clone() } else { "" }
         let query = if menu.visible.is_empty() { Editor.new() } else { menu.query.clone() }
-        menu.origin = .Some(FilterOrigin { query, key, selected: menu.selected })
+        menu.origin = .Some(FilterOrigin { query, key, selected: menu.selected, slash: !menu.vi && menu.search_active })
     }
     if fresh && !menu.query.text.is_empty() { menu.query.reset(""); menu.filter("") }
     menu.prefix = false
     menu.normal = false
     menu.more = false
-    // Repositioning the cursor in an active field keeps a leading
-    // slash pending, including while entering a Resume path.
-    menu.search_active = menu.search_active || menu.vi || fresh && menu.query.text.is_empty()
+    // Replacing the filter with pasted text must not turn it into a
+    // slash command. A caret move within the same filter keeps its slash.
+    menu.search_active = menu.vi || !fresh && menu.search_active
 }
 
 priv fn Menu.start_search(mut menu: Menu) -> Decision {
     let refresh = menu.tree && !menu.query.text.is_empty()
     menu.edit_query(true)
+    menu.search_active = true
     if refresh { menu.query_changed() } else { .Pending }
 }
 
 /// Focus the matches without changing the current filter, selection or caret.
 /// A subsequent edit will use this filter as its starting point.
 priv fn Menu.browse_matches(mut menu: Menu) {
-    menu.search_active = false
+    if menu.vi { menu.search_active = false }
     menu.normal = !menu.vi
     menu.origin = .None
     menu.more = false
@@ -560,7 +568,7 @@ pub fn Menu.start(menu: Menu, max: u64) -> u64 {
 }
 
 @derive(Copy, Eq)
-pub enum SectionHint { Separate, Shared, Current { first: u64, end: u64 } }
+pub enum SectionHint { Separate, Shared, Summaries, Current { first: u64, end: u64 } }
 
 /// The hit region and page size come from the same layout pass that drew
 /// the rows. Headers, previews, blank lines and the count are never targets.
@@ -603,7 +611,7 @@ pub fn Menu.list(mut menu: Menu, theme: Theme, width: u64, count: u64, mut rows:
             for y in start..rows.len() { menu.continuations.push(y) }
             index += 1
         }
-    } else { rows.append_move(menu.items(theme, width, count, .None, counter)) }
+    } else { rows.append_move(menu.items(theme, width, count, .None, counter, hint)) }
 }
 
 pub fn Menu.group_at(menu: Menu, index: u64) -> str {
@@ -799,9 +807,12 @@ pub fn Menu.point(mut menu: Menu, y: u64, now: u64, x: u64 = 0) -> Decision {
         let start = if menu.browsing() { 0 } else { query_window(menu.query, length).0 }
         let prompt: u64 = if length > 3 || menu.browsing() { 2 } else { 0 }
         let column = x - left - std.num.min(x - left, prompt)
-        // The slash is a shortcut only while browsing. Clicking inside
-        // an active field must preserve the meaning of the next slash.
-        if menu.browsing() && x == left && menu.search_key == "/" { return menu.start_search() }
+        // Match the visible slash with the keyboard shortcut. Clicking
+        // on the caret or within an active query only moves the cursor.
+        if x == left && menu.search_key == "/" &&
+            (menu.browsing() || length > 3 && menu.query.text.is_empty() && !menu.search_active) {
+            return menu.start_search()
+        }
         menu.edit_query()
         // The field scrolls horizontally. Convert its column back to
         // an editor line so its paste markers remain indivisible.
@@ -1040,6 +1051,57 @@ test "menu search accepts slash commands without taking literal paths or pasted 
     }
 }
 
+test "Resume preserves a pending path slash and a literal path with spaces through Browse" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let menu = Menu.new([Choice.item("a", "A"), Choice.item("b", "B")])
+        menu.session_order = .Some(.Threaded)
+        menu.sessions = [
+            .{ id: "a", cwd: "/projects/demo files", name: "a", messages: "", modified: 1 },
+            .{ id: "b", cwd: "/other", name: "b", messages: "", modified: 2 },
+        ]
+        assert menu.handle(.Text("/"), keys, 38) is .Pending
+        assert menu.handle(.Text("projects"), keys, 38) is .Pending && menu.visible == [0]
+        assert menu.handle(.Key("alt+n"), keys, 38) is .Pending && menu.browsing()
+        assert menu.handle(.Text("i"), keys, 38) is .Pending
+        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.query.text == "/projects/"
+        assert menu.handle(.Text("demo files"), keys, 38) is .Pending && menu.visible == [0]
+        assert menu.handle(.Key("left"), keys, 38) is .Pending
+        let original = menu.query.at
+        assert original + 1 == menu.query.text.len()
+        assert menu.handle(.Key("alt+n"), keys, 38) is .Pending && menu.browsing()
+        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.query.text.is_empty()
+        assert menu.handle(.Text("other"), keys, 38) is .Pending && menu.visible == [1]
+        assert menu.handle(.Key("ctrl+u"), keys, 38) is .Pending && menu.query.text.is_empty()
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing()
+        assert menu.query.text == "/projects/demo files" && menu.query.at == original && menu.visible == [0]
+    }
+}
+
+test "restoring a slash command keeps the command ahead of the same file stem" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let menu = Menu.new([
+            Choice { key: "command session", title: "/session", command_name: "session" },
+            Choice { key: "source read 1 0", title: "View session.ts", detail: "Snapshot", verb: "view" },
+        ])
+        menu.palette = true
+        assert menu.handle(.Text("/"), keys, 38) is .Pending
+        assert menu.handle(.Text("session"), keys, 38) is .Pending && menu.visible == [0, 1]
+        assert menu.handle(.Key("left"), keys, 38) is .Pending && menu.query.at == 6
+        assert menu.handle(.Key("alt+n"), keys, 38) is .Pending && menu.browsing()
+        assert menu.handle(.Text("i"), keys, 38) is .Pending
+        assert menu.handle(.Key("end"), keys, 38) is .Pending
+        assert menu.handle(.Key("ctrl+u"), keys, 38) is .Pending && !menu.search_active
+        assert menu.handle(.Text("session"), keys, 38) is .Pending && menu.visible == [1, 0]
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing()
+        assert menu.query.text == "session" && menu.query.at == 6 && menu.visible == [0, 1] && menu.selected == 0
+        assert menu.handle(.Paste("session"), keys, 38) is .Pending && menu.visible == [1, 0]
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing()
+        assert menu.query.at == 6 && menu.visible == [0, 1] && menu.selected == 0
+    }
+}
+
 test "question marks respect remaps and preserve optional and literal regex tokens" {
     provide { SystemDictionary } {
         let menu = Menu.new([Choice.item("one", "One")], "Resume")
@@ -1107,10 +1169,9 @@ test "menu search toggles preserve the filter, selection and insertion point in 
             assert menu.handle(.Text("i"), keys, 38) is .Pending && !menu.browsing()
             assert menu.handle(.Text("k"), keys, 38) is .Pending && menu.query.text == "kj"
             assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.query.text == "k/j"
-            if vi {
-                assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing()
-                assert menu.selected == 1 && menu.query.at == 0 && menu.query.text == "j"
-            }
+            assert menu.temporary_filter() && menu.filter_return() == "restore"
+            assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing()
+            assert menu.selected == 1 && menu.query.at == 0 && menu.query.text == "j"
             assert menu.handle(.Key("escape"), keys, 38) is .Cancel
         }
     }

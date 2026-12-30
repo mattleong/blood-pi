@@ -138,8 +138,16 @@ class Selector(Harness):
             tty.send("?\x04")
             tty.wait("› Token06")
             tty.send("io")
-            tty.wait("/ Token")
-            tty.send("\x1b")
+            tty.wait_frame("/ Token")
+            self.assertIn("Esc restore", tty.painted_rows())
+            # Editing a retained list filter is reversible, even after
+            # reordering the results and revealing their paths.
+            tty.send("\x1b[27u")
+            tty.wait_frame("/ Tken · i edit")
+            restored = tty.painted_rows()
+            for label in ("recent · paths", "BROWSE", "› Token06", "Token06.jsonl"):
+                self.assertIn(label, restored)
+            tty.send("\x1b[27u")
             tty.wait("No session selected")
             self.assertNotIn(b"Delete session?", tty.log)
         self.assertTrue(all(p.is_file() for p in paths))

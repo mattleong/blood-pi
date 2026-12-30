@@ -38,6 +38,16 @@ pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> 
     let selection = v.selection.visual ?? return []
     let back = if selection.more { "Esc close help" } else { reader_exit(selection.from_draft) }
     if v.selection.selected.is_none() {
+        if columns >= 37 && size.rows >= 8 {
+            let rows = reader_rows(theme, columns, .{
+                action: "Select", controls: "v retry", note: "Text changed", exit: back, more: selection.more,
+            })
+            if selection.more {
+                let help = theme.paint("muted", "Select again to use the new text.")
+                rows.insert(0, " $help") ?? return move rows
+            }
+            return move rows
+        }
         let first = if columns >= width(back) + 40 { "Text changed · v retry" } else { "v retry" }
         let exit = if back != "Esc draft" && columns >= width(back) + 25 { "$back · i edit" } else { back.clone() }
         return [mode_row(theme, columns, .{ mode: "Select", primary: first, exit, middle: "" })]
@@ -48,11 +58,11 @@ pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> 
     let height = range.end.row - range.start.row + 1
     let toggle = if selection.more { "? less" } else { "? more" }
     if columns >= 37 && size.rows >= 8 {
-        // Count source lines once, independently of wrapping and the way
-        // this selection was started. Moving a boundary updates the badge.
+        // The task and primary action stay fixed as the selection grows.
+        // The exact logical line count is independent of wrapping.
         let rows = reader_rows(theme, columns, .{
-            action: label, exit: back, more: selection.more, controls: "Enter quote",
-            extra: if selection.more { "y copy" } else { "j/k extend  y copy" },
+            action: "Select", note: label, exit: back, more: selection.more, controls: "Enter quote",
+            extra: if selection.more { "y copy" } else { "y copy  j/k extend" },
         })
         if height > v.height && height > count {
             let unit = if count == 1 { "line" } else { "lines" }
@@ -298,9 +308,15 @@ test "selecting from a draft restores the editor even after retry or copy" {
             let hint = plain(std.text.join(v.visual_hints(theme, .{ columns, rows: 9 }), "\n"))
             assert hint.ends_with(if reader { "Esc browse   ? more" } else { "Esc draft   ? more" })
             assert hint.contains("i edit") == reader && hint.contains("1 line")
+            assert hint.starts_with(" Select   ") && hint.contains("y copy")
+            assert hint.contains("j/k extend") == (columns >= 80 || !reader)
         }
         chat.rows[1] = " changed"
         assert v.visual_key(mut b, chat, .Text("y"), keys) is .Handled
+        let stale = plain(std.text.join(v.visual_hints(theme, .{ columns: 38, rows: 9 }), "\n"))
+        assert stale.starts_with(" Select   Text changed") && stale.contains("v retry")
+        assert !stale.contains("Enter quote") && !stale.contains("y copy")
+        assert stale.ends_with(if reader { "Esc browse   ? more" } else { "Esc draft   ? more" })
         assert v.visual_key(mut b, chat, .Text("v"), keys) is .Handled
         assert v.visual_key(mut b, chat, .Text("y"), keys) is .Copy(value) && value == "changed"
         assert b.active == reader && v.copy_target(chat).is_some()
@@ -531,14 +547,19 @@ test "the moving line stays visible without modifying the range or replacing a d
         let first = v.render(mut chat, ["Header"], theme, area, "never")
         assert plain(first[3]).starts_with("›last")
         let bar = v.visual_hints(theme, area)
-        let split = std.text.split_once(plain(bar[0]), "j/k") ?? fail pi.problem("direction keys missing")
-        let cell = width(split.before)
         v.reader_bar(8, bar)
-        assert v.press_reader(mut b, mut chat, cell + 2, 8, keys) is .Some(.Stay)
+        assert v.press_reader(mut b, mut chat, area.columns - 2, 9, keys) is .Some(.Stay)
+        let guide = v.visual_hints(theme, area)
+        let up = guide.find_index { row => plain(row).starts_with(" k extend up") } ?? fail pi.problem("missing up")
+        let down = guide.find_index { row => plain(row).starts_with(" j extend down") } ?? fail pi.problem("missing down")
+        v.reader_bar(8, guide)
+        assert v.press_reader(mut b, mut chat, 1, 8 + up, keys) is .Some(.Stay)
         let moved = v.render(mut chat, [], theme, area, "never")
         assert plain(moved[1]).starts_with("›middle") && plain(moved[2]).starts_with(" last")
         assert v.selection(chat) == .Some("middle\nlast") && chat.rows[1] == " middle"
-        assert v.press_reader(mut b, mut chat, cell, 8, keys) is .Some(.Stay)
+        let updated = v.visual_hints(theme, area)
+        v.reader_bar(8, updated)
+        assert v.press_reader(mut b, mut chat, 1, 8 + down, keys) is .Some(.Stay)
         assert v.selection(chat) == .Some("last")
         assert v.visual_key(mut b, chat, .Text("gg"), keys) is .Handled
         let top = v.render(mut chat, [], theme, area, "never")

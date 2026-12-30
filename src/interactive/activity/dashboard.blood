@@ -14,9 +14,28 @@ priv fn Manager.chat_list_height(m: Manager, size: pi.tui.Size) -> u64 {
     std.num.min(std.num.min(8, (size.rows + 1) / 3), m.tree.rows.len() + 2)
 }
 
-pub fn Manager.chat_size(m: Manager, size: pi.tui.Size) -> pi.tui.Size {
+priv fn Manager.chat_return(m: Manager) -> str {
+    if m.switcher.is_some() { "← Switch agents" } else { "← Back to chat" }
+}
+
+/// A quick entry already has a direct return in the footer. From the
+/// dashboard, keep that separate destination beside the list control.
+priv fn Manager.fold_return(m: Manager, view: pi.agents.Viewer, keys: pi.tui.Bindings, columns: u64) -> bool {
+    if !m.same_return() || view.quick || view.browse.active || view.viewport.searching() ||
+            view.viewport.visual() || view.actions.is_some() { return false }
+    if m.quick_entry {
+        let back = keys.hint("tui.select.cancel", if m.switcher.is_some() { "switcher" } else { "chat" })
+        return !back.is_empty() && pi.tui.width(back) + 2 <= columns
+    }
+    let hide = keys.hint("tui.input.tab", "hide list")
+    !hide.is_empty() && pi.tui.width(hide) + pi.tui.width(m.chat_return()) + 4 <= columns
+}
+
+pub fn Manager.chat_size(m: Manager, size: pi.tui.Size, view: pi.agents.Viewer, keys: pi.tui.Bindings) -> pi.tui.Size {
     if !m.workspace() { return size }
-    .{ columns: size.columns - m.sidebar_width(size.columns, true), rows: size.rows - m.chat_list_height(size) }
+    let top = m.chat_list_height(size)
+    if top == m.tree.rows.len() + 2 && m.fold_return(view, keys, size.columns) { top -= 1 }
+    .{ columns: size.columns - m.sidebar_width(size.columns, true), rows: size.rows - top }
 }
 
 pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.tui.Theme,
@@ -24,7 +43,7 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     if m.direct { return view.frame(theme, size, hardware, keys) }
     m.pointer = PaneMap {}
     m.single = size.columns < SPLIT_AT
-    let pane = m.chat_size(size)
+    let pane = m.chat_size(size, view, keys)
     let width = size.columns - pane.columns
     let compact = pane.columns < SPLIT_AT && !view.quick
     let top = size.rows - pane.rows
@@ -79,13 +98,13 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     let list_position = if list == "list" && switchable && position > 0 && !nested {
         "$position/$total"
     } else { "" }
-    // A direct chat already has a tappable return to the draft or switcher.
-    // A chat opened through Agents still needs its separate route to chat.
-    let shared_return = m.quick_entry && m.same_return() && !back.is_empty() && pane.rows >= 8 &&
-        pi.tui.width(back) + 2 <= pane.columns
-    if shared_return && top == m.tree.rows.len() + 2 {
-        top -= 1
-        pane.rows += 1
+    let shared_return = (top > 0 || width > 0 && m.quick_entry && pane.rows >= 8) &&
+        m.fold_return(view, keys, pane.columns)
+    if shared_return && !m.quick_entry {
+        m.pointer.back_at = .Some(1)
+        m.pointer.back_end = 1 + pi.tui.width(m.chat_return())
+        let end = size.columns - 1
+        m.pointer.toggle = .Some((end - pi.tui.width(keys.hint("tui.input.tab", "hide list")), end))
     }
     // On phones the full header and a matching avatar leave room to type.
     // Keep the inline recipient if the header may be shortened or hidden.
@@ -115,7 +134,7 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     }
     let body = view.frame(theme, pane, hardware, keys, header)
     if width > 0 { m.pointer.toggle = .Some((0, width)) }
-    else if top > 0 { m.pointer.toggle = .Some((0, size.columns)) }
+    else if top > 0 && m.pointer.toggle.is_none() { m.pointer.toggle = .Some((0, size.columns)) }
     let frame = if top > 0 { move body }
         else { m.with_sidebar(theme, width, size, move body, keys, "", actions, now, shared_return) }
     if top > 0 {
@@ -217,6 +236,8 @@ pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tu
         }
         if input is .Mouse(e) {
             if e.y < top || e.x < left {
+                if e.button == .Left && e.y == 0 && m.pointer.back_at is .Some(x) &&
+                        e.x >= x && e.x < m.pointer.back_end && m.same_return() { return .Navigate(.Close) }
                 if e.button == .Left && m.sidebar_at(e.x, e.y) is .Some(i) && m.tree.rows[i].id != view.card.id {
                     return .Navigate(m.open_row(i, view.browse.active))
                 }
@@ -253,6 +274,7 @@ pub fn Manager.toggle_sidebar(mut m: Manager) {
 pub fn Manager.toggle_hit(m: Manager, x: u64, y: u64) -> bool {
     if y != 0 { return false }
     if m.pointer.toggle is .Some(area) && x >= area.0 && x < area.1 { return true }
+    if m.pointer.chat_top > 0 { return false }
     !m.all_work && if m.pointer.width == 0 { x < 9 } else { x < m.pointer.width }
 }
 
@@ -361,7 +383,7 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         }
         text
     } else if row.section == .Session { theme.paint("accent", "Sessions") }
-    else if m.dashboard { theme.paint("accent", if m.switcher.is_some() { "← Switch agents" } else { "← Back to chat" }) }
+    else if m.dashboard { theme.paint("accent", m.chat_return()) }
     else {
         let arrow = if row.folded { "▸" } else { "▾" }
         let label = "$arrow ${row.section.heading()}"
@@ -414,9 +436,10 @@ priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, si
     } else if header.is_empty() {
         // A conversation keeps all digits in its editor. Only show the
         // current list name and the bound control to fold the list.
-        let scope = theme.paint("accent", " ${m.scope()}")
+        let label = if m.pointer.back_at.is_some() { m.chat_return() } else { m.scope() }
+        let scope = theme.paint("accent", " $label")
         let hide = keys.hint("tui.input.tab", "hide list")
-        let hint = if !hide.is_empty() && pi.tui.width(hide) + pi.tui.width(m.scope()) + 3 <= cells {
+        let hint = if !hide.is_empty() && pi.tui.width(hide) + pi.tui.width(label) + 3 <= cells {
             "${theme.shortcuts(hide, cells)} "
         } else { theme.paint("muted", "‹ ") }
         title = "${contained(scope, remaining(cells, pi.tui.width(pi.tui.plain(hint))))}$hint"
@@ -489,7 +512,9 @@ priv fn dashboard_actions(m: Manager, keys: pi.tui.Bindings, cells: u64, list: b
     if list && inspect.is_some() && m.has_chat() && cells < 48 {
         labels.push(if m.tree.rows[m.current].folded { "l expand" } else { "l details" })
     }
-    if !m.details && !m.tree.rows.is_empty() && !list { labels.push("/ filter") }
+    if !m.details && !m.tree.rows.is_empty() && !list && (labels.len() < 3 || !m.filter.text.is_empty()) {
+        labels.push("/ filter")
+    }
     std.text.join([key.clone() for key in labels if !key.is_empty()], " · ")
 }
 
@@ -719,9 +744,9 @@ priv fn Manager.workspace_title(mut m: Manager, theme: pi.tui.Theme, keys: pi.tu
         if !heading.is_empty() { heading.push(" · ") }
         heading.push(status)
     }
-    // Keep the name of /activity on the All work view when there is
-    // room. The Agents tab names its own destination.
-    if space >= 8 && (split || !m.dashboard || !m.can_switch() || filtered || m.details || remote) {
+    // The tabs already identify the workspace. On a phone, leave room
+    // for the active filter, details or a remote session instead.
+    if space >= 8 && (split || !m.dashboard && columns >= 48 || !m.can_switch() || filtered || m.details || remote) {
         title.push(theme.paint("muted", " ${shortened(heading, space)}"))
     }
     "${contained(title, room)}$suffix"
