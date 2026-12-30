@@ -202,21 +202,14 @@ priv fn Jump.route(j: Jump) -> ReaderPath {
 
 priv fn Jump.path(j: Jump, theme: Theme, cells: u64) -> (str, str) {
     let route = j.route()
+    if !j.more { return reader_path(theme, cells, route) }
     if cells >= 80 {
         let (header, _) = reader_path(theme, cells, route)
-        return (move header, if j.more { jump_help(j, theme, cells) } else { "" })
+        return (move header, jump_help(j, theme, cells))
     }
-    if j.detail.is_none() {
-        let examples = jump_keys(j, !j.more)
-        if j.more && (try std.text.split_once(examples, " · ")) is .Ok(pair) {
-            route.controls = pair.before.clone()
-            route.extra = pair.after.clone()
-        } else { route.extra = move examples }
-    } else if j.more {
-        if route.action == "READ" { route.extra = "h/l pan · gg/G ends" }
-        else if route.extra.is_empty() { route.extra = "q jump" }
-        else { route.extra.push(" · q jump") }
-    }
+    // A third row here would remove labels near an edge of the page.
+    // Keep the current target and offer its most useful extra action.
+    route.extra = jump_keys(j, true)
     reader_path(theme, cells, route)
 }
 
@@ -435,11 +428,46 @@ pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: F
         } else {
             (j.hint(theme, cells, legend), if second && j.more { jump_help(j, theme, cells) } else { "" })
         }
-        stamp(mut frame.rows[j.hint_row], size.columns, left, header)
-        j.controls.rows.push(move header)
-        if second && !detail.is_empty() { stamp(mut frame.rows[j.hint_row + 1], size.columns, left, detail) }
-        if second { j.controls.rows.push(move detail) }
+        if second && simple && j.more && cells >= 80 {
+            j.controls.rows.push(move detail)
+            j.controls.rows.push(move header)
+        } else {
+            j.controls.rows.push(move header)
+            if second { j.controls.rows.push(move detail) }
+        }
+        for n in 0..j.controls.rows.len() {
+            if !j.controls.rows[n].is_empty() {
+                stamp(mut frame.rows[j.hint_row + n], size.columns, left, j.controls.rows[n])
+            }
+        }
     }
+}
+
+/// Only use labels still bound to the visible targets. A tap can show
+/// a link destination, but cannot follow it in a browser.
+priv fn Jump.guide_key(j: Jump, event: Mouse) -> str {
+    if !j.more || event.x < j.controls.left || event.y < j.controls.first ||
+            event.y - j.controls.first >= j.controls.rows.len() { return "" }
+    let row = plain(j.controls.rows[event.y - j.controls.first])
+    let cell = event.x - j.controls.left
+    if j.detail.is_some() {
+        if over(row, cell, "q jump") { return "q" }
+        if over(row, cell, "0 left edge") { return "0" }
+        if over(row, cell, "h/l pan") { return if over(row, cell, "h/") { "h" } else { "l" } }
+        if over(row, cell, "gg/G ends") { return if over(row, cell, "gg/") { "home" } else { "end" } }
+        return ""
+    }
+    if over(row, cell, "Backspace reset") { return "backspace" }
+    for compact in [true, false] {
+        for hint in jump_keys(j, compact).split(" · ") {
+            if !over(row, cell, hint) { continue }
+            let label = hint.split(" ")[0]
+            if j.tags.any({ tag => tag.label == label }) && label.starts_with(j.prefix) {
+                return label[j.prefix.len()..].clone()
+            }
+        }
+    }
+    ""
 }
 
 pub fn Browse.jump_key(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Input, paths: pi.Paths)
@@ -448,7 +476,15 @@ pub fn Browse.jump_key(mut b: Browse, mut v: Viewport, mut chat: Chat, input: In
         if event.button is .Release | .Drag | .Hover { return .None }
         if event.button == .Left && event.y >= b.labels.controls.first &&
                 event.y - b.labels.controls.first < b.labels.controls.rows.len() {
-            let button = pressed_reader_button(b.labels.controls, event.x, event.y, "") ?? return .None
+            let .Some(button) = pressed_reader_button(b.labels.controls, event.x, event.y, "") else {
+                let key = b.labels.guide_key(event)
+                if key.is_empty() { return .None }
+                if key.len() == 2 {
+                    b.labels.prefix = key[..1].clone()
+                    key = key[1..].clone()
+                }
+                return b.jump_input(mut v, mut chat, .Key(move key), paths)
+            }
             let action: Input = match button {
                 .Back => Input.Key("escape"), .Help => .Text("?"), .Edit => .Text("i"),
                 .Copy => .Text("y"),
@@ -573,11 +609,10 @@ test "jump controls give the actual keys and keep their way back at every readin
             let back = if columns < 80 { plain(keys) } else { line.clone() }
             assert line.contains("JUMP") && back.ends_with("i edit")
             assert back.contains(if more { "Esc close" } else { "Esc browse" })
-            if more { assert text.contains("s toggle tool") && text.contains("f preview") }
-            else {
-                assert line.contains("Type label")
-                if columns < 80 { assert text.contains("s tool") && text.contains("f preview") }
-            }
+            assert line.contains("Type label")
+            if more && columns >= 80 { assert text.contains("s toggle tool") && text.contains("f preview") }
+            else if more { assert text.contains("s tool") }
+            else { assert !text.contains("s tool") && !text.contains("f preview") }
         }
     }
 }
@@ -627,6 +662,18 @@ test "a partial jump keeps Escape visible beside the next letter prompt" {
         let line = plain(j.hint(theme, columns, []))
         assert line.contains("Next letter") && line.contains("Esc jump") && width(line) <= columns
     }
+}
+
+test "jump guide taps only use labels that are still on the current page" {
+    let j = Jump { active: true, more: true, tags: [
+        .{ x: 0, y: 0, label: "ha", target: .Reference("https://example.org") },
+    ], controls: .{ first: 2, left: 7, rows: [" ha preview"] } }
+    let tap = Mouse { button: .Left, x: 13, y: 2 }
+    assert j.guide_key(tap) == "ha"
+    j.prefix = "h"
+    assert j.guide_key(tap) == "a"
+    j.tags.clear()
+    assert j.guide_key(tap).is_empty()
 }
 
 test "jump labels follow identity through scrolling without transferring keys to replacements" {

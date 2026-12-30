@@ -9,7 +9,20 @@ priv struct ReaderBar {
 }
 
 @derive(Copy, Eq)
-priv enum ReaderButton { Back, Edit, Help, Toggle, Select, Jump, Quote, Copy, View, Agents, Actions }
+priv enum ReaderButton {
+    Back, Edit, Help, Toggle, Select, Jump, Quote, Copy, View, Agents, Actions,
+    Find, Compare, NextError, AllTools, PrevTool, NextTool, PrevPrompt, NextPrompt,
+    First, Last, Up, Down, HalfUp, HalfDown,
+}
+
+priv fn ReaderButton.motion(button: ReaderButton) -> str {
+    match button {
+        .PrevTool => "K", .NextTool => "J", .PrevPrompt => "h", .NextPrompt => "l",
+        .First => "gg", .Last => "G", .Up => "k", .Down => "j",
+        .HalfUp => "ctrl+u", .HalfDown => "ctrl+d",
+        _ => "",
+    }
+}
 
 /// Defer measuring the painted controls until a press. This also keeps
 /// hover, drag and streaming redraws independent of the number of actions.
@@ -22,20 +35,34 @@ priv fn over(text: str, cell: u64, label: str) -> bool {
     false
 }
 
-priv fn pressed_reader_button(bar: ReaderBar, x: u64, y: u64, palette: str) -> Option<ReaderButton> {
+priv fn pressed_reader_button(bar: ReaderBar, x: u64, y: u64, palette: str, tools: str = "") -> Option<ReaderButton> {
     if x < bar.left || y < bar.first || y - bar.first >= bar.rows.len() { return .None }
     let text = plain(bar.rows[y - bar.first])
     let cell = x - bar.left
     if over(text, cell, "? more") || over(text, cell, "? less") { return .Some(.Help) }
     if over(text, cell, "i edit") { return .Some(.Edit) }
+    if over(text, cell, "Esc close help") { return .Some(.Back) }
     if (try std.text.split_once(text, "Esc ")) is .Ok(pair) {
         let word = pair.after.split(" ")[0]
         if over(text, cell, "Esc $word") { return .Some(.Back) }
     }
     if over(text, cell, "Enter expand") || over(text, cell, "Enter collapse") { return .Some(.Toggle) }
     if over(text, cell, "Enter view") { return .Some(.View) }
-    if over(text, cell, "v select") || over(text, cell, "v retry") { return .Some(.Select) }
-    if over(text, cell, "s jump") { return .Some(.Jump) }
+    if over(text, cell, "v select lines") || over(text, cell, "v retry") { return .Some(.Select) }
+    if over(text, cell, "s jump to item") { return .Some(.Jump) }
+    if over(text, cell, "/ find text") { return .Some(.Find) }
+    if over(text, cell, "c compare") { return .Some(.Compare) }
+    if over(text, cell, "]e next error") { return .Some(.NextError) }
+    if over(text, cell, "J next tool") { return .Some(.NextTool) }
+    if over(text, cell, "K prev tool") { return .Some(.PrevTool) }
+    if over(text, cell, "h prev prompt") { return .Some(.PrevPrompt) }
+    if over(text, cell, "l next prompt") { return .Some(.NextPrompt) }
+    if over(text, cell, "gg first") { return .Some(.First) }
+    if over(text, cell, "G latest") { return .Some(.Last) }
+    if over(text, cell, "k extend up") { return .Some(.Up) }
+    if over(text, cell, "j extend down") { return .Some(.Down) }
+    if over(text, cell, "Ctrl+U half up") { return .Some(.HalfUp) }
+    if over(text, cell, "Ctrl+D half down") { return .Some(.HalfDown) }
     if (try std.text.split_once(text, "Enter quote")) is .Ok(pair) {
         let label = "Enter quote"
         let words = std.text.split_whitespace(pair.after)
@@ -50,6 +77,7 @@ priv fn pressed_reader_button(bar: ReaderBar, x: u64, y: u64, palette: str) -> O
     }
     if over(text, cell, "a agents") { return .Some(.Agents) }
     if over(text, cell, palette) { return .Some(.Actions) }
+    if over(text, cell, tools) { return .Some(.AllTools) }
     .None
 }
 
@@ -57,7 +85,7 @@ pub fn Viewport.reader_bar(mut v: Viewport, first: u64, hints: Vec<str>) {
     v.controls = ReaderBar { first, rows: hints.clone() }
 }
 
-pub enum ReaderPress { Stay, Copy { text: str }, Quote { text: str }, Agents, Actions }
+pub enum ReaderPress { Stay, Copy { text: str }, Quote { text: str }, Agents, Actions, Compare, NextError }
 
 /// Local actions never pass through editor key bindings. In particular
 /// a tap cannot submit a draft, send a command or interrupt a live turn.
@@ -65,11 +93,14 @@ pub fn Viewport.press_reader(mut v: Viewport, mut b: Browse, mut chat: Chat, x: 
                             keys: Bindings) -> Option<ReaderPress> {
     if !b.active || b.labels.active || v.searching() || y < v.controls.first ||
             y - v.controls.first >= v.controls.rows.len() { return .None }
-    let button = pressed_reader_button(v.controls, x, y, keys.hint("app.palette", "actions")) ?? return .Some(.Stay)
+    let button = pressed_reader_button(v.controls, x, y, keys.hint("app.palette", "actions"),
+        keys.hint("app.tools.expand", "all tools")) ?? return .Some(.Stay)
+    let motion = button.motion()
     if v.visual() {
         let action: Input = match button {
             .Back => Input.Key("escape"), .Help => .Text("?"), .Edit => .Text("i"),
             .Select => .Text("v"), .Quote => .Key("enter"), .Copy => .Text("y"),
+            _ if !motion.is_empty() => .Key(move motion),
             _ => return .Some(.Stay),
         }
         return .Some(match v.visual_key(mut b, chat, action, keys) {
@@ -84,8 +115,13 @@ pub fn Viewport.press_reader(mut v: Viewport, mut b: Browse, mut chat: Chat, x: 
         .Toggle => activate_tool(mut b, mut v, mut chat),
         .Select => v.begin_visual(mut b, chat),
         .Jump => b.begin_jump(),
+        .Find => { b.more = false; b.clear_tool(); v.start_search() },
+        .AllTools => { b.more = false; chat.toggle_all() },
+        .Compare => return .Some(.Compare),
+        .NextError => return .Some(.NextError),
         .Agents => return .Some(.Agents),
         .Actions => return .Some(.Actions),
+        _ if !motion.is_empty() => { let _ = b.handle(mut v, mut chat, .Key(move motion), keys) },
         _ => {},
     }
     .Some(.Stay)
@@ -104,7 +140,7 @@ test "reader badges share a primary column and keep the edit and help targets al
                     "NORMAL" => "i edit", "PREVIEW" => "Esc jump", "READ" => "Esc preview", _ => "Esc browse",
                 }
                 let rows = reader_rows(theme, columns, .{ action: mode.clone(), controls: primary.clone(), exit: back,
-                    extra: if mode == "SELECT" { "j/k extend · y copy" } else { "" } })
+                    extra: if mode == "SELECT" { "y copy" } else { "" } })
                 let head = plain(rows[0])
                 assert head.starts_with(" $mode ") && rows[0].contains(BOLD)
                 assert cells(head, 10, 10 + width(primary)) == primary
@@ -120,9 +156,9 @@ test "reader badges share a primary column and keep the edit and help targets al
                 if mode == "SELECT" {
                     assert pressed_reader_button(bar, 32, 3, "") == .Some(.Quote)
                     if columns == 38 {
-                        assert plain(bar.rows[1]) == " j/k extend y copy  Esc browse i edit"
-                        assert pressed_reader_button(bar, 20, 4, "") == .Some(.Copy)
-                        assert pressed_reader_button(bar, 25, 4, "").is_none()
+                        assert plain(bar.rows[1]) == " y copy          Esc browse    i edit"
+                        assert pressed_reader_button(bar, 12, 4, "") == .Some(.Copy)
+                        assert pressed_reader_button(bar, 18, 4, "").is_none()
                         assert pressed_reader_button(bar, 27, 4, "") == .Some(.Back)
                     }
                 }

@@ -82,7 +82,19 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     // On phones the full header and a matching avatar leave room to type.
     // Keep the inline recipient if the header may be shortened or hidden.
     let named_above = compact && m.single && pane.columns < 52 && pane.rows >= 9 && pi.tui.width(name) <= limit
-    let header = pi.agents.ViewHeader { title: "$prefix$heading", waiting, room: spare, list, compact, named_above, switchable }
+    // A stacked roster can carry the live status. Use the role beside
+    // the recipient only if this very assignment and update were painted.
+    let stacked = if top > 0 {
+        m.with_sidebar(theme, size.columns, .{ columns: size.columns, rows: top - 1 },
+            pi.tui.Frame {}, keys, "", actions)
+    } else { pi.tui.Frame {} }
+    let status_above = if top > 0 && m.pointer.named_status && !nested && !view.quick &&
+            view.card.state == .Running && m.inspect() is .Some(i) {
+        let item = m.tree.items[i]
+        item.id == view.card.id && item.owner == view.card.root && item.assignment == view.card.address.epoch &&
+            item.state == .Running && item.work() == view.card.activity
+    } else { false }
+    let header = pi.agents.ViewHeader { title: "$prefix$heading", waiting, room: spare, list, compact, named_above, switchable, status_above }
     let body = view.frame(theme, pane, hardware, keys, header)
     if size.rows > 3 && spare >= pi.tui.width(heading) + pi.tui.width(prefix) + 1 && !back.is_empty() {
         body.rows[0] = "${contained(body.rows[0], spare + 1)}${theme.shortcuts(back, pi.tui.width(back))}"
@@ -91,12 +103,10 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     if width > 0 { m.pointer.toggle = .Some((0, width)) }
     else if top > 0 { m.pointer.toggle = .Some((0, size.columns)) }
     else if !prefix.is_empty() { m.pointer.toggle = .Some((0, pi.tui.width(prefix))) }
-    let frame = m.with_sidebar(theme, width, size, move body, keys, "", actions)
+    let frame = if top > 0 { move body } else { m.with_sidebar(theme, width, size, move body, keys, "", actions) }
     if top > 0 {
         // All viewer coordinates remain local, including editor pointer
         // handling and jump labels over a scrolled transcript.
-        let stacked = m.with_sidebar(theme, size.columns, .{ columns: size.columns, rows: top - 1 },
-            pi.tui.Frame {}, keys, "", actions)
         stacked.rows.push(theme.paint("border", " ${std.text.repeat("─", size.columns - 2)}"))
         stacked.rows.append_move(std.mem.take(mut frame.rows))
         stacked.add_drafts(std.mem.take(mut frame.pictures), top, 0)
@@ -239,7 +249,7 @@ pub fn Manager.sidebar_at(m: Manager, x: u64, y: u64) -> Option<u64> {
 }
 
 pub fn Manager.waiting_on(m: Manager, item: Item) -> str {
-    if item.parent.is_empty() { return "waiting on parent" }
+    if item.parent.is_empty() { return State.Parent.label() }
     let parent = m.tree.index.get(item.parent) ?? return "waiting on parent"
     "waiting on ${pi.tui.line(m.tree.items[parent].title)}"
 }
@@ -253,7 +263,7 @@ pub fn Manager.dashboard_status(m: Manager, item: Item) -> str {
 }
 
 priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u64, y: u64,
-                           mut pictures: Vec<pi.tui.Placement>, in_chat: bool) -> str {
+                           mut pictures: Vec<pi.tui.Placement>) -> str {
     let row = m.tree.rows[i]
     let selected = i == m.current
     let label = if row.source is .Some(n) {
@@ -267,8 +277,8 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         if item.stalled { badge.push(" ⚠") }
         if item.needs_review(m.selection.seen) { badge.push(if width >= 33 { " review" } else { " •" }) }
         // Match Quick switch when the full name and action fit together.
-        // The selected role already appears in the preview below this list.
-        if !in_chat && width >= 32 && width < 52 && item.kind == .Agent && item.state == .Running &&
+        // A role belongs with the recipient or preview, never in the status column.
+        if width >= 32 && width < 52 && item.kind == .Agent && item.state == .Running &&
                 branch.is_empty() && badge.is_empty() && pi.tui.width(pi.tui.line(item.title)) +
                 pi.tui.width(m.dashboard_status(item)) + 8 <= width {
             if selected { m.pointer.named_status = true }
@@ -287,17 +297,20 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         }
         let name = item.caption(room)
         let ink = if row.history && !selected { "muted" } else { "text" }
-        let text = "${theme.paint("dim", branch)}$portrait${theme.paint(role, mark)} ${theme.paint(ink, name)}${theme.paint(tint, badge)}"
-        if item.kind != .Session && (width >= 32 || item.state == .Pending) {
-            // The open conversation already shows its live status directly below the list.
-            let show_role = in_chat && selected && item.kind == .Agent && item.state == .Running && !item.stalled
-            let label = if show_role { pi.tui.line(item.profile) } else { m.dashboard_status(item) }
-            let gap = remaining(room, pi.tui.width(name) + pi.tui.width(label) + 1)
-            if gap >= 2 && !label.is_empty() {
-                if selected && !show_role { m.pointer.named_status = true }
-                let ink = if show_role { "muted" } else { role }
-                text.push("${std.text.repeat(" ", gap)}${theme.paint(ink, label)}")
-            }
+        let status = if item.kind != .Session && (width >= 32 || item.state == .Pending) { m.dashboard_status(item) } else { "" }
+        let space = remaining(room, pi.tui.width(name))
+        let full = !status.is_empty() && pi.tui.width(status) + (if portrait.is_empty() { 3 } else { 1 }) <= space
+        if selected && full { m.pointer.named_status = true }
+        let text = "${theme.paint("dim", branch)}$portrait"
+        if portrait.is_empty() { text.push("${theme.paint(role, mark)} ") }
+        text.push("${theme.paint(ink, name)}${theme.paint(tint, badge)}")
+        // The desktop rail has room for a state glyph. Align it with
+        // the right edge instead of pushing every agent name two cells over.
+        if full || !portrait.is_empty() {
+            let value = if full { status } else { mark }
+            let cells = space + if portrait.is_empty() { 0 } else { 2 }
+            let gap = std.num.max(1, remaining(cells, pi.tui.width(value) + 1))
+            text.push("${std.text.repeat(" ", gap)}${theme.paint(role, value)}")
         }
         text
     } else if row.section == .Session { theme.paint("accent", "Sessions") }
@@ -366,7 +379,7 @@ priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, si
                 m.pointer.list.push(i)
                 if actions && m.dashboard && m.tree.rows[i].source.is_none() && m.tree.rows[i].section == .Agent {
                     std.text.repeat(" ", cells)
-                } else { m.agent_line(i, theme, cells, y, mut body.pictures, header.is_empty()) }
+                } else { m.agent_line(i, theme, cells, y, mut body.pictures) }
             } else { std.text.repeat(" ", cells) }
         body.rows[y] = "$line$rail${body.rows[y]}"
     }

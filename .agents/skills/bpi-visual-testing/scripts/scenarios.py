@@ -200,7 +200,7 @@ def agents(t):
     t.wait("▾ Agents", absent=True)
     t.key("enter")
     if t.cols in (38, 104):
-        t.wait("Ctrl+R menu" if t.cols == 38 else "Ctrl+R actions")
+        t.wait("Ctrl+R actions")
     t.snap("conversation", "Checking the refresh", pictures=None)
     t.send("Keep the retry guard.")
     t.wait("guard.")
@@ -532,8 +532,8 @@ def run_scenario(t, h):
         send_line(t, "Confirm the retry policy.")
         t.wait("Option+O Answer")
         t.send("\x1b[200~Cover the race.\nKeep both calls.\nAdd a timeout.\x1b[201~")
-        # At 38 cells the full sender and question use the portrait cells.
-        t.snap("question", "timeout.", pictures=0 if t.cols == 38 else None)
+        # On tall phones the sender has a separate line for the portrait.
+        t.snap("question", "timeout.", pictures=None)
         t.send("\x1bx")
         t.wait("Option+O Answer", absent=True)
         # The question closes before the activity tree receives its status.
@@ -552,7 +552,7 @@ def run_scenario(t, h):
         send_line(t, "Confirm the retry policy.")
         t.wait("Option+O Answer")
         t.send(DRAFT)
-        t.snap("question", "timeout.", pictures=0 if t.cols == 38 else None)
+        t.snap("question", "timeout.", pictures=None)
         return
     if t.scenario == "compare":
         before = t.snap("original", "immediately")
@@ -683,7 +683,7 @@ def run_scenario(t, h):
     t.send("\x1bn")
     t.snap("navigation", "NORMAL")
     t.send("?")
-    t.snap("more", "gg/G")
+    t.snap("more", "Esc close help")
     t.send("i")
     t.wait("NORMAL", absent=True)
     t.wait("timeout.")

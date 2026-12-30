@@ -36,13 +36,12 @@ pub fn Panel.choose(mut p: Panel, move menu: tui.Menu) -> tui.Decision needs { t
 /// Deleting to the start of a line clears a complete filter only at its
 /// end. A remapped command or a local picker shortcut can own that key.
 priv fn clear_filter_hint(menu: tui.Menu, keys: tui.Bindings) -> str {
-    if menu.browsing() || menu.query.text.is_empty() || menu.query.at != menu.query.text.len() ||
-        menu.query.text.contains("\n") { return "" }
+    if !menu.can_clear_filter() { return "" }
     let chord = keys.label("tui.editor.deleteToLineStart")
     if keys.action("tui.editor", chord) != "deleteToLineStart" || !keys.action("tui.select", chord).is_empty() ||
         keys.matches("app.navigation", chord) || keys.matches("app.menu.help", chord) ||
         keys.matches("tui.input.newLine", chord) || keys.matches("tui.input.tab", chord) ||
-        keys.matches("app.palette", chord) || chord is "?" | "home" | "end" | "ctrl+home" | "ctrl+end" ||
+        keys.matches("app.palette", chord) || chord is "home" | "end" | "ctrl+home" | "ctrl+end" ||
         menu.shortcuts.any({ item => keys.matches(item.0, chord) }) { return "" }
     keys.hint("tui.editor.deleteToLineStart", "clear")
 }
@@ -55,6 +54,7 @@ priv fn control_bar(keys: tui.Bindings, actions: Vec<(str, str)>, guide: bool = 
         let label = match action {
             "" => verb.clone(),
             "?" => "? $verb",
+            "i" => "i $verb",
             _ => keys.hint(action, verb),
         }
         if label.is_empty() { continue }
@@ -62,11 +62,13 @@ priv fn control_bar(keys: tui.Bindings, actions: Vec<(str, str)>, guide: bool = 
             "?" | "app.menu.help" if verb == "more" => .More,
             "?" | "app.menu.help" if verb == "less" => .Less,
             "tui.select.cancel" if guide && verb == "back" => .Less,
-            "tui.select.cancel" if verb is "browse" | "restore" => .Restore,
+            "tui.select.cancel" if verb is "browse" | "show all" | "restore" => .Restore,
             "tui.select.cancel" if verb is "back" | "close" | "chat" | "palette" => .Back,
             "tui.input.tab" if verb == "section" => .Section,
             "tui.input.tab" if verb is "scope" | "switch scope" => .Scope,
             "app.navigation" if verb == "browse" => .Browse,
+            "i" | "app.navigation" if verb == "edit" => .Edit,
+            "tui.editor.deleteToLineStart" if verb == "clear" => .Clear,
             _ => .None,
         }
         for part in tui.line(label).split(" · ") { bar.add(part.trim(), tap) }
@@ -115,7 +117,7 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
         bar[index] = ("tui.select.cancel", "close")
     }
     let help_key = keys.label("app.menu.help")
-    let help = if keys.action("tui.select", "?").is_empty() && (help_key == "alt+k" || help_key.is_empty()) {
+    let help = if menu.question_help(keys) && (help_key == "alt+k" || help_key.is_empty()) {
         ("?", if menu.more { "less" } else { "more" })
     } else { ("app.menu.help", if menu.more { "less" } else { "more" }) }
     // Keep the focused action first. Alternate ways to edit live in help.
@@ -149,7 +151,9 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
         if browse {
             if !empty { groups.push(control_bar(keys, [("", "gg/G first/last"), ("", "Ctrl+U/D half page")])) }
             let exit: Vec<(str, str)> = []
-            if !menu.edit_key.is_empty() { exit.push(("", "${menu.edit_key} edit")) }
+            if !menu.edit_key.is_empty() {
+                exit.push((if menu.edit_key == "i" { "i" } else { "app.navigation" }, "edit"))
+            }
             exit.push(("tui.select.cancel", "back"))
             exit.push(help)
             groups.push(control_bar(keys, exit, true))
@@ -159,7 +163,7 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
             if !empty && menu.movement != "↑↓" {
                 groups.push(control_bar(keys, [("tui.select.up", "up"), ("tui.select.down", "down")]))
             }
-            if !menu.clear_hint.is_empty() { groups.push(control_bar(keys, [("", menu.clear_hint.clone())])) }
+            if !menu.clear_hint.is_empty() { groups.push(control_bar(keys, [("tui.editor.deleteToLineStart", "clear")])) }
             groups.push(control_bar(keys, [("app.navigation", "browse"), ("tui.select.cancel", "back"), help], true))
         }
         // When a group no longer fits, let its last action share a row
@@ -275,7 +279,7 @@ test "menu guides keep remapped movement and save visible while filtering" {
     menu.search_active = true
     menu.restore("e", "")
     menu_controls(mut menu, keys, 38)
-    assert menu.hint == "Enter choose · Ctrl+Y save · Esc browse · ? more"
+    assert menu.hint == "Enter choose · Ctrl+Y save · Esc show all · ? more"
     let rows = menu.rows(tui.Theme.load("cosmic", .TrueColor, false)?, .{ columns: 38, rows: 23 })
     assert rows.any { row => tui.plain(row).contains("Ctrl+P/Ctrl+N move") }
     assert !rows.any { row => tui.plain(row).contains("↑↓ move") }
@@ -300,6 +304,34 @@ test "menu guides keep the return verb and primary action on short and narrow sc
             assert tiny.any { row => tui.plain(row).contains("Enter update draft") }
             assert tiny.any { row => tui.plain(row).contains("Esc back") }
             for row in tiny { assert tui.width(tui.plain(row)) <= columns }
+        }
+    }
+}
+
+test "clear in the query and its guide shares undo, yank and tree refresh" {
+    provide { tui.SystemDictionary } {
+        let theme = tui.Theme.load("cosmic", .TrueColor, false)?
+        let keys = tui.Bindings.load(std.json.Value.parse(r#"{"tui.editor.deleteToLineStart":"ctrl+g"}"#)?)
+        for guide in [false, true] {
+            let menu = tui.Menu.new([tui.Choice.item("a", "Team"), tui.Choice.item("b", "Tea")], "Actions")
+            menu.restore("te", "b")
+            menu.more = guide
+            menu_controls(mut menu, keys, 38)
+            let rows = menu.rows(theme, .{ columns: 38, rows: 23 })
+            let y = rows.find_index { row => tui.plain(row).contains("Ctrl+G clear") } ?? fail problem("missing clear")
+            let line = tui.plain(rows[y])
+            let start = line.find("Ctrl+G clear") ?? fail problem("missing target")
+            let x = tui.width(line[..start])
+            let stale = menu.clone()
+            stale.query.at = 1
+            assert stale.point(y, 10, x) is .Pending && stale.query.text == "te"
+            let tree = menu.clone()
+            tree.tree = true
+            assert tree.point(y, 11, x) is .Run { op: .Search, key: "b", query: "" }
+            assert menu.point(y, 12, x) is .Pending && menu.query.text.is_empty() && !menu.more
+            assert menu.handle(.Key("ctrl+-"), keys, 38) is .Pending && menu.query.text == "te"
+            assert menu.handle(.Key("ctrl+g"), keys, 38) is .Pending && menu.query.text.is_empty()
+            assert menu.handle(.Key("ctrl+y"), keys, 38) is .Pending && menu.query.text == "te"
         }
     }
 }

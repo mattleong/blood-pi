@@ -26,6 +26,38 @@ def tap(tty, label, *, history=False, offset=1):
 class BrowseActions(Harness):
     terminal = terminal.TerminalTests.terminal
 
+    def test_reader_help_opens_above_the_task_and_allows_touch_navigation(self):
+        log = fixture(self, [("read", {"path": "source.txt"}, "source detail")])
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("drft\x1b[D\x1b[D\x1bn")
+                tty.wait("v select lines")
+                before = interaction.label_cell(tty, "? more", history=True)
+                edit = interaction.label_cell(tty, "i edit", history=True)
+                tap(tty, "? more", history=True)
+                tty.wait("Esc close help")
+                self.assertEqual(interaction.label_cell(tty, "? less", history=True), before)
+                self.assertEqual(interaction.label_cell(tty, "i edit", history=True), edit)
+                self.assertLess(interaction.row_of(tty, "/ find text", history=True), before[1])
+                tap(tty, "/ find text", history=True, offset=9)
+                tty.wait("Find in transcript")
+                tap(tty, "Esc browse")
+                tty.wait("v select lines")
+                tap(tty, "v select lines", history=True, offset=12)
+                tty.wait("Enter quote line")
+                tap(tty, "? more", history=True)
+                tap(tty, "k extend up", offset=8)
+                tty.wait("Enter quote 2 lines")
+                tap(tty, "Esc close help", history=True, offset=12)
+                tty.wait("? more")
+                tty.wait("y copy")
+                tap(tty, "i edit", history=True)
+                tty.send("a")
+                tty.wait("draft")
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
     def test_transcript_search_actions_do_not_cover_the_result_or_consume_a_draft(self):
         log = fixture(self, [("read", {"path": "needle1.txt"}, "first"),
                              ("read", {"path": "needle2.txt"}, "second")])
@@ -82,6 +114,33 @@ class BrowseActions(Harness):
             tty.wait("Tool output: collapsed")
         self.assertEqual(len(self.requests), 1)
 
+    def test_first_draft_keeps_its_browse_target_through_tab_and_feedback(self):
+        log = fixture(self, [("read", {"path": f"test-{i}.txt"}, f"read body {i}") for i in range(2)])
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=28, ready="End of items") as tty:
+                tty.send("drft\x1b[D\x1b[D")
+                browse = interaction.label_cell(tty, "Esc browse")
+                actions = interaction.label_cell(tty, "Ctrl+R actions")
+                tty.send("\t")
+                tty.wait("Enter expand")
+                tty.send("i")
+                self.assertEqual(interaction.label_cell(tty, "Esc browse"), browse)
+                self.assertEqual(interaction.label_cell(tty, "Ctrl+R actions"), actions)
+                tty.send("\x0f")
+                receipt = interaction.row_of(tty, "Tool output: expanded")
+                self.assertEqual(receipt, browse[1] - (columns == 38))
+                tty.wait("read body 0")
+                # The narrow renderer need not repaint an unchanged guide.
+                # Use the original screen coordinates, even during feedback.
+                tty.send(interaction.click(*browse))
+                tty.wait("NORMAL")
+                tty.send("ia")
+                tty.wait("draft")
+                self.assertNotIn(b"Esc browse", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
     def test_enter_operates_one_visible_group_without_retargeting_a_quote(self):
         log = fixture(self, [("read", {"path": f"test-{i}.txt"}, f"read body {i}") for i in range(2)])
         for columns in (38, 104):
@@ -121,9 +180,9 @@ class BrowseActions(Harness):
                 tty.send("\r")
                 tap(tty, "? more", history=True, offset=-1)
                 tap(tty, "? more", history=True)
-                tty.wait("gg/G")
+                tty.wait("J next tool")
                 self.assertNotIn(b"beta details", tty.log)
-                tap(tty, "Esc ", history=True)
+                tap(tty, "Esc close help")
                 tty.wait("? more")
                 tap(tty, "i edit", history=True)
                 tty.send(" safely")

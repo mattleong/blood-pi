@@ -46,13 +46,13 @@ class Keybindings(Harness):
     def test_slash_starts_search_in_type_first_lists_without_an_extra_escape(self):
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             tty.send("kept draft\x12")
-            tty.wait("/ ▏ Type to search actions")
+            tty.wait("▏ Type to search actions")
             tty.send("/")
             tty.wait("/ ▏ Search actions")
             tty.send("hotkeys")
             tty.wait("/ hotkeys▏")
             tty.send("\r")
-            tty.wait("/ ▏ Type to search keys")
+            tty.wait("▏ Type to search keys")
             tty.send("/")
             tty.wait("/ ▏ Search keys")
             tty.send("quote")
@@ -64,7 +64,7 @@ class Keybindings(Harness):
             tty.send("\x03")
             tty.wait_editor(24)
             tty.send("/model\r")
-            tty.wait("/ ▏ Type to search models")
+            tty.wait("▏ Type to search models")
             tty.send("/")
             tty.wait("/ ▏ Search models")
             tty.send("lab/demo-alpha")
@@ -96,6 +96,49 @@ class Keybindings(Harness):
                 tty.wait("/ image · i edit")
                 tty.send("q")
                 tty.wait_editor(rows)
+        self.assertFalse(self.requests)
+
+    def test_remapped_question_mark_and_edit_click_return_to_the_same_caret(self):
+        from interaction import click, label_cell
+        self.path.write_text(json.dumps({"app.navigation": "?", "tui.select.down": ["down", "i"]}))
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
+                tty.send("/settings\r")
+                tty.wait("› Auto-compact")
+                tty.send("/thme\x1b[D\x1b[D?")
+                tty.wait("/ thme · ? edit")
+                tty.send(click(*label_cell(tty, "? edit")) + "e")
+                tty.wait("/ theme")
+                tty.send(click(*label_cell(tty, "Esc restore")))
+                tty.wait("/ thme · ? edit")
+                tty.send("q")
+                tty.wait_editor(rows)
+        self.assertFalse(self.requests)
+
+    def test_guide_clear_obeys_its_remap_and_yank_restores_the_search(self):
+        from interaction import click, label_cell
+        self.path.write_text(json.dumps({"tui.editor.deleteToLineStart": "ctrl+g"}))
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("/settings\r")
+            tty.wait("› Auto-compact")
+            tty.send("/image")
+            tty.wait("/ image▏")
+            tty.wait("Esc show all")
+            tty.send("?")
+            # The same label moves from the query to the guide. Wait for
+            # the guide to finish painting before reading its coordinates.
+            tty.wait("? less")
+            clear = label_cell(tty, "Ctrl+G clear")
+            self.assertNotEqual(clear[1], label_cell(tty, "/ image▏")[1])
+            tty.send(click(*clear))
+            tty.wait("/ ▏ Search settings")
+            tty.wait("› Auto-compact")
+            tty.send("\x19")
+            tty.wait("/ image▏")
+            tty.send(click(*label_cell(tty, "Esc show all")))
+            tty.wait("/ search")
+            tty.send("q")
+            tty.wait_editor(24)
         self.assertFalse(self.requests)
 
     def test_unscoped_model_tab_moves_by_one_row_and_follows_a_remap(self):

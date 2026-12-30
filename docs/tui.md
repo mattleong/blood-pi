@@ -102,6 +102,8 @@ The fullscreen viewer compares images locally. It requires **Show images** and K
 | Drag the image, use arrows or press `H` `J` `K` `L` | Pan both versions together. Moving the pointer while pressing ends the temporary peek |
 | Esc, `q` or **×** | Close the viewer |
 
+The bold **Before** or **After** tab identifies the image on screen, including during a peek. Tap either tab to pin it or **Diff** to toggle the outlines. Shaded controls accept taps. On monochrome terminals they’re underlined. Tapping the Space control switches sides even if the keyboard supports press and release.
+
 In both viewers, the zoomed view names the region in view, such as **Upper left** or **Center**. The header shows the top-left pixel coordinates when space permits. Scrollbars appear in the free margins beside and below the image. Each solid segment shows how much of that axis is visible. Tap a track to move or drag its solid segment. Tap the zoom level or **0 fit** to see the whole image again. Touch gestures need a terminal that forwards mouse events.
 
 Space toggles on terminals that send only a plain space. The viewer requests key releases using the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) and restores the normal keyboard mode on exit.
@@ -124,17 +126,19 @@ From the editor, Escape interrupts a streaming model response first. If the comm
 
 ## Find an action
 
-In fullscreen, press Ctrl+R or click `›` on the first line of the composer. With quiet startup, you can also click the **actions** hint in the empty composer. It disappears when you start typing. In an agent conversation, this opens actions for that chat. Search the transcript, copy or quote lines, browse messages, jump to a visible item or expand tool output. The menu only offers actions that apply to the current chat. Esc dismisses the menu and preserves the draft and cursor.
+In fullscreen, press Ctrl+R or click `›` on the first line of the composer. With quiet startup, you can also click the **actions** hint in the empty composer. It disappears when you start typing. Search the transcript, copy or quote lines, browse messages, jump to a visible item or expand tool output. The menu only offers actions that apply to the current chat. Esc dismisses the menu and preserves the draft and cursor.
+
+In an agent conversation, Ctrl+R opens actions for that agent’s chat. You can also click **actions** below the composer, or **browse** when shown. In the Agents dashboard, Tab toggles the list. The header shows where Esc returns you after you close any open menu.
 
 To inspect one result, choose **Expand 2 reads** or the matching action for the focused tool. With no visible focus, the menu uses the last expandable heading on screen. You can do this while typing in either chat. The action stays attached to that result as new replies arrive. If the group changes, close and reopen the menu to choose again. **Expand all tool details** and Ctrl+O still apply to the whole conversation.
 
 To look up a key, press Ctrl+R and type `keys`, then Enter. You can also open `/hotkeys` directly. In fullscreen, type an action or chord to filter the guide. Try `/hotkeys quote` or `/hotkeys ctrl+r`. An arrow between shortcuts means to press them in sequence. You can search for `Alt+N then v` or `Option+N → v` with the default bindings. Tab and Shift+Tab move between sections with an empty search. The selected row shows alternate bindings or how to reach the right mode. Enter and Esc leave the guide without running an action. If you came from the palette, your search is still there. Esc again returns to the draft. Use `/hotkeys --text` for a reference in the transcript. Regular mode always uses the text version.
 
-Press `/` to start searching a list. If the field shows a caret, you can also type immediately. On a list showing **/ search**, `j` and `k` move through the rows until you start searching. Follow the displayed key if you’ve remapped `/`. In the palette, `/model` and `model` both find the model command. To include a literal leading slash in a new search, type it twice or paste the text.
+When a list shows **Type to search** and a caret, type immediately. When it shows **/ search**, `j` and `k` move through the rows. Press `/` or click the field to start searching. The slash works in either kind of list. Follow the displayed key if you’ve remapped `/`. In the palette, `/model` and `model` both find the model command. To include a literal leading slash in a new search, type it twice or paste the text.
 
-Use ↑ and ↓ to move, and Page Up or Page Down to move by the visible list height. Home and End move to the first and last item when the filter is empty. Use Ctrl+Home and Ctrl+End while editing a filter. Enter chooses the highlighted item. The Esc hint tells you where you’ll return. **Esc browse** returns to the full list, **Esc restore** restores the previous filter and **Esc palette** returns to the palette with your search intact.
+Use ↑ and ↓ to move, and Page Up or Page Down to move by the visible list height. Home and End move to the first and last item when the filter is empty. Use Ctrl+Home and Ctrl+End while editing a filter. Enter chooses the highlighted item. The Esc hint tells you where you’ll return. **Esc show all** removes the filter, **Esc restore** restores the previous filter and **Esc palette** returns to the palette with your search intact.
 
-Press `?` in a picker to see its controls, including while filtering. Alt+K (`app.menu.help`) also works. To search for a question mark, paste it or type `\?`. Esc closes the guide first and preserves your filter and selection.
+Press `?` or Alt+K (`app.menu.help`) to see picker controls. When `?` opens help, paste a question mark or type `\?` to search for one. In a Resume regular expression, `?` and `\?` keep their regex meanings. If you move help off Alt+K, you can type `?` directly in the search unless you’ve bound it to another action. Esc closes the guide first and preserves your filter and selection.
 
 In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
@@ -144,7 +148,7 @@ Click or tap **? more** or **? less** to toggle the guide. Tap a return shortcut
 
 Press Ctrl+R (`app.palette`) or type `/palette`. With an empty filter, Tab jumps to the next section and Shift+Tab to the previous one. While editing, recent choices come first, followed by quick access, available chat actions, sessions, agents, tools, settings and models. When transcript actions are available, **Quick access** keeps context, model and settings together. Resume appears in **Sessions** and Activity in **Agents & tools**. In Normal mode, **In this chat** moves to the top. Typing searches every group. The right column shows available shortcuts. If the label and shortcut would collide on a narrow screen, look in the selected action’s description. Move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`.
 
-On narrow screens a short list shows descriptions under individual matches. Tap or click a description to focus its result. Longer lists show the selected description below the results.
+On narrow screens, look just below the search field for a description of the highlighted item in longer lists. The vertical line marks this description, which follows the selection as you scroll. In a short palette search, each match has its own description. Click that description to focus the match. Other short lists show the selected description below the choices.
 
 The model picker uses `model via provider` when it fits, with `provider/model` as the shorter reference. In `/resume`, check the project, message count and age below the selected session. Ctrl+P switches that line to the session filename.
 
@@ -161,7 +165,7 @@ Type `/settings` to browse, or include a search such as `/settings max depth`. T
 - Press `/` to start a new search or `i` to edit the current filter. Spaces work inside a query. Underlines show where your query matches a visible label. You can also find items by their section or internal setting name. Use the arrow keys to pick a match and Enter to edit it. Returning from an editor keeps your filter and selection.
 - While browsing, use `j` and `k` to move. Where the shortcut bar or `?` guide shows **h/l change**, use `h` and `l` or ← and → to cycle values. Core settings save immediately. Enter or Space toggles a switch or opens the available choices.
 - Check the save destination in a scoped editor. Tab changes the destination where offered. For [subagent profiles](cosmic.md#edit-subagent-profiles), save the primary and fallbacks together with Ctrl+S.
-- Press `?` while browsing to see more shortcuts. Esc closes help first. While editing a filter, **Esc restore** takes you to your previous search and selection. **Esc browse** returns to the full list. Press Ctrl+U or click **clear** when shown to clear the input and keep searching. Press `q` while browsing to go back.
+- Press `?` while browsing to see more shortcuts. Esc closes help first. While editing a filter, **Esc restore** takes you to your previous search and selection. **Esc show all** returns to the full list. Press Ctrl+U or click **clear** when shown to clear the input and keep searching. Press `q` while browsing to go back.
 
 ## Use Vim keys
 
@@ -174,9 +178,11 @@ With the default keys in the main chat, you can also start from an ordinary text
 - Press **Esc** at the end of the conversation to browse. Press `v` to select reply lines and Enter to quote them at the caret. Esc still dismisses suggestions, returns to the latest message when scrolled up, clears a shell command or interrupts a live turn first. Double Esc on an empty draft retains its configured action.
 - Press **Tab** to complete a word. If plain text has no match, Tab focuses the last visible tool group. Enter toggles the group. Commands, explicit file paths and `@` references retain their completion behavior.
 
-These shortcuts leave the draft unsent. They stay out of attachment and subagent controls. Disabling or moving `app.navigation` off Alt+N disables both fallbacks. If the first follow-up has room above the composer, click **Esc browse** or the actions shortcut there. The hint disappears once you browse or submit the draft.
+These shortcuts leave the draft unsent. They stay out of attachment and subagent controls. Disabling or moving `app.navigation` off Alt+N disables both fallbacks. When the first follow-up has room above the composer, click **Esc browse** or the actions shortcut there. Inspecting a tool with Tab leaves those controls available when you return. Using **Esc browse** or submitting the draft retires the hint.
 
-The badge above the composer shows your mode. The main action sits beside it. On a narrow screen, look for **? more** on the right and **i edit** directly below it. **Esc draft** returns to the composer. **Esc browse** returns to Normal mode. Press `?` for more controls. While the guide is open, **Esc close** dismisses just the guide.
+The badge above the draft shows your mode and the main action. Press or tap **? more** to see the available actions. In Normal mode you can find text, jump to an item or focus a tool. In Select, use the guide to extend the selection. On a narrow screen the guide prioritizes the actions that fit. The keyboard shortcuts below work even when hidden.
+
+**Esc close help** dismisses the guide and keeps your place. **Esc browse** returns to Normal mode. **Esc draft** returns to the composer. To skip the intermediate steps, press or tap **i edit** at the right edge. On a narrow screen it sits directly below **? more**.
 
 Esc in a file returns to the preview, then to the jump labels, then to the draft or Normal mode. Use `q` in the reader to go straight to the labels. Esc in Normal mode returns to the draft, even during streaming. To stop a running turn from the reader, press `i` then Esc. A separately bound interrupt key such as Ctrl+G still works in Normal mode.
 
@@ -213,7 +219,7 @@ For a source preview, Enter opens a read-only snapshot at the referenced line. L
 
 Press `y` to copy, or Enter to insert a Markdown quote at the draft cursor for review. The quote is one undoable edit and works in a subagent reply too. Esc retraces one step to the draft or Normal mode. Press `i` to resume typing from either route. In the draft, `↳` marks a wrapped quotation. The arrow stays out of the message. If the selected text changes during streaming or reflow, press `v` to reselect it.
 
-To browse a filtered list, press Alt+N or tap **browse** beside the movement keys. If space is tight, open `?` to find the same shortcut. Use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `i` or Alt+N again to keep editing at the same caret. You can also click inside the filter to position the caret. The filter and selected result stay in place as you switch. Esc follows its displayed destination.
+To browse a filtered list, press Alt+N or tap **browse** beside the movement keys. If space is tight, open the shortcut guide to find the same control. Use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `i` or Alt+N again, or tap **i edit**, to resume at the same caret. Click inside the filter to position the caret anywhere else. The filter and selected result stay in place as you switch.
 
 Tab uses the list’s section, scope or other named action where available. In a plain list such as Models with no cycle configured, Tab moves to the next result. Shift+Tab moves back a result or section. If you reassign or disable `tui.input.tab`, the original Tab and Shift+Tab keys stop moving through the list.
 

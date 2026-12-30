@@ -10,6 +10,7 @@ pub struct ViewHeader {
     pub room: u64 = 0,
     pub compact: bool = false,
     pub named_above: bool = false,
+    pub status_above: bool = false,
     pub list: str = "",
     pub switchable: bool = false,
 }
@@ -143,20 +144,44 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, w
                      header: ViewHeader, mut targets: Vec<ChatTarget>) -> str {
     let card = view.card
     let sender = if card.resumable { "resume" } else if card.question.is_empty() { "send" } else { "reply" }
-    let hints: Vec<(str, ChatControl)> = [(keys.hint("tui.input.submit", sender), .None)]
+    let submit = keys.hint("tui.input.submit", sender)
+    let submit_width = pi.tui.width(submit)
+    let hints: Vec<(str, ChatControl)> = [(submit, .None)]
+    let spacing: u64 = 3
+    let dock: u64 = 0
     if view.quick {
         let back = if view.editor.text.is_empty() { "back" } else if width < 42 { "save" } else { "keep draft" }
         hints.push((keys.hint("tui.select.cancel", back), .Back))
         if !view.editor.text.is_empty() { hints.push(("Ctrl+C clear", .None)) }
     } else if !header.title.is_empty() {
         let terse = width < 44 && !view.chat.rows.is_empty()
-        if !header.list.is_empty() {
-            let list = if terse && header.list == "show list" { "list" } else { header.list }
-            hints.push((keys.hint("tui.input.tab", list), .List))
+        let label = if terse && header.list == "show list" { "list" } else { header.list }
+        let list = if label.is_empty() { "" } else { keys.hint("tui.input.tab", label) }
+        let menu = if view.chat.rows.is_empty() { "" } else { keys.hint("app.palette", "actions") }
+        let switcher = if header.switchable { "${switch_chord()} switch" } else { "" }
+        if terse {
+            // Keep the full action label at phone width. Longer remaps
+            // may need a shorter verb before we drop a whole control.
+            let cells = submit_width + pi.tui.width(list) + pi.tui.width(menu)
+            if !list.is_empty() && cells + 6 > width {
+                spacing = 2
+                if cells + 4 > width { menu = keys.hint("app.palette", "menu") }
+            }
+            hints.push((list, .List))
+            hints.push((menu, .Menu))
+        } else {
+            // Keep chat actions together. Reserve the far end for agent
+            // controls before offering a second route into the transcript.
+            let side = pi.tui.width(list) + pi.tui.width(switcher) + if !list.is_empty() && header.switchable { 3 } else { 0 }
+            let chat = submit_width + if menu.is_empty() { 0 } else { pi.tui.width(menu) + 3 }
+            if side > 0 && chat + side + 6 <= width { dock = width - side - 1 }
+            hints.push((menu, .Menu))
+            let browse = keys.hint("app.navigation", "browse")
+            let limit = if dock > 0 { dock - 5 } else if side == 0 { width } else { 0 }
+            if chat + 3 + pi.tui.width(browse) <= limit { hints.push((browse, .Normal)) }
+            hints.push((list, .List))
         }
-        if !view.chat.rows.is_empty() { hints.push((keys.hint("app.palette", if terse { "menu" } else { "actions" }), .Menu)) }
-        if header.switchable { hints.push(("${switch_chord()} switch", .Next)) }
-        if !header.switchable || !header.compact { hints.push((keys.hint("app.navigation", "Normal"), .Normal)) }
+        hints.push((switcher, .Next))
     } else {
         hints.push((keys.hint("tui.select.cancel", if view.external { "hide" } else { "back" }), .None))
         if !view.editor.text.is_empty() { hints.push(("Ctrl+C clear", .None)) }
@@ -172,10 +197,12 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, w
     let used: u64 = 0
     let text = ""
     for (hint, action) in move hints {
-        let space: u64 = if used > 0 { 3 } else { 0 }
+        let space = if used > 0 { spacing } else { 0 }
+        if (action == .List || action == .Next) && dock > used + space { space = dock - used }
         let end = used + space + pi.tui.width(hint)
         if hint.is_empty() || end > width { continue }
-        if space > 0 { text.push(" · ") }
+        if space == 3 { text.push(theme.paint("dim", " · ")) }
+        else if space > 0 { text.push(std.text.repeat(" ", space)) }
         if action != .None {
             let left = used + space + 1
             if action == .Next {
@@ -185,10 +212,10 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, w
             }
             targets.push(.{ row, left, right: end + 1, action })
         }
-        text.push(hint)
+        text.push(theme.shortcuts(hint, width))
         used = end
     }
-    theme.shortcuts(text, width)
+    text
 }
 
 /// Keep the actual tool policy next to Send, including quick notes and
@@ -290,9 +317,13 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let rows: Vec<str> = []
     if size.rows > 3 {
         let line = theme.paint("accent", pi.tui.clip(pi.tui.line(title), width))
-        if inline { line.push("$gap${theme.paint(status.role(), pi.tui.clip(pi.tui.line(state), room))}") }
-        if full { line.push(theme.paint("muted", details)) }
-        else if inline && pi.tui.width(state) + pi.tui.width(role) <= room { line.push(theme.paint("muted", role)) }
+        if compact && header.status_above && !role.is_empty() && pi.tui.width(title) + pi.tui.width(role) <= header.room {
+            line.push(theme.paint("muted", role))
+        } else {
+            if inline { line.push("$gap${theme.paint(status.role(), pi.tui.clip(pi.tui.line(state), room))}") }
+            if full { line.push(theme.paint("muted", details)) }
+            else if inline && pi.tui.width(state) + pi.tui.width(role) <= room { line.push(theme.paint("muted", role)) }
+        }
         rows.push(move line)
     }
     let facts: Vec<str> = []
@@ -317,6 +348,11 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     reserved += notice.len()
     let room = std.num.max(size.rows, reserved) - reserved
     view.chat.layout(theme, width, room)
+    // Borrow only unused transcript space. A full chat keeps every row
+    // and the editor stays at the same position as the reply grows.
+    let separate = dashboard && !view.quick && !view.viewport.searching() &&
+        !notice.is_empty() && room >= view.chat.rows.len() + 3
+    if separate { room -= 1 }
     let start = rows.len()
     if room > 0 {
         let lines = view.viewport.render(mut view.chat, [], theme, .{ columns: width, rows: room }, "auto")
@@ -349,6 +385,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         }
     }
     for line in notice { rows.push(theme.paint("muted", pi.tui.clip(" $line", width))) }
+    if separate { rows.push("") }
     view.editor_top = rows.len() + prompt.top
     view.editor_height = field.frame.rows.len()
     let cursor = field.frame.cursor
@@ -448,7 +485,7 @@ pub fn Viewer.point(mut view: Viewer, x: u64, y: u64, keys: pi.tui.Bindings) {
     let action = view.control_at(x, y)
     view.viewport.leave_visual(mut view.browse)
     if action == .Menu { view.open_actions(keys) }
-    else if action == .Normal { view.browse = pi.tui.Browse { active: true } }
+    else if action == .Normal { view.browse.start(view.viewport, view.chat) }
     else if y >= view.editor_top && y < view.editor_top + view.editor_height && view.size.columns >= 6 && view.size.rows >= 6 {
         if x >= view.editor_right { return }
         if !view.quick && y == view.editor_top && x + 2 == view.editor_left {

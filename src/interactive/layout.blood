@@ -62,10 +62,7 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = tru
     p.parked_draft = .None
     p.prompt_rows.clear()
     p.header.target = .None
-    p.draft_guide.browse = .None
-    p.draft_guide.palette = .None
-    p.draft_guide.eligible = false
-    if p.browse.active && !p.chat.rows.is_empty() { p.draft_guide.learned = true }
+    p.draft_guide = DraftGuide { learned: p.draft_guide.learned }
     if !has_prompt(p) || !updates { p.bubbles.suspend(now) }
     let preview = p.cosmic && updates && !p.finished && has_prompt(p) && p.bubbles.question.is_some()
     let waiting = false
@@ -115,7 +112,7 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = tru
         p.lanes.clear_mark()
     }
     if p.cosmic {
-        if updates && !p.finished && deferred_question(mut p, width, mut rows) { waiting = true }
+        if updates && !p.finished && deferred_question(mut p, size, mut rows) { waiting = true }
         let shown: activity.VisibleNotice = if p.bubbles.reminder is .Some(target) {
             if target.review || status.review { .Both } else { .Question }
         } else if preview && p.bubbles.question_review || status.review { .Review } else { .None }
@@ -219,11 +216,14 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = tru
         p.image_focus.is_none() && p.composer.shape == .Rounded
     let prompt = if reading { p.composer.park(p.theme, window, p.chat.gallery.drafts.len(), p.pulse) }
         else { p.composer.draw(p.theme, area, window, size.rows, p.editor.text.starts_with("!"), p.pulse) }
-    p.draft_guide.eligible = updates && p.cosmic && p.full && rows.is_empty() && !p.draft_guide.learned &&
+    let receipt_only = rows.len() == 1 && p.expires > now
+    if updates && p.cosmic && p.full && (rows.is_empty() || receipt_only) &&
+        !p.browse.active && !p.draft_guide.learned &&
         !p.finished && !p.exiting && p.login.is_none() && !p.composer.standalone &&
         p.busy.is_empty() && p.queued.is_empty() && p.paste_ticket == 0 && !p.completion.active() &&
-        !p.viewport.searching() && !focused && p.viewport.follow && p.viewport.top == 0 &&
-        !p.chat.recovery.pending() && can_browse_draft(p) && p.viewport.selection(p.chat).is_none()
+        !p.viewport.searching() && !focused && !p.chat.recovery.pending() {
+        p.draft_guide.slot = if receipt_only { .WithReceipt } else { .Spare }
+    }
     if p.feedback.model_until != std.u64.MAX { prompt.highlight_model(p.composer.content, p.theme) }
     let limit = std.num.clamp(p.settings.autocomplete_max_visible, 3, 20)
     if p.full && !p.completion.menu.visible.is_empty() {
@@ -297,12 +297,28 @@ priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame, prompt: boo
         move header
     }
     if p.full && prompt { p.browse.mark(p.viewport, p.chat, p.theme, mut rows) }
-    // Only draw into already empty viewport space. The guide never
-    // moves a message or changes the height of the editor or transcript.
-    if prompt && p.draft_guide.eligible && offset + p.chat.rows.len() + 3 <= rows.len() {
+    // Anchor the first-draft controls to the editor even as feedback
+    // arrives and expires. Never trade a transcript line for a hint.
+    // Check the transcript after layout. Expanding a tool invalidates the
+    // previous rows before the first frame of its confirmation is drawn.
+    if prompt && p.draft_guide.slot != .Hidden && offset + p.chat.rows.len() + 3 <= rows.len() &&
+        p.viewport.follow && p.viewport.top == 0 && can_browse_draft(p) && p.viewport.selection(p.chat).is_none() {
         let left = p.editor_left - std.num.min(p.editor_left, 2)
         let text = draft_controls(mut p.draft_guide, p.theme, p.keys, size.columns, left)
-        if !text.is_empty() { rows[rows.len() - 1] = move text }
+        if !text.is_empty() {
+            if p.draft_guide.slot == .WithReceipt {
+                let receipt = std.mem.take(mut block.rows[0])
+                let used = tui.width(tui.plain(text)) + tui.width(tui.plain(receipt))
+                if used + 4 <= size.columns {
+                    text.push("${std.text.repeat(" ", size.columns - used - 1)}$receipt")
+                } else { rows[rows.len() - 1] = move receipt }
+                p.draft_guide.row = rows.len()
+                block.rows[0] = move text
+            } else {
+                p.draft_guide.row = rows.len() - 1
+                rows[p.draft_guide.row] = move text
+            }
+        }
     }
     if prompt && p.feedback.copied is .Some(target) {
         let top = if p.full { p.viewport.top } else { 0 }

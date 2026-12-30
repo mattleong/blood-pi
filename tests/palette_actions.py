@@ -6,7 +6,7 @@ import subagents
 import terminal
 import visual_select
 from cli import Harness
-from interaction import click, hover, row_of
+from interaction import click, hover, label_cell, row_of
 
 
 class PaletteActions(Harness):
@@ -261,6 +261,7 @@ class AgentActions(subagents.Tree):
 
     def test_agent_inspection_only_opens_the_local_tool_and_keeps_the_reply(self):
         self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.navigation": "ctrl+y"}))
         self.scripts = [subagents.start(subagents.launch(name="Scout"))]
 
         def hold(_peer, _request):
@@ -274,6 +275,12 @@ class AgentActions(subagents.Tree):
             tty.wait("Enter chat")
             tty.send("\r")
             tty.wait("note.txt")
+            # Tapping the agent footer offers the same single visible
+            # disclosure as the navigation shortcut.
+            tty.send(click(*label_cell(tty, "Ctrl+Y browse")))
+            tty.wait("Enter expand")
+            tty.send("i")
+            tty.wait("Enter send")
             tty.send("drft\x1b[D\x1b[D\x12")
             tty.wait("Actions · Scout")
             tty.wait("Expand read")
@@ -295,7 +302,7 @@ class AgentActions(subagents.Tree):
     def test_agent_actions_keep_the_draft_and_cannot_run_session_commands(self):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             self.chat(tty, narrow=True)
-            tty.wait("Ctrl+R menu")
+            tty.wait("Ctrl+R actions")
             tty.send("drft\x1b[D\x1b[D")
             line = row_of(tty, "drft")
             tty.send(click(7, line))

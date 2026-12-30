@@ -11,7 +11,7 @@ pub enum QuestionAction { Answer, Later, Resume }
 priv struct Reminder {
     id: str, row: u64, right: u64, review: bool,
     subject: Option<(u64, u64)> = .None,
-    interrupt: Option<u64> = .None,
+    interrupt: Option<(u64, u64)> = .None,
 }
 
 priv fn Reminder.hit(r: Reminder, row: Option<u64>, x: u64) -> bool {
@@ -24,9 +24,8 @@ priv fn Reminder.hit(r: Reminder, row: Option<u64>, x: u64) -> bool {
 /// The interrupt hint is keyboard-only, even when it shares a row with
 /// the sender's clickable report.
 priv fn Reminder.on_interrupt(r: Reminder, row: Option<u64>, x: u64) -> bool {
-    let left = r.interrupt ?? return false
-    let y = row ?? return false
-    y + 1 == r.row && x >= left
+    let (y, left) = r.interrupt ?? return false
+    row == .Some(y) && x >= left
 }
 
 priv struct UpdateStatus { label: str = "", live: bool = false, review: bool = false, switcher: str = "" }
@@ -157,6 +156,12 @@ priv fn question_action_hint(theme: tui.Theme, subject: str, hint: str, marked: 
     row.clipped(theme, tui.width(row.text))
 }
 
+/// The same surface marks the primary tap target before and after Later.
+/// Leave the selection color for a pointer actually over the control.
+priv fn question_button(theme: tui.Theme, label: str, hovered: bool = false) -> str {
+    if hovered { theme.focused(" $label ") } else { theme.background("userMessageBg", " $label ") }
+}
+
 priv fn update_action(theme: tui.Theme, key: str, label: str, role: str) -> str {
     let text = if key.is_empty() { "" } else { theme.paint("dim", "$key ") }
     text.push(theme.paint(role, label))
@@ -248,10 +253,11 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let route = if !question && !status.is_empty() && tui.width(status) + 2 <= free { " $status " }
         else if fallback && free >= 19 { " Reopen /ask-user " } else if fallback && free >= 13 { " /ask-user " } else { "" }
     let aside = theme.paint(if question { "muted" } else { "dim" }, route)
-    // Share the first line only when both the full sender and the full
-    // question fit. Keep the second row and its tap targets stationary.
+    // Reserve the avatar, "asks" and both margins when height permits.
+    // In a short viewport prefer a full prompt to a third row.
+    let compact = narrow && size.rows < 18
     let together = question && !fallback && !update.name.is_empty() && !update.text.is_empty() &&
-        tui.width(update.name) + tui.width(update.text) + (if narrow { 2 } else { 11 }) <= width
+        tui.width(update.name) + tui.width(update.text) + (if compact { 2 } else { 12 }) <= width
     if together {
         let spare = width - tui.width(update.name) - tui.width(update.text) - 2
         let lead = if spare >= 4 { " $icon " } else {
@@ -294,9 +300,10 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
         question_action_hint(theme, "", if primary.is_empty() { open } else { "$primary $open" })
     } else { update_action(theme, primary, open, "accent") }
     let right = update_action(theme, secondary, dismiss, "muted")
-    if b.hover == .Open { left = theme.focused(left) }
+    if question { left = question_button(theme, left, b.hover == .Open) }
+    else if b.hover == .Open { left = theme.focused(left) }
     if b.hover == .Dismiss { right = theme.focused(right) }
-    let inset = if question { 2u64 } else { 4u64 }
+    let inset = if question { 1u64 } else { 4u64 }
     let gap = width - inset - 1 - tui.width(tui.plain(left)) - tui.width(tui.plain(right))
     rows.push("$indent${std.text.repeat(" ", inset)}$left${std.text.repeat(" ", gap)}$right")
     b.dismiss = b.right - 2 - tui.width(tui.plain(right))
@@ -306,11 +313,8 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
 
 /// An unbound shortcut must leave a usable route back to the request,
 /// including when the user has already started a separate draft.
-priv fn question_resume_hint(p: Panel, room: u64, subject: str) -> str {
+priv fn question_resume_hint(p: Panel, room: u64) -> str {
     let direct = tui.line(p.keys.hint("app.agent.openUpdate", "Resume"))
-    if !direct.is_empty() && subject != "Question" && tui.width("$subject  $direct question ") <= room {
-        direct.push(" question")
-    }
     if tui.width(direct) > room { direct = direct.replace("Option+", "⌥") }
     if !direct.is_empty() && tui.width(direct) <= room { return direct }
     let palette = tui.line(p.keys.hint("app.palette"))
@@ -332,7 +336,8 @@ priv fn reminder_subject(title: str) -> str {
 /// A completed caller stays in the activity tree solely because its
 /// question is open. Keep both hit rows and fold the review count and
 /// waiting indicator into them. Live work and unrelated alerts stay put.
-priv fn deferred_question(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool {
+priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> bool {
+    let width = size.columns
     p.bubbles.reminder = .None
     if width < 28 || !p.full || p.lanes.expanded() || rows.is_empty() || p.bubbles.question.is_some() { return false }
     let w = p.activity
@@ -363,13 +368,13 @@ priv fn deferred_question(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool 
     // Leave room above for the avatar, sender and two gaps around the report.
     let topic_cells = std.num.min(12, tui.width(detail))
     let separate_stop = folded && !interrupt.is_empty() && right >= tui.width(report) + 12
-    let route = question_resume_hint(p, if separate_stop { width - 4 } else { right - 3 }, detail)
-    let grouped = separate_stop && tui.width(route) + topic_cells + 6 <= width
+    let route = question_resume_hint(p, if separate_stop { width - 4 } else { right - 3 })
+    let grouped = separate_stop && tui.width(route) + topic_cells + 7 <= width
     if grouped {
-        target.interrupt = .Some(right)
+        target.interrupt = .Some((0, right))
         target.right = width - 1
     }
-    let reserved = tui.width(route) + (if interrupt.is_empty() || grouped { 5 } else { 6 })
+    let reserved = tui.width(route) + 6
     let above = folded && reserved + topic_cells > target.right
     if folded {
         let sender = w.live[1 - i]
@@ -398,10 +403,26 @@ priv fn deferred_question(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool 
     let label = if !above && reserved + 3 <= target.right {
         "${tui.end_elide(detail, target.right - reserved)}  "
     } else { "" }
-    let hint = tui.pad(route, target.right - tui.width(label) - 3)
-    let lead = if above { "   " } else { " " }
+    let space = target.right - 3 - tui.width(label)
+    let hint = tui.clip(route, space)
     let stop = if grouped { "" } else { p.theme.paint("dim", interrupt) }
-    rows[row] = "$lead${question_action_hint(p.theme, label, hint, !above)}$stop"
+    if !above && !label.is_empty() && (grouped || interrupt.is_empty()) {
+        // On a phone the action stays at the right edge, independent of
+        // title length. Keep related controls together on a wide screen.
+        if width < 48 { label = tui.pad(label, target.right - 4 - tui.width(hint)) }
+        if folded && width < 48 && size.rows >= 22 {
+            // Only the completed sender and this question occupy the dock.
+            // Give the report and keyboard interrupt their own quiet line.
+            rows[row] = ""
+            target.row = rows.len()
+            rows.push("")
+        }
+        target.right = tui.width(label) + tui.width(hint) + 4
+        rows[target.row] = question_button(p.theme, question_action_hint(p.theme, label, hint))
+    } else {
+        let lead = if above { "   " } else { " " }
+        rows[row] = "$lead${question_action_hint(p.theme, label, tui.pad(hint, space), !above)}$stop"
+    }
     p.bubbles.reminder = .Some(move target)
     folded || root
 }
@@ -419,12 +440,15 @@ test "a deferred subject is safe to shorten and keeps the adjacent report clicka
 }
 
 test "a folded interrupt hint never opens the sender or consumes a question tap" {
-    let r = Reminder { id: "request", row: 1, right: 37, review: true, interrupt: .Some(24) }
-    assert !r.hit(.Some(0), 12) && !r.on_interrupt(.Some(0), 12)
-    assert !r.on_interrupt(.Some(0), 23) && r.on_interrupt(.Some(0), 24)
-    assert !r.hit(.Some(0), 30) && r.on_interrupt(.Some(0), 30)
-    assert r.hit(.Some(1), 1) && r.hit(.Some(1), 30) && !r.on_interrupt(.Some(1), 30)
-    assert !r.on_interrupt(.None, 30) && !r.on_interrupt(.Some(2), 30)
+    for row in [1u64, 2] {
+        let r = Reminder { id: "request", row, right: 37, review: true, interrupt: .Some((0, 24)) }
+        assert !r.hit(.Some(0), 12) && !r.on_interrupt(.Some(0), 12)
+        assert !r.on_interrupt(.Some(0), 23) && r.on_interrupt(.Some(0), 24)
+        assert !r.hit(.Some(0), 30) && r.on_interrupt(.Some(0), 30)
+        assert r.hit(.Some(row), 1) && r.hit(.Some(row), 30) && !r.on_interrupt(.Some(row), 30)
+        assert !r.hit(.Some(row), 37) && !r.on_interrupt(.None, 30)
+        if row == 2 { assert !r.hit(.Some(1), 30) && !r.on_interrupt(.Some(1), 30) }
+    }
 }
 
 test "an update counts only painted time and a hover or modal pauses it" {
@@ -502,24 +526,24 @@ test "the agent update bubble wraps at terminal cells and never times out a ques
     }
 }
 
-test "a question shares a row with its sender only when both fit" {
+test "a question keeps its sender and both margins when height permits" {
     let theme = tui.Theme.load("cosmic", .TrueColor, false)?
     let keys = tui.Bindings.load()
     let b = Bubbles { question: .Some(agents.Update {
         id: "request", name: "Scout", profile: "explorer", text: "Should we share a single retry?",
     }) }
-    for columns in [38u64, 37, 42, 47, 104] {
+    for columns in [37u64, 38, 42, 47, 48, 49, 104] {
         let rows: Vec<str> = ["other work"]
         b.render(theme, keys, .{ columns, rows: 24 }, 1, mut rows)
         let actions = rows.len() - 1
-        if columns == 37 {
+        if columns < 49 {
             assert actions == 3 && tui.plain(rows[1]).contains("Scout asks")
             assert tui.plain(rows[2]).contains("Should we share a single retry?")
         } else {
             assert actions == 2 && tui.plain(rows[1]).contains("Scout")
             assert tui.plain(rows[1]).contains("Should we share a single retry?")
         }
-        assert b.avatar().is_some() == (columns != 38)
+        assert b.avatar().is_some() && tui.plain(rows[actions]).trim_start().starts_with("? ")
         assert rows.all { row => tui.width(tui.plain(row)) <= columns }
         if columns == 104 {
             assert tui.plain(rows[1]).contains("Scout asks  Should we share a single retry?")
@@ -529,6 +553,11 @@ test "a question shares a row with its sender only when both fit" {
         assert b.hit(.Some(actions), 4) == .Open && b.hit(.Some(actions), b.right - 2) == .Dismiss
         assert b.hit(.Some(actions + 1), 4) == .Outside
     }
+    let rows: Vec<str> = []
+    b.render(theme, keys, .{ columns: 38, rows: 12 }, 1, mut rows)
+    assert rows.len() == 2 && b.avatar().is_none()
+    assert tui.plain(rows[0]) == "Scout  Should we share a single retry?"
+    assert b.hit(.Some(1), 4) == .Open && b.hit(.Some(1), 35) == .Dismiss
 }
 
 test "a narrow update aligns wrapped words, avatar and remapped action targets" {

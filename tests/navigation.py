@@ -332,7 +332,7 @@ class NormalNavigation(Harness):
             # Delete both ways, clear twice, insert a newline, paste and
             # submit a follow-up. All belong to the editor, even on repeat.
             tty.send("\x17\x0b\x03\x03\n\x1b[200~replace\x1b[201~\x1b\r\r\x1b[119;5:2u?")
-            tty.wait("h/l prompts")
+            tty.wait("h prev prompt")
             tty.send("\x1b")
             tty.wait("j/k scroll")
             self.assertFalse(self.requests)
@@ -423,7 +423,7 @@ class NormalNavigation(Harness):
         log = fixture(self, [("read", {"path": "file.txt"}, "hidden answer")])
         with self.terminal("--session", str(log), "--approve", ready="End of items") as tty:
             tty.send("\x1bn\x0f?")
-            tty.wait("Enter toggle")
+            tty.wait("K prev tool")
             hints = terminal.CONTROL.sub(b"", tty.log[tty.start:])
             for unexpected in (b"Ctrl+O", b"Tool output:", b"hidden answer"):
                 self.assertNotIn(unexpected, hints)
@@ -459,13 +459,13 @@ class NormalNavigation(Harness):
             tty.wait("j/k scroll")
             tty.wait("i edit")
             tty.wait("? more")
-            tty.wait("v select")
-            tty.wait("Ctrl+R actions")
+            tty.wait("v select lines")
+            self.assertNotIn(b"Ctrl+R actions", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("?")
             tty.wait("? less")
-            tty.wait("Esc close")
-            for hint in ("Move   h/l prompts", "/ find", "gg/G ends", "Text   v select", "s jump",
-                         "Tools  J/K focus", "Enter toggle", "Ctrl+R actions"):
+            tty.wait("Esc close help")
+            for hint in ("/ find text", "s jump to item", "J next tool", "K prev tool",
+                         "Ctrl+O all tools", "Ctrl+R actions"):
                 tty.wait(hint)
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertNotIn(b"a live agents", terminal.CONTROL.sub(b"", tty.log[tty.start:]))

@@ -54,7 +54,7 @@ class Comparison(Harness):
             tty.wait("Compare  after.bmp")
             tty.send("+")
             tty.wait("2×")
-            tty.wait("arrows pan")
+            tty.wait("Drag, arrows or HJKL to pan")
             tty.send("H")
             # With the 1x1 image in the top left, both central crops are
             # transparent. The origin moves even when no upload is needed.
@@ -139,19 +139,24 @@ class Comparison(Harness):
     def test_phone_change_count_keeps_flip_zoom_and_back_targets(self):
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             tty.send(self.command + "\r")
-            tty.wait("Space flip · Esc back")
-            tty.wait("+/− zoom")
+            tty.wait("Space flip   Esc back   h/l to pin")
+            tty.wait("Before    After   d Diff")
             tty.wait("− Fit +")
             tty.wait("2,048 pixels changed")
+            # Only the two shaded buttons on the last row act on taps.
+            # Touching the keyboard hint must leave After pinned.
+            tty.send(click(30, 24) + click(2, 23))
+            tty.wait("Compare  before 1.png")
+            tty.send(click(14, 23))
+            tty.wait("Compare  after.bmp")
             tty.send(click(21, 23))
             tty.wait("d Diff ✓")
             tty.send(click(37, 23))
             tty.wait("2×")
-            tty.wait("pan")
             tty.wait("0 fit")
             tty.wait("Δ 2,048 px")
             tty.wait("Center")
-            tty.wait("Space flip · Esc back · HJKL/drag pan")
+            tty.wait("Space flip   Esc back  Drag or HJKL")
             # A stationary press peeks. Moving by half of the image's
             # 36 columns and four of its nine rows pans the pinned side.
             tty.send("\x1b[<0;28;14M")
@@ -170,7 +175,7 @@ class Comparison(Harness):
             tty.send("\x1b[32;1:1u")
             tty.wait("Release to return to Before")
             tty.send("\x1b[32;1:3u")
-            tty.wait("Hold Space · Esc back")
+            tty.wait("Hold Space   Esc back")
             tty.wait("Δ 2,048 px")
             tty.send(click(31, 23))
             tty.wait("− Fit +")
@@ -188,8 +193,8 @@ class Comparison(Harness):
             tty.send(click(4, y))
             tty.wait("Preview  before 1.png")
             tty.wait("2×")
-            tty.wait("hjkl/drag pan")
-            tty.wait("+/− zoom")
+            tty.wait("Esc back  Drag or hjkl to pan  0 fit")
+            tty.wait("Zoom  − 2×  +")
             tty.wait("0 fit")
             tty.wait("Upper left")
             tty.wait("━" * 18 + "┄" * 18)
@@ -257,7 +262,7 @@ class Comparison(Harness):
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             for action in ("\x14", "\x1b", click(23, 24)):
                 tty.send(self.command + "\r")
-                tty.wait("Space flip · Ctrl+T back")
+                tty.wait("Space flip   Ctrl+T back")
                 if action == "\x14":
                     tty.resize(12, 4)
                     tty.wait("Resize")
@@ -265,7 +270,7 @@ class Comparison(Harness):
                     tty.resize(38, 24)
                     tty.wait("Ctrl+T back")
                     tty.send("+")
-                    tty.wait("Ctrl+T back · HJKL pan")
+                    tty.wait("Ctrl+T back   HJKL pan")
                 tty.send(action)
                 tty.wait_editor(24)
         self.assertFalse(self.requests)

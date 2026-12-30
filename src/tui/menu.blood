@@ -53,7 +53,7 @@ pub enum MenuGroups { None, Headings, Space }
 /// A displayed control can only navigate the menu. Confirm, mutation
 /// and discard actions have no pointer operation.
 @derive(Copy, Eq)
-pub enum MenuTap { None, More, Less, Back, Restore, Browse, Section, Scope }
+pub enum MenuTap { None, More, Less, Back, Restore, Browse, Edit, Clear, Section, Scope }
 
 pub struct MenuBar {
     priv labels: Vec<str> = [],
@@ -248,7 +248,24 @@ pub fn Menu.step(mut menu: Menu, delta: i64) {
 /// A temporary search starts from the current list, which may itself be
 /// filtered. Escape restores its editor and cursor as well as its selection.
 pub fn Menu.filter_return(menu: Menu) -> str {
-    if menu.origin is .Some(previous) && !previous.query.text.is_empty() { "restore" } else { "browse" }
+    if menu.origin is .Some(previous) && !previous.query.text.is_empty() { "restore" }
+    else if menu.query.text.is_empty() { "browse" } else { "show all" }
+}
+
+pub fn Menu.can_clear_filter(menu: Menu) -> bool {
+    !menu.browsing() && !menu.query.text.is_empty() && menu.query.at == menu.query.text.len() &&
+        !menu.query.text.contains("\n")
+}
+
+priv fn Menu.query_changed(mut menu: Menu) -> Decision {
+    menu.more = false
+    let pattern = menu.query.text.clone()
+    if menu.tree {
+        let key = if menu.current() is .Some(row) { row.key.clone() } else { "" }
+        return .Run { op: .Search, key, query: move pattern }
+    }
+    menu.filter(pattern)
+    .Pending
 }
 
 priv fn Menu.leave_search(mut menu: Menu) {
@@ -268,13 +285,26 @@ pub fn Menu.search_available(menu: Menu, keys: Bindings, key: str) -> bool {
         !menu.shortcuts.any({ pair => keys.matches(pair.0, key) })
 }
 
-/// Once the text editor owns the keyboard its bindings also take
-/// precedence. Use this same test to decide whether to show the slash.
-pub fn Menu.slash_search(menu: Menu, keys: Bindings) -> bool {
-    menu.suggestions == .None && menu.search_available(keys, "/") &&
-        !((menu.palette || menu.key_guide) && keys.matches("app.palette", "/")) &&
-        !keys.matches("app.navigation", "/") && keys.action("tui.editor", "/").is_empty() &&
-        !keys.matches("tui.input.newLine", "/")
+/// The punctuation shortcuts are fallbacks. An existing binding gets
+/// the key, both in the editor and when choosing which cue to display.
+priv fn Menu.filter_key(menu: Menu, keys: Bindings, key: str) -> bool {
+    menu.suggestions == .None && menu.search_available(keys, key) &&
+        !((menu.palette || menu.key_guide) && keys.matches("app.palette", key)) &&
+        !keys.matches("app.navigation", key) && keys.action("tui.editor", key).is_empty() &&
+        !keys.matches("tui.input.newLine", key)
+}
+
+pub fn Menu.slash_search(menu: Menu, keys: Bindings) -> bool { menu.filter_key(keys, "/") }
+
+priv fn Menu.regex_search(menu: Menu) -> bool {
+    menu.session_order.is_some() && menu.query.text.trim().starts_with("re:")
+}
+
+/// A regular expression needs both ? and \? intact. While typing, a
+/// custom help chord also leaves ? free for the search itself.
+pub fn Menu.question_help(menu: Menu, keys: Bindings) -> bool {
+    (menu.browsing() || keys.matches("app.menu.help", "alt+k") && !menu.regex_search()) &&
+        menu.filter_key(keys, "?")
 }
 
 priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
@@ -287,7 +317,9 @@ priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
     menu.prefix = false
     menu.normal = false
     menu.more = false
-    menu.search_active = menu.vi || fresh && menu.query.text.is_empty()
+    // Repositioning the cursor in an active field keeps a leading
+    // slash pending, including while entering a Resume path.
+    menu.search_active = menu.search_active || menu.vi || fresh && menu.query.text.is_empty()
 }
 
 /// Focus the matches without changing the current filter, selection or caret.
@@ -319,10 +351,10 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         return .Pending
     }
     if menu.more && action == "cancel" { menu.more = false; return .Pending }
-    // The same gesture opens the guide throughout the picker. Pasted
-    // punctuation is text. A typed \? inserts a literal question mark.
-    let escaped = name == "?" && !menu.browsing() && menu.query.at > 0 && menu.query.text.byte(menu.query.at - 1) == '\\'
-    if menu.searchable && !escaped && (keys.matches("app.menu.help", name) || name == "?" && action.is_empty()) {
+    // A typed \? escapes the help shortcut. Pasted text bypasses it.
+    let help = keys.matches("app.menu.help", name) || name == "?" && menu.question_help(keys)
+    let escaped = help && name == "?" && !menu.browsing() && menu.query.at > 0 && menu.query.text.byte(menu.query.at - 1) == '\\'
+    if menu.searchable && !escaped && help {
         menu.more = !menu.more
         menu.prefix = false
         return .Pending
@@ -440,14 +472,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
             if path { menu.query.replace(0, before.len(), "/$before/") }
             if escaped { menu.query.replace(menu.query.at - 1, menu.query.at, "?") }
             if path || escaped || menu.query.handle(input, keys, columns) {
-                if menu.query.text == before { return .Pending }
-                menu.more = false
-                let pattern = menu.query.text.clone()
-                if menu.tree {
-                    let key = if menu.current() is .Some(row) { row.key.clone() } else { "" }
-                    return .Run { op: .Search, key, query: move pattern }
-                }
-                menu.filter(pattern)
+                if menu.query.text != before { return menu.query_changed() }
             }
         },
     }
@@ -633,6 +658,11 @@ priv fn Menu.navigate(mut menu: Menu, tap: MenuTap) -> Decision {
         .More => menu.more = true,
         .Less => menu.more = false,
         .Browse if !menu.browsing() => menu.browse_matches(),
+        .Edit if menu.browsing() => menu.edit_query(),
+        .Clear if menu.can_clear_filter() => {
+            menu.query.delete_to_line_start()
+            return menu.query_changed()
+        },
         .Restore if menu.vi && menu.search_active => menu.leave_search(),
         .Back if !menu.more => return .Cancel,
         .Section | .Scope => {
@@ -664,16 +694,7 @@ pub fn Menu.point(mut menu: Menu, y: u64, now: u64, x: u64 = 0) -> Decision {
     let previous = std.mem.take(mut menu.click)
     if !menu.browsing() && menu.query_field is .Some(field) && field.row == y && field.clear_width > 0 {
         let start = field.left + field.length + 3
-        if x >= start && x < start + field.clear_width {
-            let end = menu.query.text.len()
-            menu.query.replace(0, end, "")
-            if menu.tree {
-                let key = if menu.current() is .Some(item) { item.key.clone() } else { "" }
-                return .Run { op: .Search, key, query: "" }
-            }
-            menu.filter("")
-            return .Pending
-        }
+        if x >= start && x < start + field.clear_width { return menu.navigate(.Clear) }
     }
     if menu.query_at(y, x) && menu.query_field is .Some(field) {
         let left = field.left
@@ -871,6 +892,31 @@ test "menu search accepts slash commands without taking literal paths or pasted 
         resume.restore("", "")
         assert resume.handle(.Paste("/projects/demo"), keys, 38) is .Pending && resume.visible == [0]
         assert resume.query.text == "/projects/demo"
+    }
+}
+
+test "question marks respect remaps and preserve optional and literal regex tokens" {
+    provide { SystemDictionary } {
+        let menu = Menu.new([Choice.item("one", "One")], "Resume")
+        menu.session_order = .Some(.Threaded)
+        let keys = Bindings.load()
+        assert menu.question_help(keys)
+        for part in ["re:^/", "a", "?", "\\", "?"] {
+            assert menu.handle(.Text(part.clone()), keys, 38) is .Pending
+        }
+        assert !menu.more && !menu.question_help(keys) && menu.query.text == "re:^/a?\\?"
+        assert menu.handle(.Key("alt+k"), keys, 38) is .Pending && menu.more
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && !menu.more
+        menu.restore("", "")
+        let custom = Bindings.load(std.json.Value.parse(r#"{"app.menu.help":"ctrl+y"}"#)?)
+        assert !menu.question_help(custom)
+        assert menu.handle(.Text("?"), custom, 38) is .Pending && menu.query.text == "?" && !menu.more
+        assert menu.handle(.Key("ctrl+y"), custom, 38) is .Pending && menu.more
+        assert menu.handle(.Key("escape"), custom, 38) is .Pending && !menu.more
+        let toggle = Bindings.load(std.json.Value.parse(r#"{"app.navigation":"?"}"#)?)
+        assert !menu.question_help(toggle)
+        assert menu.handle(.Text("?"), toggle, 38) is .Pending && menu.browsing() && !menu.more
+        assert menu.handle(.Text("?"), toggle, 38) is .Pending && !menu.browsing() && menu.query.text == "?"
     }
 }
 

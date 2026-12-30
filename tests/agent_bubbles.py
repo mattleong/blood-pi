@@ -146,10 +146,10 @@ class AgentBubbles(Tree):
             resume = row_of(tty, "+O Resume")
             self.assertEqual(report, row_of(tty, "Esc interrupt"))
             self.assertEqual(resume, row_of(tty, "? Refresh"))
-            self.assertEqual(resume, report + 1)
-            # The keyboard hint is inert even on the sender's row. The
-            # question mark below it must still reopen this exact request.
-            tty.send(click(30, report) + click(2, resume))
+            self.assertEqual(resume, report + 2)
+            # Neither the interrupt hint nor the gap leads to the sender.
+            # The subject at the left must still open this exact request.
+            tty.send(click(30, report) + click(30, report + 1) + click(2, resume))
             tty.wait("? Refresh · Scout asks")
             tty.wait("Preview  Main branch")
             tty.wait("Draft held")
@@ -160,10 +160,10 @@ class AgentBubbles(Tree):
             # the whole draft. Wait for its newly sized row instead.
             tty.wait("│    Keep this!".ljust(38) + "│")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
-            for label in ("? Refresh", "1 report ›", "+O Resume question",
+            for label in ("? Refresh", "1 report ›", "+O Resume",
                           "Esc interrupt", "First line", "Second line"):
                 self.assertIn(label, screen)
-            for label in ("ask user Refresh", "Waiting for input", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review"):
+            for label in ("ask user Refresh", "Waiting for input", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review", "+O Resume question"):
                 self.assertNotIn(label, screen)
             tty.send("\x1bn")
             tty.wait("ask user Refresh")
@@ -183,10 +183,11 @@ class AgentBubbles(Tree):
             tty.wait("Keep this!")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
             self.assertIn("1 report to review ›".encode(), screen)
-            self.assertIn(b"+O Resume question", screen)
+            self.assertIn(b"+O Resume", screen)
+            self.assertNotIn(b"+O Resume question", screen)
             self.assertIn(b"? Refresh  ", screen)
             self.assertEqual(row_of(tty, "1 report to review ›"), row_of(tty, "Esc interrupt"))
-            self.assertEqual(row_of(tty, "? Refresh"), row_of(tty, "+O Resume question"))
+            self.assertEqual(row_of(tty, "? Refresh"), row_of(tty, "+O Resume"))
             self.assertNotIn(b"1 new report", screen)
             self.assertNotIn(b"1 to review", screen)
             self.assertNotIn(b"/ask-user", screen)
