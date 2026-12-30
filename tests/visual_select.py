@@ -106,14 +106,16 @@ class Visual(Harness):
             tty.send("left right\x1b[D\x1bn?")
             tty.wait("v select")
             tty.send("v")
-            for hint in (" Select   ", " 1 line ", "y copy", "Enter quote", "Esc browse", "i edit", "? more"):
-                tty.wait(hint)
+            tty.wait_frame(" Select   ")
+            for hint in (" 1 line ", "y copy", "j/k extend", "Enter quote", "Esc browse", "i edit", "? more"):
+                self.assertIn(hint, tty.painted_rows())
             tty.send("k")
             tty.wait_frame(" 2 lines ")
             self.assertIn(" Select   2 lines", tty.painted_rows())
             self.assertIn("y copy", tty.painted_rows())
             tty.send("?")
             tty.wait("gg first")
+            tty.wait("Tap to extend")
             tty.wait("j extend down")
             tty.wait("k extend up")
             tty.wait("Ctrl+U/D half")

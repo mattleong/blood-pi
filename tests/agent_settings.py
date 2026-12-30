@@ -5,7 +5,7 @@ import sys
 import unittest
 
 import terminal
-from interaction import row_of
+from interaction import click, label_cell, row_of
 from subagents import Tree, content, launch, tools
 
 
@@ -129,10 +129,16 @@ class AgentSettings(Tree):
         self.configure("subagents", {"version": 6, "defaultProfileSet": "one",
                                      "profileSets": {"one": {"profiles": {"explorer": candidate}}}})
         with self.terminal("--no-session", "--approve") as tty:
-            self.edit_tier(tty)
+            tty.send("/subagents profiles explorer\r")
+            tty.wait("OpenAI tier")
+            # An unavailable saved tier has no reversible next step.
+            # Right opens the explicit picker, leaving the draft unchanged.
+            tty.send("jjjj\x1b[C")
             tty.wait("Esc keeps the current setting")
             tty.send("\x1b")
-            tty.wait("ultrafast")
+            tty.wait_frame("ultrafast")
+            self.assertIn("Esc cancel", tty.painted_rows())
+            self.assertNotIn("Unsaved", tty.painted_rows())
             tty.send("/OpenAI tier\r")
             tty.wait("normal")
             tty.send("\r")
@@ -272,6 +278,35 @@ class AgentSettings(Tree):
         self.assertEqual(json.loads(local.read_text())["profileSets"]["Studio"]["profiles"]["planner"],
                          data["profileSets"]["Studio"]["profiles"]["planner"][1:])
 
+    def test_role_steps_skip_effort_resets_and_preserve_other_candidates_and_scopes(self):
+        primary = dict(model="parent", effort="high", context="fresh", writeIntent="read-only", openaiFastMode=False)
+        fallback = dict(primary, model="lab/demo-alpha", effort="off", context="auto")
+        data = {"version": 6, "profileSets": {"Studio": {"profiles": {"explorer": [primary, fallback]}}}}
+        global_file = self.configure("subagents", data)
+        project_file = self.configure("subagents", data, project=True)
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("/subagents profiles saved project Studio\r")
+            tty.wait("Saved profiles")
+            tty.send("\r")
+            tty.wait("Edit project · Studio")
+            tty.send("/explorer\r")
+            tty.wait_frame("Follows demo via lab at launch.")
+            tty.send("l")
+            tty.wait_frame("Fixed even if the parent changes.")
+            self.assertIn("demo via lab", tty.painted_rows())
+            # demo-alpha cannot run with high effort. A second step wraps to Parent.
+            tty.send("l")
+            tty.wait_frame("Follows demo via lab at launch.")
+            self.assertIn("Esc cancel", tty.painted_rows())
+            self.assertEqual(json.loads(project_file.read_text()), data)
+            tty.send("h\x13")
+            tty.wait("Saved explorer")
+            tty.send("qq")
+            tty.wait_editor(24)
+        self.assertEqual(json.loads(global_file.read_text()), data)
+        saved = json.loads(project_file.read_text())["profileSets"]["Studio"]["profiles"]["explorer"]
+        self.assertEqual(saved, [dict(primary, model="lab/demo"), fallback])
+
     def test_session_profile_cancel_then_save_with_remapped_key(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.models.save": "ctrl+g"}))
         with self.terminal("--no-session", "--approve") as tty:
@@ -405,17 +440,61 @@ class AgentSettings(Tree):
             tty.wait("j/k move")
             tty.wait("! Shell commands may change files.")
             tty.wait("Primary model")
-            self.assertRegex(terminal.CONTROL.sub(b"", tty.log[tty.start:]), rb"Primary model +demo via lab")
             tty.wait("Role default · low")
             tty.wait("auto · fresh")
-            tty.wait("Inherits parent model at launch.")
+            tty.wait("Follows demo via lab at launch.")
             tty.wait("Enter choose")
             tty.wait_frame("Esc cancel")
+            self.assertRegex(tty.painted_rows(), r"Primary model +‹ *Parent *›")
             self.assertRegex(tty.painted_rows(), r"Save to this session +Ctrl\+S")
             self.assertNotIn("Ctrl+S save role", tty.painted_rows())
             tty.send("\x1b")
             tty.wait_editor()
         self.assertFalse((self.agent / "pi-subagents.json").exists())
+
+    def test_role_steps_by_key_and_tap_are_reversible_and_use_the_save_binding(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.models.save": "ctrl+g"}))
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal(
+                    "--no-session", "--approve", columns=columns, rows=24) as tty:
+                tty.send("/subagents profiles explorer\r")
+                tty.wait_frame("Follows demo via lab at launch.")
+                self.assertEqual("h/l change" in tty.painted_rows(), columns == 104)
+                tty.send("?")
+                tty.wait_frame("? less")
+                self.assertIn("h/l change", tty.painted_rows())
+                tty.send("?")
+                tty.wait_frame("? more")
+                previous = label_cell(tty, "‹", history=True)
+                self.assertRegex(tty.painted_rows(), r"Save to this session +Ctrl\+G")
+                tty.send("l")
+                tty.wait_frame("Fixed even if the parent changes.")
+                self.assertIn("Session · Unsaved", tty.painted_rows())
+                self.assertRegex(tty.painted_rows(), r"‹ *demo via lab *›")
+                tty.send("\x1b[C")
+                tty.wait_frame("demo-alpha via lab")
+                self.assertIn("Role default · off", tty.painted_rows())
+                self.assertEqual(label_cell(tty, "‹", history=True), previous)
+                tty.send(click(*previous))
+                tty.wait_frame("demo via lab")
+                self.assertIn("Role default · low", tty.painted_rows())
+                tty.send("h")
+                tty.wait_frame("Follows demo via lab at launch.")
+                self.assertIn("Esc cancel", tty.painted_rows())
+                self.assertNotIn("Unsaved", tty.painted_rows())
+                tty.send("ll\x07")
+                tty.wait("Saved explorer · Session only")
+                tty.wait_editor(24)
+                tty.send("/subagents profiles explorer\r")
+                # The save receipt may still occupy the description.
+                label = "lab/demo-alpha" if columns == 38 else "demo-alpha via lab"
+                tty.wait_frame(label)
+                self.assertRegex(tty.painted_rows(), rf"Primary model +‹ *{label} *›")
+                self.assertIn("Esc cancel", tty.painted_rows())
+                tty.send("q")
+                tty.wait_editor(24)
+        self.assertFalse((self.agent / "pi-subagents.json").exists())
+        self.assertFalse((self.cwd / ".blood-pi/pi-subagents.json").exists())
 
     def test_model_picker_compares_effective_effort_before_role_save(self):
         for columns in (38, 104):
@@ -579,7 +658,7 @@ class AgentSettings(Tree):
                 tty.wait("edit/write on")
                 tty.wait("Explore code and tests. Uses")
                 tty.wait("parent model.")
-                self.assertNotIn("edit/write off · Parent".encode(), tty.log[tty.start:])
+                tty.wait("Parent · edit/write off")
                 tty.send("\r")
                 tty.wait("Primary")
                 tty.wait("! Shell commands may change files.")

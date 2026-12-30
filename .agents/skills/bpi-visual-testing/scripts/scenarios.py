@@ -220,6 +220,14 @@ def agents(t):
     else:
         t.wait("Race review", absent=True)
         t.snap("collapsed", "Checking the refresh", pictures=None)
+        t.key("tab")
+    if t.cols in (38, 104):
+        t.snap("roster", "Enter open", pictures=None)
+        t.send("j")
+        t.wait("Race review")
+        t.snap("candidate", "Enter open", pictures=None)
+        t.key("enter")
+        t.snap("recipient", "Check for races.", pictures=None)
 
 
 def recovery(t):
@@ -228,7 +236,7 @@ def recovery(t):
     t.snap("available", "timeout.")
     t.send("\x1bn]e")
     vertical = t.cols < 48
-    t.snap("error", "j/k")
+    t.snap("error", "j/k" if vertical else "h/l")
     t.send("?")
     t.snap("more", "y copy")
     t.send("?")
@@ -316,6 +324,11 @@ def profiles(t):
     t.wait("explorer", absent=True)
     send_line(t, "/subagents profiles explorer")
     t.snap("primary", "OpenAI tier")
+    if t.cols in (38, 104):
+        t.send("l")
+        t.snap("fixed", "Fixed even if the parent changes.")
+        t.send("h")
+        t.wait("Follows demo via lab at launch.")
     send_line(t, "/Model")
     t.snap("choices", "Parent model")
 
@@ -468,7 +481,7 @@ def run_scenario(t, h):
         t.send("\x12")
         t.wait("Command palette")
         send_line(t, "hotkeys")
-        t.snap("guide", "Keyboard Shortcuts")
+        t.snap("guide", "Shortcut reference")
         t.send("quote")
         t.snap("results", "Copy or quote lines")
         t.key("escape")
@@ -514,9 +527,9 @@ def run_scenario(t, h):
         time.sleep(1.6)
         t.snap("live", "Enter open", pictures=None)
         t.send("?")
-        t.snap("events", "? less", pictures=None)
+        t.snap("events", "? less" if t.cols < 52 else "? tasks", pictures=None)
         t.send("?")
-        t.wait("? more")
+        t.wait("? times")
         t.send("j")
         # The narrow switcher keeps room for the open and back keys.
         # Verify the actual cursor beside the second agent in that layout.
@@ -603,6 +616,14 @@ def run_scenario(t, h):
         t.wait("timeout.")
         if t.cols >= 38 and t.rows >= 20:
             t.wait("Esc interrupt", absent=True)
+            if t.cols in (38, 104):
+                tap_hint(t, "Select lines")
+                t.wait("Enter quote")
+                tap_hint(t, "401 ends")
+                t.snap("range", "4 lines")
+                t.key("escape")
+                t.wait("Enter quote", absent=True)
+                t.wait("timeout.")
             t.send("\x12")
             t.wait("Command palette")
             t.send("file session.ts")
@@ -686,7 +707,7 @@ def run_scenario(t, h):
         t.send("v")
     t.snap("selection", "Enter quote")
     if t.cols >= 38 and t.rows >= 20:
-        tap_hint(t, "i edit")
+        tap_hint(t, "i edit" if "i edit" in t.screen() else "Draft")
     else:
         t.send("i")
     t.wait("Enter quote", absent=True)

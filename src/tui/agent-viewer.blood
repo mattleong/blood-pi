@@ -2,6 +2,9 @@ namespace pi.agents
 
 pub enum ViewAction { Close, Hide, Continue, Send { text: str }, Copy { text: str }, Interrupt }
 
+@derive(Copy, Eq)
+pub enum RosterFocus { Chat, Choosing, Unavailable }
+
 /// The parent owns the breadcrumb and the routes that are really
 /// available here. A standalone reader has no manager or sidebar.
 pub struct ViewHeader {
@@ -15,12 +18,13 @@ pub struct ViewHeader {
     pub back: str = "",
     pub list: str = "",
     pub list_position: str = "",
+    pub roster: RosterFocus = .Chat,
     pub switchable: bool = false,
 }
 
 /// Only navigation is tappable. Submitting or clearing a draft stays explicit.
 @derive(Copy, Eq)
-pub enum ChatControl { None, List, Menu, Normal, Previous, Next, Back }
+pub enum ChatControl { None, List, Open, Menu, Normal, Previous, Next, Back }
 
 @derive(Copy)
 pub struct ChatTarget { row: u64, left: u64, right: u64, action: ChatControl }
@@ -148,7 +152,12 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, c
                      header: ViewHeader, mut targets: Vec<ChatTarget>) -> str {
     let card = view.card
     let sender = if card.resumable { "resume" } else if card.question.is_empty() { "send" } else { "reply" }
-    let submit = keys.hint("tui.input.submit", sender)
+    let choosing = header.roster != .Chat
+    let submit = match header.roster {
+        .Chat => keys.hint("tui.input.submit", sender),
+        .Choosing => keys.hint("tui.select.confirm", if cells >= 48 { "open chat" } else { "open" }),
+        .Unavailable => "",
+    }
     let submit_width = pi.tui.width(submit)
     // Reserve the exit before fitting secondary commands. Its label and
     // pointer target move together, including for a remapped cancel key.
@@ -159,10 +168,19 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, c
     let exit = pi.tui.width(back)
     let edge = if exit > 0 && exit < cells { cells - exit - 1 } else { cells }
     let width = if edge == cells || edge == 0 { edge } else { edge - 1 }
-    let hints: Vec<(str, ChatControl)> = [(submit, .None)]
+    let primary: ChatControl = if choosing { .Open } else { .None }
+    let hints: Vec<(str, ChatControl)> = [(submit, primary)]
     let spacing: u64 = 3
     let dock: u64 = 0
-    if view.quick {
+    if choosing {
+        if header.roster == .Unavailable { hints.push(("List changed", .None)) }
+        let vim = keys.action("tui.select", "j").is_empty() && keys.action("tui.select", "k").is_empty() &&
+            !keys.matches("tui.input.tab", "j") && !keys.matches("tui.input.tab", "k")
+        let arrows = keys.action("tui.select", "up") == "up" && keys.action("tui.select", "down") == "down"
+        let motion = if vim && arrows && submit_width + 14 <= width { "↑↓ j/k move" }
+            else if vim { "j/k move" } else if arrows { "↑↓ move" } else { keys.hint("tui.select.down", "next") }
+        hints.push((motion, .None))
+    } else if view.quick {
         if !view.editor.text.is_empty() { hints.push(("Ctrl+C clear", .None)) }
     } else if !header.title.is_empty() {
         let list = if header.list.is_empty() || targets.any({ target => target.action == .List }) { "" }
@@ -319,7 +337,8 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         if pi.tui.width(title) > spare { title = " ${pi.tui.line(name)}" }
         title = "${pi.tui.clip(title, spare)}$suffix"
     }
-    let focus: pi.tui.EditorFocus = if view.browse.active { .Navigation } else { .Recipient }
+    let focus: pi.tui.EditorFocus = if header.roster != .Chat { .Idle }
+        else if view.browse.active { .Navigation } else { .Recipient }
     let access_visible = !notice.is_empty() || full || show_access
     // Keep the disabled tools and remaining write paths together. Only
     // split the notice when the two facts cannot share a single line.
@@ -344,7 +363,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     view.editor_width = area.cells
     view.editor_left = area.left
     view.editor_right = width - composer.side
-    let hide_cursor = hardware || view.browse.active || view.viewport.searching()
+    let hide_cursor = hardware || header.roster != .Chat || view.browse.active || view.viewport.searching()
     // Switching recipients can keep Browse active while replacing every
     // chat row. Resolve its actions from the incoming transcript on the
     // first paint. The layout below still owns the final image height.
@@ -521,7 +540,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     if area.avatar_x is .Some(x) { pictures.push(pi.tui.avatar_placement(card.profile, x, view.editor_top)) }
     view.size = size
     view.dirty = false
-    if view.browse.active { cursor.hardware = false }
+    if view.browse.active || header.roster != .Chat { cursor.hardware = false }
     let frame = pi.tui.Frame { rows, cursor, pictures }
     if view.viewport.searching() { view.viewport.draw_search(theme, mut frame, keys, view.browse.active, start) }
     if !dashboard && view.browse.labels.active {
@@ -593,6 +612,7 @@ priv fn Viewer.action_input(mut view: Viewer, move menu: pi.tui.Menu, input: pi.
 
 pub fn Viewer.reader_press(mut view: Viewer, x: u64, y: u64, keys: pi.tui.Bindings) -> Option<ViewAction> {
     if view.viewport.press_search(x, y) { view.dirty = true; return .Some(.Continue) }
+    if y > 0 && view.viewport.press_visual(view.chat, x, y - 1) { view.dirty = true; return .Some(.Continue) }
     let action = view.viewport.press_reader(mut view.browse, mut view.chat, x, y, keys) ?? return .None
     view.dirty = true
     match action {
@@ -716,6 +736,28 @@ pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Binding
         if view.destination.is_none() && !view.editor.text.is_empty() { view.destination = .Some(view.card.address) }
     }
     .Continue
+}
+
+test "an agent line tap accounts for the conversation heading without sending a reply" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let keys = pi.tui.Bindings.load()
+    for columns in [38u64, 104] {
+        let size = pi.tui.Size { columns, rows: 24 }
+        let view = Viewer { home: "", card: .{
+            id: "worker", name: "Scout", root: "main", profile: "explorer", cwd: "project",
+            route: "lab/demo", state: .Running, tokens: 0, resumable: false, question: "", error: "",
+            activity: "Checking", revision: 1, address: .{ ticket: 1, epoch: 1, question: 0, state: .Running },
+        } }
+        view.editor.reset("kept")
+        view.chat.preview("Earlier\nMiddle\nLatest")
+        let _ = view.frame(theme, size, true, keys)
+        view.viewport.begin_visual(mut view.browse, view.chat)
+        let reading = view.frame(theme, size, true, keys)
+        let y = reading.rows.find_index { row => pi.tui.plain(row).contains("Middle") } ?? fail pi.problem("missing line")
+        assert view.reader_press(2, y, keys) is .Some(.Continue)
+        assert view.viewport.selection(view.chat) == .Some("Middle\nLatest")
+        assert view.editor.text == "kept" && view.destination.is_none()
+    }
 }
 
 test "agent actions keep the reply tail above the list and preserve an older reading position" {

@@ -76,7 +76,7 @@ class Keybindings(Harness):
             tty.send("/")
             tty.wait("/ ▏ Search actions")
             tty.send("hotkeys")
-            tty.wait("/ hotkeys▏")
+            tty.wait(" /hotkeys▏")
             tty.send("\r")
             tty.wait("/ ▏ Type to search keys")
             tty.send("/")
@@ -84,7 +84,7 @@ class Keybindings(Harness):
             tty.send("quote")
             tty.wait("Copy or quote lines")
             tty.send("\x1b[27u")
-            tty.wait("/ hotkeys▏")
+            tty.wait(" /hotkeys▏")
             tty.send("\x1b[27u")
             tty.wait("kept draft")
             tty.send("\x03")
@@ -97,6 +97,25 @@ class Keybindings(Harness):
             tty.wait("/ lab/demo-alpha▏")
             tty.send("\x1b[27u")
             tty.wait_editor(24)
+        self.assertFalse(self.requests)
+
+    def test_command_slash_attaches_without_moving_the_first_editable_cell(self):
+        from interaction import click, label_cell
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
+                tty.send("kept draft\x12session")
+                tty.wait_frame("/ session▏")
+                x, y = label_cell(tty, "/ session▏", history=True)
+                tty.send("\x15/session")
+                tty.wait_frame(" /session▏")
+                self.assertEqual(label_cell(tty, "/session▏", history=True), (x + 1, y))
+                self.assertIn("› /session", tty.painted_rows())
+                tty.send(click(x + 2, y) + "x")
+                tty.wait_frame(" /xsession")
+                tty.send("\x1b[27u")
+                tty.wait("kept draft")
+                tty.send("\x03")
+                tty.wait_editor(rows)
         self.assertFalse(self.requests)
 
     def test_the_leading_slash_opens_the_same_field_in_both_picker_styles(self):
@@ -112,7 +131,7 @@ class Keybindings(Harness):
                 tty.wait("/ ijk▏")
                 tty.send("\x1b[27u")
                 tty.wait_frame("/ search settings")
-                self.assertIn("j/k move", tty.painted_rows())
+                self.assertIn("↑↓ j/k move", tty.painted_rows())
                 tty.send("q")
                 tty.wait_editor(rows)
                 tty.send("/model\r")
@@ -220,11 +239,11 @@ class Keybindings(Harness):
             tty.send("\x11?")
             tty.wait("gg/G first/last")
             tty.send("?/theme")
-            tty.wait("/ theme")
+            tty.wait(" /theme▏")
             tty.wait("Esc show all")
             tty.send("\x1b[27u")
             tty.wait_frame("BROWSE")
-            self.assertNotIn("/ theme", tty.painted_rows())
+            self.assertNotIn(" /theme▏", tty.painted_rows())
             tty.send("\x1b[27u")
             tty.wait_editor()
 
@@ -258,7 +277,7 @@ class Keybindings(Harness):
             tty.send("/hotkeys\r")
             tty.wait("Ctrl+E")
             tty.wait("Select model")
-            tty.wait("Keyboard Shortcuts")
+            tty.wait("Shortcut reference")
             # The fullscreen guide leaves the transcript untouched.
             tty.send("\x1b[27ua prompt\r")
             tty.wait("Done ✓")
@@ -279,7 +298,7 @@ class Keybindings(Harness):
         self.path.write_text(json.dumps({"app.navigation": "ctrl+y", "app.model.select": "ctrl+q"}))
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             tty.send("/hotkeys ctrl+q\r")
-            tty.wait("Keyboard Shortcuts")
+            tty.wait("Shortcut reference")
             tty.wait("Select model")
             tty.send("\r")
             tty.wait_editor(24)

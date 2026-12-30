@@ -121,6 +121,59 @@ priv fn select_candidate_model(a: Agent, current: agents.Candidate, prompt: Mode
     .Some((key, save))
 }
 
+/// Step through the same catalog as the full picker, but never change
+/// effort or tier as a side effect. Incompatible models still have their
+/// reset warning and deliberate review path in the full picker.
+priv fn role_models(models: Vec<ai.Model>, available: Set<str>, parent: Option<u64>,
+                    profile: agents.Profile, current: agents.Candidate) -> Vec<str> {
+    let choices: Vec<str> = []
+    for i in 0..models.len() {
+        let model = models[i]
+        if model.kind != .Chat || !available.contains(model.provider) { continue }
+        let key = model.key()
+        let effort = current.effort ?? model.clamp(profile.level())
+        if !model.supports(effort) || !current.speed.allowed(key) { continue }
+        if parent == .Some(i) { let _ = choices.insert(0, "parent") ?? () }
+        if agents.valid_selector(key) { choices.push(move key) }
+    }
+    // Keep the original spelling for a custom or unavailable declaration.
+    // A complete trip in either direction must reproduce the whole draft.
+    if choices.len() < 2 || !choices.contains(current.model) { return [] }
+    choices
+}
+
+test "role steps keep exact selectors and exclude incompatible models without resetting a field" {
+    let available = Set.new<str>()
+    let _ = available.insert("lab")
+    let model = ai.Model { provider: "lab", id: "team/Test:v2", api: "", base_url: "", reasoning: true }
+    let catalog: Vec<ai.Model> = [
+        ai.Model { id: "alpha", reasoning: false, ..model.clone() },
+        ai.Model { provider: "other", ..model.clone() },
+        ai.Model { id: "picture", kind: .Image, ..model.clone() },
+        ai.Model { id: "invalid id", ..model.clone() },
+        model,
+    ]
+    let candidate = agents.Candidate.builtin(.Worker)
+    candidate.context = .Fork
+    let choices = role_models(catalog, available, .Some(4), .Worker, candidate)
+    assert choices == ["parent", "lab/alpha", "lab/team/Test:v2"]
+    let original = candidate.clone()
+    for direction in [-1i64, 1] {
+        for _ in 0..choices.len() { candidate.model = cycle_setting(choices, candidate.model, direction) }
+        assert candidate == original
+    }
+    candidate.effort = .Some(.High)
+    assert role_models(catalog, available, .Some(4), .Worker, candidate) == ["parent", "lab/team/Test:v2"]
+    candidate.speed = .Priority
+    assert role_models(catalog, available, .Some(4), .Worker, candidate).is_empty()
+    assert candidate.effort == .Some(.High) && candidate.speed == .Priority
+    candidate.speed = .Normal
+    candidate.effort = .None
+    assert role_models(catalog, available, .None, .Worker, candidate).is_empty()
+    candidate.model = "lab/team/test:v2"
+    assert role_models(catalog, available, .Some(4), .Worker, candidate).is_empty()
+}
+
 priv enum RouteEdit { Apply(agents.Route), Reset, Undo }
 
 priv fn edit_profile(mut a: Agent, profile: agents.Profile) needs { App } fails { Problem } {
@@ -142,6 +195,28 @@ priv fn profile_efforts(caps: Option<agents.Capabilities>) -> Vec<str> {
     let levels: Vec<str> = ["default"]
     if caps is .Some(model) { for level in model.efforts { levels.push(level.name()) } }
     levels
+}
+
+/// Cycling must be reversible. An unavailable saved value is outside
+/// the cycle, so let the user review its replacement in the picker.
+priv fn role_steps(c: agents.Candidate, caps: Option<agents.Capabilities>) -> Vec<str> {
+    let fields: Vec<str> = ["context", "access"]
+    let model = caps ?? return fields
+    if !model.efforts.is_empty() && (c.effort.is_none() || c.effort is .Some(level) && model.efforts.contains(level)) {
+        fields.push("effort")
+    }
+    if c.speed.allowed(model.key) && model.speeds().len() > 1 { fields.push("speed") }
+    fields
+}
+
+test "an unsupported effort or tier requires a deliberate replacement in the picker" {
+    let c = agents.Candidate.builtin(.Explorer)
+    let caps = agents.Capabilities { key: "lab/alpha", efforts: [.Off] }
+    assert role_steps(c, .Some(caps.clone())).contains("effort")
+    c.effort = .Some(.High)
+    c.speed = .Ultrafast
+    assert role_steps(c, .Some(caps)) == ["context", "access"]
+    assert role_steps(c, .None) == ["context", "access"]
 }
 
 priv fn profile_effort(a: Agent, profile: agents.Profile, selector: str) -> str {
@@ -209,26 +284,32 @@ priv fn route_context(profile: agents.Profile, mode: agents.History) -> (str, st
 }
 
 priv fn route_choices(a: Agent, profile: agents.Profile, route: agents.Resolved, target: str, undo: bool,
-    draft: Vec<agents.Candidate>, index: u64) -> (Vec<tui.Choice>, bool) {
+    draft: Vec<agents.Candidate>, index: u64) -> (Vec<tui.Choice>, bool, Vec<str>) {
     let session = target.is_empty()
     let items: Vec<tui.Choice> = []
+    let adjustable: Vec<str> = []
     let changed = if route.route is .Candidates(list) { list != draft } else { !draft.is_empty() }
     if !draft.is_empty() {
         let c = draft[index]
         let caps = agents.capabilities(a, c.model)
+        adjustable = role_steps(c, caps)
         let current = if index > 0 { "Fallback $index" } else if draft.len() > 1 { "Primary" } else { "Primary model" }
         if draft.len() > 1 { current.push("  ${index + 1}/${draft.len()}") }
-        let model = if caps is .Some(resolved) { model_display_name(resolved.key) } else { c.model.clone() }
-        let tags = if caps is .Some(resolved) { "Model ${c.model} ${resolved.key} $model" } else { "Model ${c.model}" }
+        let effective = if caps is .Some(resolved) { model_display_name(resolved.key) } else { c.model.clone() }
+        let model = if c.model == "parent" { "Parent" } else { effective.clone() }
+        let tags = if caps is .Some(resolved) { "Model ${c.model} ${resolved.key} $effective" } else { "Model ${c.model}" }
         let effort = if c.effort is .Some(level) { level.name() }
             else if caps.is_some() { "Role default · ${profile_effort(a, profile, c.model)}" } else { "Role default" }
         let (context, context_help) = route_context(profile, c.context)
         let tier = match c.speed { .Normal => "normal", .Priority => "fast", .Ultrafast => "ultrafast" }
         let hint = if caps.is_none() { "Unavailable now. Choose another model or keep this route." }
-            else if c.model == "parent" { "Inherits parent model at launch." }
+            else if c.model == "parent" { "Follows $effective at launch." }
             else { "Fixed even if the parent changes." }
-        items.push(tui.Choice { key: "model", title: current, detail: model, help: hint, tags, verb: "choose" })
-        items.push(tui.Choice { key: "effort", title: "Effort", detail: effort, help: "Default uses the role's effort within the model's limits." })
+        items.push(tui.Choice { key: "model", title: current, detail: model, compact_detail: c.model.clone(),
+            help: hint, tags, verb: "choose", draft_step: true })
+        items.push(tui.Choice { key: "effort", title: "Effort", compact_detail: effort.replace("Role default", "Default"),
+            detail: effort, draft_step: caps.is_some(),
+            help: "Default uses the role's effort within the model's limits." })
         items.push(tui.Choice { key: "context", title: "Context", detail: context, help: context_help })
         items.push(tui.Choice {
             key: "access", title: "Edit/write tools", detail: if c.access == .Writer { "Allowed" } else { "Off" },
@@ -274,7 +355,7 @@ priv fn route_choices(a: Agent, profile: agents.Profile, route: agents.Resolved,
     for item in mut items {
         if !item.detail.is_empty() && !changed { item.section = "From ${profile_source(route)}" }
     }
-    (items, changed)
+    (items, changed, adjustable)
 }
 
 /// Saving from any picker commits the whole role, including access edits
@@ -311,7 +392,7 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
     let selected = "model"
     let message = ""
     loop {
-        let (items, changed) = route_choices(a, profile, route, target, undo, draft, index)
+        let (items, changed, adjustable) = route_choices(a, profile, route, target, undo, draft, index)
         let scope = if target.is_empty() { if changed { "Session · Unsaved" } else { "This session" } }
             else if changed { "Unsaved · $target" } else { target.clone() }
         let state = if draft.is_empty() { if route.route is .Invalid { "Invalid · $label" } else { "Disabled · $label" } }
@@ -325,7 +406,10 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
         if !draft.is_empty() { menu.note = profile_access_note(a) }
         menu.status = std.mem.take(mut message)
         menu.status_role = "warning"
-        menu.adjustable = ["effort", "context", "access", "speed"]
+        menu.adjustable = move adjustable
+        let models: Vec<str> = if draft.is_empty() { [] }
+            else { role_models(a.registry.models, a.registry.available, a.selected, profile, draft[index]) }
+        if !models.is_empty() { menu.adjustable.push("model") }
         menu.instructions = [("tui.select.confirm", "choose")]
         if !draft.is_empty() {
             menu.save_row = "save"
@@ -357,6 +441,10 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
             "reset" => return .Some(.Reset),
             "undo" => return .Some(.Undo),
             "add" | "model" => {
+                if key == "model" && direction != 0 && !models.is_empty() {
+                    draft[index].model = cycle_setting(models, draft[index].model, direction)
+                    continue
+                }
                 let adding = key == "add"
                 let current = if adding { agents.Candidate.builtin(profile) } else { draft[index].clone() }
                 let kind = if adding && !draft.is_empty() { "Add fallback · ${profile.name()}" } else { "${profile.name()} model" }

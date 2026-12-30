@@ -18,6 +18,8 @@ pub struct Choice {
     pub group: str = "",
     /// Verb for Enter when a form mixes actions and editable fields.
     pub verb: str = "",
+    /// A visible value can be stepped without committing a draft.
+    pub draft_step: bool = false,
     pub scope: str = "",
     /// Some decisions change the target itself as the cursor moves.
     pub scope_title: str = "",
@@ -50,10 +52,10 @@ priv enum SuggestionKind { None, Actions, Paths }
 @derive(Copy, Eq)
 pub enum MenuGroups { None, Headings, Space }
 
-/// A displayed control can only navigate the menu. Confirm, mutation
-/// and discard actions have no pointer operation.
+/// Displayed controls may navigate or preview an explicit draft field.
+/// Confirm, persistent edits and discard have no pointer operation.
 @derive(Copy, Eq)
-pub enum MenuTap { None, More, Less, Back, Restore, Browse, Edit, Clear, Section, Scope }
+pub enum MenuTap { None, More, Less, Back, Restore, Browse, Edit, Clear, Section, Scope, DraftPrevious, DraftNext }
 
 pub struct MenuBar {
     priv labels: Vec<str> = [],
@@ -127,6 +129,8 @@ pub struct Menu {
     priv click: u64 = 0,
     pub title: str = "",
     pub hint: str = "",
+    /// A keyboard alternative for the focused value, shown only in spare space.
+    pub step_hint: str = "",
     pub controls: Vec<MenuBar> = [],
     pub primary_hint: MenuBar = MenuBar {},
     priv targets: Vec<MenuTarget> = [],
@@ -153,6 +157,8 @@ pub struct Menu {
     pub palette: bool = false,
     pub local_actions: bool = false,
     pub key_guide: bool = false,
+    /// Only the fullscreen main palette has a searchable shortcut reference.
+    pub reference_row: Option<u64> = .None,
     pub movement: str = "↑↓",
     pub browse_hint: str = "",
     pub search_key: str = "/",
@@ -210,6 +216,17 @@ pub fn Menu.options(move choices: Vec<Choice>, title: str, current: str = "") ->
     menu
 }
 
+/// A term after "keys" or "/hotkeys" is a reference filter, never a
+/// command argument. An explicit /keys still names a user's own command.
+pub fn Menu.reference_term(menu: Menu, pattern: str) -> Option<str> {
+    let pair = std.text.split_once(pattern.trim_start(), " ") ?? return .None
+    let name = std.text.lower(pair.before)
+    if name == "hotkeys" || name == "/hotkeys" || name == "keys" && !menu.search_active {
+        return .Some(pair.after.trim().clone())
+    }
+    .None
+}
+
 pub fn Menu.filter(mut menu: Menu, pattern: str) {
     menu.click = 0
     if !menu.vi && pattern.is_empty() { menu.search_active = false }
@@ -218,6 +235,7 @@ pub fn Menu.filter(mut menu: Menu, pattern: str) {
     menu.selected = 0
     menu.visible = if menu.session_order is .Some(order) { filter_sessions(menu.sessions, pattern, order) }
         else if menu.tree { tree_filter(menu.choices, pattern) }
+        else if menu.reference_row is .Some(row) && menu.reference_term(pattern).is_some() { [row] }
         // On an empty palette the first slash focuses search without
         // entering the query. Preserve that command intent while typing.
         else { fuzzy_filter(menu.choices, pattern, menu.palette || menu.settings || menu.key_guide,
@@ -255,6 +273,25 @@ pub fn Menu.balance(mut menu: Menu, area: Size, mut rows: Vec<str>) {
     }
     if !menu.loading { menu.heading = .Some((area, top)) }
     for _ in top..spare { rows.push("") }
+}
+
+test "remapped profile actions have priority over draft stepping keys" {
+    provide { SystemDictionary } {
+        let menu = Menu.options([Choice { key: "model", title: "Primary model", detail: "Parent", draft_step: true }], "Role")
+        menu.adjustable = ["model"]
+        menu.shortcuts = [("app.models.save", .Save)]
+        let keys = Bindings.load(std.json.Value.parse(r#"{"app.models.save":"l","tui.select.cancel":"left"}"#)?)
+        pi.menu_controls(mut menu, keys, 104)
+        assert menu.step_hint.is_empty()
+        let remap = Bindings.load(std.json.Value.parse(r#"{"app.models.save":"l"}"#)?)
+        pi.menu_controls(mut menu, remap, 104)
+        assert menu.step_hint == "←/→ change"
+        assert !menu.change_key(keys, "l") && !menu.change_key(keys, "left")
+        assert menu.handle(.Text("l"), keys, 38) is .Run { op: .Save, key: "model", .. }
+        assert menu.handle(.Key("left"), keys, 38) is .Cancel
+        assert menu.handle(.Key("right"), keys, 38) is .Run { op: .Next, key: "model", .. }
+        assert menu.handle(.Text("h"), keys, 38) is .Run { op: .Previous, key: "model", .. }
+    }
 }
 
 test "an empty workspace centers the picker once and keeps the search field steady" {
@@ -361,6 +398,13 @@ pub fn Menu.search_available(menu: Menu, keys: Bindings, key: str) -> bool {
 
 pub fn Menu.slash_search(menu: Menu, keys: Bindings) -> bool { menu.search_available(keys, "/") }
 
+/// Give remapped actions first refusal over a field's browsing keys.
+pub fn Menu.change_key(menu: Menu, keys: Bindings, key: str) -> bool {
+    keys.action("tui.select", key).is_empty() && !keys.matches("tui.input.tab", key) &&
+        !keys.matches("app.navigation", key) && !keys.matches("app.menu.help", key) &&
+        !menu.shortcuts.any({ pair => keys.matches(pair.0, key) })
+}
+
 priv fn Menu.regex_search(menu: Menu) -> bool {
     menu.session_order.is_some() && menu.query.text.trim().starts_with("re:")
 }
@@ -444,7 +488,8 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         return .Pending
     }
     if menu.temporary_filter() && action == "cancel" { return menu.leave_search() }
-    if menu.browsing() {
+    let reserved = !menu.adjustable.is_empty() && name is "h" | "l" | "left" | "right" && !menu.change_key(keys, name)
+    if menu.browsing() && !reserved {
         if !menu.adjustable.is_empty() && name is "h" | "l" | "left" | "right" {
             let item = menu.current() ?? return .Pending
             if menu.adjustable.contains(item.key) {
@@ -505,7 +550,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         return menu.start_search()
     }
     if name == "eof" || action == "cancel" { return .Cancel }
-    if action == "confirm" || name == "l" && menu.browsing() && menu.searchable || menu.settings && name == "space" && menu.browsing() {
+    if action == "confirm" || name == "l" && !reserved && menu.browsing() && menu.searchable || menu.settings && name == "space" && menu.browsing() {
         if (!menu.searchable || menu.palette) && input.repeated() { return .Pending }
         let choice = menu.current() ?? return .Pending
         return .Accept { key: choice.key, query: menu.query.text.clone() }
@@ -750,6 +795,15 @@ pub fn Menu.query_at(menu: Menu, y: u64, x: u64) -> bool {
     menu.searchable && field.row == y && x >= field.left && x < field.left + field.length
 }
 
+/// Keep the editor at column two. A bare term has a separate search
+/// marker, an explicit command has an attached slash, and a literal
+/// leading slash is already part of the editable text.
+priv fn query_prefix(menu: Menu) -> str {
+    if menu.query.text.starts_with("/") || menu.query.text.is_empty() && menu.search_key != "/" { "  " }
+    else if menu.palette && !menu.local_actions && menu.search_active && !menu.query.text.is_empty() { " /" }
+    else { "/ " }
+}
+
 /// Dispatch the declared navigation operation, never a simulated keypress.
 /// A keymap can assign the same key to unrelated commands.
 priv fn Menu.navigate(mut menu: Menu, tap: MenuTap) -> Decision {
@@ -762,6 +816,12 @@ priv fn Menu.navigate(mut menu: Menu, tap: MenuTap) -> Decision {
         .Less => menu.more = false,
         .Browse if !menu.browsing() => menu.browse_matches(),
         .Edit if menu.browsing() => menu.edit_query(),
+        .DraftPrevious | .DraftNext if menu.browsing() && !menu.more => {
+            let item = menu.current() ?? return .Pending
+            if !item.draft_step || !menu.adjustable.contains(item.key) { return .Pending }
+            let op: MenuOp = if tap == .DraftPrevious { .Previous } else { .Next }
+            return .Run { op, key: item.key.clone(), query: menu.query.text.clone() }
+        },
         .Clear if menu.can_clear_filter() => {
             menu.query.delete_to_line_start()
             return menu.query_changed()
@@ -793,6 +853,7 @@ pub fn Menu.point(mut menu: Menu, y: u64, now: u64, x: u64 = 0) -> Decision {
     // Footers use the whole window, even when a side pane limits the list.
     if menu.targets.find_index({ t => t.row == y && t.left <= x && x < t.end }) is .Some(i) {
         let tap = menu.targets[i].tap
+        if tap is .DraftPrevious | .DraftNext && menu.hit(y) != .Some(menu.selected) { return .Pending }
         return menu.navigate(tap)
     }
     if x < menu.list_left || x >= menu.list_end { menu.click = 0; return .Pending }
@@ -809,7 +870,7 @@ pub fn Menu.point(mut menu: Menu, y: u64, now: u64, x: u64 = 0) -> Decision {
         let column = x - left - std.num.min(x - left, prompt)
         // Match the visible slash with the keyboard shortcut. Clicking
         // on the caret or within an active query only moves the cursor.
-        if x == left && menu.search_key == "/" &&
+        if x - left < 2 && menu.search_key == "/" && query_prefix(menu).byte(x - left) == '/' &&
             (menu.browsing() || length > 3 && menu.query.text.is_empty() && !menu.search_active) {
             return menu.start_search()
         }
@@ -1000,6 +1061,35 @@ test "settings navigation changes only the selected adjustable field outside sea
         assert menu.current() is .Some(back) && back.key == "profile"
         assert menu.handle(.Text("?"), keys, 50) is .Pending && menu.more
         assert menu.handle(.Key("escape"), keys, 50) is .Pending && !menu.more
+    }
+}
+
+test "shortcut lookup offers only the reference and leaves an explicit slash command alone" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let menu = Menu.new([
+            Choice { key: "command hotkeys", title: "Keyboard shortcuts", command_name: "hotkeys", tags: "keys" },
+            Choice { key: "insert keys", title: "/keys", command_name: "keys", tags: "model" },
+            Choice { key: "command quit", title: "/quit", command_name: "quit" },
+        ])
+        menu.palette = true
+        menu.reference_row = .Some(0)
+        for query in ["keys model", "Hotkeys model", "/hotkeys   model"] {
+            menu.restore(query, "")
+            assert menu.visible == [0] && menu.reference_term(query) == .Some("model")
+        }
+        menu.restore("", "")
+        assert menu.handle(.Paste("/hotkeys /quit"), keys, 38) is .Pending
+        assert menu.visible == [0] && menu.reference_term(menu.query.text) == .Some("/quit")
+        assert menu.handle(.Key("enter"), keys, 38) is .Accept { key: "command hotkeys", .. }
+        menu.restore("", "")
+        assert menu.handle(.Text("/"), keys, 38) is .Pending
+        assert menu.handle(.Text("keys model"), keys, 38) is .Pending && menu.visible == [1]
+        menu.restore("", "")
+        assert menu.handle(.Paste("/keys model"), keys, 38) is .Pending && menu.visible == [1]
+        menu.reference_row = .None
+        menu.restore("keys model", "")
+        assert menu.visible == [1]
     }
 }
 

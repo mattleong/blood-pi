@@ -252,6 +252,53 @@ class JumpTests(Harness):
         self.assertFalse(self.opened.exists())
         self.assertFalse(self.copied.exists())
 
+    def test_hover_preserves_prompt_reply_and_draft_across_motion_and_resize(self):
+        log = fixture(self, [
+            ("read", {"path": "session.ts"}, "export const retryLimit = 2;"),
+            ("read", {"path": "retry.ts"}, "export const shouldRetry = (status: number) => status >= 500;"),
+        ])
+        prompt = "Check the session refresh logic."
+        reply = "Refresh retries twice on server errors. A 401 ends the session immediately."
+        log.write_text(log.read_text().replace("Preview probes", prompt).replace("End of items", reply))
+        draft = "Add a test for a timeout."
+        # Match the two gallery layouts first, then retain the startup
+        # guidance that leaves no three-row gap at phone width.
+        for quiet, columns, rows in ((True, 38, 24), (True, 104, 28), (False, 38, 24), (False, 104, 28)):
+            self.settings({"quietStartup": quiet, "retry": {"enabled": False}})
+            with self.subTest(columns=columns, quiet=quiet), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=rows, ready="immediately.") as tty:
+                tty.send(draft + "\x0f")
+                tty.wait_frame("read retry.ts")
+                first = label_cell(tty, "read session.ts")
+                second = label_cell(tty, "read retry.ts")
+                before = tty.painted_rows()
+                self.assertEqual("Find actions" in before, not quiet)
+                tty.send(hover(*first))
+                tty.wait_frame("View session.ts")
+                frame = tty.painted_rows()
+                for text in (prompt, "2 reads", "read session.ts", "read retry.ts",
+                             "Refresh retries", "401", "immediately.", draft, "View saved tool result"):
+                    self.assertIn(text, frame)
+                if "Quote reply" in before:
+                    self.assertIn("Quote reply", frame)
+                if quiet and columns == 38:
+                    self.assertLess(frame.index("immediately."), frame.index("View saved tool result"))
+                if not quiet and columns == 38:
+                    self.assertLess(frame.index("View saved tool result"), frame.index(prompt))
+
+                # Only the last dwell may survive a burst of pointer motion.
+                tty.send(hover(*second) + hover(*first) + hover(*second))
+                tty.wait_frame("View retry.ts")
+                self.assertNotIn("View session.ts", tty.painted_rows())
+                tty.resize(*((104, 28) if columns == 38 else (38, 24)))
+                tty.wait_frame(draft)
+                resized = tty.painted_rows()
+                self.assertIn(prompt, resized)
+                self.assertIn("read retry.ts", resized)
+                self.assertNotIn("View saved tool result", resized)
+                self.assertNotIn("View retry.ts", resized)
+                tty.send("\x15")
+
     def test_expanded_reads_open_the_recorded_result_by_touch_and_palette(self):
         log = fixture(self, [("read", {"path": "a.ts"}, "const version = 1;"),
                              ("read", {"path": "b.ts"}, "const retry = 2;\npassword=hide_in_reader")])

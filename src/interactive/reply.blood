@@ -1,26 +1,28 @@
 namespace pi
 
-/// A reply can offer two direct actions in unused space. Keep them out
+/// A reply can offer direct actions in unused space. Keep them out
 /// of the transcript so selection, search and replay see only the answer.
 @derive(Copy, Eq)
-priv enum ReplyAction { Quote, Copy }
+priv enum ReplyAction { Quote, Copy, Lines }
 
-priv fn ReplyAction.label(action: ReplyAction) -> str {
-    if action == .Quote { "Quote reply" } else { "Copy" }
+priv fn reply_label(action: ReplyAction) -> str {
+    match action { .Quote => "Quote reply", .Copy => "Copy", .Lines => "Select lines" }
 }
 
-@derive(Copy)
 priv struct ReplyLinks {
     revision: u64,
+    columns: u64,
     row: u64,
     quote: tui.Span,
     copy: tui.Span,
+    lines: Option<tui.Span> = .None,
 }
 
 priv fn ReplyLinks.at(links: ReplyLinks, x: u64, y: u64) -> Option<ReplyAction> {
     if y != links.row { return .None }
     if x >= links.quote.start && x < links.quote.end { return .Some(.Quote) }
     if x >= links.copy.start && x < links.copy.end { return .Some(.Copy) }
+    if links.lines is .Some(span) && x >= span.start && x < span.end { return .Some(.Lines) }
     .None
 }
 
@@ -30,8 +32,8 @@ priv fn reply_links(theme: tui.Theme, revision: u64, columns: u64, left: u64, en
     if end + 4 > rows.len() { return .None }
     let row = end + 1
     if !rows[row].is_empty() { return .None }
-    let first = ReplyAction.Quote.label()
-    let second = ReplyAction.Copy.label()
+    let first = reply_label(.Quote)
+    let second = reply_label(.Copy)
     let quote = tui.Span { start: left, end: left + first.len() }
     let copy = tui.Span { start: quote.end + 3, end: quote.end + 3 + second.len() }
     if copy.end >= columns { return .None }
@@ -39,11 +41,18 @@ priv fn reply_links(theme: tui.Theme, revision: u64, columns: u64, left: u64, en
     let a = reply_link(theme, first)
     let b = reply_link(theme, second)
     rows[row] = "${std.text.repeat(" ", left)}$a$gap$b"
-    .Some(ReplyLinks { revision, row, quote, copy })
+    let links = ReplyLinks { revision, columns, row, quote, copy }
+    let third = reply_label(.Lines)
+    let start = copy.end + 3
+    if start + third.len() < columns {
+        links.lines = .Some(.{ start, end: start + third.len() })
+        rows[row].push("$gap${reply_link(theme, third)}")
+    }
+    .Some(move links)
 }
 
 priv fn highlight_reply(action: ReplyAction, theme: tui.Theme, mut row: str) {
-    let label = action.label()
+    let label = reply_label(action)
     row = row.replace(label, theme.focused(label))
 }
 
@@ -63,13 +72,23 @@ priv fn offer_reply_links(p: Panel) -> bool {
 }
 
 priv fn reply_action(p: Panel, event: tui.Mouse) -> Option<ReplyAction> {
-    let links = p.reply_links ?? return .None
-    let action = links.at(event.x, event.y) ?? return .None
-    if p.block_cut != 0 || links.revision != p.chat.revision || !offer_reply_links(p) { return .None }
-    .Some(action)
+    if p.reply_links is .Some(links) {
+        let action = links.at(event.x, event.y) ?? return .None
+        if p.block_cut != 0 || p.size.columns != links.columns || links.revision != p.chat.revision ||
+            p.chat.needs_layout() || !offer_reply_links(p) { return .None }
+        return .Some(action)
+    }
+    .None
 }
 
 priv fn use_reply(mut p: Panel, action: ReplyAction) -> UserAction {
+    if action == .Lines {
+        p.reply_links = .None
+        p.clear_confirmation()
+        p.completion.close()
+        p.viewport.begin_visual(mut p.browse, p.chat)
+        return .None
+    }
     // Materialize the answer only on a genuine hit. A stream replacement,
     // a new command or a session switch invalidates the painted target.
     let text = p.chat.reply_for_draft(p.editor) ?? return .None
@@ -89,18 +108,22 @@ test "reply actions occupy only their painted cells and never displace a line" {
     let theme = tui.Theme.load("cosmic", .TrueColor, false)?
     let rows: Vec<str> = ["Answer", "", "", "", ""]
     let links = reply_links(theme, 3, 38, 1, 1, mut rows) ?? fail problem("missing reply actions")
-    assert tui.plain(rows[2]) == " Quote reply · Copy" && rows.len() == 5
+    assert tui.plain(rows[2]) == " Quote reply · Copy · Select lines" && rows.len() == 5
     assert rows[0] == "Answer" && rows[1].is_empty() && rows[3].is_empty() && rows[4].is_empty()
     assert links.at(0, 2).is_none() && links.at(2, 1).is_none()
     assert links.at(1, 2) == .Some(.Quote) && links.at(11, 2) == .Some(.Quote)
     for x in 12..15 { assert links.at(x, 2).is_none() }
     assert links.at(15, 2) == .Some(.Copy) && links.at(18, 2) == .Some(.Copy)
-    assert links.at(19, 2).is_none()
+    for x in 19..22 { assert links.at(x, 2).is_none() }
+    assert links.at(22, 2) == .Some(.Lines) && links.at(33, 2) == .Some(.Lines)
+    assert links.at(34, 2).is_none()
     highlight_reply(.Quote, theme, mut rows[2])
-    assert tui.plain(rows[2]) == " Quote reply · Copy"
+    assert tui.plain(rows[2]) == " Quote reply · Copy · Select lines"
     assert rows[2].contains(theme.focused("Quote reply")) && !rows[2].contains(theme.focused("Copy"))
     assert reply_links(theme, 4, 104, 1, 1, mut rows).is_none()
     rows[2] = ""
     assert reply_links(theme, 4, 19, 1, 1, mut rows).is_none()
     assert reply_links(theme, 4, 104, 1, 2, mut rows).is_none()
+    let small = reply_links(theme, 4, 30, 1, 1, mut rows) ?? fail problem("missing narrow reply actions")
+    assert tui.plain(rows[2]) == " Quote reply · Copy" && small.at(22, 2).is_none()
 }

@@ -26,6 +26,28 @@ def tap(tty, label, *, history=False, offset=1):
 class BrowseActions(Harness):
     terminal = terminal.TerminalTests.terminal
 
+    def test_phone_selection_never_trades_draft_text_for_an_edit_shortcut(self):
+        draft = "Add a test for a timeout."
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("question\r")
+            tty.wait("Done ✓")
+            tty.send(draft + "\x1b[D\x1bnv")
+            tty.wait_frame(" Select   ")
+            self.assertIn("Draft " + draft, tty.painted_rows())
+            self.assertIn("j/k extend", tty.painted_rows())
+            self.assertNotIn("i edit", tty.painted_rows())
+            tap(tty, "? more", history=True)
+            tty.wait_frame("? less")
+            self.assertIn("Draft " + draft, tty.painted_rows())
+            self.assertIn("i edit", tty.painted_rows())
+            tap(tty, "Esc back", history=True)
+            tty.wait_frame("? more")
+            tap(tty, draft, history=True, offset=20)
+            tty.send("!")
+            tty.wait("timeout!.")
+            tty.send("\x03")
+        self.assertEqual(len(self.requests), 1)
+
     def test_reader_help_opens_above_the_task_and_allows_touch_navigation(self):
         log = fixture(self, [("read", {"path": "source.txt"}, "source detail")])
         for columns in (38, 104):
@@ -96,7 +118,9 @@ class BrowseActions(Harness):
                 tty.wait_frame("Esc browse")
                 if columns == 38:
                     self.assertIn("i edit", tty.painted_rows())
-                    self.assertIn(" Select   1 line  y copy", tty.painted_rows())
+                    self.assertIn(" Select   1 line  y copy  j/k extend", tty.painted_rows())
+                    self.assertEqual(interaction.row_of(tty, "i edit", history=True),
+                                     interaction.row_of(tty, "Draft  probe!", history=True))
                     self.assertEqual(interaction.row_of(tty, "Enter quote", history=True),
                                      interaction.row_of(tty, "y copy", history=True) + 1)
                 tap(tty, "Esc browse", history=True, offset=7)

@@ -4,7 +4,10 @@ pub struct Tooltip {
     pub title: str,
     pub fields: Vec<Rich> = [],
     pub code: bool = false,
+    priv read_link: Option<Span> = .None,
 }
+
+pub fn Tooltip.new(title: str = "") -> Tooltip { Tooltip { title: title.clone() } }
 
 pub fn Tooltip.field(mut tip: Tooltip, label: str, value: str, role: str = "uiValue") {
     if value.is_empty() { return }
@@ -54,38 +57,82 @@ priv fn overlay_row(mut row: str, columns: u64, x: u64, overlay: str) {
     if !rail.is_empty() { stamp(mut row, columns, columns - 1, rail) }
 }
 
-/// Search up to two card heights from the anchor. On narrow grids a
-/// wrapped tool result and its reply can easily fill the first height.
-/// Each row is measured once. Short lines can share a row with the card.
-priv fn tip_slot(frame: Frame, pointer: Mouse, columns: u64, right: u64, height: u64, limit: u64) -> TipSlot {
-    let above = std.num.min(pointer.y, limit)
-    let below = std.num.min(pointer.y + 1, limit)
-    let x = std.num.min(std.num.max(3, pointer.x) - 3, right)
-    let best = TipSlot { x, y: if above >= height { above - height } else { below } }
-    let distance = 2 * height + 1
-    for up in [true, false] {
-        let room = if up { above } else { limit - below }
-        if room < height { continue }
-        let count: u64 = 0
-        let left = x
-        for i in 0..std.num.min(room, height + distance - 1) {
-            let y = if up { above - i - 1 } else { below + i }
-            let end = ink_end(plain(frame.rows[y]), columns)
-            for p in frame.pictures {
-                if y >= p.y && y < p.y + p.rows { end = std.num.max(end, p.x + p.columns) }
+/// The overlay removes a whole line on contact. Count that actual loss,
+/// including wide text and images, and keep the scrollbar out of the score.
+priv fn tip_ink(frame: Frame, columns: u64, limit: u64) -> Vec<Span> {
+    let ink: Vec<Span> = []
+    for y in 0..limit {
+        let text = plain(frame.rows[y])
+        let end = ink_end(text, columns)
+        let start = if end == 0 { 0u64 } else { width(text[..text.len() - text.trim_start().len()]) }
+        ink.push(Span { start, end })
+    }
+    for pic in frame.pictures {
+        if pic.y >= limit { continue }
+        for y in pic.y..std.num.min(limit, pic.y + pic.rows) {
+            if ink[y].end == 0 || pic.x < ink[y].start { ink[y].start = pic.x }
+            ink[y].end = std.num.max(ink[y].end, pic.x + pic.columns)
+        }
+    }
+    move ink
+}
+
+priv fn tip_clear(y: u64, height: u64, pointer: Mouse, controls: Vec<u64>) -> bool {
+    if pointer.y >= y && pointer.y < y + height { return false }
+    !controls.any({ row => row >= y && row < y + height })
+}
+
+/// Prefer a clear patch anywhere in the viewport to covering the prompt
+/// or a reply. Within a row band the set of obscured lines can improve
+/// only at an ink edge. Test those offsets and the natural cursor offset.
+priv fn tip_slot(frame: Frame, pointer: Mouse, columns: u64, right: u64, height: u64, limit: u64,
+                 controls: Vec<u64>, startup: u64) -> Option<TipSlot> {
+    let ink = tip_ink(frame, columns, limit)
+    let span = columns - right
+    let anchor = std.num.min(std.num.max(3, pointer.x) - 3, right)
+    let best: Option<TipSlot> = .None
+    let least = std.u64.MAX
+    let least_chat = std.u64.MAX
+    let distance = std.u64.MAX
+    let offsets: Vec<u64> = []
+    for y in 0..limit - height + 1 {
+        if !tip_clear(y, height, pointer, controls) { continue }
+        let gap = if y > pointer.y { y - pointer.y - 1 } else { pointer.y - y - height }
+        // A small lateral shift keeps the card beside the pointer. Avoid
+        // pushing it to the opposite edge to save just one row of travel.
+        // Touching a different command makes it look like the anchor.
+        // Leave one row between them when an equally clear patch permits.
+        let near_control = controls.any({ row => row != pointer.y && (row + 1 == y || row == y + height) })
+        let vertical = 5 * gap + if near_control { 6 } else { 0 }
+        if least == 0 && vertical >= distance { continue }
+        offsets.clear()
+        offsets.push(anchor)
+        for i in y..y + height {
+            let row = ink[i]
+            if row.end == 0 { continue }
+            if row.end <= right { offsets.push(row.end) }
+            if row.start >= span && row.start <= columns { offsets.push(row.start - span) }
+        }
+        for x in offsets {
+            let shift = if x < anchor { anchor - x } else { x - anchor }
+            let travel = vertical + shift
+            if least == 0 && travel >= distance { continue }
+            let loss: u64 = 0
+            let chat_loss: u64 = 0
+            for i in y..y + height {
+                let row = ink[i]
+                if row.end <= x || row.start >= x + span { continue }
+                loss += row.end - row.start
+                if i >= startup { chat_loss += row.end - row.start }
             }
-            if end > right {
-                count = 0
-                left = x
-                continue
-            }
-            if end > left { left = right }
-            count += 1
-            if count == height {
-                best = TipSlot { x: left, y: if up { y } else { y + 1 - height } }
-                distance = i + 1 - height
-                if distance == 0 { return best }
-                break
+            // When every gap is occupied, prefer temporarily covering
+            // startup guidance to losing even one line of the exchange.
+            if chat_loss < least_chat || chat_loss == least_chat && (loss < least || loss == least && travel < distance) {
+                best = .Some(TipSlot { x, y })
+                distance = travel
+                least = loss
+                least_chat = chat_loss
+                if loss == 0 && travel == 0 { return best }
             }
         }
     }
@@ -95,7 +142,8 @@ priv fn tip_slot(frame: Frame, pointer: Mouse, columns: u64, right: u64, height:
 /// Keep a live preview in its original slot until the anchor moves. Limit
 /// placement to transcript rows so a footer hover never covers the draft.
 pub fn Frame.tooltip(mut frame: Frame, tip: Tooltip, theme: Theme, columns: u64, pointer: Mouse,
-    room: u64 = std.u64.MAX, pinned: Option<TipSlot> = .None) -> Option<TipSlot> {
+    room: u64 = std.u64.MAX, pinned: Option<TipSlot> = .None, controls: Vec<u64> = [],
+    startup: u64 = 0) -> Option<TipSlot> {
     if columns < 16 || frame.rows.len() < 4 || tip.fields.is_empty() { return .None }
     let title = line(pi.plugins.redact(tip.title))
     let desired = std.num.max(12, width(title) + 2)
@@ -104,15 +152,21 @@ pub fn Frame.tooltip(mut frame: Frame, tip: Tooltip, theme: Theme, columns: u64,
     if columns - cells < 16 { cells = columns - 6 }
     if pointer.y >= frame.rows.len() || pointer.x >= columns { return .None }
     let limit = std.num.min(room, frame.rows.len())
-    let below = limit - std.num.min(limit, pointer.y + 1)
-    let height = std.num.min(std.num.max(std.num.min(limit, pointer.y), below), tip.fields.len() + 2)
+    let height: u64 = 0
+    let free: u64 = 0
+    for y in 0..limit {
+        if y == pointer.y || controls.contains(y) { free = 0; continue }
+        free += 1
+        height = std.num.max(height, free)
+        if height == tip.fields.len() + 2 { break }
+    }
     if height < 3 { return .None }
     let right = columns - cells - 6
-    let slot = if pinned is .Some(old) && old.y + height <= limit &&
-        (old.y + height <= pointer.y || old.y > pointer.y) { old }
-        else { tip_slot(frame, pointer, columns, right, height, limit) }
+    let slot = if pinned is .Some(old) && old.x <= right && old.y + height <= limit &&
+        tip_clear(old.y, height, pointer, controls) { old }
+        else { tip_slot(frame, pointer, columns, right, height, limit, controls, startup) ?? return .None }
     let top = slot.y
-    let x = std.num.min(slot.x, right)
+    let x = slot.x
     let border = theme.paint("border", "│")
     let label = clip(title, cells - 2)
     let fill = std.text.repeat("─", cells - width(label) - 1)
@@ -143,7 +197,10 @@ pub fn Frame.tooltip(mut frame: Frame, tip: Tooltip, theme: Theme, columns: u64,
         overlay_row(mut frame.rows[top + 1 + i], columns, x, " $body ")
     }
     let mark = std.num.clamp(std.num.max(pointer.x, x) - x, 2, cells + 3)
-    let arrow = if top + height == pointer.y && pointer.x >= x { "▼" } else { "─" }
+    // The file name and underlined Snapshot label open the same read.
+    // A card shifted right can still point at that label, never a neighbor.
+    let over_link = tip.read_link is .Some(link) && x + mark >= link.start && x + mark < link.end
+    let arrow = if top + height == pointer.y && (pointer.x >= x || over_link) { "▼" } else { "─" }
     let rule = "╰${std.text.repeat("─", mark - 2)}$arrow${std.text.repeat("─", cells + 3 - mark)}╯"
     let foot = theme.background("userMessageBg", theme.paint("border", rule))
     overlay_row(mut frame.rows[top + height - 1], columns, x, " $foot ")
@@ -217,13 +274,23 @@ priv fn source_tooltip(file: PreviewSource, columns: u64) -> Tooltip {
     tip
 }
 
+/// On a phone the read row already names the snapshot. Use the title
+/// for its primary action so both routes fit in three lines.
+priv fn snapshot_tip(name: str, columns: u64, palette: str) -> Tooltip {
+    let tip = Tooltip { title: SOURCE_SNAPSHOT }
+    if columns >= 28 && columns < 48 && !palette.is_empty() {
+        tip.title = if columns >= 38 { "Click · View saved tool result" } else { "Click · Saved result" }
+    } else { tip.field("Click", "View saved tool result") }
+    if !palette.is_empty() { tip.field(palette, "View $name") }
+    move tip
+}
+
 pub fn Viewport.tip(v: Viewport, chat: Chat, paths: pi.Paths, pointer: Mouse, palette: str = "") -> Option<Tooltip> needs { std.sys.Fs } {
     if !v.in_chat(pointer.y) { return .None }
     if read_at(v, chat, pointer.x, pointer.y) is .Some(i) {
-        let tip = Tooltip { title: SOURCE_SNAPSHOT }
         let h = chat.read_headers[i]
-        tip.field("Click", "View saved tool result")
-        if !palette.is_empty() { tip.field(palette, "View ${h.name}") }
+        let tip = snapshot_tip(h.name, v.columns, palette)
+        tip.read_link = .Some(Span { start: h.left, end: h.left + h.label.len() })
         if chat.policy is .Some(p) && p.settings.tool_call_timing && chat.items[h.item].card is .Some(card) &&
             card.duration is .Some(ms) && ms > 0 { tip.field("Duration", pi.previews.milliseconds(ms)) }
         return .Some(move tip)
@@ -314,6 +381,106 @@ test "hover cards fit the viewport and never expose sensitive fields" {
     }
 }
 
+test "a phone snapshot uses three free rows below the reply links without touching the conversation" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let tip = snapshot_tip("session.ts", 38, "Ctrl+R")
+    let frame = Frame { rows: [
+        "", " ▎ Check the session refresh logic.", "", " ▾ Explored · 2 reads",
+        "   read session.ts          Snapshot", " 1 export const retryLimit = 2;", "",
+        "   read retry.ts            Snapshot", " 1 export const shouldRetry =",
+        " ↳ (status: number) => status >= 500;", "",
+        " Refresh retries twice on server", " errors. A 401 ends the session", " immediately.", "",
+        " Quote reply · Copy", "", "", "", " ✓ Tool output: expanded", "   Ctrl+R actions",
+        "╭─ project", "│  › Add a test for a timeout.", "╰─ demo via lab",
+    ] }
+    let before = frame.rows.clone()
+    let pointer = Mouse { button: .Hover, x: 3, y: 4 }
+    let slot = frame.tooltip(tip, theme, 38, pointer, 20, .None, [15]) ?? fail pi.problem("missing tooltip")
+    assert slot.y == 16 && slot.x == 0
+    assert plain(frame.rows[16]).contains("Click · View saved tool result")
+    assert plain(frame.rows[17]).contains("Ctrl+R  View session.ts")
+    for i in 0..frame.rows.len() {
+        if i < 16 || i > 18 { assert frame.rows[i] == before[i] }
+        assert width(plain(frame.rows[i])) <= 38
+    }
+    let unbound = snapshot_tip("session.ts", 38, "")
+    assert unbound.title == "Snapshot" && unbound.fields.len() == 1
+    assert unbound.fields[0].text == "Click  View saved tool result"
+}
+
+test "on a full phone screen startup guidance can yield without obscuring an active turn" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let tip = snapshot_tip("session.ts", 38, "Ctrl+R")
+    let pointer = Mouse { button: .Hover, x: 3, y: 9 }
+    let frame = Frame { rows: [
+        " █▀▄ █ █▀█ █▀█ ▄▀█   █▀▄ █  v0.0.1", " ▀▀  ▀ ▀▀▀ ▀▀▀  ▀▀   █▀  ▀", "",
+        " Ctrl+R  Find actions", " / commands · ! shell",
+        "", " ▎ Check the session refresh logic.", "", " ▾ Explored · 2 reads",
+        "   read session.ts          Snapshot", " 1 export const retryLimit = 2;", "",
+        "   read retry.ts            Snapshot", " 1 export const shouldRetry =",
+        " ↳ (status: number) => status >= 500;", "",
+        " Refresh retries twice on server", " errors. A 401 ends the session", " immediately.", "",
+        " ✓ Tool output: expanded", "╭─ project", "│  › Add a test for a timeout.", "╰─ demo via lab",
+    ] }
+    let before = frame.rows.clone()
+    let slot = frame.tooltip(tip, theme, 38, pointer, 20, .None, [], 5) ?? fail pi.problem("missing tooltip")
+    assert slot.y + 3 <= 6 && plain(frame.rows[slot.y + 1]).contains("View session.ts")
+    for i in 6..frame.rows.len() { assert frame.rows[i] == before[i] }
+}
+
+test "wide snapshot hovers follow the adjacent text edge instead of the terminal edge" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let tip = snapshot_tip("session.ts", 104, "Ctrl+R")
+    tip.read_link = .Some(Span { start: 32, end: 40 })
+    let frame = Frame { rows: [
+        "", " ▎ Check the session refresh logic.", "", " ▾ Explored · 2 reads",
+        "   read session.ts              Snapshot", "   1 │ export const retryLimit = 2;", "",
+        "   read retry.ts                Snapshot",
+        "   1 │ export const shouldRetry = (status: number) => status >= 500;", "",
+        "   Refresh retries twice on server errors. A 401 ends the session immediately.",
+        "", " Quote reply · Copy", "", "", "", "", "draft",
+    ] }
+    let before = frame.rows.clone()
+    let pointer = Mouse { button: .Hover, x: 3, y: 4 }
+    let slot = frame.tooltip(tip, theme, 104, pointer, 17, .None, [12]) ?? fail pi.problem("missing tooltip")
+    assert slot.y == 0 && slot.x == width(before[1])
+    assert plain(frame.rows[1]).starts_with(before[1]) && plain(frame.rows[1]).contains("View saved tool result")
+    let foot = plain(frame.rows[3])
+    let arrow = foot.find("▼") ?? fail pi.problem("missing pointer")
+    assert width(foot[..arrow]) >= 32 && width(foot[..arrow]) < 40
+    for i in 4..frame.rows.len() { assert frame.rows[i] == before[i] }
+}
+
+test "a crowded hover covers the least text and cannot stay pinned across a new control" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let tip = snapshot_tip("session.ts", 38, "Ctrl+R")
+    let pointer = Mouse { button: .Hover, x: 3, y: 3 }
+    let frame = Frame { rows: [
+        "Keep the user's prompt.", "Keep its wrapped details.", "Keep a group.",
+        "read session.ts", "", "ok", "", "Copy", "draft",
+    ] }
+    let before = frame.rows.clone()
+    let slot = frame.tooltip(tip, theme, 38, pointer, 8, .None, [7]) ?? fail pi.problem("missing tooltip")
+    assert slot.y == 4 && frame.rows[3] == "read session.ts"
+    frame.rows = before.clone()
+    frame.rows[5] = "Quote reply · Copy"
+    let next = frame.tooltip(tip, theme, 38, pointer, 8, .Some(slot), [5]) ?? fail pi.problem("missing tooltip")
+    assert next.y == 0 && frame.rows[5] == "Quote reply · Copy"
+    assert frame.rows[8] == "draft" && frame.rows[3] == "read session.ts"
+    frame.rows = move before
+    assert frame.tooltip(tip, theme, 38, pointer, 8, .Some(slot), [1, 6]).is_none()
+    assert frame.rows[3] == "read session.ts" && frame.rows[8] == "draft"
+}
+
+test "spare space separates a distant preview from unrelated transcript actions" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let tip = snapshot_tip("session.ts", 38, "Ctrl+R")
+    let pointer = Mouse { button: .Hover, x: 4, y: 0 }
+    let frame = Frame { rows: ["read session.ts", "Reply", "Quote reply · Copy", "", "", "", "", "draft"] }
+    let slot = frame.tooltip(tip, theme, 38, pointer, 7, .None, [2]) ?? fail pi.problem("missing tooltip")
+    assert slot.y == 4 && frame.rows[3].is_empty() && frame.rows[7] == "draft"
+}
+
 test "a narrow hover clears wrapped reads and the reply when there is room below" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     let tip = Tooltip { title: "read" }
@@ -342,7 +509,7 @@ test "a hover uses nearby free space and stays put when that space fills" {
     let long = "A sentence that reaches the right edge."
     let frame = Frame { rows: ["anchor", long.clone(), "短い", "", "", "my draft"] }
     let slot = frame.tooltip(tip, theme, 44, pointer, 5) ?? fail pi.problem("missing tooltip")
-    assert slot.y == 2 && slot.x == 26
+    assert slot.y == 2 && slot.x == 4
     assert frame.rows[1] == long && plain(frame.rows[2]).starts_with("短い")
     frame.rows = ["anchor", "", long.clone(), long.clone(), "", "my draft"]
     let next = frame.tooltip(tip, theme, 44, pointer, 5, .Some(slot)) ?? fail pi.problem("missing tooltip")

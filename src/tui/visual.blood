@@ -33,14 +33,14 @@ priv fn mark_visual_head(v: Viewport, chat: Chat, theme: Theme, mut rows: Vec<st
     stamp(mut rows[index], v.columns, offset, marker)
 }
 
-pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> {
+pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size, edit_in_draft: bool = false) -> Vec<str> {
     let columns = size.columns
     let selection = v.selection.visual ?? return []
     let back = if selection.more { "Esc close help" } else { reader_exit(selection.from_draft) }
     if v.selection.selected.is_none() {
         if columns >= 37 && size.rows >= 8 {
             let rows = reader_rows(theme, columns, .{
-                action: "Select", controls: "v retry", note: "Text changed", exit: back, more: selection.more,
+                action: "Select", controls: "v retry", note: "Text changed", exit: back, more: selection.more, edit_in_draft,
             })
             if selection.more {
                 let help = theme.paint("muted", "Select again to use the new text.")
@@ -61,7 +61,7 @@ pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> 
         // The task and primary action stay fixed as the selection grows.
         // The exact logical line count is independent of wrapping.
         let rows = reader_rows(theme, columns, .{
-            action: "Select", note: label, exit: back, more: selection.more, controls: "Enter quote",
+            action: "Select", note: label, exit: back, more: selection.more, controls: "Enter quote", edit_in_draft,
             extra: if selection.more { "y copy" } else { "y copy  j/k extend" },
         })
         if height > v.height && height > count {
@@ -71,7 +71,8 @@ pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> 
         }
         if selection.more {
             let groups: Vec<ReaderGroup> = [
-                .{ title: "Selection", commands: ["k extend up", "j extend down"] },
+                .{ title: if columns < 80 { "Tap to extend" } else { "Tap a line to extend" },
+                    commands: ["k extend up", "j extend down"] },
             ]
             if columns >= 80 {
                 groups.push(ReaderGroup { title: "Range", commands: ["gg first", "G latest"] })
@@ -175,6 +176,21 @@ priv fn Viewport.select_rows(mut v: Viewport, chat: Chat, move s: Visual, head: 
     let range = s.range(v)
     v.show_line(s)
     v.selection = Selection { selected: .Some(range), visual: .Some(move s) }
+}
+
+/// Select owns clicks in the transcript. A tap changes only the moving
+/// endpoint. It cannot follow a link, invoke a tool, copy or send text.
+/// Use the same logical line and snapshot checks as keyboard selection.
+pub fn Viewport.press_visual(mut v: Viewport, chat: Chat, x: u64, y: u64) -> bool {
+    if !v.visual() || y >= v.height || x >= v.columns { return false }
+    if v.selection.selected.is_none() || !v.in_chat(y) || chat.needs_layout() ||
+        v.selection.painted != .Some((chat.revision, v.top)) { return true }
+    let row = v.top + y - v.header.len()
+    if row >= chat.rows.len() || plain(chat.rows[row]).trim().is_empty() { return true }
+    if v.selection.visual is .Some(s) && !visual_matches(s, chat) { return true }
+    let state = std.mem.take(mut v.selection.visual) ?? return true
+    v.select_rows(chat, move state, row)
+    true
 }
 
 /// Start from a focused tool, the latest visible line while following the
@@ -349,6 +365,14 @@ test "visual selection follows Markdown lines across wraps, explicit breaks and 
             v.begin_visual(mut b, chat)
             assert v.selection(chat) == .Some("- Next")
             let visible = if links { "- See   docs and $token" } else { "- See   docs (https://example.org) and $token" }
+            // Include the single header row. Tapping the very last
+            // continuation must select the full token exactly once.
+            let _ = v.render(mut chat, ["Title"], theme, area, "never")
+            let target = chat.wraps[chat.wraps.len() - 1].rows.end
+            assert v.press_visual(chat, 1, target)
+            assert v.selection(chat) == .Some("$visible\n- Next")
+            assert v.visual_key(mut b, chat, .Text("j"), keys) is .Handled
+            assert v.selection(chat) == .Some("- Next")
             assert v.visual_key(mut b, chat, .Text("k"), keys) is .Handled
             assert v.selection(chat) == .Some("$visible\n- Next")
             assert v.visual_key(mut b, chat, .Text("k"), keys) is .Handled
@@ -359,6 +383,37 @@ test "visual selection follows Markdown lines across wraps, explicit breaks and 
             assert v.visual_key(mut b, chat, .Key("enter"), keys) is .Quote(text) && text == "$visible\n- Next"
         }
     }
+}
+
+test "line taps keep their anchor and reject an old viewport, revision or selection" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let area = Size { columns: 38, rows: 12 }
+    let keys = Bindings.load()
+    let chat = Chat.new()
+    chat.rows = [" one", " middle", " three"]
+    let v = Viewport.new()
+    let b = Browse {}
+    let _ = v.render(mut chat, ["title"], theme, area, "never")
+    assert !v.press_visual(chat, 2, 1)
+    v.begin_visual(mut b, chat)
+    let _ = v.render(mut chat, ["title"], theme, area, "never")
+    assert v.press_visual(chat, 2, 0) && v.press_visual(chat, 2, 5)
+    assert !v.press_visual(chat, 2, v.height) && !v.press_visual(chat, v.columns, 2)
+    assert v.selection(chat) == .Some("three")
+    v.top = 1
+    assert v.press_visual(chat, 2, 1) && v.selection(chat) == .Some("three")
+    v.top = 0
+    chat.revision += 1
+    assert v.press_visual(chat, 2, 1) && v.selection(chat) == .Some("three")
+    let _ = v.render(mut chat, ["title"], theme, area, "never")
+    assert v.press_visual(chat, 2, 1) && v.selection(chat) == .Some("one\nmiddle\nthree")
+    let _ = v.render(mut chat, ["title"], theme, area, "never")
+    assert v.press_visual(chat, 3, 2) && v.selection(chat) == .Some("middle\nthree")
+    let _ = v.render(mut chat, ["title"], theme, area, "never")
+    chat.rows[2] = " replacement"
+    assert v.press_visual(chat, 1, 1) && v.selection(chat).is_none()
+    assert v.visual_key(mut b, chat, .Key("enter"), keys) is .Handled
+    assert v.visual()
 }
 
 test "a growing prose line invalidates unchanged cells and a tall selection can be inspected" {

@@ -9,6 +9,36 @@ class ReplyLinks(Harness):
     terminal = terminal.TerminalTests.terminal
     serve_model = visual_select.Visual.serve_model
 
+    def test_select_lines_then_tap_a_wrapped_endpoint_without_entering_browse(self):
+        self.wrapped_reply = "Check the operation can be repeated before a retry.\nBeta\nOmega"
+        for width in (38, 104):
+            with self.subTest(width=width), self.terminal("--no-session", columns=width, rows=24) as tty:
+                base = len(self.requests)
+                tty.send("question\r")
+                tty.wait_frame("Select lines")
+                tty.send("drft\x1b[D\x1b[D")
+                tty.wait_frame("Esc browse")
+                lines = label_cell(tty, "Select lines", history=True)
+                self.assertEqual(lines[1], label_cell(tty, "Quote reply", history=True)[1])
+                tty.send(click(lines[0] + 11, lines[1]))
+                tty.wait_frame(" Select   ")
+                self.assertIn("Esc draft", tty.painted_rows())
+                self.assertIn("j/k extend", tty.painted_rows())
+                self.assertNotIn("Select lines", tty.painted_rows())
+                tty.send(click(*label_cell(tty, "retry.", history=True)))
+                tty.wait_frame(" 3 lines ")
+                tty.send(click(*label_cell(tty, "Beta", history=True)))
+                tty.wait_frame(" 2 lines ")
+                tty.send(click(*label_cell(tty, "Enter quote", history=True)) + "\x1b[13;1:2u")
+                tty.wait_frame("> Omega")
+                self.assertIn("> Beta", tty.painted_rows())
+                self.assertNotIn("> Check", tty.painted_rows())
+                self.assertEqual(len(self.requests), base + 1)
+                tty.send("\x1fa\r")
+                tty.until(lambda: len(self.requests) == base + 2, "explicit submit after one undo")
+                self.assertEqual(self.requests[-1][-1]["messages"][-1]["content"][0]["text"], "draft")
+                tty.wait("Omega")
+
     def test_quote_and_copy_the_visible_reply_without_sending_the_draft(self):
         clipboard = visual_select.private_clipboard(self)
         self.wrapped_reply = "One\n\n**Two**"
@@ -63,6 +93,7 @@ class ReplyLinks(Harness):
             tty.send("question\r")
             tty.wait_frame("Partial")
             self.assertNotIn("Quote reply", tty.painted_rows())
+            self.assertNotIn("Select lines", tty.painted_rows())
             self.release.set()
             tty.wait_frame("Quote reply")
             target = label_cell(tty, "Quote reply", history=True)
