@@ -38,14 +38,18 @@ priv struct Issue {
     owner: u64 = 0,
     row: u64 = 0,
     controls: Vec<Control> = [],
+    entry: Option<Control> = .None,
 }
 
 pub struct Recovery {
     priv interrupted: Set<str> = Set.new(),
     priv dismissed: Set<str> = Set.new(),
     pub live: bool = false,
+    pub shortcut: str = "",
     priv issues: Vec<Issue> = [],
     priv active: Map<str, u64> = Map.new(),
+    priv latest: Option<u64> = .None,
+    priv revision: u64 = 0,
     priv focus: Option<u64> = .None,
     priv button: u64 = 0,
     priv reveal: bool = false,
@@ -92,6 +96,18 @@ priv fn diagnostic(text: str) -> str {
     pi.kernel.clipped(std.text.join(safe, "\n").trim(), 4096)
 }
 
+/// Keep one shortcut on the most recent live failure. When the target
+/// changes, the old card may already be in the cached transcript.
+priv fn Chat.mark_latest_issue(mut chat: Chat, index: u64) {
+    // A retry can update an older card in place. Order live issues by
+    // their last meaningful revision, independent of transcript position.
+    chat.recovery.revision += 1
+    chat.recovery.issues[index].revision = chat.recovery.revision
+    if chat.recovery.latest == .Some(index) { return }
+    if chat.recovery.latest is .Some(old) { chat.invalidate(chat.recovery.issues[old].owner) }
+    chat.recovery.latest = .Some(index)
+}
+
 pub fn Chat.issue(mut chat: Chat, move item: Issue) {
     if !chat.recovery.live { return }
     if (try chat.recovery.active.get(item.key)) is .Ok(index) {
@@ -100,7 +116,6 @@ pub fn Chat.issue(mut chat: Chat, move item: Issue) {
             old.assignment == item.assignment && old.actions == item.actions && old.target == item.target &&
             old.output == item.output && old.warning == item.warning { return }
         item.expanded = old.expanded
-        item.revision = old.revision + 1
         item.owner = old.owner
         if chat.recovery.focus == .Some(index) {
             chat.recovery.button = 0
@@ -108,6 +123,7 @@ pub fn Chat.issue(mut chat: Chat, move item: Issue) {
         }
         chat.invalidate(item.owner)
         chat.recovery.issues[index] = move item
+        chat.mark_latest_issue(index)
         return
     }
     let index = chat.recovery.issues.len()
@@ -115,6 +131,7 @@ pub fn Chat.issue(mut chat: Chat, move item: Issue) {
     chat.recovery.active.insert(item.key.clone(), index)
     chat.recovery.issues.push(move item)
     chat.items.push(Bubble { kind: .Notice, issue: .Some(index) })
+    chat.mark_latest_issue(index)
 }
 
 pub fn Chat.unfocus(mut chat: Chat) {
@@ -131,6 +148,16 @@ pub fn Chat.close_issue(mut chat: Chat, key: str, receipt: str = "", success: bo
     let owner = chat.recovery.issues[i].owner
     chat.invalidate(owner)
     chat.recovery.issues[i] = Issue { key: "", title: receipt.clone(), warning: !success, owner }
+    if chat.recovery.latest == .Some(i) {
+        chat.recovery.latest = .None
+        let newest: u64 = 0
+        for index in chat.recovery.active.values_view() {
+            if chat.recovery.issues[index].revision <= newest { continue }
+            newest = chat.recovery.issues[index].revision
+            chat.recovery.latest = .Some(index)
+        }
+        if chat.recovery.latest is .Some(next) { chat.invalidate(chat.recovery.issues[next].owner) }
+    }
 }
 
 priv fn Chat.focus_issue(mut chat: Chat, i: u64, button: u64) {
@@ -139,6 +166,18 @@ priv fn Chat.focus_issue(mut chat: Chat, i: u64, button: u64) {
     chat.recovery.button = button
     chat.recovery.reveal = true
     chat.invalidate(chat.recovery.issues[i].owner)
+}
+
+pub fn Chat.focus_latest_issue(mut chat: Chat) -> bool {
+    let i = chat.recovery.latest ?? return false
+    chat.focus_issue(i, 0)
+    true
+}
+
+pub fn Recovery.shortcut_at(r: Recovery, v: Viewport, x: u64, y: u64) -> bool {
+    if !v.in_chat(y) { return false }
+    let hit = r.issues[r.latest ?? return false].entry ?? return false
+    hit.row == v.top + y - v.header.len() && x >= hit.left && x < hit.right
 }
 
 pub fn Chat.next_issue(mut chat: Chat, previous: bool) -> bool {
@@ -230,8 +269,9 @@ priv fn Issue.label(item: Issue, action: Remedy) -> str {
     }
 }
 
-priv fn paint_issue(mut item: Issue, mut rows: Vec<str>, theme: Theme, gap: str, room: u64, focused: bool, button: u64) {
+priv fn paint_issue(mut item: Issue, mut rows: Vec<str>, theme: Theme, gap: str, room: u64, focused: bool, button: u64, shortcut: str) {
     item.controls.clear()
+    item.entry = .None
     item.row = rows.len()
     if item.title.is_empty() { return }
     let closed = item.actions.is_empty()
@@ -270,6 +310,22 @@ priv fn paint_issue(mut item: Issue, mut rows: Vec<str>, theme: Theme, gap: str,
         used += size
     }
     rows.push(move row)
+    if !focused && !shortcut.is_empty() {
+        let hint = "$shortcut actions"
+        let cells = width(hint)
+        // Reuse space on the last action line, heading or wrapped summary.
+        // Never treat the shortcut as a hit on an executable button.
+        for y in [rows.len() - 1, item.row, item.controls[0].row - 1] {
+            let used = width(plain(rows[y]))
+            let available = gap.len() + room
+            let spacing: u64 = if used + cells + 3 <= available { 3 } else { 1 }
+            let left = used + spacing
+            if left + cells > available { continue }
+            rows[y].push("${std.text.repeat(" ", spacing)}${theme.shortcuts(hint, cells)}")
+            item.entry = .Some(Control { row: y, left, right: left + cells })
+            break
+        }
+    }
     if item.expanded {
         let data = Rich {}
         data.add(item.diagnostic, "muted")

@@ -130,7 +130,8 @@ class AgentSettings(Tree):
             tty.send("/OpenAI tier\r")
             tty.wait("normal")
             tty.send("\r")
-            tty.wait("Apply to this session")
+            tty.wait("Save to this session")
+            # The previous label remains a searchable alias for muscle memory.
             tty.send("/Apply to this session\r")
             tty.wait("─")
 
@@ -275,10 +276,10 @@ class AgentSettings(Tree):
             tty.send("jjl")
             tty.wait("fresh")
             tty.send("\x1b")
-            tty.wait("read-only · Parent")
+            tty.wait("edit/write off · Parent")
             self.assertNotIn("Parent · fresh".encode(), tty.log[tty.start:])
             tty.send("\rjjl\x07")
-            tty.wait("read-only · Parent · fresh")
+            tty.wait("edit/write off · Parent · fresh")
             tty.send("q")
             tty.wait_editor()
             tty.send("/subagents profiles\r")
@@ -295,6 +296,26 @@ class AgentSettings(Tree):
             tty.wait("Esc cancel")
             tty.send("\x1b")
             tty.wait_editor()
+        self.assertFalse((self.agent / "pi-subagents.json").exists())
+
+    def test_write_controls_do_not_promise_a_read_only_workspace(self):
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("/subagents profiles explorer\r")
+            tty.wait("Session only")
+            tty.wait("Edit & write")
+            self.assertNotIn(b"Clear this session", tty.log[tty.start:])
+            tty.send("jjj")
+            tty.wait("Shell and MCP")
+            tty.send("l")
+            tty.wait("Enables the edit")
+            tty.send("h")
+            tty.wait("Shell and MCP")
+            tty.send("jj")
+            tty.wait("Enter save")
+            tty.send("jj")
+            tty.wait("Enter disable")
+            tty.send("q")
+            tty.wait_editor(24)
         self.assertFalse((self.agent / "pi-subagents.json").exists())
 
     def test_settings_help_and_per_section_filter(self):

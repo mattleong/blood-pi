@@ -14,24 +14,30 @@ pub fn Manager.chat_size(m: Manager, size: pi.tui.Size) -> pi.tui.Size {
 
 pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.tui.Theme,
                           size: pi.tui.Size, hardware: bool, keys: pi.tui.Bindings) -> pi.tui.Frame {
-    if !m.dashboard { return view.frame(theme, size, hardware, keys) }
+    if m.direct { return view.frame(theme, size, hardware, keys) }
     m.pointer = PaneMap {}
     m.single = size.columns < SPLIT_AT
     let pane = m.chat_size(size)
     let width = size.columns - pane.columns
-    let prefix = if width > 0 { "" } else if view.quick && m.single { "› " } else { "› Agents  │  " }
+    let compact = pane.columns < SPLIT_AT && !view.quick
+    let prefix = if width > 0 || !m.dashboard || compact { "" } else if view.quick && m.single { "› " } else { "› Agents  │  " }
     let path = if view.quick { view.quick_title() }
+        else if compact && m.single { if m.dashboard { "› Agents" } else { "Activity" } }
         else if m.tree.index.get_view(view.card.id) is .Some(i) { trail(m, i) } else { view.card.name.clone() }
-    let back = if view.quick { "" } else { keys.hint("tui.select.cancel", if m.single { "back" } else { "details" }) }
+    let back = if view.quick { "" } else { keys.hint("tui.select.cancel", "back") }
     let spare = remaining(pane.columns, pi.tui.width(back) + 2)
-    let heading = if view.quick || pi.tui.width(path) + pi.tui.width(prefix) + 1 <= spare { path } else { pi.tui.line(view.card.name) }
+    let heading = if compact || view.quick || pi.tui.width(path) + pi.tui.width(prefix) + 1 <= spare { path } else { pi.tui.line(view.card.name) }
     let waiting = if view.card.state == .WaitingForParent && m.tree.index.get_view(view.card.id) is .Some(i) {
         m.waiting_on(m.tree.items[i])
     } else { "" }
-    let body = view.frame(theme, pane, hardware, keys, "$prefix$heading", waiting, spare)
+    let switchable = m.dashboard && m.tree.rows.any({ r =>
+        r.id != view.card.id && r.source is .Some(i) && m.tree.items[i].kind == .Agent
+    })
+    let header = pi.agents.ViewHeader { title: "$prefix$heading", waiting, room: spare, sidebar: m.dashboard, compact, switchable }
+    let body = view.frame(theme, pane, hardware, keys, header)
     if size.rows > 3 && spare >= pi.tui.width(heading) + pi.tui.width(prefix) + 1 && !back.is_empty() {
         body.rows[0] = "${contained(body.rows[0], spare + 1)}${theme.shortcuts(back, pi.tui.width(back))}"
-        m.pointer.detail_x = width + spare + 1
+        m.pointer.back_at = .Some(width + spare + 1)
     }
     let frame = m.with_sidebar(theme, width, size, move body)
     if view.browse.labels.active {
@@ -52,7 +58,7 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
 
 pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tui.Input, keys: pi.tui.Bindings)
     -> ConversationInput needs { pi.tui.Dictionary, std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if m.dashboard {
+    if !m.direct {
         let key = input.name()
         if view.browse.labels.active && key != "eof" {
             match view.jump(input) {
@@ -71,12 +77,13 @@ pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tu
             return .Edit(.Continue)
         }
         let mouse = if input is .Mouse(e) && e.button == .Left { m.toggle_hit(e.x, e.y) } else { false }
-        if view.confirming.is_some() && (input is .Mouse(_) || keys.matches("tui.input.tab", key)) {
+        let toggle = m.dashboard && (mouse || keys.matches("tui.input.tab", key))
+        if view.confirming.is_some() && (input is .Mouse(_) || toggle) {
             view.confirming = .None
             view.info = ""
             view.dirty = true
         }
-        if mouse || keys.matches("tui.input.tab", key) {
+        if toggle {
             if m.single {
                 m.selection.sidebar_hidden = false
                 m.details = false
@@ -94,12 +101,12 @@ pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tu
                 return .Edit(.Continue)
             }
             if e.button == .Left {
-                if e.y == 0 && m.pointer.detail_x != 0 && e.x >= m.pointer.detail_x { return .Edit(.Close) }
+                if e.y == 0 && m.pointer.back_at is .Some(x) && e.x >= x { return .Edit(.Close) }
                 view.point(e.x - m.pointer.width, e.y)
                 return .Edit(.Continue)
             }
         }
-        if key is "alt+up" | "alt+down" {
+        if m.dashboard && key is "alt+up" | "alt+down" {
             let n = m.tree.rows.len()
             for delta in 1..n {
                 let i = (m.current + if key == "alt+down" { delta } else { n - delta }) % n
@@ -203,7 +210,8 @@ priv fn Manager.agent_line(m: Manager, i: u64, theme: pi.tui.Theme, width: u64, 
 
 /// Compose with the actual rendered editor. Column offsets also apply to
 /// images and the hardware cursor, never to the editor's wrapping width.
-priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, size: pi.tui.Size, move body: pi.tui.Frame) -> pi.tui.Frame {
+priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, size: pi.tui.Size, move body: pi.tui.Frame,
+                            back: str = "") -> pi.tui.Frame {
     m.pointer.width = width
     m.pointer.list.clear()
     if width == 0 { return body }
@@ -212,16 +220,23 @@ priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, si
     let height = remaining(size.rows, 1)
     let count = m.tree.rows.len()
     let start = std.num.min(remaining(count, height), remaining(m.current, height / 2))
-    let title = if !split && !m.filter.text.is_empty() {
-        theme.paint("accent", shortened(" /${pi.tui.line(m.filter.text)} · ${m.tree.matches} matches", remaining(cells, 2)))
-    } else { theme.paint("accent", " blood pi") }
+    let space = cells - 2
     let toggle = theme.paint("muted", "‹ ")
+    if !split && !back.is_empty() && pi.tui.width(back) + 12 <= cells {
+        space = cells - pi.tui.width(back) - 1
+        toggle = "${theme.shortcuts(back, cells)} "
+        m.pointer.back_at = .Some(space)
+    }
+    let title = if !split && !m.filter.text.is_empty() {
+        theme.paint("accent", shortened(" /${pi.tui.line(m.filter.text)} · ${m.tree.matches} matches", space))
+    } else if !split && space >= 21 { theme.paint("accent", " blood pi  ·  Agents") }
+        else { theme.paint("accent", " blood pi") }
     let rail = if split { theme.paint("border", "│") } else { "" }
     if split { body.inset_left(width) }
     body.rows.reserve(remaining(size.rows, body.rows.len()))
     while body.rows.len() < size.rows { body.rows.push("") }
     for y in 0..size.rows {
-        let line = if y == 0 { "${contained(title, remaining(cells, 2))}$toggle" }
+        let line = if y == 0 { "${contained(title, space)}$toggle" }
             else if start + y <= count {
                 let i = start + y - 1
                 m.pointer.list.push(i)
@@ -237,13 +252,17 @@ priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, si
 priv fn dashboard_actions(m: Manager, keys: pi.tui.Bindings, cells: u64, list: bool) -> str {
     let labels: Vec<str> = []
     let inspect = m.inspect()
-    if m.details { labels.push(keys.hint("tui.select.cancel", "back")) }
+    if m.details {
+        labels.push(m.back_hint(keys))
+        if m.has_chat() { labels.push(keys.hint("tui.select.confirm", "open")) }
+    }
     else if inspect is .Some(i) {
         let row = m.tree.items[i]
         labels.push(keys.hint("tui.select.confirm", if row.kind == .Question { "inspect" } else { "open" }))
     } else if !m.tree.rows.is_empty() {
         labels.push(keys.hint("tui.select.confirm", if m.tree.rows[m.current].section == .Session { "inspect" } else { "main" }))
     }
+    if !list && !m.details { labels.push(m.back_hint(keys)) }
     if inspect is .Some(i) {
         let item = m.tree.items[i]
         let order: Vec<str> = if item.kind == .Session { ["m", "R"] }
@@ -263,8 +282,7 @@ priv fn dashboard_actions(m: Manager, keys: pi.tui.Bindings, cells: u64, list: b
             if cells >= 80 && item.actions.any({ a => a.key == "i" }) { labels.push("i interrupt") }
         }
     }
-    if list && inspect.is_some() { labels.push("l inspect") }
-    if labels.len() < 3 && !list { labels.push("q main") }
+    if list && inspect.is_some() { labels.push(if m.tree.rows[m.current].folded { "l expand" } else { "l inspect" }) }
     std.text.join([key.clone() for key in labels if !key.is_empty()], " · ")
 }
 
@@ -313,7 +331,10 @@ pub fn Manager.agent_preview(m: Manager, theme: pi.tui.Theme, cells: u64, now: u
     rows[next] = theme.paint("muted", "  $profile")
     next += 1
     if !item.model.is_empty() && next + 3 < rows.len() {
-        rows[next] = theme.paint("muted", "  ${shortened(pi.tui.line(item.model), room)}")
+        let model = shortened(pi.tui.line(item.model), room)
+        let effort = " · ${pi.tui.line(item.extra)}"
+        if !item.extra.is_empty() && pi.tui.width(model) + pi.tui.width(effort) <= room { model.push(effort) }
+        rows[next] = theme.paint("muted", "  $model")
         next += 1
     }
     if item.kind == .Session {
@@ -321,6 +342,13 @@ pub fn Manager.agent_preview(m: Manager, theme: pi.tui.Theme, cells: u64, now: u
         return
     }
     let text = pi.tui.line(pi.plugins.redact(if working { item.task } else { item.summary }))
+    // Use the same section headings as the inspector only when there is
+    // room for the task, access note and live excerpt beneath them.
+    let sections = working && next + 12 <= rows.len() && room >= 30
+    if sections {
+        next += 1
+        rows[next] = theme.paint("muted", "  ${pi.tui.BOLD}Task")
+    }
     let at = preview_lines(theme, text, room, next + 1, mut rows) + 1
     if item.kind == .Agent && item.access == "read-only" {
         // This is a tool policy, not a filesystem sandbox. Keep the
@@ -329,6 +357,10 @@ pub fn Manager.agent_preview(m: Manager, theme: pi.tui.Theme, cells: u64, now: u
         let lines = pi.tui.wrap_ranges(caveat, room)
         let keep: u64 = if working { 2 } else { 0 }
         if at + lines.len() + keep <= rows.len() {
+            if sections && at + lines.len() + keep < rows.len() {
+                rows[at] = theme.paint("muted", "  ${pi.tui.BOLD}Access")
+                at += 1
+            }
             for span in lines {
                 rows[at] = theme.paint("muted", "  ${caveat[span.start..span.end].trim()}")
                 at += 1
@@ -344,7 +376,7 @@ pub fn Manager.agent_preview(m: Manager, theme: pi.tui.Theme, cells: u64, now: u
     for note in notes {
         if note == label || note == text || note == "Progress: $label" ||
             note.starts_with("→ ") && label == "Running ${note["→ ".len()..]}" { continue }
-        rows[at] = theme.paint("muted", "  ${shortened("Recent activity", room)}")
+        rows[at] = theme.paint("muted", "  ${pi.tui.BOLD}${shortened("Recent activity", room)}")
         let _ = preview_lines(theme, pi.tui.line(note), room, at + 1, mut rows)
         break
     }
@@ -371,7 +403,8 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
             else { dashboard_footer(m, theme, width - 1, keys, true) }
         if m.pending.is_none() { footer.truncate(std.num.min(footer.len(), std.num.max(1, height / 4))) }
         m.page = height - footer.len() - 1
-        let list = m.with_sidebar(theme, width, .{ columns: width, rows: height - footer.len() }, pi.tui.Frame {})
+        let back = m.back_hint(keys)
+        let list = m.with_sidebar(theme, width, .{ columns: width, rows: height - footer.len() }, pi.tui.Frame {}, back)
         m.agent_preview(theme, width, now, mut list.rows)
         if m.pending.is_some() { for line in footer { list.rows.push(" $line") } }
         else { list.rows.append_move(move footer) }

@@ -126,7 +126,7 @@ pub struct Jump {
 
 pub enum JumpAction { None, Copy { text: str }, Agent { owner: str, id: str, assignment: u64 } }
 
-priv fn Jump.hint(j: Jump, theme: Theme, cells: u64) -> str {
+priv fn Jump.hint(j: Jump, theme: Theme, cells: u64, legend: Vec<str>) -> str {
     let badge = if j.detail is .Some(d) { if d.web { " LINK " } else if d.file.is_some() { " FILE " } else { " PATH " } }
         else if j.prefix.is_empty() { " JUMP " } else { " JUMP ${j.prefix} " }
     let controls = if j.detail is .Some(d) {
@@ -145,8 +145,24 @@ priv fn Jump.hint(j: Jump, theme: Theme, cells: u64) -> str {
         if j.tags.any({ t => t.target is .Agent { .. } }) { actions.push(" · Open agent") }
         actions
     }
-    let room = cells - std.num.min(cells, width(badge))
     let label = theme.paint("accent", "$BOLD${clip(badge, cells)}\x1b[22m")
+    // In a completely packed grid the cue row is the last free space.
+    // Show the keys for the underlined references in reading order.
+    let room = cells - std.num.min(cells, width(badge))
+    if !legend.is_empty() {
+        let keys = std.text.join(legend, " ")
+        if width(keys) + 12 > room {
+            let prefixes: Vec<str> = []
+            for key in legend { if !prefixes.contains(key[..1]) { prefixes.push(key[..1].clone()) } }
+            keys = std.text.join(prefixes, " ")
+        }
+        let visible = clip(keys, room)
+        if !visible.is_empty() {
+            label.push(jump_badge(theme, visible))
+            room -= width(visible)
+            if room > 0 { label.push(" "); room -= 1 }
+        }
+    }
     "$label${theme.shortcuts(controls, room)}"
 }
 
@@ -181,6 +197,93 @@ priv fn jump_badge(theme: Theme, label: str) -> str {
     theme.background("accent", "$foreground$BOLD$label$RESET")
 }
 
+priv struct JumpMark {
+    x: u64,
+    text: str,
+    reference: bool = false,
+}
+
+/// Prefer the blank line beside a group. The arrow points at the first
+/// cell of its reference, leaving both the link and its word gaps intact.
+priv fn jump_margin(frame: Frame, marks: Vec<Vec<JumpMark>>, x: u64, y: u64, n: u64, left: u64, right: u64) -> bool {
+    if x < left || x + n > right || y >= frame.rows.len() { return false }
+    if marks[y].any({ m => m.x < x + n + 1 && x < m.x + width(plain(m.text)) + 1 }) { return false }
+    if frame.pictures.any({ p => y >= p.y && y < p.y + p.rows && x < p.x + p.columns && p.x < x + n }) { return false }
+    let row = plain(frame.rows[y])
+    let start = x - std.num.min(1, x - left)
+    let end = std.num.min(right, x + n + 1)
+    let at = fit(row, start)
+    // Reject a boundary inside a double-width glyph.
+    if at == row.len() { return true }
+    if width(row[..at]) != start { return false }
+    let stop = fit(row, end)
+    row[at..stop].trim().is_empty() && (stop == row.len() || width(row[..stop]) == end)
+}
+
+/// Slice the original row once per label, never a previously stamped row.
+/// Recursively replaying its ANSI and OSC state grows very quickly on a
+/// single line containing many links.
+priv fn paint_jumps(j: Jump, theme: Theme, mut frame: Frame, columns: u64, left: u64, room: u64) -> Vec<str> {
+    let marks: Vec<Vec<JumpMark>> = [[] for _ in 0..frame.rows.len()]
+    let legend: Vec<str> = []
+    for t in j.tags {
+        if !t.label.starts_with(j.prefix) || t.y >= frame.rows.len() { continue }
+        let label = t.label[j.prefix.len()..]
+        let n = label.len()
+        let badge = jump_badge(theme, label)
+        if !(t.target is .Agent { .. }) {
+            let x = if n == 2 && t.x > left { t.x - 1 } else { t.x }
+            if t.y > 0 && jump_margin(frame, marks, x, t.y - 1, n + 1, left, columns) {
+                marks[t.y - 1].push(.{ x, text: "$badge${theme.paint("accent", "↓")}" })
+                continue
+            }
+            if t.y + 1 < room && jump_margin(frame, marks, x, t.y + 1, n + 1, left, columns) {
+                marks[t.y + 1].push(.{ x, text: "$badge${theme.paint("accent", "↑")}" })
+                continue
+            }
+        }
+        let reference = t.target is .Reference(_)
+        let gap = reference && cells(plain(frame.rows[t.y]), t.x, t.x + 1) == " "
+        marks[t.y].push(.{ x: if gap { t.x + 1 } else { t.x }, text: move badge, reference })
+    }
+    for y in 0..marks.len() {
+        if marks[y].is_empty() { continue }
+        marks[y].sort_by { a, b => if a.x < b.x { .Less } else if a.x == b.x { .Equal } else { .Greater } }
+        let original = frame.rows[y]
+        let content = plain(original)
+        let extra: u64 = 0
+        for mark in marks[y] { if mark.reference { extra += width(plain(mark.text)) + 1 } }
+        let inline = width(content.trim_end()) + extra <= columns &&
+            !frame.pictures.any({ p => y >= p.y && y < p.y + p.rows && p.x + p.columns > left }) &&
+            !marks[y].any({ m => !m.reference && m.x > left })
+        let row = ""
+        let start: u64 = 0
+        for mark in marks[y] {
+            let end = mark.x + width(plain(mark.text))
+            if mark.x < start || end > columns { continue }
+            row.push(styled_cells(original, start, mark.x))
+            if mark.reference {
+                if inline {
+                    row.push("${mark.text}$RESET ")
+                    start = mark.x
+                } else {
+                    let at = fit(content, mark.x)
+                    start = width(content[..reference_end(content, at)])
+                    row.push(styled_cells(original, mark.x, start, "\x1b[1;4m"))
+                    legend.push(plain(mark.text))
+                }
+                continue
+            }
+            row.push(mark.text)
+            row.push(RESET)
+            start = end
+        }
+        row.push(styled_cells(original, start, if inline { columns - extra } else { columns }))
+        frame.rows[y] = move row
+    }
+    legend
+}
+
 /// Bind letters once to identities. A redraw can move or retire a label,
 /// but a replacement at the same screen location can never inherit it.
 pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: Frame, size: Size,
@@ -208,16 +311,9 @@ pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: F
             j.detail = .Some(move detail)
         }
     }
-    if j.detail.is_none() {
-        for t in j.tags {
-            if !t.label.starts_with(j.prefix) || t.y >= frame.rows.len() { continue }
-            let label = t.label[j.prefix.len()..]
-            let badge = jump_badge(theme, label)
-            stamp(mut frame.rows[t.y], size.columns, t.x, badge)
-        }
-    }
+    let legend = if j.detail.is_none() { paint_jumps(j, theme, mut frame, size.columns, left, room) } else { [] }
     if j.hint_row < frame.rows.len() && left < size.columns {
-        stamp(mut frame.rows[j.hint_row], size.columns, left, j.hint(theme, size.columns - left))
+        stamp(mut frame.rows[j.hint_row], size.columns, left, j.hint(theme, size.columns - left, legend))
     }
 }
 
@@ -325,4 +421,61 @@ test "jump labels inspect the real hyperlink and keep unsafe destinations out of
         assert !pi.jump_url_allowed(blocked)
     }
     assert pi.jump_url_allowed(url)
+}
+
+test "jump labels use blank rows and preserve the words, links and draft at both reading widths" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let tools = " ▸ Explored · session.ts, retry.ts"
+    let paths = " See \x1b]8;;https://example.org/source\x1b\\session.ts:1\x1b]8;;\x1b\\ and retry.ts:1."
+    for columns in [38u64, 104] {
+        let map = JumpTargets {}
+        map.add(0, 1, .Tool { item: 0, title: tools.clone() })
+        map.references(tools, 0, 1, columns, MarkdownStyle {})
+        map.references(paths, 0, 3, columns, MarkdownStyle {})
+        let frame = Frame { rows: ["", tools.clone(), "", paths.clone(), "", "draft!"] }
+        let j = Jump { active: true, hint_row: 4 }
+        j.paint(move map, theme, mut frame, .{ columns, rows: 6 }, 4)
+        assert frame.rows[1] == tools && frame.rows[3] == paths && frame.rows[5] == "draft!"
+        assert j.tags.len() == 5 && j.tags[3].target == .Reference("https://example.org/source")
+        for mark in ["a↓", "s↓", "d↓"] { assert plain(frame.rows[0]).contains(mark) }
+        for mark in ["f↓", "j↓"] { assert plain(frame.rows[2]).contains(mark) }
+        for row in frame.rows { assert width(plain(row)) <= columns }
+    }
+}
+
+test "jump labels use spare cells on dense rows and never replace a path or wide glyph" {
+    let theme = Theme.load("system", .None, false)?
+    let input = "猫.py and b.ts"
+    for columns in [width(input), 38u64] {
+        let map = JumpTargets {}
+        map.references(input, 0, 0, columns, MarkdownStyle {})
+        let frame = Frame { rows: [input.clone(), "", "draft"] }
+        let j = Jump { active: true, hint_row: 1 }
+        j.paint(move map, theme, mut frame, .{ columns, rows: 3 }, 1)
+        assert j.tags.len() == 2 && frame.rows[2] == "draft"
+        if columns == 38 {
+            assert plain(frame.rows[0]).trim() == "a 猫.py and s b.ts"
+        } else {
+            assert plain(frame.rows[0]) == input
+            assert plain(frame.rows[1]).contains("a s")
+        }
+        for row in frame.rows { assert width(plain(row)) <= columns }
+    }
+}
+
+test "on a full row all paired jump keys remain reachable through the prefix" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let input = std.text.join(["p$i.py" for i in 0..81], " ")
+    let size = Size { columns: width(input), rows: 2 }
+    let j = Jump { active: true, hint_row: 1 }
+    for prefix in ["", "h"] {
+        j.prefix = prefix.clone()
+        let map = JumpTargets {}
+        map.references(input, 0, 0, size.columns, MarkdownStyle {})
+        let frame = Frame { rows: [input.clone(), ""] }
+        j.paint(move map, theme, mut frame, size, 1)
+        assert plain(frame.rows[0]) == input && frame.rows[0].len() < 8_192
+        assert j.tags.len() == 81
+        assert plain(frame.rows[1]).contains(if prefix.is_empty() { "aa as ad" } else { "a s d" })
+    }
 }

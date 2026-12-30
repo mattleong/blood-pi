@@ -49,7 +49,7 @@ priv fn change_route_field(mut c: agents.Candidate, a: Agent, key: str, directio
     let (title, choices, value): (str, Vec<str>, str) = match key {
         "effort" => ("Thinking effort", profile_efforts(caps), if c.effort is .Some(level) { level.name() } else { "default" }),
         "context" => ("Context", ["auto", "fresh", "fork"], c.context.name()),
-        "access" => ("Write intent", ["read-only", "writer"], c.access.name()),
+        "access" => ("Edit and write tools", ["Off", "On"], if c.access == .Writer { "On" } else { "Off" }),
         _ => {
             let tiers: Vec<str> = if caps is .Some(model) { model.speeds() } else { ["normal"] }
             let speed = match c.speed { .Normal => "normal", .Priority => "fast", .Ultrafast => "ultrafast" }
@@ -62,7 +62,7 @@ priv fn change_route_field(mut c: agents.Candidate, a: Agent, key: str, directio
     match key {
         "effort" => c.effort = ai.Thinking.parse(next),
         "context" => c.context = match next { "fresh" => .Fresh, "fork" => .Fork, _ => .Auto },
-        "access" => c.access = if next == "writer" { .Writer } else { .ReadOnly },
+        "access" => c.access = if next == "On" { .Writer } else { .ReadOnly },
         _ => c.speed = match next { "fast" => .Priority, "ultrafast" => .Ultrafast, _ => .Normal },
     }
 }
@@ -70,7 +70,7 @@ priv fn change_route_field(mut c: agents.Candidate, a: Agent, key: str, directio
 priv fn route_choices(a: Agent, profile: agents.Profile, route: agents.Resolved, target: str, undo: bool,
     draft: Vec<agents.Candidate>, index: u64) -> (str, Vec<tui.Choice>) {
     let session = target.is_empty()
-    let label = if session { "Session" } else { target.clone() }
+    let label = if session { "Session only" } else { target.clone() }
     let items: Vec<tui.Choice> = []
     let current = if draft.is_empty() { "Disabled" } else if index == 0 { "Primary" } else { "Fallback $index" }
     if draft.is_empty() && route.route is .Invalid { current = "Invalid" }
@@ -89,21 +89,41 @@ priv fn route_choices(a: Agent, profile: agents.Profile, route: agents.Resolved,
         items.push(tui.Choice { key: "model", title: "Model", detail: model, help: hint })
         items.push(tui.Choice { key: "effort", title: "Effort", detail: effort, help: "Default uses the profile's reasoning policy." })
         items.push(tui.Choice { key: "context", title: "Context", detail: c.context.name(), help: "Fresh starts empty. Fork inherits the current branch." })
-        items.push(tui.Choice { key: "access", title: "Write intent", detail: c.access.name(), help: "Writer allows edits. Read-only disables edit and write." })
+        items.push(tui.Choice {
+            key: "access", title: "Edit & write", detail: if c.access == .Writer { "On" } else { "Off" },
+            tags: "Write intent read-only writer",
+            help: if c.access == .Writer { "Enables the edit and write tools." } else { "Shell and MCP can still write files." },
+        })
         items.push(tui.Choice { key: "speed", title: "OpenAI tier", detail: tier, help: "Available tiers depend on the selected model." })
-        let verb = if session { "Apply to this session" } else { "Save to $target" }
-        items.push(tui.Choice { key: "save", title: verb, role: "success", help: "Save the primary and all fallbacks together." })
+        let verb = if session { "Save to this session" } else { "Save to $target" }
+        items.push(tui.Choice {
+            key: "save", title: verb, role: "success", group: "save", verb: "save",
+            tags: if session { "Apply to this session" } else { "" },
+            help: if session { "Save the whole route here. Saved sets stay unchanged." }
+                else { "Update the saved set. This session stays unchanged." },
+        })
     }
-    if draft.len() < 32 { items.push(tui.Choice.item("add", if draft.is_empty() { "Add a model" } else { "Add fallback" })) }
+    if draft.len() < 32 {
+        items.push(tui.Choice { key: "add", title: if draft.is_empty() { "Add a model" } else { "Add fallback" },
+            group: "save", verb: "choose", help: if draft.is_empty() { "Choose a primary model to enable this profile." }
+            else { "Choose the next model to try if this one fails." } })
+    }
     if draft.len() > 1 {
-        if index > 0 { items.push(tui.Choice.item("earlier", "Move earlier")) }
-        if index + 1 < draft.len() { items.push(tui.Choice.item("later", "Move later")) }
-        items.push(tui.Choice.item("remove", "Remove this candidate"))
+        if index > 0 { items.push(tui.Choice { key: "earlier", title: "Move earlier", group: "save" }) }
+        if index + 1 < draft.len() { items.push(tui.Choice { key: "later", title: "Move later", group: "save" }) }
+        items.push(tui.Choice { key: "remove", title: "Remove this candidate", group: "save", role: "warning", verb: "remove",
+            help: "Remove from the draft. Save to apply the change." })
     }
-    if !draft.is_empty() { items.push(tui.Choice.item("disable", "Disable this profile")) }
-    let reset = if session { "Clear this session's override" } else { "Inherit from the lower scope" }
-    items.push(tui.Choice.item("reset", reset))
-    if undo { items.push(tui.Choice.item("undo", "Undo edits from this visit")) }
+    if !draft.is_empty() {
+        items.push(tui.Choice { key: "disable", title: "Disable this profile", group: "manage", role: "warning", verb: "disable",
+            help: if session { "Turn off ${profile.name()} for this session only." } else { "Turn off ${profile.name()} in $target." } })
+    }
+    if !session || a.native.slots.agents.policy is .Some(p) && p.changed.contains(profile.name()) {
+        let reset = if session { "Clear this session's override" } else { "Inherit from the lower scope" }
+        items.push(tui.Choice { key: "reset", title: reset, group: "manage", role: "warning", verb: "reset",
+            help: "Use the inherited route for ${profile.name()}." })
+    }
+    if undo { items.push(tui.Choice { key: "undo", title: "Undo edits from this visit", group: "manage" }) }
     (title, items)
 }
 
@@ -120,6 +140,7 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
         let menu = tui.Menu.new(move items, title, selected)
         menu.vi = true
         menu.settings = true
+        menu.groups = .Space
         menu.max_rows = 16
         menu.status = std.mem.take(mut message)
         menu.adjustable = ["effort", "context", "access", "speed"]

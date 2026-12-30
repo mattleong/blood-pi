@@ -5,6 +5,7 @@ import sys
 import time
 import unittest
 
+import interaction
 import terminal
 from cli import Harness
 from fixtures.viewer import WHEN
@@ -244,19 +245,71 @@ class Selector(Harness):
             tty.send(" updated\n")
             tty.wait("› Raven updated")
             tty.send("\x17")
-            tty.wait("Ctrl+Y to confirm")
+            tty.wait("Ctrl+Y choose")
             tty.send("\x13\r\x1b[27u")
             tty.wait("› Raven updated")
             self.assertTrue(path.exists())
             self.assertFalse((self.home / "removed").exists())
             tty.send("\x17")
             tty.wait("Delete session?")
-            tty.send("\x19")
+            tty.wait("› Cancel")
+            tty.send("j\x19")
             tty.until(lambda: (self.home / "removed").exists(), "confirmed fixture removal")
             tty.send("\x1b[27u")
         self.assertFalse(path.exists())
 
-    def test_permanent_delete_names_the_target_and_starts_on_keep(self):
+    def test_trash_names_target_and_needs_confirmation_even_after_pointer_selection(self):
+        path = self.add("Review retry logic", 1)
+        original = path.read_bytes()
+        trash = self.dir / "trash"
+        trash.write_text('#!/bin/sh\nmv "$1" "$HOME/removed"\n')
+        trash.chmod(0o700)
+        self.env["PATH"] = str(self.dir) + os.pathsep + "/bin:/usr/bin"
+        with self.terminal(*self.scope, columns=38, rows=24) as tty:
+            tty.send("/resume\r")
+            tty.wait("› Review retry logic")
+            tty.send("retry\x04")
+            tty.wait("Review retry logic · project")
+            tty.wait("› Cancel")
+            target = interaction.row_of(tty, "Move to Trash")
+            tty.send(interaction.hover(7, target) + "\r")
+            tty.wait("› Review retry logic")
+            tty.wait("/ retry")
+            self.assertEqual(path.read_bytes(), original)
+            tty.send("\x04")
+            tty.wait("› Cancel")
+            target = interaction.row_of(tty, "Move to Trash")
+            tty.send(interaction.click(7, target) * 2)
+            tty.wait("› Move to Trash")
+            tty.send("\x1b")
+            tty.wait("› Review retry logic")
+            self.assertEqual(path.read_bytes(), original)
+            tty.send("\x04")
+            tty.wait("› Cancel")
+            tty.send(interaction.click(7, interaction.row_of(tty, "Move to Trash")) + "\r")
+            tty.until(lambda: (self.home / "removed").exists(), "explicitly confirmed trash")
+            self.assertEqual((self.home / "removed").read_bytes(), original)
+            tty.send("\x1b")
+            tty.wait_editor(24)
+
+    def test_matching_session_names_identify_the_selected_file_before_deletion(self):
+        one = self.add("first", 5)
+        two = self.add("second", 200)
+        for path in (one, two):
+            path.write_text(path.read_text().replace(f'"name": "{path.stem}"', '"name": "Review"'))
+        with self.terminal(*self.scope) as tty:
+            tty.send("/resume\r")
+            tty.wait("› Review")
+            tty.send("\x1b[B\x04")
+            tty.wait("Review · project · second.jsonl")
+            tty.wait("› Cancel")
+            tty.send("\r")
+            tty.wait("› Review")
+            tty.send("\x1b")
+            tty.wait_editor()
+        self.assertTrue(one.exists() and two.exists())
+
+    def test_permanent_delete_names_the_target_and_starts_on_cancel(self):
         path = self.add("unique-test-id", 1)
         path.write_text(path.read_text().replace('"name": "unique-test-id"', '"name": "Retry policy"'))
         original = path.read_bytes()
@@ -267,12 +320,12 @@ class Selector(Harness):
             tty.send("\x04")
             tty.wait("Delete session?")
             tty.wait("Retry policy · project")
-            tty.wait("› Keep session")
+            tty.wait("› Cancel")
             tty.send("\r")
             tty.wait("› Retry policy")
             self.assertEqual(path.read_bytes(), original)
             tty.send("\x04j")
-            tty.wait("Permanently delete session")
+            tty.wait("› Delete permanently")
             tty.send("\x1b")
             tty.wait("› Retry policy")
             self.assertEqual(path.read_bytes(), original)
@@ -296,7 +349,8 @@ class Selector(Harness):
             tty.wait("› Middle renamed")
             tty.send("\x04")
             tty.wait("Delete session?")
-            tty.send("\r")
+            tty.wait("› Cancel")
+            tty.send("\x1b[B\r")
             tty.wait("› Last")
             tty.send("\x1b")
             tty.wait_editor()

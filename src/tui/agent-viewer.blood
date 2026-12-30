@@ -2,6 +2,17 @@ namespace pi.agents
 
 pub enum ViewAction { Close, Hide, Continue, Send { text: str }, Copy { text: str }, Interrupt }
 
+/// The parent owns the breadcrumb and the routes that are really
+/// available here. A standalone reader has no manager or sidebar.
+pub struct ViewHeader {
+    pub title: str = "",
+    pub waiting: str = "",
+    pub room: u64 = 0,
+    pub compact: bool = false,
+    pub sidebar: bool = false,
+    pub switchable: bool = false,
+}
+
 pub struct Viewer {
     pub destination: Option<Address> = .None,
     pub confirming: Option<Address> = .None,
@@ -107,7 +118,7 @@ pub fn Viewer.quick_title(view: Viewer) -> str {
     "$action ${pi.tui.line(view.card.name)}"
 }
 
-priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64, dashboard: bool) -> str {
+priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64, header: ViewHeader) -> str {
     let card = view.card
     let sender = if card.resumable { "resume" } else if card.question.is_empty() { "send" } else { "reply" }
     let hints: Vec<str> = [keys.hint("tui.input.submit", sender)]
@@ -115,10 +126,10 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, w
         let back = if view.editor.text.is_empty() { "back" } else if width < 42 { "save" } else { "keep draft" }
         hints.push(keys.hint("tui.select.cancel", back))
         if !view.editor.text.is_empty() { hints.push("Ctrl+C clear") }
-    } else if dashboard {
-        hints.push(keys.hint("tui.input.tab", "sidebar"))
-        hints.push(if std.os.macos() { "⌥↑↓ switch" } else { "Alt+↑↓ switch" })
-        hints.push(keys.hint("app.navigation", "normal"))
+    } else if !header.title.is_empty() {
+        if header.sidebar && !header.compact { hints.push(keys.hint("tui.input.tab", "sidebar")) }
+        if header.switchable { hints.push(if std.os.macos() { "⌥↑↓ switch" } else { "Alt+↑↓ switch" }) }
+        if !header.switchable || !header.compact { hints.push(keys.hint("app.navigation", "normal")) }
     } else {
         hints.push(keys.hint("tui.select.cancel", if view.external { "hide" } else { "back" }))
         if !view.editor.text.is_empty() { hints.push("Ctrl+C clear") }
@@ -130,22 +141,28 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, w
 }
 
 pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, hardware: bool,
-                    keys: pi.tui.Bindings, heading: str = "", waiting: str = "", header_room: u64 = 0) -> pi.tui.Frame {
+                    keys: pi.tui.Bindings, header: ViewHeader = ViewHeader {}) -> pi.tui.Frame {
     let width = size.columns
     let card = view.card
-    let dashboard = !heading.is_empty()
+    let dashboard = !header.title.is_empty()
+    let compact = header.compact
     let name = if card.name.is_empty() { "Agent" } else { card.name.clone() }
-    let title = if dashboard { " $heading" } else if view.quick { " ${view.quick_title()}" } else { " $name · ${card.profile}" }
+    let title = if dashboard { " ${header.title}" } else if view.quick { " ${view.quick_title()}" } else { " $name · ${card.profile}" }
     let status = card.state.display()
-    let owner = if !waiting.is_empty() { waiting.clone() }
+    let owner = if !header.waiting.is_empty() { header.waiting.clone() }
         else if status == .Running && !card.activity.is_empty() {
             pi.activity.brief_work(card.activity, width - std.num.min(width, 3))
         } else { status.label() }
+    let room = header.room - std.num.min(header.room, pi.tui.width(title) + 3)
+    if compact && pi.tui.width(owner) + 2 > room {
+        owner = if status == .Parent { "needs reply" } else { pi.activity.brief_work(owner, room - std.num.min(room, 2)) }
+    }
     let state = "${status.glyph()} $owner"
     let access = card.footer.agent_access()
     let details = " · ${pi.tui.line(card.profile)} · $access"
-    let inline = dashboard && size.rows > 3 && pi.tui.width(title) + pi.tui.width(state) + pi.tui.width(details) + 3 <= header_room
-    let show_access = view.quick && !inline && size.rows > 3 && width >= 24
+    let full = dashboard && !compact && size.rows > 3 && pi.tui.width(state) + pi.tui.width(details) <= room
+    let inline = full || compact && size.rows > 3 && room >= 8
+    let show_access = view.quick && !full && size.rows > 3 && width >= 24
     if show_access {
         let suffix = " · $access"
         let spare = width - std.num.min(width, pi.tui.width(suffix))
@@ -153,12 +170,19 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         title = "${pi.tui.clip(title, spare)}$suffix"
     }
     let focus: pi.tui.EditorFocus = if view.browse.active { .Navigation } else { .Recipient }
-    let composer = if (inline || show_access) && card.footer.read_only {
-        // The access label has moved into the header. Keep writer-only
-        // repository actions out of the read-only workspace row.
+    let composer = if compact || (full || show_access) && card.footer.read_only {
         let footer = card.footer.clone()
-        footer.read_only = false
-        footer.composer(view.style, pi.chrome.Repository {}, theme, size, view.chat.format.links, focus)
+        if compact {
+            // Leave this conversation's model and measured context in the
+            // composer. The inspector owns the profile and effort details.
+            footer.effort = .None
+            footer.tokens = pi.Tokens {}
+        }
+        if full || show_access { footer.read_only = false }
+        // Moving the access label must not reveal writer-only repository
+        // actions. A writer still needs their branch and workspace.
+        let repository = if card.footer.read_only { pi.chrome.Repository {} } else { view.repository.clone() }
+        footer.composer(view.style, repository, theme, size, view.chat.format.links, focus)
     } else { card.footer.composer(view.style, view.repository, theme, size, view.chat.format.links, focus) }
     let area = composer.area(0, name, card.profile)
     view.editor_width = area.cells
@@ -167,20 +191,21 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let hide_cursor = hardware || view.browse.active || view.viewport.searching()
     let hints: Vec<str> = if view.viewport.visual() { view.viewport.visual_hints(theme, size) }
         else if view.browse.active { view.browse.hints(theme, size, view.chat, keys, false) }
-        else if width > 1 { [" ${view.hints(theme, keys, width - 1, dashboard)}"] } else { [""] }
+        else if width > 1 { [" ${view.hints(theme, keys, width - 1, header)}"] } else { [""] }
     let height = std.num.max(hints.len() + 3, size.rows) - hints.len() - 2
     let field = view.editor.prompt(area.cells, height, hide_cursor)
     let prompt = composer.draw(theme, area, field, height, false, view.pulse)
     let rows: Vec<str> = []
     if size.rows > 3 {
-        let header = theme.paint("accent", pi.tui.clip(pi.tui.line(title), width))
-        if inline { header.push("   ${theme.paint(status.role(), pi.tui.line(state))}${theme.paint("muted", details)}") }
-        rows.push(move header)
+        let line = theme.paint("accent", pi.tui.clip(pi.tui.line(title), width))
+        if inline { line.push("   ${theme.paint(status.role(), pi.tui.clip(pi.tui.line(state), room))}") }
+        if full { line.push(theme.paint("muted", details)) }
+        rows.push(move line)
     }
     let facts: Vec<str> = []
-    if dashboard && !inline && !card.profile.is_empty() { facts.push(card.profile.clone()) }
+    if dashboard && !inline && !compact && !card.profile.is_empty() { facts.push(card.profile.clone()) }
     if composer.shape == .Bare || card.footer.model == "no-model" { facts.push(card.route.clone()) }
-    if !inline && card.tokens > 0 { facts.push("${pi.plugins.display_tokens(card.tokens)} tokens") }
+    if !inline && !compact && card.tokens > 0 { facts.push("${pi.plugins.display_tokens(card.tokens)} tokens") }
     let instruction = if !view.info.is_empty() { view.info.clone() }
         else if view.quick && !card.question.is_empty() { card.question.clone() }
         else if card.delivery is .Some(stage) { if view.resumed { "resumed · ${stage.label()}" } else { "Message · ${stage.label()}" } }
@@ -190,6 +215,11 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         else { std.text.join(facts, " · ") }
     let show_status = !inline || !instruction.is_empty()
     let reserved = rows.len() + prompt.rows.len() + hints.len() + if show_status { 1 } else { 0 }
+    // A long workspace can occupy the entire rail. Keep access visible
+    // even when a confirmation or message receipt owns the status line.
+    let policy = dashboard && !full && !show_access && reserved < size.rows &&
+        !composer.content.targets.any({ t => t.key == "access" })
+    if policy { reserved += 1 }
     let room = std.num.max(size.rows, reserved) - reserved
     view.chat.layout(theme, width, room)
     let start = rows.len()
@@ -214,7 +244,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
             let state = " $state"
             let room = std.num.max(width, pi.tui.width(state)) - pi.tui.width(state)
             let tail = if text.is_empty() { "" } else if pi.tui.width(text) + 3 <= room || !view.info.is_empty() || !card.error.is_empty() || card.delivery.is_some() { " · $text" } else { "" }
-            let role = if !waiting.is_empty() { "accent" } else { status.role() }
+            let role = if !header.waiting.is_empty() { "accent" } else { status.role() }
             let ink = if view.info.is_empty() && card.delivery is .Some(stage) { stage.role() } else { "muted" }
             rows.push("${theme.paint(role, pi.tui.clip(state, width))}${theme.paint(ink, pi.tui.clip(tail, room))}")
         } else {
@@ -223,6 +253,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
             rows.push(theme.paint(status.role(), pi.tui.clip(label, width)))
         }
     }
+    if policy { rows.push(theme.paint("muted", pi.tui.clip(" $access", width))) }
     view.editor_top = rows.len() + prompt.top
     view.editor_height = field.frame.rows.len()
     let cursor = field.frame.cursor

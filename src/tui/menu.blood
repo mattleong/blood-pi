@@ -12,6 +12,10 @@ pub struct Choice {
     pub tags: str = "",
     pub command_name: str = "",
     pub section: str = "",
+    /// Browsing groups are independent of search keywords and result kinds.
+    pub group: str = "",
+    /// Verb for Enter when a form mixes actions and editable fields.
+    pub verb: str = "",
     pub scope: str = "",
     pub checked: Option<bool> = .None,
     pub model: Option<ModelRank> = .None,
@@ -39,6 +43,9 @@ pub enum Decision {
 @derive(Copy, Eq)
 priv enum SuggestionKind { None, Actions, Paths }
 
+@derive(Copy, Eq)
+pub enum MenuGroups { None, Headings, Space }
+
 pub struct Menu {
     pub dirty: bool = true,
     pub model_picker: bool = false,
@@ -53,6 +60,7 @@ pub struct Menu {
     priv headers: Vec<u64> = [],
     /// The All page keeps the frequent fields first, then groups by section.
     pub quick_count: Option<u64> = .None,
+    pub groups: MenuGroups = .None,
     priv page: u64 = 0,
     pub normal: bool = false,
     priv prefix: bool = false,
@@ -174,9 +182,11 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         if event.button == .Down { menu.step(1) }
         return .Pending
     }
-    // Keep literal question marks searchable while editing a filter.
+    // In an empty picker the same help gesture works in either mode.
+    // Once a query has started, punctuation belongs to the query.
     if menu.more && action == "cancel" { menu.more = false; return .Pending }
-    if menu.searchable && (keys.matches("app.menu.help", name) || name == "?" && menu.browsing()) {
+    if menu.searchable && (keys.matches("app.menu.help", name) ||
+        name == "?" && (menu.browsing() || menu.query.text.is_empty() && !menu.search_active)) {
         menu.more = !menu.more
         menu.prefix = false
         return .Pending
@@ -255,7 +265,17 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         if keys.matches("tui.editor.cursorLeft", name) { menu.step(-page.to_i64()); return .Pending }
         if keys.matches("tui.editor.cursorRight", name) { menu.step(page.to_i64()); return .Pending }
     }
-    if keys.matches("tui.input.tab", name) && menu.tabs { return .Shortcut("tab") }
+    if keys.matches("tui.input.tab", name) {
+        if menu.tabs { return .Shortcut("tab") }
+        if menu.groups == .Headings && menu.query.text.is_empty() && menu.selected < menu.visible.len() {
+            let group = menu.group_at(menu.selected)
+            let next = menu.selected + 1
+            while next < menu.visible.len() && menu.group_at(next) == group { next += 1 }
+            menu.selected = if next < menu.visible.len() { next } else { 0 }
+            menu.list_first = menu.selected
+            return .Pending
+        }
+    }
     if name == "eof" || action == "cancel" { return .Cancel }
     if action == "confirm" || name == "l" && menu.browsing() && menu.searchable || menu.settings && name == "space" && menu.browsing() {
         let choice = menu.current() ?? return .Pending
@@ -322,14 +342,21 @@ pub fn Menu.list(mut menu: Menu, theme: Theme, width: u64, count: u64, mut rows:
     menu.headers.clear()
     menu.list_first = menu.start(count)
     menu.page = if width < 4 { 0 } else { count }
-    if menu.quick_count.is_some() && menu.query.text.is_empty() && width >= 12 && count >= 3 && !menu.visible.is_empty() {
+    if (menu.quick_count.is_some() || menu.groups != .None) && menu.query.text.is_empty() &&
+        width >= 12 && count >= 3 && !menu.visible.is_empty() {
         menu.section_list(theme, width, count, mut rows, counter)
     } else { rows.append_move(menu.items(theme, width, count, .None, counter)) }
 }
 
 priv fn Menu.group_at(menu: Menu, index: u64) -> str {
     if index < (menu.quick_count ?? 0) { return "Quick access" }
+    if menu.groups != .None { return menu.choices[menu.visible[index]].group.clone() }
     menu.choices[menu.visible[index]].section.clone()
+}
+
+priv fn Menu.separator(menu: Menu, index: u64, first: u64) -> bool {
+    if index == first { return menu.groups != .Space }
+    menu.group_at(index) != menu.group_at(index - 1)
 }
 
 /// Count headings as screen rows, never as choices. Repeat a section's
@@ -341,7 +368,7 @@ priv fn Menu.section_list(mut menu: Menu, theme: Theme, cells: u64, budget: u64,
         let used: u64 = 0
         end = first
         while end < menu.visible.len() {
-            let cost: u64 = if end == first || menu.group_at(end) != menu.group_at(end - 1) { 2 } else { 1 }
+            let cost: u64 = if menu.separator(end, first) { 2 } else { 1 }
             if used + cost > budget { break }
             used += cost
             end += 1
@@ -353,12 +380,15 @@ priv fn Menu.section_list(mut menu: Menu, theme: Theme, cells: u64, budget: u64,
     menu.page = end - first
     let index = first
     for row in move menu.items(theme, cells, menu.page, .Some(first), counter) {
-        if index < end && (index == first || menu.group_at(index) != menu.group_at(index - 1)) {
-            let available = menu.list_width(cells)
-            let title = clip(menu.group_at(index), available - 5)
-            let rule = std.text.repeat("─", available - 3 - pi.tui.width(title))
+        if index < end && menu.separator(index, first) {
             menu.headers.push(rows.len())
-            rows.push("  ${theme.paint("muted", title)} ${theme.paint("border", rule)}")
+            if menu.groups == .Space { rows.push("") }
+            else {
+                let available = menu.list_width(cells)
+                let title = clip(menu.group_at(index), available - 5)
+                let rule = std.text.repeat("─", available - 3 - pi.tui.width(title))
+                rows.push("  ${theme.paint("muted", title)} ${theme.paint("border", rule)}")
+            }
         }
         rows.push(move row)
         index += 1
@@ -547,6 +577,53 @@ test "palette descriptions retain their space on a phone and for slash commands"
     assert !plain(menu.items(theme, 38, 2)[1]).contains("Setting")
     assert plain(menu.items(theme, 90, 2)[1]).contains("Setting")
     assert !plain(menu.items(theme, 90, 1)[0]).contains("Command")
+}
+
+test "separated forms and palette sections keep the cursor and pointer on the same row" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    for kind in [MenuGroups.Headings, .Space] {
+        let menu = Menu.new([Choice { key: "$i", title: "Choice $i", group: "Section ${i / 3}" } for i in 0..15])
+        menu.groups = kind
+        for height in 3..14 {
+            for i in 0..menu.visible.len() {
+                menu.selected = i
+                let rows: Vec<str> = []
+                menu.list(theme, 36, height, mut rows, false)
+                assert rows.len() <= height
+                let focus = rows.find_index { row => plain(row).starts_with("› ") } ?? fail pi.problem("No selected row")
+                assert menu.hit(focus) == .Some(i)
+                for header in menu.headers {
+                    assert menu.hit(header).is_none()
+                    assert rows[header].is_empty() == (kind == .Space)
+                }
+            }
+        }
+        menu.restore("choice 12", "12")
+        let matches: Vec<str> = []
+        menu.list(theme, 36, 9, mut matches, false)
+        assert menu.headers.is_empty() && menu.hit(0) == .Some(menu.selected)
+    }
+}
+
+test "palette section jumps wrap and give way to filtered navigation" {
+    provide { SystemDictionary } {
+        let menu = Menu.new([Choice { key: "$i", title: "Item $i", group: "Group ${i / 2}" } for i in 0..6])
+        menu.groups = .Headings
+        menu.palette = true
+        let keys = Bindings.load()
+        for position in [2u64, 4, 0] {
+            let _ = menu.handle(.Key("tab"), keys, 38)
+            assert menu.selected == position
+        }
+        let _ = menu.handle(.Text("?"), keys, 38)
+        assert menu.more && menu.query.text.is_empty()
+        let _ = menu.handle(.Text("?"), keys, 38)
+        let _ = menu.handle(.Text("i"), keys, 38)
+        let _ = menu.handle(.Key("tab"), keys, 38)
+        assert !menu.more && menu.selected == 1
+        let _ = menu.handle(.Text("?"), keys, 38)
+        assert menu.query.text == "i?"
+    }
 }
 
 test "section headers do not take clicks and the focus survives every page boundary" {

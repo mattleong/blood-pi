@@ -128,6 +128,24 @@ class Comparison(Harness):
             tty.wait("Choose pairs")
             self.assertFalse(self.requests)
 
+    def test_phone_change_count_keeps_flip_zoom_and_back_targets(self):
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send(self.command + "\r")
+            tty.wait("Space flip · Esc back")
+            tty.wait("− Fit +")
+            tty.send(click(21, 23))
+            tty.wait("2,048 pixels changed")
+            tty.send(click(37, 23))
+            tty.wait("2×")
+            tty.wait("Space flip · Esc back")
+            tty.send(click(3, 24))
+            tty.wait("Compare  before 1.png")
+            tty.send(click(31, 23))
+            tty.wait("− Fit +")
+            tty.send(click(16, 24))
+            tty.wait_editor(24)
+        self.assertFalse(self.requests)
+
     def test_restored_results_keep_occurrence_order_and_palette_keeps_draft(self):
         def result(data, mime):
             image = dict(type="image", mimeType=mime, data=base64.b64encode(data).decode("ascii"))

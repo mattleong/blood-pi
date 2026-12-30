@@ -116,15 +116,15 @@ Reloading or leaving a session saves completed reports and lists the unfinished 
 
 A finished child can remain available for another message. Its saved status can omit the transient subprocess cleanup notice you see in Cosmic Pi. Stopping an agent also stops its descendants, including any commands still running for them.
 
-In Activity use `o` to open a conversation, `m` to send a message, `e` to rename, `i` to interrupt a run, `u` to resume it or `x` to stop the agent and its descendants. Interrupting one agent leaves its children running. A saved transcript can preserve results, while live workers belong to the running parent.
+In Activity press Enter or `o` on a live agent to open its conversation. Use `l` to inspect it, `m` to send a message, `e` to rename, `i` to interrupt a run, `u` to resume it or `x` to stop the agent and its descendants. Interrupting one agent leaves its children running. A saved transcript can preserve results, while live workers belong to the running parent.
 
 Esc in a conversation returns to Activity or hides a Rex reader pane. The worker keeps running. Ctrl+C clears a nonempty reply. With an empty reply it interrupts an active worker.
 
 ### Edit subagent profiles
 
 - `/subagents profiles` lists the five roles. A star here marks a session override. Open a role directly with `/subagents profiles reviewer` or search for it with Ctrl+R.
-- In the editor, press Enter on **Model** to choose a model. Use `j` and `k` to move, then `h` and `l` or ← and → to adjust effort, context, write intent and OpenAI tier. **Add fallback** starts with a model picker. Tab switches candidates. Use Alt+↑ or Alt+↓ to reorder them.
-- A star in the editor heading marks unsaved changes. Check the destination, then press Ctrl+S or choose the apply or save row to commit the primary and all fallbacks together. Esc backs out without saving a draft. Disable, reset and undo are immediate actions.
+- In the editor, press Enter on **Model** to choose a model. Use `j` and `k` to move, then `h` and `l` or ← and → to adjust effort, context, **Edit & write** and OpenAI tier. Turning off the edit and write tools still permits changes through shell and MCP if available. **Add fallback** starts with a model picker. Tab switches candidates. Use Alt+↑ or Alt+↓ to reorder them.
+- A star in the editor heading marks unsaved changes. Press Ctrl+S or choose the matching **Save** row to save the primary and all fallbacks together. **Session only** keeps the change in this session. A named set updates its saved configuration. Esc backs out without saving a draft. The separate disable, reset and undo actions take effect immediately. You can clear a session override only when one exists.
 - **Save as a set** snapshots all five routes. From the role list, press Tab for saved sets or use `/subagents profiles saved` with an optional filter such as `project Studio`. This list includes global and trusted project sets. Enter edits the highlighted set. Tab opens actions such as preview, copy, rename, change default and delete.
 - Editing a saved role updates its file. You can undo that change while the set stays open. To use the saved routes now, press Tab on the set’s role list and confirm. This replaces the current branch’s route overrides with a snapshot of the set. Returning to configured defaults drops both the snapshot and your session route edits.
 

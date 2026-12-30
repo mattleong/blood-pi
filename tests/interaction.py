@@ -611,7 +611,9 @@ class Interaction(Harness):
             tty.wait("› /palette")
             tty.send("\x12")
             tty.wait("Command palette")
-            tty.send(hover(5, row_of(tty, "/tree", history=True)))
+            # A slash suggestion with the same name can be at a different
+            # height. Wait for the grouped palette to paint its own row.
+            tty.send(hover(5, row_of(tty, "/tree")))
             tty.wait("› /tree")
             tty.send("\x1b")
             tty.wait("› /palette")

@@ -52,6 +52,61 @@ class Recovery(Harness):
             tty.send("\x15")
         self.assertEqual(len(self.requests), 1)
 
+    def test_direct_error_focus_by_key_and_click_preserves_cursor_and_requires_confirmation(self):
+        self.responses = [(429, "rate limit")]
+        hint = "Option+E actions" if sys.platform == "darwin" else "Alt+E actions"
+        with self.terminal("--no-session", columns=104, rows=28) as tty:
+            tty.send("original request\r")
+            tty.wait(hint)
+            tty.send("edit me\x1b[D\x1b[D\x1be")
+            tty.wait("› Retry now")
+            tty.wait("Enter run")
+            self.assertEqual(len(self.requests), 1)
+            tty.send("iwith ")
+            tty.wait(hint)
+            tty.resize(38, 24)
+            row = interaction.row_of(tty, hint)
+            tty.send(interaction.click(22, row))
+            tty.wait("› Retry now")
+            tty.wait("j/k · Enter run")
+            self.assertEqual(len(self.requests), 1)
+            tty.send("\r")
+            tty.wait("Request recovered")
+            tty.wait("Done ✓")
+            tty.send("\x05 again")
+            tty.wait("edit with me again")
+            tty.send("\x15")
+        self.assertEqual(len(self.requests), 2)
+        self.assertNotIn("edit me", str(self.requests[1][2]["messages"]))
+
+    def test_direct_error_binding_tracks_user_keymap_and_disabled_key(self):
+        keys = self.agent / "keybindings.json"
+        keys.write_text(json.dumps({"app.recovery.focus": "ctrl+q", "tui.select.confirm": "ctrl+y"}))
+        self.responses = [(429, "rate limit")]
+        with self.terminal("--no-session", columns=38) as tty:
+            tty.send("check\r")
+            tty.wait("Ctrl+Q actions")
+            tty.send("draft\x1be kept")
+            tty.wait("draft kept")
+            tty.send("\x11")
+            tty.wait("Ctrl+Y run")
+            tty.send("\rj")
+            tty.wait("› Switch model")
+            tty.send("i\x15")
+        self.assertEqual(len(self.requests), 1)
+        keys.write_text(json.dumps({"app.recovery.focus": []}))
+        self.responses = [(429, "rate limit")]
+        with self.terminal("--no-session") as tty:
+            tty.send("check\r")
+            tty.wait("Retry now")
+            self.assertNotIn(b"+E actions", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("draft\x1be kept")
+            tty.wait("draft kept")
+            tty.send(NEXT)
+            tty.wait("› Retry now")
+            tty.send("i\x15")
+        self.assertEqual(len(self.requests), 2)
+
     def test_missing_credentials_restore_the_unsent_prompt(self):
         self.provider({"baseUrl": self.url, "api": "openai-completions", "models": [{"id": "demo"}]})
         with self.terminal("--no-session") as tty:

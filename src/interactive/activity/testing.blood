@@ -154,6 +154,7 @@ test "worker actions survive small live rows while model, task and progress stay
         assert m.pointer.list.len() == 2
         let text = pi.tui.plain(std.text.join(mobile.rows, "\n"))
         assert text.contains("Token audit · codemode") && text.contains("provider/long-model-name")
+        assert text.contains("Task") && text.contains("Access") && text.contains("Recent activity")
         assert text.contains("Review the token cache.") && text.contains("Checking the refresh path.")
         assert !text.contains("→ codemode")
         assert text.contains("Edit and write disabled.") && text.contains("modify files.")
@@ -366,6 +367,80 @@ test "the live widget opens only the displayed agent and never an overflow row" 
     assert rows.len() == 4
     assert painted.agent_at(w, 2) == .Some("worker-2")
     assert painted.agent_at(w, 3).is_none() && painted.agent_at(w, 4).is_none()
+}
+
+test "Activity and the dashboard distinguish opening a conversation from inspecting an agent" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let keys = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":"ctrl+g","tui.select.cancel":"ctrl+t"}"#)?)
+        let worker = example("Audit", .Agent, .Running)
+        worker.actions.push(.{ key: "o", label: "Open" })
+        worker.actions.push(.{ key: "m", label: "Message" })
+        for dashboard in [false, true] {
+            let m = Manager { dashboard, selection: Selection {} }
+            m.update([worker.clone()], .Some(.Agent), true)
+            for columns in [38u64, 104] {
+                let frame = m.frame(theme, .{ columns, rows: 24 }, 0, keys)
+                let screen = pi.tui.plain(std.text.join(frame.rows, "\n"))
+                assert screen.contains("Ctrl+G open") && screen.contains("Ctrl+T back") && screen.contains("? help")
+                assert !screen.contains("Enter open") && !screen.contains("Esc back")
+                if !dashboard { assert screen.contains("l inspect") }
+                assert m.key(.Key("enter"), keys, columns) is .Continue && !m.details
+                assert m.key(.Key("ctrl+g"), keys, columns) is .Invoke(t) && t.id == worker.id && t.action.key == "o"
+                assert m.key(.Text("o"), keys, columns) is .Invoke(t) && t.id == worker.id
+                let _ = m.key(.Text("l"), keys, columns)
+                assert m.details && m.selection.id == worker.id
+                let _ = m.key(.Key("ctrl+t"), keys, columns)
+                assert !m.details && m.selection.id == worker.id
+                if columns == 38 {
+                    assert m.key(.Mouse(.{ button: .Left, x: 31, y: 0 }), keys, columns) is .Close
+                }
+            }
+        }
+    }
+}
+
+test "phone conversations keep one recipient, live status, access and the active shortcuts" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let keys = pi.tui.Bindings.load()
+        let card = pi.agents.ViewCard {
+            id: "Scout", name: "Scout", root: "main", profile: "explorer", cwd: "project", route: "lab/demo",
+            footer: pi.chrome.Footer { model: "demo", provider: "lab", location: "project", read_only: true, effort: .Some(.Low) },
+            state: .Running, tokens: 0, resumable: false, question: "", error: "", activity: "Responding", revision: 1,
+            address: .{ ticket: 1, epoch: 1, question: 0, state: .Running },
+        }
+        for dashboard in [false, true] {
+            let m = Manager { dashboard, selection: Selection {} }
+            m.update([example("Scout", .Agent, .Running), example("Review", .Agent, .Running)], .Some(.Agent), true)
+            let view = pi.agents.Viewer { card: card.clone(), home: "" }
+            view.editor.reset("draft")
+            let body = m.chat_frame(mut view, theme, .{ columns: 38, rows: 24 }, true, keys)
+            let screen = pi.tui.plain(std.text.join(body.rows, "\n"))
+            let heading = pi.tui.plain(body.rows[0])
+            assert heading.contains("● Responding") && heading.contains("Esc back")
+            assert screen.split("Scout").len() == 2 && screen.split("Responding").len() == 2
+            assert screen.contains("Scout › draft") && screen.contains("edit/write off") && screen.contains("demo via lab")
+            assert screen.contains("Enter send") && screen.contains("switch") == dashboard
+            assert !screen.contains("sidebar") && !screen.contains("explorer") && !screen.contains(" · low")
+            assert body.pictures.len() == 1 && body.cursor.y == view.editor_top
+            assert view.card.footer.effort == .Some(.Low)
+            for columns in [24u64, 32, 38, 57, 69, 70, 74, 104] {
+                let frame = m.chat_frame(mut view, theme, .{ columns, rows: 19 }, true, keys)
+                assert frame.rows.len() == 19 && view.editor.text == "draft"
+                for row in frame.rows { assert pi.tui.width(pi.tui.plain(row)) <= columns }
+            }
+            view.card.footer.location = "/work/a-very-long-workspace-that-fills-the-rail"
+            view.card.delivery = .Some(.Queued)
+            for reader in [true, false] {
+                view.card.footer.read_only = reader
+                let receipt = m.chat_frame(mut view, theme, .{ columns: 38, rows: 24 }, true, keys)
+                let text = pi.tui.plain(std.text.join(receipt.rows, "\n"))
+                assert text.contains("Message · Queued") && text.contains(if reader { "edit/write off" } else { "writer" })
+                assert receipt.rows.len() == 24 && receipt.cursor.y == view.editor_top
+            }
+        }
+    }
 }
 
 test "reader pane visibility follows the same agent across resume, never another action or agent" {

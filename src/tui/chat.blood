@@ -26,6 +26,7 @@ pub struct Chat {
     priv items: Vec<Bubble> = [],
     priv tools: Map<str, u64> = Map.new(),
     priv docked: Option<u64> = .None,
+    priv docked_request: str = "",
     priv agent_questions: Vec<QuestionRow> = [],
     priv peers: pi.intercom.Names = pi.intercom.Names.new(),
     priv streaming: Option<u64> = .None,
@@ -80,9 +81,31 @@ pub fn Chat.invalidate(mut chat: Chat, from: u64 = 0) {
     chat.offsets.truncate(start)
 }
 
-/// The form supplies the entire pending question. Keep the receipt in
-/// history and leave concurrent requests and completed calls untouched.
-pub fn Chat.question_dock(mut chat: Chat, call: str) {
+/// An async admission has already returned, and a later turn can reuse
+/// its tool call ID. Match only this request's open receipt or active wait.
+priv fn Bubble.shows_request(item: Bubble, request: str) -> bool {
+    if request.is_empty() { return false }
+    if item.card is .Some(card) && card.native is .Some(box) {
+        let e = box.view()
+        if item.kind == .Success && e.name == "ask_user_async" {
+            return pi.wire.text(e.details, "requestId") == request && pi.wire.text(e.details, "status") == "pending"
+        }
+        return item.kind == .Pending && e.name == "ask_user_async_control" &&
+            pi.wire.text(e.args, "action") == "await" && pi.wire.text(e.args, "requestId") == request
+    }
+    false
+}
+
+/// A form or its preview supplies the pending question. Keep every receipt
+/// in history and leave unrelated requests and completed answers untouched.
+pub fn Chat.question_dock(mut chat: Chat, call: str, request: str = "") {
+    let pending = if call.is_empty() { request } else { "" }
+    if pending != chat.docked_request {
+        let old = std.mem.replace(mut chat.docked_request, pending.clone())
+        if chat.items.find_index({ item => item.shows_request(old) || item.shows_request(pending) }) is .Some(i) {
+            chat.invalidate(i)
+        }
+    }
     let owner: Option<u64> = if call.is_empty() { .None } else { try chat.tools.get(call) }
     if owner == chat.docked { return }
     if chat.docked is .Some(i) { chat.invalidate(i) }
@@ -453,10 +476,11 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
             chat.recovery.issues[index].owner = i
             let selected = chat.recovery.focus == .Some(index)
             let button = chat.recovery.button
-            paint_issue(mut chat.recovery.issues[index], mut chat.rows, theme, gap, room, selected, button)
+            let shortcut = if chat.recovery.latest == .Some(index) { chat.recovery.shortcut } else { "" }
+            paint_issue(mut chat.recovery.issues[index], mut chat.rows, theme, gap, room, selected, button, shortcut)
             continue
         }
-        if item.kind == .Pending && chat.docked == .Some(i) { continue }
+        if item.kind == .Pending && chat.docked == .Some(i) || item.shows_request(chat.docked_request) { continue }
         if item.kind == .Thinking && chat.hide_thinking { continue }
         if i >= group_end && chat.group_tools && !item.group.is_empty() {
             group_end = chat.group_end(i)
@@ -663,4 +687,24 @@ test "question dock suppresses only its own pending call" {
     chat.question_dock("")
     chat.layout(theme, 60)
     assert flat(chat) == before
+}
+
+test "a preview follows the async request across turns without hiding simultaneous activity" {
+    if !pi.plugins.Plan.base().supports(.ToolPreviews) { return }
+    let chat = Chat.new()
+    chat.policy = .Some(pi.previews.Policy {})
+    let theme = Theme.load("minimal", .None, false)?
+    let args = r#"{"questions":[{"key":"q","title":"Branch"}]}"#
+    let data = r#"{"requestId":"first","status":"pending","presentation":"open","delivery":"pending","deliveryId":"one"}"#
+    add_preview(mut chat, "ask_user_async", args, "", false, data)?
+    add_preview(mut chat, "ask_user_async", args.replace("Branch", "Release"), "", false, data.replace("first", "second"))?
+    chat.layout(theme, 80)
+    assert flat(chat).contains("Branch") && flat(chat).contains("Release")
+    chat.question_dock("", "first")
+    let _ = chat.tool("later", "ask_user_async_control", std.json.Value.parse(r#"{"action":"await","requestId":"first"}"#)?)
+    chat.layout(theme, 80)
+    assert !flat(chat).contains("Branch") && !flat(chat).contains("await") && flat(chat).contains("Release")
+    chat.question_dock("")
+    chat.layout(theme, 80)
+    assert flat(chat).contains("Branch") && flat(chat).contains("await") && flat(chat).contains("Release")
 }

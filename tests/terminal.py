@@ -345,7 +345,7 @@ class TerminalTests(Harness):
             tty.wait("Delete session?")
             tty.send("\x1b")
             tty.wait("New name")
-            tty.send("\x04\r")
+            tty.send("\x04j\r")
             tty.wait("No matches")
             tty.send("\x1b")
             tty.wait_editor()

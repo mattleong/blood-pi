@@ -402,7 +402,8 @@ pub fn Editor.row(e: Editor, rows: Vec<Span>) -> u64 {
 }
 
 priv fn Editor.vertical(mut e: Editor, up: bool, cells: u64, page: u64 = 0) {
-    let rows = edit_rows(e, cells)
+    let layout = edit_rows(e, cells)
+    let rows = layout.spans
     let current = e.row(rows)
     if page == 0 && (up && current == 0 || !up && current + 1 == rows.len()) {
         if e.recalled > 0 || up && e.at == 0 { e.recall(up) }
@@ -412,13 +413,15 @@ priv fn Editor.vertical(mut e: Editor, up: bool, cells: u64, page: u64 = 0) {
     let delta = std.num.max(page, 1)
     let index = if up { current - std.num.min(current, delta) } else { std.num.min(rows.len() - 1, current + delta) }
     let source = rows[current]
-    let column = e.snapped ?? edit_column(e.text[source.start..e.at])
+    let indent = edit_indent(layout, source)
+    let column = e.snapped ?? (indent + edit_column(e.text[source.start..e.at]))
     // Rewrapping a short row can put the cursor in the middle again.
-    let preferred = if column >= column_limit(e, source) { e.goal ?? column } else { column }
+    let preferred = if column >= indent + column_limit(e, source) { e.goal ?? column } else { column }
     loop {
         let target = rows[index]
-        let actual = std.num.min(preferred, column_limit(e, target))
-        let at = column_offset(e, target, actual)
+        let inset = edit_indent(layout, target)
+        let actual = std.num.min(preferred, inset + column_limit(e, target))
+        let at = column_offset(e, target, actual - std.num.min(actual, inset))
         if index > current && marker_covering(e, at) is .Some(marker) && marker.start < target.start {
             // A paste can span several visual rows. Skipping its interior
             // prevents Down from returning to the same marker forever.
@@ -428,7 +431,7 @@ priv fn Editor.vertical(mut e: Editor, up: bool, cells: u64, page: u64 = 0) {
         }
         e.locate(at)
         if actual < preferred { e.goal = .Some(preferred) }
-        if e.at < target.start || edit_column(e.text[target.start..e.at]) < actual {
+        if actual < inset || e.at < target.start || inset + edit_column(e.text[target.start..e.at]) < actual {
             e.snapped = .Some(actual)
         }
         return
@@ -523,14 +526,15 @@ pub struct EditorWindow {
 /// Keep the viewport stationary until the caret crosses an edge. Leave
 /// a cell for the caret at exact width, using the right margin if present.
 pub fn Editor.prompt(mut e: Editor, cells: u64, rows: u64, hardware: bool = false) -> EditorWindow {
-    let ranges = edit_rows(e, cells)
+    let layout = edit_rows(e, cells)
+    let ranges = layout.spans
     let current = e.row(ranges)
     let height = std.num.min(std.num.max(1, rows), std.num.max(5, rows * 3 / 10))
     let count = std.num.min(height, ranges.len())
     let above = std.num.min(e.scroll, std.num.min(current, ranges.len() - count))
     if current >= above + count { above = current - count + 1 }
     e.scroll = above
-    let frame = paint_editor(e, ranges, current, above, count, cells + 1, .{ hardware })
+    let frame = paint_editor(e, layout, current, above, count, cells + 1, .{ hardware })
     EditorWindow { frame, above, below: ranges.len() - count - above }
 }
 
@@ -548,19 +552,21 @@ pub fn prompt_border(columns: u64, hidden: u64, top: bool) -> str {
 }
 
 pub fn Editor.render(e: Editor, columns: u64, height: u64, options: EditorOptions = EditorOptions {}) -> Frame {
-    let ranges = edit_rows(e, std.num.max(columns, 2) - 1)
+    let layout = edit_rows(e, std.num.max(columns, 2) - 1, !options.masked)
+    let ranges = layout.spans
     let current = e.row(ranges)
     let count = std.num.min(ranges.len(), std.num.max(height, 1))
     let first = std.num.min(ranges.len() - count, std.num.max(current, count / 2) - count / 2)
-    paint_editor(e, ranges, current, first, count, columns, options)
+    paint_editor(e, layout, current, first, count, columns, options)
 }
 
-priv fn paint_editor(e: Editor, ranges: Vec<Span>, current: u64, first: u64, count: u64, columns: u64, options: EditorOptions) -> Frame {
+priv fn paint_editor(e: Editor, layout: EditRows, current: u64, first: u64, count: u64, columns: u64, options: EditorOptions) -> Frame {
     let EditorOptions { hardware, masked } = options
-    let cursor = Cursor { x: std.text.str_width_range(e.text, ranges[current].start, e.at), y: current - first, hardware }
+    let selected = layout.spans[current]
+    let cursor = Cursor { x: edit_indent(layout, selected) + std.text.str_width_range(e.text, selected.start, e.at), y: current - first, hardware }
     let frame = Frame { cursor }
     for i in first..first + count {
-        let range = ranges[i]
+        let range = layout.spans[i]
         let text = if masked { std.text.repeat("•", std.text.str_width_range(e.text, range.start, range.end)) }
             else { e.text[range.start..range.end].clone() }
         if i == current && !hardware {
@@ -571,6 +577,7 @@ priv fn paint_editor(e: Editor, ranges: Vec<Span>, current: u64, first: u64, cou
                 text = "${text[..at]}$REVERSE${text[at..next]}\x1b[27m${text[next..]}"
             } else if cursor.x < columns { text.push("$REVERSE \x1b[27m") }
         }
+        if edit_indent(layout, range) > 0 { text = "  $text" }
         frame.rows.push(move text)
     }
     frame
@@ -579,9 +586,9 @@ priv fn paint_editor(e: Editor, ranges: Vec<Span>, current: u64, first: u64, cou
 /// A pointer reports terminal columns. Keep graphemes and collapsed pastes
 /// indivisible, even when the draft has scrolled.
 pub fn Editor.point(mut e: Editor, columns: u64, row: u64, x: u64) {
-    let ranges = edit_rows(e, columns)
-    let span = ranges.get(e.scroll + row) ?? return
-    let at = span.start + fit(e.text[span.start..span.end], x)
+    let layout = edit_rows(e, columns)
+    let span = layout.spans.get(e.scroll + row) ?? return
+    let at = span.start + fit(e.text[span.start..span.end], x - std.num.min(x, edit_indent(layout, span)))
     if marker_covering(e, at) is .Some(marker) {
         at = if at - marker.start < marker.end - at { marker.start } else { marker.end }
     }

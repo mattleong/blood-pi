@@ -47,6 +47,7 @@ Type `/` to browse commands. Use Tab to complete the selection. Type `@` followe
 | Ctrl+− | Undo |
 | Ctrl+V | Paste from the system clipboard |
 | Alt+A | Move between the editor and attached images |
+| Alt+E | Focus the latest error’s actions and keep your draft |
 | Alt+O / Alt+X | Open or dismiss an [agent update](cosmic.md#live-agent-updates), or answer a question now or later |
 | Ctrl+X | Copy the latest assistant message |
 | Ctrl+R | Search commands, settings and models |
@@ -121,11 +122,11 @@ Escape interrupts a streaming model response first. If the command is still runn
 
 In searchable pickers, type to filter, use ↑ and ↓ to move, and Page Up or Page Down to move by the visible list height. Home and End move to the first and last item when the filter is empty. Use Ctrl+Home and Ctrl+End while editing a filter. Enter chooses the highlighted item. Esc backs out. See `/hotkeys` for remapped keys.
 
-When a picker shows **Alt+K keys**, press Alt+K (`app.menu.help`) for shortcuts. The filter stays in place and accepts a literal `?`. Esc closes the guide first. In Normal mode, `?` toggles the guide.
+Press `?` in an empty picker or in Normal mode to see the controls. Alt+K (`app.menu.help`) also works while you type. With a filter in progress, `?` is literal. Esc closes the guide before closing the picker.
 
 In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
-Press Ctrl+R (`app.palette`) or type `/palette`. Type a few letters, move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`. On narrow screens the palette shows a description below the selected command. The model picker lists `provider/model` with the selected model’s display name below. In `/resume`, check the project, message count and age below the selected session. Ctrl+P switches that line to the session filename. Selecting a core setting focuses its row in Settings. Search for a subagent role, saved set or plugin setting to open its editor directly. Exact command names come first. For example, `context` selects `/context` and `footer context` finds the footer setting. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The five most recent selections appear first when you open the palette again in this process. Use `/resume` to search saved sessions.
+Press Ctrl+R (`app.palette`) or type `/palette`. Tab jumps to the next section when the search is empty. Recent choices come first, followed by quick access and groups for sessions, agents, tools, settings and models. Typing searches every group. Move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`. On narrow screens the palette shows a description below the selected command. The model picker lists `provider/model` with the selected model’s display name below. In `/resume`, check the project, message count and age below the selected session. Ctrl+P switches that line to the session filename. Selecting a core setting focuses its row in Settings. Search for a subagent role, saved set or plugin setting to open its editor directly. Exact command names come first. For example, `context` selects `/context` and `footer context` finds the footer setting. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The palette remembers up to five selections until you quit. Use `/resume` to search saved sessions.
 
 The palette and inspector can open while a response streams. Commands and setting or model changes selected through the palette wait for the turn to finish. The inspector opens immediately.
 
@@ -174,7 +175,9 @@ In the command palette and searchable lists, Alt+N switches between typing and n
 
 A live failure adds controls next to the affected request. Amber marks a recoverable problem and red calls for intervention. You can keep typing. Successful recovery leaves a short green confirmation. Reopening a saved session shows the original record without reactivating old actions.
 
-Click a control in fullscreen, or press Alt+N followed by `[e` for the most recent error. In regular mode Alt+N focuses a live error directly. Use `h` and `l` for actions in a row or `j` and `k` for stacked actions. Enter runs the highlighted action. Ctrl+U and Ctrl+D scroll half a page in either layout. With actions in a row, `j` and `k` scroll one line. Use `d` to toggle details, `y` to copy diagnostics and Esc to return to your draft. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
+Press Alt+E (`app.recovery.focus`) to focus the latest live error without running an action. In fullscreen, clicking the **Alt+E actions** hint also moves focus. Clicking a specific action runs it. If Alt+E already has a custom binding, assign another key to `app.recovery.focus`. In Normal mode use `[e` and `]e` to move between errors. In regular mode Alt+N also focuses the latest error.
+
+Use `h` and `l` for actions in a row or `j` and `k` for stacked actions. Enter runs the highlighted action. Ctrl+U and Ctrl+D scroll half a page in either layout. With actions in a row, `j` and `k` scroll one line. Use `d` to toggle details, `y` to copy diagnostics and Esc to return to your draft. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
 
 - **Provider requests** show the automatic retry countdown in the working row. Cancel the wait, switch models, or retry once automatic attempts stop. Signing in leaves retry under your control. A request that never passed the credential check stays in the editor.
 - **Tools** let you inspect failures and expand the recorded output. Blood pi offers **Rerun** only for recognized test commands such as `pnpm test` and `cargo test`. Confirm before running the command in the current workspace. Actions that need an idle agent wait for the turn to finish.
@@ -227,7 +230,7 @@ Use `/name` to label the current session and `/session` to see token usage and c
 
 **Switch with a draft open.** Press Ctrl+R in the editor and choose `/resume` or `/new`. In Resume, `●` marks the current session and `✎` marks a session with an unsent draft. When you return to the same saved session, bpi restores its draft, cursor, pasted text and attachments. Each running instance can hold up to 16 inactive drafts totaling 128 MiB. If the current session has no saved file or the limit would be exceeded, send or clear the draft first. `/restart` carries drafts forward. Exiting normally discards them.
 
-**Delete a session.** Press Ctrl+D in the Resume filter and check the session name and workspace. The confirmation warns if deleting would discard a draft. If `trash` is unavailable, keeping the session is the default and the delete option is permanent. If `trash` fails, bpi leaves the session in place.
+**Delete a session.** Press Ctrl+D in the Resume filter and check the session name and workspace. **Cancel** is selected first. Choose **Move to Trash** with `j`, Down or a click, then press Enter. If `trash` is unavailable, the action reads **Delete permanently**. The confirmation warns when deleting will discard a draft. If `trash` fails, bpi keeps the session and draft.
 
 If the stored working directory has disappeared, choose Continue to work in your current folder with the same session. The original directory remains in its header, so you get the same choice next time. Fork starts a new session in the current directory and preserves the old file. Cancel keeps your current session open.
 

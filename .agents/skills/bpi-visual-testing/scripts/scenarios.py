@@ -167,7 +167,7 @@ def agents(t):
 def recovery(t):
     t.wait("Retry now")
     t.send(DRAFT)
-    t.wait("timeout.")
+    t.snap("available", "timeout.")
     t.send("\x1bn]e")
     vertical = t.cols < 48
     t.snap("error", "j/k" if vertical else "h/l")
@@ -391,7 +391,7 @@ def run_scenario(t, h):
         t.wait("Scout · Finding", absent=True)
         h.scripts = [("ask_user", request(question(title="Refresh", prompt="Should we share a single retry?"), askedBy="Scout"))]
         send_line(t, "Confirm the retry policy.")
-        t.wait("Needs input")
+        t.wait("Scout asks")
         t.send(DRAFT)
         t.snap("question", "timeout.", pictures=None)
         return

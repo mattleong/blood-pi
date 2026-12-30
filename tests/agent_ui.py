@@ -36,6 +36,7 @@ class Activity(Tree):
             tty.resize(38, 24)
             tty.wait("▾ 2/2")
             tty.wait("Esc back")
+            tty.wait("events/s")
             tty.resize(104, 28)
             tty.wait("Agents  2/2")
             tty.send("\r")
@@ -44,6 +45,10 @@ class Activity(Tree):
             tty.send(click(6, 2))
             tty.wait("main draft")
             tty.send("i")
+            # A finishing parent turn can repaint the disclosure while
+            # Normal mode still owns a row. Read the editor's redraw
+            # before using the new disclosure's screen coordinates.
+            tty.wait("main draft")
             tty.wait("▸ lanes")
             tty.send(click(102, row_of(tty, "▸ lanes", history=True)))
             header = row_of(tty, "Agents  1/2")
@@ -66,7 +71,7 @@ class Activity(Tree):
             tty.wait("waiting for reply")
             tty.send("hold")
             tty.wait("hold")
-            tty.send(click(38, row_of(tty, "▸", history=True)))
+            tty.send(click(38, row_of(tty, "▸ lanes", history=True)))
             tty.wait("Ctrl+Y open")
             tty.wait("Ctrl+T back")
             tty.wait("needs reply")
@@ -617,7 +622,10 @@ class Activity(Tree):
             tty.wait("Edit and write disabled.")
             tty.wait("modify files.")
             self.assertNotIn(b"Writing", terminal.CONTROL.sub(b"", tty.log))
-            tty.send("\r")
+            tty.wait("Enter open")
+            tty.wait("l inspect")
+            tty.wait("Esc back")
+            tty.send("l")
             tty.wait("Read-only")
             tty.wait("Recent activity")
             tty.resize(104, 28)
@@ -676,6 +684,44 @@ class Activity(Tree):
             tty.wait("completed")
             self.assertIn("Parent reply: trunk", content(self.children[-1]))
             tty.send("q")
+
+    def test_phone_activity_open_inspect_and_back_preserve_the_same_agent_draft(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({
+            "tui.select.confirm": "ctrl+g", "tui.select.cancel": "ctrl+t",
+        }))
+        self.scripts = [start(launch(name="Scout"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which branch?"}), None]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("start\r")
+            tty.wait("Which branch?")
+            tty.send("/activity\r")
+            tty.wait("Ctrl+G open")
+            tty.wait("Ctrl+T back")
+            tty.wait("l inspect")
+            tty.send("l")
+            tty.wait("Question for parent")
+            tty.send("\x07")
+            tty.wait("Enter reply")
+            tty.wait("Scout › ")
+            tty.wait("Ctrl+T back")
+            tty.send("trnk")
+            tty.wait("trnk")
+            tty.send("\x1b[D\x1b[D" + click(34, 1))
+            tty.wait("Question for parent")
+            tty.send("\x14")
+            tty.wait("l inspect")
+            tty.send("o")
+            tty.wait("trnk")
+            tty.send("u")
+            tty.wait("trunk")
+            self.assertEqual(len(self.children), 1)
+            tty.send("\r")
+            tty.wait("completed")
+            self.assertIn("Parent reply: trunk", content(self.children[-1]))
+            tty.send("\x14")
+            tty.wait("Ctrl+G open")
+            tty.send(click(34, 1))
+            tty.wait_editor(24)
 
     def test_quick_message_requires_fresh_consent_after_completion_and_back(self):
         (self.agent / "keybindings.json").write_text(json.dumps({

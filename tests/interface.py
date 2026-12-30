@@ -11,6 +11,24 @@ from preview_cosmic_reference import fixture, nested_calls, remote_calls, sample
 class Interface(Harness):
     terminal = terminal.TerminalTests.terminal
 
+    def test_phone_palette_groups_are_navigation_not_search_filters(self):
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("kept draft\x12")
+            tty.wait("Search commands, settings, models")
+            tty.wait("Quick access")
+            tty.wait("Tab section")
+            tty.send("\t")
+            tty.wait("Sessions")
+            tty.send("?")
+            tty.wait("Esc back")
+            tty.send("?group tool")
+            tty.wait("Group tool calls")
+            tty.send("\x1b")
+            tty.wait("kept draft")
+            tty.send("\x03")
+            tty.wait_editor(24)
+            self.assertFalse(self.requests)
+
     def serve_model(self, peer, request):
         peer.send_response(200)
         peer.send_header("Content-Type", "text/event-stream")
