@@ -1,7 +1,6 @@
 """Session selector sorting, aliases, progressive loading and scope retention."""
 import json
 import os
-import sys
 import time
 import unittest
 
@@ -205,7 +204,7 @@ class Selector(Harness):
             tty.wait("No sessions found")
             tty.wait("Tab scope")
             tty.wait("Esc close")
-            tty.wait("Option+K keys" if sys.platform == "darwin" else "Alt+K keys")
+            tty.wait("? more")
             self.assertNotIn(b"Enter open", terminal.CONTROL.sub(b"", tty.log))
             tty.send("\r\x1bk")
             tty.wait("Ctrl+P paths")

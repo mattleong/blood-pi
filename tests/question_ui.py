@@ -10,6 +10,7 @@ import time
 import unittest
 
 import terminal
+from interaction import click, row_of
 from questionnaires import question, request, asynchronous
 from subagents import Tree, content, tools
 
@@ -24,6 +25,41 @@ def followup(action):
 
 class QuestionUI(Tree):
     terminal = terminal.TerminalTests.terminal
+
+    def test_description_and_gap_clicks_after_resize_and_hide(self):
+        retry = question(key="retry", title="Retry policy", prompt="Which failures should we retry?", choices=[
+            dict(value="transient", label="Transient errors", description="Retry timeouts and 5xx responses."),
+            dict(value="network", label="Network errors only", description="Stop on any HTTP response."),
+            dict(value="never", label="Never retry", description="Return the first error to the caller."),
+        ])
+        self.scripts = [("ask_user", request(retry))]
+        with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
+            tty.send("choose\r")
+            tty.wait("j/k move · Enter submit · b hide · Esc cancel · ? more")
+            first = row_of(tty, "Retry timeouts")
+            second = row_of(tty, "Network errors only")
+            self.assertEqual(second, first + 2)
+            tty.send("j")
+            tty.wait("› 2. Network errors only")
+            tty.send("k")
+            tty.wait("› 1. Transient errors")
+            tty.send("b")
+            tty.wait("/ask-user to resume")
+            tty.send("/ask-user\r")
+            tty.wait("› 1. Transient errors")
+            tty.resize(38, 24)
+            tty.wait("b hide · Esc cancel · ? more")
+            y = row_of(tty, "caller.")
+            self.assertEqual(row_of(tty, "Write a custom answer"), y + 2)
+            self.assertEqual(row_of(tty, "Never retry"), row_of(tty, "Stop on any HTTP response.") + 2)
+            tty.send(click(8, y))
+            tty.wait("› 3. Never retry")
+            self.assertEqual(len(self.roots), 1)
+            # A blank separator has no target. Confirm must still use the
+            # answer focused by clicking the wrapped description above it.
+            tty.send(click(8, y + 1) + "\r")
+            tty.wait("Done ✓")
+            self.assertIn("never (Never retry)", content(self.roots[-1]))
 
     def test_rex_status_question_and_unblock(self):
         self.scripts = [("ask_user", request())]
@@ -97,10 +133,13 @@ class QuestionUI(Tree):
         with self.terminal("--no-session", "--approve") as tty:
             tty.send("start\r")
             tty.wait("Write subject")
+            tty.wait("1 queued")
             tty.send("Important draft")
             tty.wait("Important draft")
             tty.send("\x1b")
             tty.wait("Resume answer")
+            tty.send("?")
+            tty.wait("b hide, then /activity for queue")
             tty.send("b")
             tty.wait("/ask-user to resume")
             tty.send("/activity\r")
@@ -285,7 +324,9 @@ class QuestionUI(Tree):
         with self.terminal("--approve") as tty:
             tty.send("start\r")
             tty.wait("Which branch?")
-            self.assertTrue(arrived.wait(2), "the next request was blocked on user input")
+            # The preview can exceed a macOS PTY buffer. Drain rendering
+            # like a terminal, without sending an answer or extending the wait.
+            tty.until(arrived.is_set, "next request before answering", timeout=2)
             self.assertIn("ask_user_async_control", tools(self.roots[0]))
             self.assertIn("delivery status pending", content(self.roots[1]))
             tty.send("1")
@@ -311,7 +352,7 @@ class QuestionUI(Tree):
         with self.terminal("--no-session", "--approve") as tty:
             tty.send("start\r")
             tty.wait("Which branch?")
-            self.assertTrue(arrived.wait(2))
+            tty.until(arrived.is_set, "next request before interrupt", timeout=2)
             tty.send("b")
             tty.wait("/ask-user to resume")
             tty.send("\x1b")

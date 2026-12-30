@@ -58,6 +58,8 @@ pub struct Menu {
     priv list_end: u64 = 0,
     priv list_first: u64 = 0,
     priv headers: Vec<u64> = [],
+    /// Descriptions in a short mobile search belong to the preceding result.
+    priv continuations: Vec<u64> = [],
     /// The All page keeps the frequent fields first, then groups by section.
     pub quick_count: Option<u64> = .None,
     pub groups: MenuGroups = .None,
@@ -182,11 +184,11 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         if event.button == .Down { menu.step(1) }
         return .Pending
     }
-    // In an empty picker the same help gesture works in either mode.
-    // Once a query has started, punctuation belongs to the query.
     if menu.more && action == "cancel" { menu.more = false; return .Pending }
-    if menu.searchable && (keys.matches("app.menu.help", name) ||
-        name == "?" && (menu.browsing() || menu.query.text.is_empty() && !menu.search_active)) {
+    // The same gesture opens the guide throughout the picker. Pasted
+    // punctuation is text. A typed \? inserts a literal question mark.
+    let escaped = name == "?" && !menu.browsing() && menu.query.at > 0 && menu.query.text.byte(menu.query.at - 1) == '\\'
+    if menu.searchable && !escaped && (keys.matches("app.menu.help", name) || name == "?" && action.is_empty()) {
         menu.more = !menu.more
         menu.prefix = false
         return .Pending
@@ -305,7 +307,8 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
                 menu.search_active = true
             }
             let before = menu.query.text.clone()
-            if menu.searchable && menu.query.handle(input, keys, columns) {
+            if escaped && menu.searchable { menu.query.replace(menu.query.at - 1, menu.query.at, "?") }
+            if menu.searchable && (escaped || menu.query.handle(input, keys, columns)) {
                 if menu.query.text == before { return .Pending }
                 let pattern = menu.query.text.clone()
                 if menu.tree {
@@ -340,11 +343,30 @@ pub fn Menu.list(mut menu: Menu, theme: Theme, width: u64, count: u64, mut rows:
     menu.list_top = rows.len()
     menu.list_end = width + 2
     menu.headers.clear()
+    menu.continuations.clear()
     menu.list_first = menu.start(count)
     menu.page = if width < 4 { 0 } else { count }
     if (menu.quick_count.is_some() || menu.groups != .None) && menu.query.text.is_empty() &&
         width >= 12 && count >= 3 && !menu.visible.is_empty() {
         menu.section_list(theme, width, count, mut rows, counter)
+    } else if menu.palette && menu.compact_list(width) && width >= 22 && !menu.query.text.is_empty() &&
+        !menu.visible.is_empty() && menu.visible.len() <= count / 2 {
+        // A filtered list often has only a few hits. Use its spare rows
+        // to explain each one, keeping the first hit and query stationary.
+        let n = menu.visible.len()
+        let spaced = 3 * n <= count + 1
+        let spare = count - 2 * n - if spaced { n - 1 } else { 0 }
+        let index: u64 = 0
+        for row in move menu.items(theme, width, count, .None, false) {
+            if spaced && index > 0 { menu.headers.push(rows.len()); rows.push("") }
+            rows.push(move row)
+            let start = rows.len()
+            let limit: u64 = if spare > 0 { 2 } else { 1 }
+            detail_lines(theme, menu.choices[menu.visible[index]].detail, width, limit, mut rows)
+            if rows.len() > start + 1 { spare -= 1 }
+            for y in start..rows.len() { menu.continuations.push(y) }
+            index += 1
+        }
     } else { rows.append_move(menu.items(theme, width, count, .None, counter)) }
 }
 
@@ -414,6 +436,10 @@ pub fn Menu.hit(menu: Menu, y: u64) -> Option<u64> {
     for header in menu.headers {
         if y == header { return .None }
         if y > header { index -= 1 }
+    }
+    for detail in menu.continuations {
+        if y < detail { break }
+        index -= 1
     }
     if index < menu.visible.len() { .Some(index) } else { .None }
 }
@@ -622,7 +648,14 @@ test "palette section jumps wrap and give way to filtered navigation" {
         let _ = menu.handle(.Key("tab"), keys, 38)
         assert !menu.more && menu.selected == 1
         let _ = menu.handle(.Text("?"), keys, 38)
-        assert menu.query.text == "i?"
+        assert menu.more && menu.query.text == "i"
+        let _ = menu.handle(.Key("escape"), keys, 38)
+        assert !menu.more && menu.query.text == "i" && menu.selected == 1
+        let _ = menu.handle(.Text("\\"), keys, 38)
+        let _ = menu.handle(.Text("?"), keys, 38)
+        assert !menu.more && menu.query.text == "i?"
+        let _ = menu.handle(.Paste("?"), keys, 38)
+        assert !menu.more && menu.query.text == "i??"
     }
 }
 

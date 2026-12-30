@@ -122,7 +122,7 @@ class AgentVisual(subagents.Tree):
             expected = json.dumps("Parent reply: draft\n> " + text + "\ntrunk", ensure_ascii=False)
             self.assertIn(expected[1:-1], subagents.content(self.children[-1]))
             tty.send("\x1b")
-            tty.wait("Activity")
+            tty.wait("Agents")
             tty.send("q")
             tty.wait("Done ✓")
 

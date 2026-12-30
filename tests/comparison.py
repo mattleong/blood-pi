@@ -1,5 +1,6 @@
 """Drive the native flipbook with a private terminal, local files and restored tools."""
 import base64
+import json
 import re
 
 import attachments
@@ -55,7 +56,7 @@ class Comparison(Harness):
             # transparent. The origin moves even when no upload is needed.
             tty.wait("x 10  y 8")
             tty.send("d")
-            tty.wait("Changes")
+            tty.wait("Diff [✓]")
             tty.send("0")
             tty.wait("Fit")
             tty.wait("\x1b_Ga=p")
@@ -135,8 +136,10 @@ class Comparison(Harness):
             tty.wait("− Fit +")
             tty.send(click(21, 23))
             tty.wait("2,048 pixels changed")
+            tty.wait("d Diff [✓]")
             tty.send(click(37, 23))
             tty.wait("2×")
+            tty.wait("pan")
             tty.wait("Space flip · Esc back")
             tty.send(click(3, 24))
             tty.wait("Compare  before 1.png")
@@ -144,6 +147,24 @@ class Comparison(Harness):
             tty.wait("− Fit +")
             tty.send(click(16, 24))
             tty.wait_editor(24)
+        self.assertFalse(self.requests)
+
+    def test_remapped_back_and_emergency_escape_including_small_windows(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"tui.select.cancel": "ctrl+t"}))
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            for action in ("\x14", "\x1b", click(23, 24)):
+                tty.send(self.command + "\r")
+                tty.wait("Space flip · Ctrl+T back")
+                if action == "\x14":
+                    tty.resize(12, 4)
+                    tty.wait("Resize")
+                    tty.wait("Ctrl+T back")
+                    tty.resize(38, 24)
+                    tty.wait("Ctrl+T back")
+                    tty.send("+")
+                    tty.wait("Ctrl+T back · HJKL pan")
+                tty.send(action)
+                tty.wait_editor(24)
         self.assertFalse(self.requests)
 
     def test_restored_results_keep_occurrence_order_and_palette_keeps_draft(self):

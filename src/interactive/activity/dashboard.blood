@@ -20,13 +20,17 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     let pane = m.chat_size(size)
     let width = size.columns - pane.columns
     let compact = pane.columns < SPLIT_AT && !view.quick
-    let prefix = if width > 0 || !m.dashboard || compact { "" } else if view.quick && m.single { "› " } else { "› Agents  │  " }
+    let prefix = if width > 0 || !m.dashboard { "" } else if m.single { "› " } else { "› Agents  │  " }
+    let name = if view.card.name.is_empty() { "Agent" } else { pi.tui.line(view.card.name) }
     let path = if view.quick { view.quick_title() }
-        else if compact && m.single { if m.dashboard { "› Agents" } else { "Activity" } }
-        else if m.tree.index.get_view(view.card.id) is .Some(i) { trail(m, i) } else { view.card.name.clone() }
+        else if !m.single && m.tree.index.get_view(view.card.id) is .Some(i) { trail(m, i) } else { name.clone() }
     let back = if view.quick { "" } else { keys.hint("tui.select.cancel", "back") }
     let spare = remaining(pane.columns, pi.tui.width(back) + 2)
-    let heading = if compact || view.quick || pi.tui.width(path) + pi.tui.width(prefix) + 1 <= spare { path } else { pi.tui.line(view.card.name) }
+    // Leave a stable slot for the current activity. The prompt still
+    // identifies the recipient while the user is editing a draft.
+    let available = remaining(spare, pi.tui.width(prefix) + 1)
+    let limit = if compact && available >= 21 { available - 14 } else { std.num.max(1, available) }
+    let heading = if view.quick || pi.tui.width(path) <= limit { path } else { shortened(name, limit) }
     let waiting = if view.card.state == .WaitingForParent && m.tree.index.get_view(view.card.id) is .Some(i) {
         m.waiting_on(m.tree.items[i])
     } else { "" }
@@ -253,16 +257,19 @@ priv fn dashboard_actions(m: Manager, keys: pi.tui.Bindings, cells: u64, list: b
     let labels: Vec<str> = []
     let inspect = m.inspect()
     if m.details {
-        labels.push(m.back_hint(keys))
-        if m.has_chat() { labels.push(keys.hint("tui.select.confirm", "open")) }
-    }
-    else if inspect is .Some(i) {
+        if m.has_chat() { labels.push(keys.hint("tui.select.confirm", "chat")) }
+        if m.max_scroll > 0 { labels.push("j/k scroll") }
+    } else if inspect is .Some(i) {
         let row = m.tree.items[i]
-        labels.push(keys.hint("tui.select.confirm", if row.kind == .Question { "inspect" } else { "open" }))
+        let action = if m.has_chat() { "chat" } else if row.kind == .Question { "details" } else { "open" }
+        labels.push(keys.hint("tui.select.confirm", action))
     } else if !m.tree.rows.is_empty() {
         labels.push(keys.hint("tui.select.confirm", if m.tree.rows[m.current].section == .Session { "inspect" } else { "main" }))
     }
-    if !list && !m.details { labels.push(m.back_hint(keys)) }
+    if !list && pi.tui.width(m.back_hint(keys)) + 12 > cells { labels.push(m.back_hint(keys)) }
+    if !m.details && m.has_chat() && (!list || cells >= 48) {
+        labels.push(if m.tree.rows[m.current].folded { "l expand" } else { "l details" })
+    }
     if inspect is .Some(i) {
         let item = m.tree.items[i]
         let order: Vec<str> = if item.kind == .Session { ["m", "R"] }
@@ -282,7 +289,9 @@ priv fn dashboard_actions(m: Manager, keys: pi.tui.Bindings, cells: u64, list: b
             if cells >= 80 && item.actions.any({ a => a.key == "i" }) { labels.push("i interrupt") }
         }
     }
-    if list && inspect.is_some() { labels.push(if m.tree.rows[m.current].folded { "l expand" } else { "l inspect" }) }
+    if list && inspect.is_some() && (!m.has_chat() || cells < 48) {
+        labels.push(if m.tree.rows[m.current].folded { "l expand" } else { "l details" })
+    }
     std.text.join([key.clone() for key in labels if !key.is_empty()], " · ")
 }
 
@@ -327,10 +336,14 @@ pub fn Manager.agent_preview(m: Manager, theme: pi.tui.Theme, cells: u64, now: u
             next += 1
         }
     }
-    let profile = if item.kind == .Agent { item.access_line(room) } else { shortened(pi.tui.line(item.route), room) }
-    rows[next] = theme.paint("muted", "  $profile")
-    next += 1
-    if !item.model.is_empty() && next + 3 < rows.len() {
+    let identity: Vec<str> = if item.kind == .Agent { item.identity_rows(room) } else { [shortened(pi.tui.line(item.route), room)] }
+    for line in identity {
+        if !line.is_empty() && next + 2 < rows.len() {
+            rows[next] = theme.paint("muted", "  $line")
+            next += 1
+        }
+    }
+    if item.kind != .Agent && !item.model.is_empty() && next + 3 < rows.len() {
         let model = shortened(pi.tui.line(item.model), room)
         let effort = " · ${pi.tui.line(item.extra)}"
         if !item.extra.is_empty() && pi.tui.width(model) + pi.tui.width(effort) <= room { model.push(effort) }
@@ -350,10 +363,9 @@ pub fn Manager.agent_preview(m: Manager, theme: pi.tui.Theme, cells: u64, now: u
         rows[next] = theme.paint("muted", "  ${pi.tui.BOLD}Task")
     }
     let at = preview_lines(theme, text, room, next + 1, mut rows) + 1
-    if item.kind == .Agent && item.access == "read-only" {
-        // This is a tool policy, not a filesystem sandbox. Keep the
-        // qualification together, with room for live work when present.
-        let caveat = "Edit and write disabled.\nShell or MCP may modify files."
+    if item.kind == .Agent && !item.access.is_empty() {
+        // Keep the qualification together, with room for live work when present.
+        let caveat = access_note(item.access)
         let lines = pi.tui.wrap_ranges(caveat, room)
         let keep: u64 = if working { 2 } else { 0 }
         if at + lines.len() + keep <= rows.len() {
@@ -413,7 +425,7 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
     let cells = size.columns - width - 2
     let toggle = if width == 0 { "› Agents  │  " } else { "" }
     let remote = m.current < m.tree.rows.len() && m.tree.rows[m.current].section == .Session
-    let heading = if remote { "${toggle}Intercom" } else { "${toggle}Activity" }
+    let heading = if remote { "${toggle}Intercom" } else if width == 0 { "› Agents" } else { "Agents" }
     if !m.filter.text.is_empty() { heading.push(" · ${m.tree.matches} matches · /${pi.tui.line(m.filter.text)}") }
     else if !m.selection.focus.is_empty() { heading.push(" · focused") }
     else if m.details { heading.push(" · details") }
@@ -423,7 +435,13 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
     else if !remote && !m.tree.rows.is_empty() && m.tree.rows[0].counts.running > 0 {
         heading.push(" · ${m.tree.rows[0].counts.running} running")
     }
-    rows.push(theme.paint("muted", " ${pi.tui.clip(heading, cells)}"))
+    let back = m.back_hint(keys)
+    let back_cells = pi.tui.width(back)
+    let show_back = !back.is_empty() && back_cells + 12 <= cells
+    let room = if show_back { cells - back_cells } else { cells }
+    let title = theme.paint("muted", " ${pi.tui.clip(heading, room - 1)}")
+    if show_back { title = "${contained(title, room + 1)}${theme.shortcuts(back, back_cells)}" }
+    rows.push(move title)
     let footer: Vec<str> = []
     if m.pending.is_some() {
         for row in move m.confirmation(theme, size.columns, cells, height - 3) { footer.push(" $row") }
@@ -445,6 +463,7 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
     let space = remaining(height, footer.len() + 2 + editor.rows.len() + if quoted { 1 } else { 0 })
     m.page = space
     m.pointer = PaneMap { detail_x: width, detail_y: 1, detail_width: cells + 2, detail_height: space }
+    if show_back { m.pointer.back_at = .Some(width + room + 1) }
     let preview: Vec<str> = if m.tree.rows.is_empty() {
         [if m.filter.text.is_empty() { "No subagents in this session." } else { "No matches. Press Esc to clear the filter." }]
     } else { detail_rows(m, theme, cells, now) }

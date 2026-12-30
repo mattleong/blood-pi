@@ -4,6 +4,7 @@ import contextlib
 import http.server
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -113,6 +114,17 @@ class AuthTests(Harness):
             tty.send("usual prompt\r")
             tty.wait("Done ✓")
         self.assertNotIn("ABC-123", json.dumps(self.requests))
+
+    def test_occupied_callback_suggests_an_available_signin_route(self):
+        browser, copied = mock_signin(self)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 53692))
+            listener.listen()
+            with self.login("anthropic", status=1) as tty:
+                tty.wait("Cannot open local sign-in port 53692")
+                tty.wait("bpi auth login anthropic --no-browser")
+            self.assertFalse(browser.exists() or copied.exists() or self.path.exists())
+            self.assertFalse(self.requests)
 
     def test_login_copy_preserves_masked_editor_and_escape_releases_callback(self):
         browser, copied = mock_signin(self)

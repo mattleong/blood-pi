@@ -29,13 +29,13 @@ class Keybindings(Harness):
         self.path.write_text(json.dumps({"app.menu.help": "ctrl+y", "app.navigation": "ctrl+q"}))
         with self.terminal("--no-session", columns=104, rows=28) as tty:
             tty.send("\x12")
-            tty.wait("Ctrl+Y keys")
+            tty.wait("Ctrl+Y more")
             tty.send("\x19")
             tty.wait("Ctrl+Q normal")
             tty.wait("Esc back")
             self.assertNotIn(b"j/k move", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")
-            tty.wait("Ctrl+Y keys")
+            tty.wait("Ctrl+Y more")
             tty.send("\x11?")
             tty.wait("gg/G first/last")
             tty.send("?/theme")
@@ -79,7 +79,7 @@ class Keybindings(Harness):
             tty.wait("Ctrl+Q")
             tty.wait("Unbound")
             tty.send("\x11")
-            tty.wait("demo-alpha [lab]")
+            tty.wait("demo-alpha via lab")
             tty.send("\x03")
 
     def test_invalid_file_warning_recovers_after_reload(self):

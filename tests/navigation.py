@@ -324,9 +324,10 @@ class NormalNavigation(Harness):
         ] + [("bash", {"command": "pwd"}, "hidden working directory")])
         with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="End of items") as tty:
             tty.send("draft\x1bn?")
-            for hint in ("h/l prompts", "[e ]e errors", "gg/G ends", "J/K tools", "Enter toggle",
-                         "Ctrl+O all", "Ctrl+U/D half page", "Ctrl+B/F page"):
+            for hint in ("Move   j/k line", "h/l turn", "gg/G ends", "Text   v select/quote", "s jump",
+                         "Tools  J/K", "Enter toggle", "Ctrl+O all", "Pages  Ctrl+U/D half", "Ctrl+B/F full"):
                 tty.wait(hint)
+            self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")
             tty.wait("j/k scroll")
             tty.send("J\r")

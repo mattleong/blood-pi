@@ -305,4 +305,13 @@ class DialogReference(unittest.TestCase):
                         hint = hint.replace(" Choose", " select")
                         hint = hint.replace("Esc Cancel", "Esc back" if reference[-1].endswith("? Less") else "Esc cancel")
                         hints.append(hint)
+                    # The native guide also shows the motion and hide keys
+                    # between edits. Keep the exact reference actions and
+                    # order, including the two groups on narrow terminals.
+                    if reference[-1].endswith("? More"):
+                        self.assertEqual(len(hints), 1)
+                        actions, closing = hints[0].split(" · Esc cancel")
+                        primary = "j/k move · " + actions
+                        secondary = "b hide · Esc cancel" + closing
+                        hints = [primary, secondary] if width == 57 else [primary + " · " + secondary]
                     self.assertEqual(hints, row[start:])

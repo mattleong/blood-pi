@@ -19,7 +19,7 @@ class ContextInspector(Harness):
             self.assertNotIn(b"/compact", tty.log[tty.start:])
             tty.send("qhello\r")
             tty.wait("Done ✓")
-            tty.wait("↑100")
+            tty.wait("100 in")
             tty.send("unfinished\x12")
             tty.wait("Command palette")
             tty.send("context\r")

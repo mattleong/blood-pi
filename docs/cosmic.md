@@ -27,7 +27,7 @@ In fullscreen, click a row to focus it. Scroll over the list to move between ite
 
 Each profile has a stable two-cell avatar beside the agent's name in the sidebar, live activity, updates and the recipient prompt. Kitty graphics show pixel characters. Other terminals use text silhouettes. The primary conversation keeps its plain `›`.
 
-In fullscreen, click the disclosure on the working row or on the first live agent. From the editor, press Alt+N then `a`. Each lane shows the current work and, when space permits, the model, elapsed time and recent activity. The trace reads from left to right. Each cell represents one second of model and tool events, up to eight seconds on a wide terminal or five on a phone. A dot means a quiet second. The bars measure activity, never an estimated percentage complete.
+In fullscreen, click **▸ Agents** on the working row or on the first live agent. From the editor, press Alt+N then `a`. Each lane shows the current work and, when space permits, the model, elapsed time and recent activity. The trace reads from left to right. Each cell represents one second of model and tool events, up to eight seconds on a wide terminal or five on a phone. A dot means a quiet second. The bars measure activity, never an estimated percentage complete.
 
 Use `j`/`k` or the wheel to move. Press Enter or click a lane to open that agent. Press `a`, Esc or `q` to collapse the lanes, or `i` to edit your draft.
 
@@ -37,11 +37,11 @@ A locally routed questionnaire from a named subagent takes priority and stays vi
 
 ### Work with a subagent
 
-Open `/subagents` for the agent tree and inspector. A single line shows each agent’s name, status and nesting. A question mark marks a questionnaire or an agent waiting on its parent. The inspector identifies who needs to answer. The dashboard includes questionnaires attached to agents. Use `/activity` for the full list of questions and background tasks.
+Open `/subagents` for the Agents dashboard. Press `l` for details, or Enter to chat. The edit/write label reports whether the two file tools are enabled. Shell and MCP tools can still modify files if available. A single line shows each agent’s name, status and nesting. A question mark marks a questionnaire or an agent waiting on its parent. The inspector identifies who needs to answer. The dashboard includes questionnaires attached to agents. Use `/activity` for the full list of questions and background tasks.
 
 | Key | In the dashboard |
 |---|---|
-| ↑ ↓ | Select an agent and preview its assignment, recent activity and results |
+| ↑ ↓ or j k | Select an agent and preview its assignment, recent activity and results |
 | Enter or o | Open the selected agent’s live conversation |
 | t | Toggle technical details, including the workspace and write access |
 | Tab | Hide or show the 25-column sidebar |

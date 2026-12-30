@@ -29,7 +29,9 @@ priv fn Menu.item_title(menu: Menu, choice: Choice, width: u64) -> str {
     if menu.suggestions == .Paths && !lead.is_empty() {
         return path_fit(lead, line(choice.title), std.num.max(menu.list_width(width), 2) - 2)
     }
-    let name = if (menu.model_picker || menu.suggestions != .None) && menu.compact_list(width) && choice.model.is_some() { choice.key } else { choice.title }
+    let short = menu.suggestions != .None && menu.compact_list(width) ||
+        menu.model_picker && pi.tui.width(choice.title) + 4 > menu.list_width(width)
+    let name = if short && choice.model.is_some() { choice.key } else { choice.title }
     "$marker$lead${line(name)}"
 }
 
@@ -49,14 +51,15 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<
             title_width = std.num.max(title_width, pi.tui.width(menu.item_title(item, width)))
         }
     }
-    title_width = std.num.min(title_width, total / 2)
+    title_width = std.num.min(title_width, if menu.model_picker { total * 2 / 3 } else { total / 2 })
     let compact = menu.compact_list(width)
     let matches = (menu.settings || menu.palette || menu.suggestions != .None || menu.model_picker) && !menu.query.text.is_empty()
     for i in start..end {
         let choice = menu.choices[menu.visible[i]]
         let title = menu.item_title(choice, width)
         let focused = i == menu.selected
-        let show_detail = !compact && menu.suggestions != .Paths && (!choice.detail.is_empty() || !choice.section.is_empty()) && total >= title_width + 6
+        let show_detail = !compact && menu.suggestions != .Paths && (!choice.detail.is_empty() || !choice.section.is_empty()) &&
+            total >= title_width + 6 && (!menu.model_picker || pi.tui.width(title) <= title_width)
         let name = clip(title, total - 2)
         let suffix = ""
         if show_detail {
@@ -243,8 +246,13 @@ priv fn Menu.description(menu: Menu, cells: u64) -> (str, str) {
     if menu.searchable && !menu.model_picker && !menu.status.is_empty() { return (menu.status.clone(), menu.status_role.clone()) }
     let choice = menu.current() ?? return ("", "muted")
     let compact = menu.compact_list(cells)
-    if menu.model_picker && width(menu.item_title(choice, cells)) + 2 > cells {
-        return (choice.key.clone(), "uiValue")
+    if menu.model_picker {
+        let size = width(menu.item_title(choice, cells))
+        let limit = menu.list_width(cells)
+        if size + 2 > limit { return (choice.key.clone(), "uiValue") }
+        if !compact && !choice.detail.is_empty() && (size > limit * 2 / 3 || size + width(choice.detail) + 4 > limit) {
+            return (choice.compact_detail.clone(), "muted")
+        }
     }
     if (!menu.searchable || menu.palette) && compact && !choice.detail.is_empty() { return (choice.detail.clone(), "muted") }
     if compact && !choice.compact_detail.is_empty() { return (choice.compact_detail.clone(), "muted") }
@@ -316,6 +324,7 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
         }
     }
     let desired = if menu.quick_count.is_some() { std.num.min(menu.max_rows, 17) }
+        else if menu.palette && height < 26 { std.num.min(menu.max_rows, 9) }
         else if menu.groups == .Headings { menu.max_rows }
         else { std.num.min(menu.max_rows, std.num.max(1, menu.choices.len() + extra)) }
     let budget = std.num.min(maximum, desired)
@@ -358,11 +367,18 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
         for _ in rows.len()..end + sample_rows { rows.push("") }
     }
     if gap > 0 { rows.push("") }
-    if facts > 0 && !detail.is_empty() { detail_lines(theme, detail, cells, facts, mut rows, role) }
+    if facts > 0 && !detail.is_empty() && menu.continuations.is_empty() {
+        if menu.model_picker && facts == 2 && menu.current() is .Some(choice) && !choice.detail.is_empty() &&
+            detail == choice.compact_detail && pi.tui.width(detail) + 3 > cells {
+            detail_lines(theme, choice.detail, cells, 1, mut rows)
+            detail_lines(theme, choice.help, cells, 1, mut rows)
+        } else { detail_lines(theme, detail, cells, facts, mut rows, role) }
+    }
     // The field and first match stay at the top of the sheet. Keep
     // shortcuts next to the bottom rule even as the filter changes.
     let controls = end + gap + facts + sample_rows
     for _ in rows.len()..controls { rows.push("") }
+    if facts > 0 && menu.searchable && !menu.palette && height > controls + hints + ending { rows.push("") }
     for i in 0..hints { rows.push("  ${help[i]}") }
     if inset > 0 {
         for i in ending..rows.len() {
@@ -435,9 +451,35 @@ test "shorter search results keep the query and first result steady" {
             assert before.len() == rows.len() && top == menu.list_top
             assert plain(rows[rows.len() - 2]).contains("Esc close")
             assert rows.any { row => plain(row).contains(term) }
-            assert menu.hit(top + 1).is_none() && menu.hit(bottom).is_none()
+            if menu.compact_list(columns - 2) && !menu.visible.is_empty() {
+                assert menu.hit(top + 1) == .Some(0)
+                assert plain(rows[top + 1]).contains("Choose a profile")
+            } else { assert menu.hit(top + 1).is_none() }
+            assert menu.hit(bottom).is_none()
         }
     }
+}
+
+test "compact palette descriptions and wrapped continuation lines activate the right result" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let menu = Menu.new([
+        Choice.item("a", "Theme A", "Terminal color theme"),
+        Choice.item("b", "Theme B", "Uses the active terminal theme unless you choose another one"),
+        Choice.item("c", "Theme C", "Find on disk"),
+    ], "Commands")
+    menu.palette = true
+    menu.restore("theme", "")
+    let rows = menu.rows(theme, .{ columns: 38, rows: 24 })
+    let top = menu.list_top
+    assert plain(rows[top + 1]).contains("Terminal color theme")
+    assert menu.hit(top + 2).is_none()
+    assert menu.hover(top + 4) && menu.selected == 1
+    assert menu.hit(top + 5) == .Some(1) && menu.hit(top + 6).is_none()
+    assert menu.point(top + 5, 10) is .Pending
+    assert menu.point(top + 3, 20) is .Accept { key: "b", .. }
+    assert menu.hit(top + 7) == .Some(2) && menu.hit(top + 9).is_none()
+    let _ = menu.rows(theme, .{ columns: 104, rows: 24 })
+    assert menu.hit(menu.list_top + 1) == .Some(1)
 }
 
 test "wide settings explain the selected value without turning the explanation into a target" {
