@@ -530,12 +530,12 @@ def run_scenario(t, h):
         t.wait("1 to review")
         h.confirm_policy = True
         send_line(t, "Confirm the retry policy.")
-        t.wait("Option+O Answer")
+        t.wait("⌥O Answer" if t.cols == 38 else "Option+O Answer")
         t.send("\x1b[200~Cover the race.\nKeep both calls.\nAdd a timeout.\x1b[201~")
-        # On tall phones the sender has a separate line for the portrait.
+        # The phone-sized prompt keeps the sender beside both actions.
         t.snap("question", "timeout.", pictures=None)
         t.send("\x1bx")
-        t.wait("Option+O Answer", absent=True)
+        t.wait("⌥O Answer" if t.cols == 38 else "Option+O Answer", absent=True)
         # The question closes before the activity tree receives its status.
         # Capture a settled, actionable reminder on either target grid.
         t.wait("Option+O Resume")
@@ -554,7 +554,7 @@ def run_scenario(t, h):
         t.wait("Scout · Finding", absent=True)
         h.scripts = [("ask_user", request(question(title="Refresh", prompt="Should we share a single retry?"), askedBy="Scout"))]
         send_line(t, "Confirm the retry policy.")
-        t.wait("Option+O Answer")
+        t.wait("⌥O Answer" if t.cols == 38 else "Option+O Answer")
         t.send(DRAFT)
         t.snap("question", "timeout.", pictures=None)
         return
@@ -583,7 +583,7 @@ def run_scenario(t, h):
         return
     if t.scenario == "activity":
         t.wait("underway")
-        t.snap("busy", "Token audit", pictures=None)
+        t.snap("busy", "2 responding" if t.cols == 38 else "Token audit", pictures=None)
         send_line(t, "/activity")
         t.wait("Retry tests")
         t.snap("inspect", "Checking the refresh", pictures=None)

@@ -17,6 +17,16 @@ pub fn Panel.agent_switcher(p: Panel, room: u64) -> str {
     if room >= 10 { "  $arrow Agents" } else { " $arrow Agents" }
 }
 
+priv fn Panel.wrapped_draft(mut p: Panel, size: tui.Size) -> bool {
+    if p.editor.text.is_empty() { return false }
+    if p.editor.text.contains("\n") { return true }
+    // The editor's hit region still belongs to the preceding frame on
+    // resize. Share the current composer's cached geometry with the prompt.
+    prepare_composer(mut p, size)
+    let area = p.composer.area(p.settings.editor_padding_x)
+    tui.fit(p.editor.text, area.cells) < p.editor.text.len()
+}
+
 /// When the parent is idle the first live agent carries the disclosure
 /// instead. Keep the conversation and disclosure as separate hit targets.
 pub fn Panel.live_rows(mut p: Panel, size: tui.Size, now: u64, waiting: bool = false) -> Vec<str> {
@@ -27,6 +37,12 @@ pub fn Panel.live_rows(mut p: Panel, size: tui.Size, now: u64, waiting: bool = f
     }
     let inline = p.can_expand() && (p.busy.is_empty() || waiting) && size.columns >= 12
     let model = if p.style.enabled && p.style.visible("model") { p.footer.model.clone() } else { "" }
+    // Keep ordinary pairs individually named. Only share routine status
+    // when the dock must also accommodate another job, notice or draft.
+    let phone = p.full && !p.browse.active && !p.viewport.searching() && !p.viewport.visual() &&
+        !p.chat.recovery.focused() && size.columns >= 34 && size.columns < 52 && size.rows >= 12
+    let fold = phone && p.activity.live.len() > 1 && (p.activity.live.len() > 2 ||
+        p.bubbles.question.is_some() || !p.bubbles.pending.is_empty() || p.wrapped_draft(size))
     if inline && size.columns >= 34 && size.columns < 52 && size.rows >= 16 {
         // Normal already has a tappable agents control. A second disclosure
         // would shorten every name, status and task to make room for it.
@@ -36,7 +52,7 @@ pub fn Panel.live_rows(mut p: Panel, size: tui.Size, now: u64, waiting: bool = f
         let available = size.columns - 9
         if !shortcut.is_empty() && tui.width(shortcut) < available {
             p.lanes.mark(0)
-            return p.activity_rows.render(p.activity, p.theme, size, now, shortcut, model)
+            return p.activity_rows.render(p.activity, p.theme, size, now, shortcut, model, fold)
         }
     }
     let label = if !inline { "" } else {
@@ -46,7 +62,7 @@ pub fn Panel.live_rows(mut p: Panel, size: tui.Size, now: u64, waiting: bool = f
     }
     let width = size.columns - tui.width(label)
     let compact = tui.Size { columns: width, rows: size.rows }
-    let rows = p.activity_rows.render(p.activity, p.theme, compact, now, "", model)
+    let rows = p.activity_rows.render(p.activity, p.theme, compact, now, "", model, fold && !inline)
     if inline && !rows.is_empty() {
         let index: u64 = 0
         for i in 0..rows.len() {
@@ -81,15 +97,26 @@ priv fn Panel.close_lanes(mut p: Panel, edit: bool = false) {
     p.activity_rows = activity.WidgetRows.new()
 }
 
-pub fn Panel.agent_at(p: Panel, row: u64) -> Option<str> {
+pub fn Panel.agent_at(p: Panel, row: u64, x: u64) -> Option<str> {
     if p.lanes.expanded() { return p.lanes.agent_at(p.activity, row) }
-    p.activity_rows.agent_at(p.activity, row)
+    if p.lanes.control(row, x) && !(p.activity_rows.grouped && row == 0) { return .None }
+    p.activity_rows.agent_at(p.activity, row, .Some(x))
 }
 
 pub fn Panel.lane_input(mut p: Panel, input: tui.Input) -> Option<UserAction> {
     if !p.full || !p.cosmic { return .None }
     if input is .Mouse(mouse) {
         let local = p.local_row(mouse.y)
+        if mouse.button == .Left && !p.lanes.expanded() && local is .Some(row) {
+            if p.activity_rows.more_tasks == .Some(row) {
+                return .Some(.Pick { kind: "command", value: "activity" })
+            }
+            if row == 0 && p.activity_rows.grouped && p.can_expand() {
+                if p.agent_at(row, mouse.x) is .Some(id) { return .Some(.OpenAgent(move id)) }
+                p.open_lanes()
+                return .Some(.None)
+            }
+        }
         if mouse.button == .Left && local is .Some(row) && p.lanes.control(row, mouse.x) {
             if !p.lanes.expanded() { p.open_lanes(); return .Some(.None) }
             let action = p.lanes.button(row, mouse.x)

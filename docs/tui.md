@@ -134,7 +134,7 @@ To inspect one result, choose **Expand 2 reads** or the matching action for the 
 
 To look up a key, press Ctrl+R and type `keys`, then Enter. You can also open `/hotkeys` directly. In fullscreen, type an action or chord to filter the guide. Try `/hotkeys quote` or `/hotkeys ctrl+r`. An arrow between shortcuts means to press them in sequence. You can search for `Alt+N then v` or `Option+N → v` with the default bindings. Tab and Shift+Tab move between sections with an empty search. The selected row shows alternate bindings or how to reach the right mode. Enter and Esc leave the guide without running an action. If you came from the palette, your search is still there. Esc again returns to the draft. Use `/hotkeys --text` for a reference in the transcript. Regular mode always uses the text version.
 
-Press `/` or tap the slash in an empty list filter to start searching. A caret means you can also type immediately. With **/ search** and no caret, `j` and `k` move through the rows. Press `i` to edit a retained filter. If you’ve reassigned `/`, follow the displayed search key or click the field. In the palette, `/model` and `model` both find the model command. To include a literal leading slash in a new search, type it twice or paste the text.
+When you see **Type to search** and a caret, start typing. With **/ search** and no caret, `j` and `k` move through the list. Press `/` or click the field to start searching, or press `i` to edit a retained filter. You can also press `/` in an empty field that already accepts typing. If you’ve reassigned `/`, follow the displayed search key. In the palette, `/model` and `model` both find the model command. To include a literal leading slash in a new search, type it twice or paste the text.
 
 Use ↑ and ↓ to move, and Page Up or Page Down to move by the visible list height. Home and End move to the first and last item when the filter is empty. Use Ctrl+Home and Ctrl+End while editing a filter. Enter chooses the highlighted item. The Esc hint tells you where you’ll return. **Esc show all** removes the filter, **Esc restore** restores the previous filter and **Esc palette** returns to the palette with your search intact.
 
@@ -142,13 +142,13 @@ Press `?` or Alt+K (`app.menu.help`) to see picker controls. When `?` opens help
 
 In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
-In a searchable picker, the footer names the highlighted action. When space permits, **Tab section** appears on a section divider and **Tab scope** or **Ctrl+S save** appears beside the title. On narrower screens, look in the footer for these shortcuts. When the palette shows one section at a time, **Tab → Quick access** names the next destination. Press Tab or tap that label to go there.
+In a searchable picker, the footer names the highlighted action. When space permits, **Tab section** appears on a section divider and **Tab scope** or **Ctrl+S save** appears beside the title. On narrower screens, look in the footer for these shortcuts. When the palette shows one section at a time, **1–4 of 7** means the first four actions in this section are visible. Use ↓ to see the rest. **Tab → Quick access** names the next section. Press Tab or tap that label to go there.
 
 Click or tap **? more** or **? less** to toggle the guide. Tap a return shortcut such as **Esc back**, **Esc close** or **Esc restore** to follow it. **Tab section** and **Tab scope** work in their displayed positions. These targets follow your remapped keys. Shortcuts for changing, saving, discarding or deleting data are keyboard-only.
 
 Press Ctrl+R (`app.palette`) or type `/palette`. With an empty filter, Tab jumps to the next section and Shift+Tab to the previous one. When there are actions for the current conversation, **In this chat** comes first. **Recent** remembers the last five commands, settings and models you chose. It never keeps file paths or chat actions. **Quick access** keeps context, model and settings together. In a conversation, look for Resume in **Sessions** and Activity in **Agents & tools**. Typing searches every group. The right column shows available shortcuts. If the label and shortcut would collide on a narrow screen, look in the selected action’s description. Move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`.
 
-On narrow screens, look just below the search field for a description of the highlighted item in longer lists. The vertical line marks this description, which follows the selection as you scroll. In a short palette search, each match has its own description. Click that description to focus the match. Other short lists show the selected description below the choices.
+On narrow screens, look just below the search field for a description of the highlighted item. The vertical line marks this description, which follows the selection as you scroll. With one palette match, the description appears below it. You can click that description to focus the match. Other short lists can also show the selected description below the choices.
 
 The model picker uses `model via provider` when it fits, with `provider/model` as the shorter reference. In `/resume`, check the project, message count and age below the selected session. Ctrl+P switches that line to the session filename.
 
@@ -182,11 +182,11 @@ With the default keys in the main chat, you can also start from an ordinary text
 - Press **Esc** at the end of the conversation to browse. Press `v` to select reply lines and Enter to quote them at the caret. Esc still dismisses suggestions, returns to the latest message when scrolled up, clears a shell command or interrupts a live turn first. Double Esc on an empty draft retains its configured action.
 - In the editor, **Tab** completes a word, command or file reference. If there is no match, keep typing. To inspect a tool, press **Esc** to browse. When one visible tool group is highlighted, Enter expands or collapses it. Use `J` or `K` to focus a different group.
 
-Browsing leaves the draft unsent. Attachment and agent controls keep their own shortcuts. Disabling or moving `app.navigation` off Alt+N disables the Esc shortcut from a draft. When the first follow-up has room above the composer, click **Esc browse** or the actions shortcut there. Using **Esc browse** or submitting the draft retires the hint.
+Browsing leaves the draft unsent. Attachment and agent controls keep their own shortcuts. Disabling or moving `app.navigation` off Alt+N disables the Esc shortcut from a draft. When the first follow-up has room above the composer, click **Esc browse** or the actions shortcut there. Each hint disappears when used. Submitting the draft clears both.
 
-The badge above the draft shows your mode and the main action. Press or tap **? more** to see the available actions. In Normal mode you can find text, jump to an item or focus a tool. In Select, use the guide to extend the selection. On a narrow screen the guide prioritizes the actions that fit. The keyboard shortcuts below work even when hidden.
+The badge above the draft shows your mode and the main action. Press or tap **? more** to show the guide. In Normal mode, look under **Chat** for actions and **Move** for navigation. On a narrow screen **h/l prompts** goes to the previous or next prompt. **J** and **K** move between tools. In Select and Read, the guide includes half-page and full-page movement. On short screens the keyboard shortcuts below work even if their labels don’t fit.
 
-The right edge shows where Esc goes. **Esc close help** dismisses the guide and keeps your place. **Esc browse** returns to Normal mode. **Esc draft** returns to the composer. When Esc would take you somewhere else, **i edit** beside it takes you straight to the composer. The `i` shortcut also works when only **Esc draft** is shown.
+The right edge shows where Esc goes. **Esc close help** dismisses the guide and keeps your place. **Esc browse** returns to Normal mode. **Esc draft** returns to the composer. Press **i** to go straight to the composer from any of these views.
 
 In a read-only file, Esc or `q` returns to the draft or Normal mode in one step. If you opened the file through Jump, use `s` to choose another label. **? more** shows **s labels** while the original targets are still available.
 
@@ -215,7 +215,7 @@ From the primary chat, press Ctrl+R and search for `/hotkeys` to look up shortcu
 
 If just one expandable result is visible when you enter Normal mode, look for **Enter expand** or **Enter collapse**. You can inspect that result without moving the transcript first. Until you choose it, `v` still starts on the reply. With multiple visible results, focus one with `J` or `K`, or open actions with Ctrl+R.
 
-On terminals with pointer reporting, tap **? more**, **? less**, **Esc** or **i edit** in the reader controls. You can also tap the visible controls for selecting, copying, quoting, inspecting a file or expanding a tool. A quote remains in the draft of the current conversation. Opening an external link still takes an explicit keypress.
+On terminals with pointer reporting, tap **? more**, **? less**, **Esc** or **i edit** in the reader controls. Tap a motion in the guide to move without closing it. For paired keys such as **j/k** or **h/l**, tap the letter for the direction you want. You can also tap the visible controls for selecting, copying, quoting, inspecting a file or expanding a tool. A quote remains in the draft of the current conversation. Opening an external link still takes an explicit keypress.
 
 **Jump to an item.** Press `s` and type the one or two letters shown, or tap the label. On a crowded line, you can tap the underlined reference. A tool toggles in place. An agent opens its conversation. A recognized project source opens at the referenced line in **READ**. Press `y` to copy its path. Backspace or Esc resets a partial label. Labels stay tied to their original targets through streaming updates. From the labels in Normal mode, press Esc then `s` for a fresh set.
 
@@ -278,7 +278,7 @@ Fenced `mermaid` diagrams adapt to the terminal width. The Mermaid setting contr
 
 A colored vertical mark identifies each prompt. On narrow screens the prompt drops its extra padding. Related tool calls sit together. With timing enabled, headings omit durations below 100 ms. Hover over a tool heading in fullscreen to see its exact recorded duration. Prose wraps at 104 cells on wide screens. Code blocks and tables can use the full width.
 
-On narrow screens, expanded source previews put the line number beside the code. A `↳` in place of a number continues the same source line. The original indentation stays visible.
+On narrow screens, expanded source previews put the line number beside the code. A subtle tint marks each new line in color themes with plain tool backgrounds. A `↳` in place of a number continues the same source line. The original indentation stays visible.
 
 `bpi --tui-mode fullscreen` uses the alternate screen. With `--tui-mode regular` the terminal keeps the normal scrollback. The defaults below apply to fullscreen.
 

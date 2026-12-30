@@ -258,6 +258,38 @@ class NormalNavigation(Harness):
                 tty.send("\x03")
         self.assertFalse(self.requests)
 
+    def test_opening_a_tool_keeps_the_unused_actions_path_until_it_is_used(self):
+        from interaction import click, label_cell, row_of
+        from preview_cosmic_reference import fixture
+
+        self.settings({"quietStartup": True})
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w"}))
+        # A single short read already paints its body when collapsed.
+        log = fixture(self, [("read", {"path": f"sample-{i}.txt"}, f"file contents {i}") for i in range(2)])
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("drft\x1b[D\x1b[D")
+                original = row_of(tty, "Ctrl+W actions")
+                tty.send("\x1b[27u")
+                tty.wait_frame("NORMAL")
+                tty.send("i\x0f")
+                tty.wait_frame("Tool output: expanded")
+                tty.wait("file contents 0")
+                x, y = label_cell(tty, "Ctrl+W actions", history=True)
+                self.assertEqual(y, original)
+                tty.send(click(x, y))
+                tty.wait("Command palette")
+                tty.send("quote lines")
+                tty.wait("Copy or quote lines")
+                tty.send("\x1b[27ua")
+                tty.wait_frame("draft")
+                frame = terminal.CONTROL.sub(b"", tty.log[tty.start:])
+                self.assertNotIn(b"Esc browse", frame)
+                self.assertNotIn(b"Ctrl+W actions", frame)
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
     def test_first_draft_guide_never_displaces_a_conversation(self):
         from preview_cosmic_reference import fixture
 
@@ -468,7 +500,7 @@ class NormalNavigation(Harness):
             tty.wait("? less")
             tty.wait("Esc close help")
             for hint in ("/ find text", "s jump to item", "J next tool", "K prev tool",
-                         "Ctrl+O all tools", "Ctrl+R actions"):
+                         "Ctrl+O all tools", "Ctrl+R actions", "h/l prompts", "gg first", "G last"):
                 tty.wait(hint)
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertNotIn(b"a live agents", terminal.CONTROL.sub(b"", tty.log[tty.start:]))

@@ -35,44 +35,53 @@ class QuestionUI(Tree):
         self.scripts = [("ask_user", request(retry))]
         with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             tty.send("choose\r")
-            tty.wait("Enter/1–3 send now   j/k or tap to focus")
-            self.assertEqual(row_of(tty, "Enter/1–3 send now"), row_of(tty, "b later   Esc cancel request   ? more"))
+            tty.wait_frame("Enter sends #1   Type 1–3 to send now   j/k or tap to focus")
+            self.assertEqual(row_of(tty, "Enter sends #1"), row_of(tty, "b later   Esc cancel request   ? more"))
             first = row_of(tty, "Retry timeouts")
             second = row_of(tty, "Network errors only")
             self.assertEqual(second, first + 2)
             tty.send("j")
             tty.wait("› 2. Network errors only")
+            tty.wait("Enter sends #2   Type 1–3 to send now")
             tty.send("k")
             tty.wait("› 1. Transient errors")
+            tty.wait("Enter sends #1")
             tty.send("b")
             tty.wait("+O Resume")
             tty.send("/ask-user\r")
             tty.wait("› 1. Transient errors")
             tty.resize(38, 24)
-            tty.wait_frame("Enter/1–3 send now  j/k, tap to focus")
+            # The wide frame already contains the same send shortcut.
+            # Only the phone layout places motion in the title divider.
+            tty.wait_frame("Retry policy ── j/k or tap to focus")
+            tty.wait("Enter sends #1   Type 1–3 to send now")
+            self.assertEqual(row_of(tty, "j/k or tap to focus"), row_of(tty, "Retry policy"))
             guide = row_of(tty, "b later   Esc cancel request   ? more")
-            self.assertEqual(guide, row_of(tty, "Enter/1–3 send now") + 1)
+            self.assertEqual(guide, row_of(tty, "Enter sends #1") + 1)
             network = row_of(tty, "2. Network errors only")
-            self.assertEqual(row_of(tty, "3. Never retry"), network + 1)
+            self.assertEqual(row_of(tty, "3. Never retry"), network + 2)
             tty.send(click(8, network))
             tty.wait("› 2. Network errors only")
             tty.wait("Stop on any HTTP response.")
+            tty.wait_frame("Enter sends #2   Type 1–3 to send now")
             tty.send(click(35, guide))
-            tty.wait("Enter/1–3 send now")
+            tty.wait_frame("Enter sends #2   Type 1–3 to send now")
             tty.wait("Esc back   ? less")
             tty.wait("Retry timeouts")
             y = row_of(tty, "caller.")
             self.assertEqual(row_of(tty, "Write a custom answer"), y + 2)
             self.assertEqual(row_of(tty, "[n] Note"), y + 2)
-            self.assertEqual(row_of(tty, "Never retry"), row_of(tty, "Stop on any HTTP response.") + 1)
+            self.assertEqual(row_of(tty, "Never retry"), row_of(tty, "Stop on any HTTP response.") + 2)
             tty.send(click(8, y))
             tty.wait("› 3. Never retry")
+            tty.wait("Enter sends #3   Type 1–3 to send now")
             self.assertEqual(len(self.roots), 1)
             # A blank separator has no target. Confirm must still use the
             # answer focused by tapping the description, even after Esc
             # closes the guide and folds the other two explanations.
             tty.send(click(8, y + 1) + "\x1b")
             tty.wait("b later   Esc cancel request   ? more")
+            tty.wait("Enter sends #3   Type 1–3 to send now")
             self.assertEqual(len(self.roots), 1)
             tty.send("\r")
             tty.wait("Done ✓")
@@ -82,15 +91,36 @@ class QuestionUI(Tree):
         self.scripts = [("ask_user", request())]
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("choose\r")
-            tty.wait_frame("Enter/1–2 send now  j/k, tap to focus")
+            tty.wait_frame("Enter sends #1   Type 1–2 to send now")
+            tty.wait("tap to focus")
             tty.send(click(*label_cell(tty, "2. Dev")))
             tty.wait("› 2. Dev")
-            tty.send(click(*label_cell(tty, "2. Dev")))
+            tty.wait_frame("Enter sends #2   Type 1–2 to send now")
+            # Neither the focused number nor either irreversible key label
+            # is a send button. A typed digit still selects its own answer.
+            tty.send(click(*label_cell(tty, "2. Dev")) + click(*label_cell(tty, "Enter sends #2"))
+                     + click(*label_cell(tty, "1–2 to send now")))
             self.assertEqual(len(self.roots), 1)
             tty.send("1")
             tty.wait("Done ✓")
             self.assertEqual(len(self.roots), 2)
             self.assertIn("main (Main)", content(self.roots[-1]))
+
+    def test_phone_send_hints_respect_remapped_confirmation_and_digit_navigation(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({
+            "tui.select.confirm": "ctrl+y", "tui.select.down": "2",
+        }))
+        self.scripts = [("ask_user", request())]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("choose\r")
+            tty.wait_frame("Ctrl+Y sends #1   Type 1 to send now")
+            tty.send("\r2")
+            tty.wait_frame("Ctrl+Y sends #2   Type 1 to send now")
+            tty.wait("› 2. Dev")
+            self.assertEqual(len(self.roots), 1)
+            tty.send("\x19")
+            tty.wait("Done ✓")
+            self.assertIn("dev (Dev)", content(self.roots[-1]))
 
     def test_phone_note_tap_keeps_preview_selection_and_cannot_send_an_answer(self):
         self.scripts = [("ask_user", request())]
@@ -123,7 +153,7 @@ class QuestionUI(Tree):
         with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             tty.send("choose\r")
             tty.wait("Preview only · Main")
-            send = label_cell(tty, "Enter/1–2 send now")
+            send = label_cell(tty, "Enter sends #1")
             cancel = label_cell(tty, "Esc cancel request")
             note = label_cell(tty, "[n] Add a note")
             tty.send(click(*send) + click(*cancel) + click(*note))
@@ -139,7 +169,7 @@ class QuestionUI(Tree):
             tty.wait("Enter save note")
             tty.send("\r")
             tty.wait("Edit note — Use this branch")
-            tty.wait("Enter/1–2 send now")
+            tty.wait("Enter sends #1   Type 1–2 to send now")
             self.assertEqual(len(self.roots), 1)
             tty.send("\r")
             tty.wait("Done ✓")

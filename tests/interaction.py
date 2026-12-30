@@ -1019,7 +1019,7 @@ class Interaction(Harness):
                 if columns == 38:
                     # At most eleven palette rows, plus the draft and status.
                     self.assertGreaterEqual(opened, 12)
-                    self.assertEqual(row_of(tty, "/ ▏ Type to search actions"), opened + 1)
+                    self.assertEqual(row_of(tty, "▏ Type to search actions"), opened + 1)
                     rule = row_of(tty, "Tab → Quick access")
                     self.assertEqual(row_of(tty, "In this chat"), opened)
                     self.assertEqual(row_of(tty, "Quick access"), rule)
@@ -1068,7 +1068,11 @@ class Interaction(Harness):
             tty.wait("Ctrl+G → Sessions")
             tty.send("\x07")
             tty.wait("› /resume")
-            tty.send(click(*label_cell(tty, "/ ▏ Type to search actions", history=True)))
+            progress = row_of(tty, "1–4 of ")
+            self.assertEqual(progress, row_of(tty, "Ctrl+G → Agents & tools"))
+            tty.send("\x1b[B" * 4)
+            self.assertEqual(row_of(tty, "2–5 of "), progress)
+            tty.send(click(*label_cell(tty, "▏ Type to search actions", history=True)) + "/")
             tty.wait("/ ▏ Search actions")
             tty.send("quote lines")
             tty.wait("› Copy or quote lines")
@@ -1077,6 +1081,26 @@ class Interaction(Harness):
             tty.send("\x03")
             tty.wait_editor(24)
         self.assertEqual(len(self.requests), 1)
+
+    def test_phone_palette_keeps_matches_still_and_shows_the_full_selected_description(self):
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("\x12")
+            tty.wait("▏ Type to search actions")
+            tty.send("theme")
+            query = row_of(tty, "/ theme▏")
+            first = row_of(tty, "› Theme")
+            self.assertEqual(row_of(tty, "│ Terminal color theme"), first - 2)
+            self.assertEqual(row_of(tty, "Syntax theme"), first + 1)
+            self.assertEqual(row_of(tty, "/reload"), first + 2)
+            tty.send(hover(5, first + 2))
+            tty.wait_frame("› /reload")
+            self.assertEqual(row_of(tty, "› /reload"), first + 2)
+            self.assertEqual(row_of(tty, "│ Reload keys, skills, prompts,"), first - 3)
+            self.assertEqual(row_of(tty, "themes and context"), first - 2)
+            self.assertEqual(row_of(tty, "/ theme▏", history=True), query)
+            tty.send("\x1b[27u")
+            tty.wait_editor(24)
+        self.assertFalse(self.requests)
 
     def test_footer_layout_explains_stacking_at_the_actual_preview_width(self):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:

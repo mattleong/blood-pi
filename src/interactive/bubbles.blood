@@ -45,6 +45,7 @@ pub struct Bubbles {
     end: u64 = 0,
     left: u64 = 0,
     right: u64 = 0,
+    action_row: u64 = 0,
     dismiss: u64 = 0,
     portrait: u64 = 0,
 }
@@ -107,7 +108,7 @@ pub fn Bubbles.expire(mut b: Bubbles, now: u64) -> bool {
 priv fn Bubbles.hit(b: Bubbles, row: Option<u64>, column: u64) -> UpdateHit {
     let y = row ?? return .Outside
     if y < b.first || y >= b.end || column < b.left || column >= b.right { return .Outside }
-    if y + 1 == b.end && column >= b.dismiss { .Dismiss } else { .Open }
+    if y == b.action_row && column >= b.dismiss { .Dismiss } else { .Open }
 }
 
 pub fn Bubbles.point(mut b: Bubbles, hit: UpdateHit, now: u64) -> bool {
@@ -219,6 +220,35 @@ priv fn update_status(p: Panel, size: tui.Size) -> UpdateStatus {
     move status
 }
 
+/// If a phone needs its own line for the prompt, share the heading with
+/// both actions. Keep the entire name and both bindings or use the usual
+/// controls below the prompt. The return value includes the Later column.
+priv fn question_heading(theme: tui.Theme, keys: tui.Bindings, update: agents.Update, width: u64,
+                         hover: UpdateHit) -> Option<(str, u64)> {
+    let answer = tui.line(keys.hint("app.agent.openUpdate", "Answer"))
+    let later = tui.line(keys.hint("app.agent.dismissUpdate", "Later"))
+    if update.name.is_empty() || answer.is_empty() || later.is_empty() { return .None }
+    let sender = " ${tui.avatar(theme, update.profile)} ${theme.paint("warning", update.name)}"
+    // One gap after the sender, two cells of button padding, two between
+    // controls and one at the right edge.
+    let fixed = tui.width(tui.plain(sender)) + 6
+    if std.os.macos() && fixed + tui.width(answer) + tui.width(later) > width {
+        answer = answer.replace("Option+", "⌥")
+        later = later.replace("Option+", "⌥")
+    }
+    let used = fixed + tui.width(answer) + tui.width(later)
+    if used > width { return .None }
+    let gap = width - used + 1
+    if gap > 5 {
+        sender.push(theme.paint("muted", " asks"))
+        gap -= 5
+    }
+    let open = question_button(theme, question_action_hint(theme, "", answer, false), hover == .Open)
+    let secondary = theme.paint("muted", later)
+    if hover == .Dismiss { secondary = theme.focused(secondary) }
+    .Some(("$sender${std.text.repeat(" ", gap)}$open  $secondary", width - 2 - tui.width(later)))
+}
+
 pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size: tui.Size, now: u64,
                       mut rows: Vec<str>, status: UpdateStatus = UpdateStatus {}) {
     if b.reminder.is_some() {
@@ -233,6 +263,7 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let tone = if question { "warning" } else { "accent" }
     let kind = if update.message { "Message" } else { "Finding" }
     b.first = rows.len()
+    b.action_row = b.first
     // Leave the frame to the composer. Align the update and its actions
     // under the sender at both widths.
     let narrow = size.columns < 48
@@ -288,12 +319,20 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
         if balanced.len() == 2 { lines = move balanced }
     }
     let count = std.num.min(lines.len(), if size.rows >= 15 { 2u64 } else { 1u64 })
+    let complete = count == lines.len() && count > 0
     for i in 0..count {
         let span = lines[i]
         let end = if i + 1 == count { update.text.len() } else { span.end }
         let text = update.text[span.start..end].trim()
         let line = tui.end_elide(text, cells)
+        if line != text { complete = false }
         rows.push("$indent    ${theme.paint("text", line)}")
+    }
+    if question && narrow && complete && question_heading(theme, keys, update, width, b.hover) is .Some((heading, later)) {
+        rows[b.first] = move heading
+        b.dismiss = later
+        b.end = rows.len()
+        return
     }
     let open = if question { "Answer" } else { "Open" }
     let dismiss = if question { "Later" } else { "Dismiss" }
@@ -316,6 +355,7 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     if b.hover == .Dismiss { right = theme.focused(right) }
     let inset = if question { 1u64 } else { 4u64 }
     let gap = width - inset - 1 - tui.width(tui.plain(left)) - tui.width(tui.plain(right))
+    b.action_row = rows.len()
     rows.push("$indent${std.text.repeat(" ", inset)}$left${std.text.repeat(" ", gap)}$right")
     b.dismiss = b.right - 2 - tui.width(tui.plain(right))
     b.end = rows.len()
@@ -433,7 +473,13 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
     let context = if stop_key.is_empty() { "Waiting for you" } else { "Waiting for you   $stop_key" }
     let aside = holding && width >= question_cells &&
         width >= tui.width(context) + (if folded { tui.width(report) + 14 } else { question_cells })
-    let stacked = holding && !aside && size.rows >= 22 && width >= question_cells && width >= tui.width(context) + 2
+    // Reclaim the phone's third row only if it costs neither the full
+    // sender and subject nor the remapped interrupt and resume shortcuts.
+    let tail = "  Waiting"
+    let compact = folded && holding && !aside && width < 48 &&
+        width >= tui.width(detail) + tui.width(route) + tui.width(tail) + 7 &&
+        width >= tui.width(stop_key) + tui.width(report) + 8 + std.num.max(5, tui.width(tui.line(w.live[1 - i].title)))
+    let stacked = holding && !aside && !compact && size.rows >= 22 && width >= question_cells && width >= tui.width(context) + 2
     let interrupt = if aside { context.clone() } else if stacked { "" } else { stop_key.clone() }
     let right = width - tui.width(interrupt) - 1
     let target = Reminder { id: q.id.clone(), row, right, review }
@@ -479,11 +525,11 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
     if !above && !label.is_empty() && (grouped || interrupt.is_empty()) {
         // Only the current turn actually awaiting this answer is paused.
         // Never shorten the subject or a custom shortcut to make room.
-        let status = if holding && !aside && !stacked { "Waiting  " } else { "" }
+        let status = if holding && !aside && !stacked && !compact { "Waiting  " } else { "" }
         if tui.width(label) + tui.width(hint) + tui.width(status) + 4 > target.right { status = "" }
-        // Keep the action at a stable right edge on the phone.
         let fixed = 4 + tui.width(status) + tui.width(hint)
-        if width < 48 { label = tui.pad(label, target.right - fixed) }
+        let outside = if compact { tui.width(tail) } else { 0 }
+        if width < 48 { label = tui.pad(label, target.right - fixed - outside) }
         if stacked {
             let context_line = tui.pad(" Waiting for you", width - 1 - tui.width(stop_key))
             rows[row] = p.theme.paint("dim", "$context_line$stop_key")
@@ -493,6 +539,7 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
         }
         target.right = tui.width(label) + fixed
         rows[target.row] = question_button(p.theme, question_action_hint(p.theme, label, hint, true, status))
+        if compact { rows[target.row].push(p.theme.paint("dim", tail)) }
     } else {
         let lead = if above { "   " } else { " " }
         rows[row] = "$lead${question_action_hint(p.theme, label, tui.pad(hint, space), !above)}$stop"
@@ -639,32 +686,37 @@ test "the agent update bubble wraps at terminal cells and never times out a ques
     }
 }
 
-test "a question keeps its sender and both margins when height permits" {
+test "a compact question keeps its sender and puts Later only on the painted control row" {
     let theme = tui.Theme.load("cosmic", .TrueColor, false)?
     let keys = tui.Bindings.load()
     let b = Bubbles { question: .Some(agents.Update {
         id: "request", name: "Scout", profile: "explorer", text: "Should we share a single retry?",
     }) }
-    for columns in [37u64, 38, 42, 47, 48, 49, 104] {
+    for columns in [37u64, 38, 42, 44, 47, 48, 49, 104] {
         let rows: Vec<str> = ["other work"]
         b.render(theme, keys, .{ columns, rows: 24 }, 1, mut rows)
-        let actions = rows.len() - 1
-        if columns < 49 {
-            assert actions == 3 && tui.plain(rows[1]).contains("Scout asks")
-            assert tui.plain(rows[2]).contains("Should we share a single retry?")
-        } else {
-            assert actions == 2 && tui.plain(rows[1]).contains("Scout")
-            assert tui.plain(rows[1]).contains("Should we share a single retry?")
-        }
-        assert b.avatar().is_some() && tui.plain(rows[actions]).trim_start().starts_with("? ")
+        let joined = columns >= 49
+        let paired = columns < 48 && (columns >= 38 || std.os.macos())
+        let actions = if paired { 1u64 } else if joined { 2u64 } else { 3u64 }
+        let prompt = if joined { 1u64 } else { 2u64 }
+        assert rows.len() == (if paired || joined { 3 } else { 4 }) && b.action_row == actions
+        assert tui.plain(rows[1]).contains("Scout") && b.avatar().is_some()
+        assert tui.plain(rows[prompt]).contains("Should we share a single retry?")
         assert rows.all { row => tui.width(tui.plain(row)) <= columns }
+        let bar = tui.plain(rows[actions])
+        if paired && std.os.macos() && columns < 44 {
+            assert bar.contains("Scout asks") && bar.contains("⌥O Answer") && bar.contains("⌥X Later")
+        } else {
+            assert bar.contains(keys.hint("app.agent.openUpdate", "Answer"))
+            assert bar.contains(keys.hint("app.agent.dismissUpdate", "Later"))
+        }
         if columns == 104 {
             assert tui.plain(rows[1]).contains("Scout asks  Should we share a single retry?")
             assert b.hit(.Some(actions), 100) == .Outside
         }
-        assert b.hit(.Some(actions - 1), b.right - 2) == .Open
-        assert b.hit(.Some(actions), 4) == .Open && b.hit(.Some(actions), b.right - 2) == .Dismiss
-        assert b.hit(.Some(actions + 1), 4) == .Outside
+        assert b.hit(.Some(prompt), b.right - 2) == .Open
+        assert b.hit(.Some(actions), b.dismiss - 1) == .Open && b.hit(.Some(actions), b.dismiss) == .Dismiss
+        assert b.hit(.Some(0), 4) == .Outside && b.hit(.Some(rows.len()), 4) == .Outside
     }
     let rows: Vec<str> = []
     b.render(theme, keys, .{ columns: 38, rows: 12 }, 1, mut rows)

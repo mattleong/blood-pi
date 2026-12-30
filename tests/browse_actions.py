@@ -35,14 +35,16 @@ class BrowseActions(Harness):
                 tty.wait("v select lines")
                 before = interaction.label_cell(tty, "? more", history=True)
                 tty.wait("Esc draft")
-                self.assertNotIn(b"i edit", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                tty.wait("i edit")
                 back = interaction.label_cell(tty, "Esc draft", history=True)
                 tap(tty, "? more", history=True)
                 tty.wait("Esc close help")
                 self.assertEqual(interaction.label_cell(tty, "? less", history=True), before)
                 close = interaction.label_cell(tty, "Esc close help", history=True)
                 self.assertEqual((back[0] + len("Esc draft"), back[1]), (close[0] + len("Esc close help"), close[1]))
-                self.assertLess(interaction.row_of(tty, "/ find text", history=True), before[1])
+                for command in ("/ find text", "gg first", "G last" if columns == 38 else "G latest",
+                                "h/l prompts" if columns == 38 else "h prev prompt"):
+                    self.assertLess(interaction.row_of(tty, command, history=True), before[1])
                 tap(tty, "/ find text", history=True, offset=9)
                 tty.wait("Find in transcript")
                 tap(tty, "Esc browse")
@@ -50,6 +52,9 @@ class BrowseActions(Harness):
                 tap(tty, "v select lines", history=True, offset=12)
                 tty.wait("Enter quote line")
                 tap(tty, "? more", history=True)
+                tty.wait("Ctrl+B page up")
+                tty.wait("Ctrl+F page down")
+                tty.wait("y copy")
                 tap(tty, "k extend up", offset=8)
                 tty.wait("Enter quote 2 lines")
                 tap(tty, "Esc close help", history=True, offset=12)
@@ -212,7 +217,11 @@ class BrowseActions(Harness):
                 tty.wait("Esc browse")
                 self.assertNotIn(b"Enter view", tty.log[tty.start:])
                 tap(tty, "? more", history=True)
-                tap(tty, "s labels", offset=6)
+                for label in ("Source", "s labels", "h/l pan", "0 left edge", "gg first", "G last",
+                              "w toggle wrap", "Ctrl+U half up", "Ctrl+D half down", "Ctrl+B page up",
+                              "Ctrl+F page down", "y copy path", "Esc close help"):
+                    tty.wait(label)
+                tap(tty, "s labels", history=True, offset=6)
                 tty.wait("Type label or tap")
                 tap(tty, badge.group(), history=True, offset=0)
                 tty.wait("READ")
@@ -221,6 +230,32 @@ class BrowseActions(Harness):
                 tap(tty, "Esc draft", offset=6)
                 tty.send(" safely")
                 tty.wait("held safely")
+                tty.send("\x03")
+        self.assertEqual(len(self.requests), 2)
+
+    def test_file_guide_taps_move_the_snapshot_and_preserve_the_caret(self):
+        lines = [f"marker_{i:03d} = {i}" for i in range(1, 101)]
+        (self.cwd / "guide.py").write_text("\n".join(lines))
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=26) as tty:
+                tty.send("inspect guide.py:50\r")
+                tty.wait("Done ✓")
+                tty.send("drft\x1b[D\x1b[D\x1bnsa?")
+                tty.wait("Esc close help")
+                tty.wait("marker_050")
+                tap(tty, "G last", history=True, offset=4)
+                tty.wait("marker_100")
+                tap(tty, "gg first", history=True, offset=5)
+                tty.wait("marker_001")
+                tap(tty, "Ctrl+F page down", history=True, offset=12)
+                tty.wait("marker_020")
+                tap(tty, "Ctrl+B page up", history=True, offset=9)
+                tty.wait("marker_001")
+                tap(tty, "Esc close help", history=True)
+                tty.wait("? more")
+                tap(tty, "i edit", history=True)
+                tty.send("a")
+                tty.wait("draft")
                 tty.send("\x03")
         self.assertEqual(len(self.requests), 2)
 

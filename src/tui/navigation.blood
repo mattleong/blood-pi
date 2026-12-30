@@ -37,6 +37,14 @@ priv fn reader_badge(theme: Theme, name: str) -> str {
     theme.background("selectedBg", label)
 }
 
+/// Two short commands can share a cell. Keep both key targets distinct.
+priv fn reader_shortcuts(theme: Theme, hint: str, cells: u64) -> str {
+    if width(hint) <= cells && (try std.text.split_once(hint, "  ")) is .Ok(pair) {
+        return "${theme.shortcuts(pair.before, cells)}  ${theme.shortcuts(pair.after, cells)}"
+    }
+    theme.shortcuts(hint, cells)
+}
+
 /// Anchor the main task, help and the direct route to the draft. The
 /// guide grows above these rows without moving any of the three targets.
 priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath) -> (str, str) {
@@ -44,15 +52,17 @@ priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath) -> (str, str) 
     let toggle = theme.shortcuts(if path.more { "? less" } else { "? more" }, 6)
     let back = if path.more { "Esc close help" } else { path.exit.clone() }
     let exit = theme.shortcuts(back, 14)
-    // Esc and i coincide at the draft. Show one destination there and
-    // keep i available in the guide and wherever it skips a step.
-    let exits = if back == "Esc draft" { exit.clone() } else { "${theme.shortcuts("i edit", 6)}   $exit" }
+    // Keep the direct edit key at the same end of the strip even when
+    // Esc also edits. Give a long user binding priority over its alias.
+    let alias = split && back == "Esc draft" && width(path.extra) + 22 > columns
+    let exits = if alias { exit.clone() } else { "${theme.shortcuts("i edit", 6)}   $exit" }
     let right = if split { toggle.clone() }
         else { "$toggle${std.text.repeat(" ", 28 - width(plain(exits)))}$exits" }
     let badge = " ${path.action} "
     let left = reader_badge(theme, badge)
     left.push(std.text.repeat(" ", 10 - width(badge)))
     if path.controls.starts_with("Type label") { left.push(theme.paint("text", path.controls)) }
+    else if path.controls.contains("  ") { left.push(reader_shortcuts(theme, path.controls, columns - 17)) }
     else if (try std.text.split_once(path.controls, " ")) is .Ok(pair) {
         left.push("${theme.paint("accent", pair.before)} ${theme.paint("text", pair.after)}")
     }
@@ -112,7 +122,7 @@ priv fn reader_guide(theme: Theme, size: Size, groups: Vec<ReaderGroup>, move ba
             if rows.len() <= offset { rows.push("") }
             let pad = position - width(plain(rows[offset]))
             rows[offset].push(std.text.repeat(" ", pad))
-            rows[offset].push(theme.shortcuts(hint, cells))
+            rows[offset].push(reader_shortcuts(theme, hint, cells))
             offset += 1
         }
     }
@@ -193,7 +203,12 @@ priv fn normal_strip(theme: Theme, size: Size, first: str, choices: Vec<str>, mo
 pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindings,
                     surface: ReaderSurface = .Chat) -> Vec<str> {
     if b.labels.active {
-        // Reserve cue rows before deciding which labels are visible.
+        // Source navigation can use a full guide. The label chooser
+        // keeps its original height so a target never moves under a tap.
+        if b.labels.more && reading_file(b.labels) && size.columns >= 37 && size.rows >= 10 {
+            let count = file_guide(b.labels, theme, size).len()
+            return ["" for _ in 0..count]
+        }
         if size.rows >= 10 && size.columns >= 22 &&
                 (b.labels.more || size.columns >= 37 && size.columns < 80) { return ["", ""] }
         return [""]
@@ -203,9 +218,12 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
     let live = surface == .ChatWithAgents
     let select = !chat.rows.is_empty() && !keys.matches("app.navigation", "v")
     let target = if b.tool.is_some() { b.tool } else { suggested_tool(b, chat) }
+    let scroll = if keys.matches("app.navigation", "j") || keys.matches("app.navigation", "k") {
+        "↓/↑ scroll"
+    } else { "j/k scroll" }
     let action = if target is .Some(index) && index < chat.items.len() {
         if chat.items[index].toggle ?? chat.expanded { "Enter collapse" } else { "Enter expand" }
-    } else { "j/k scroll" }
+    } else { scroll.clone() }
     let choices: Vec<str> = []
     if !b.more {
         if live { choices.push("a agents") }
@@ -214,6 +232,7 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
         return normal_strip(theme, size, action, choices, false)
     }
     if size.rows < 8 { return normal_strip(theme, size, action, choices, true) }
+    let show_scroll = columns < 37 || action != scroll
     let bar: Vec<str> = []
     if columns >= 37 {
         bar = reader_rows(theme, columns, .{ action: "NORMAL", controls: action, exit: "Esc close help", more: true })
@@ -233,6 +252,7 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
     if main && chat.has_pair() { text.commands.push("c compare") }
 
     let tools = chat.policy.is_some() && chat.items.any({ item => item.card is .Some(card) && card.native.is_some() })
+    let compact = columns < 80
     let cards = ReaderGroup { title: "Tools" }
     if tools {
         if !keys.matches("app.navigation", "J") { cards.commands.push("J next tool") }
@@ -240,21 +260,40 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
     }
     if tools || !chat.tools.is_empty() {
         let all = keys.hint("app.tools.expand", "all tools")
-        if !all.is_empty() { cards.commands.push(all) }
+        if !all.is_empty() {
+            if compact { text.commands.push(all) } else { cards.commands.push(all) }
+        }
     }
     let movement = ReaderGroup { title: "Move" }
-    if main && !chat.recovery.active.is_empty() { movement.commands.push("]e next error") }
-    for label in ["h prev prompt", "l next prompt", "gg first", "G latest"] {
-        if !keys.matches("app.navigation", label.split(" ")[0]) { movement.commands.push(label.clone()) }
+    if show_scroll { movement.commands.push(move scroll) }
+    let prev = !keys.matches("app.navigation", "h")
+    let next = !keys.matches("app.navigation", "l")
+    if compact && prev && next { movement.commands.push("h/l prompts") }
+    else {
+        if prev { movement.commands.push("h prev prompt") }
+        if next { movement.commands.push("l next prompt") }
     }
+    let first = !keys.matches("app.navigation", "g")
+    let last = !keys.matches("app.navigation", "G")
+    if compact && first && last { movement.commands.push("gg first  G last") }
+    else {
+        if first { movement.commands.push("gg first") }
+        if last { movement.commands.push("G latest") }
+    }
+    // The two phone columns retain both chat and movement, even with a
+    // tool focused. Put the global tool toggle with the other actions.
+    if compact {
+        for hint in cards.commands { movement.commands.push(hint.clone()) }
+    }
+    if !compact || cards.commands.is_empty() {
+        if !keys.matches("app.navigation", "ctrl+u") { movement.commands.push("Ctrl+U half up") }
+        if !keys.matches("app.navigation", "ctrl+d") { movement.commands.push("Ctrl+D half down") }
+    }
+    if main && !chat.recovery.active.is_empty() { movement.commands.push("]e next error") }
     let groups: Vec<ReaderGroup> = []
     if !text.commands.is_empty() { groups.push(move text) }
-    if columns >= 80 || cards.commands.is_empty() { groups.push(move movement) }
-    else if main && !chat.recovery.active.is_empty() {
-        cards.title = "Navigate"
-        cards.commands.push("]e next error")
-    }
-    if !cards.commands.is_empty() { groups.push(move cards) }
+    if !movement.commands.is_empty() { groups.push(move movement) }
+    if !compact && !cards.commands.is_empty() { groups.push(move cards) }
     reader_guide(theme, size, groups, move bar)
 }
 
@@ -594,7 +633,8 @@ test "normal mode hints fit, respect remaps and never advertise unavailable cont
         if cols >= 12 { assert plain(std.text.join(inline, "\n")).contains("? more") }
         if cols >= 17 {
             let text = plain(std.text.join(inline, "\n"))
-            assert text.contains("Esc draft") && !text.contains("i edit")
+            assert text.contains("Esc draft")
+            if cols >= 37 { assert text.contains("i edit") }
         }
         b.more = true
         let help = b.hints(theme, size, chat, keys)
@@ -603,8 +643,10 @@ test "normal mode hints fit, respect remaps and never advertise unavailable cont
         if cols >= 38 {
             let text = plain(std.text.join(help, "\n"))
             assert !text.contains("errors")
-            if cols >= 80 { assert text.contains("h prev prompt") && text.contains("gg first") }
-            for command in ["Chat", "Tools", "J next tool", "K prev tool",
+            assert text.contains("gg first")
+            if cols >= 80 { assert text.contains("h prev prompt") && text.contains("Tools") && text.contains("G latest") }
+            else { assert text.contains("h/l prompts") && text.contains("G last") }
+            for command in ["Chat", "Move", "J next tool", "K prev tool",
                     "Ctrl+Y all tools", "Ctrl+R actions", "? less", "Esc close help", "i edit"] {
                 assert text.contains(command)
             }

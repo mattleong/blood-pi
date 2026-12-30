@@ -18,6 +18,92 @@ SWITCH = "Option+J Agents" if sys.platform == "darwin" else "Alt+J Agents"
 class Activity(Tree):
     terminal = terminal.TerminalTests.terminal
 
+    def test_phone_grouped_portraits_and_count_preserve_the_main_draft(self):
+        self.wait_children = True
+        self.scripts = [start(launch(name="Alpha"), launch(name="Beta"))]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("launch both\r")
+            tty.wait("Done ✓")
+            tty.wait_frame("Live work")
+            tty.wait("Alpha  Thinking")
+            tty.send("\x1b[200~First line\nSecond line\x1b[201~")
+            tty.wait_frame("2 thinking")
+            row = row_of(tty, "2 thinking", history=True)
+            self.assertEqual(row, row_of(tty, SWITCH, history=True))
+            # The second portrait opens Beta. The count opens the full list.
+            tty.send(click(6, row))
+            tty.wait("Beta")
+            tty.wait("Esc chat")
+            tty.wait("Enter send")
+            tty.send("\x1b")
+            tty.wait_frame("2 thinking")
+            tty.wait("Second line")
+            tty.send(click(14, row_of(tty, "2 thinking", history=True)))
+            tty.wait("Quick switch  1/2")
+            tty.wait("Alpha")
+            tty.wait("Beta")
+            tty.send("\x1b")
+            tty.wait_frame("2 thinking")
+            tty.send(" intact")
+            tty.wait("Second line intact")
+            tty.send("\x03")
+            tty.wait("Live work")
+            self.assertEqual(len(self.children), 2)
+            self.release.set()
+
+    def test_phone_work_tracks_wrapping_in_the_first_frame_after_resize(self):
+        self.wait_children = True
+        self.scripts = [start(launch(name="Alpha"), launch(name="Beta"))]
+        with self.terminal("--no-session", "--approve", columns=104, rows=24) as tty:
+            tty.send("launch both\r")
+            tty.wait("Done ✓")
+            tty.wait_frame("Alpha  Thinking")
+            draft = "Keep the retry guard in this change."
+            tty.send(draft)
+            tty.wait_frame(draft)
+            for columns in (38, 50):
+                tty.resize(columns, 24)
+                # A token update painted before SIGWINCH can still be in
+                # the PTY queue. Inspect exactly the first full repaint.
+                reset = b"\x1b[H\x1b[2J"
+                end = b"\x1b[?2026l"
+                tty.until(lambda: end in tty.log[tty.start:].partition(reset)[2],
+                          "first complete resize frame")
+                frame = tty.log[tty.start:].split(reset, 1)[1].split(end, 1)[0]
+                data = terminal.CONTROL.sub(b"", frame)
+                # The parent may still be streaming, which changes the
+                # heading. Assert the actual grouped or individual rows.
+                self.assertEqual(b"2 thinking" in data, columns == 38)
+                for label in (b"Alpha  Thinking", b"Beta   Thinking"):
+                    self.assertEqual(label in data, columns == 50)
+            tty.wait(draft)
+            tty.send("\x15")
+            self.release.set()
+
+    def test_phone_more_tasks_opens_activity_without_sending_the_draft(self):
+        names = ("Build", "Check", "Lint")
+        self.scripts = [
+            ("background_task", {"action": "start", "name": name, "command": "echo ready; exec sleep 20"})
+            for name in names
+        ]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("check project\r")
+            tty.wait("Done ✓")
+            tty.wait_frame("2 more tasks")
+            tty.send("main draft")
+            tty.wait_frame("main draft")
+            row = row_of(tty, "2 more tasks", history=True)
+            self.assertEqual(row, row_of(tty, "/activity", history=True))
+            tty.send(click(32, row))
+            for name in names:
+                tty.wait(name)
+            tty.wait("Esc chat")
+            tty.send("q")
+            tty.wait_frame("main draft")
+            tty.wait("2 more tasks")
+            self.assertFalse(any("main draft" in content(req) for req in self.roots))
+            tty.send("\x15")
+
     def test_agent_lanes_keyboard_reflow_and_click_keep_the_main_draft(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.navigation": "ctrl+y"}))
 

@@ -1,6 +1,7 @@
 """Main-directed updates in a disposable terminal, with the loopback model."""
 import json
 import re
+import sys
 import time
 import unittest
 
@@ -139,23 +140,33 @@ class AgentBubbles(Tree):
             tty.send("review\r")
             tty.wait("1 to review")
             tty.until(lambda: len(self.roots) >= 3, "parent received the report")
-            self.scripts = [("ask_user", request(question(title="Refresh"), askedBy="Scout"))]
+            prompt = "Which branch should we refresh?"
+            self.scripts = [("ask_user", request(question(title="Refresh", prompt=prompt), askedBy="Scout"))]
             tty.send("ask me\r")
-            tty.wait("Scout asks")
-            tty.wait("Later")
+            tty.wait_frame("Later")
+            actions = row_of(tty, "Later")
+            self.assertEqual(actions, row_of(tty, "Answer"))
+            self.assertEqual(actions, row_of(tty, "Scout"))
+            self.assertEqual(actions + 1, row_of(tty, prompt))
+            if sys.platform == "darwin":
+                self.assertEqual(actions, row_of(tty, "⌥O Answer"))
+                self.assertEqual(actions, row_of(tty, "⌥X Later"))
+            else:
+                self.assertEqual(actions, row_of(tty, "Alt+O Answer"))
+                self.assertEqual(actions, row_of(tty, "Alt+X Later"))
             tty.send("\x1b[200~First line\nSecond line\nKeep this!\x1b[201~\x1b[D")
             tty.wait("Keep this!")
             tty.send(click(34, row_of(tty, "Later", history=True)))
             tty.wait("+O Resume")
             report = row_of(tty, "1 report ›")
             resume = row_of(tty, "+O Resume")
-            waiting = row_of(tty, "Waiting for you")
-            self.assertEqual(waiting, row_of(tty, "Esc interrupt"))
+            self.assertEqual(report, row_of(tty, "Esc interrupt"))
             self.assertEqual(resume, row_of(tty, "? Refresh"))
-            self.assertEqual((waiting, resume), (report + 1, report + 2))
-            # Both ends of the quiet status line are inert. Only the
-            # subject below it should reopen this exact request.
-            tty.send(click(30, waiting) + click(2, waiting) + click(2, resume))
+            self.assertEqual(resume, row_of(tty, "Waiting"))
+            self.assertEqual(resume, report + 1)
+            # The interrupt hint and trailing status are inert. The subject
+            # inside the highlighted reminder reopens this exact request.
+            tty.send(click(30, report) + click(35, resume) + click(2, resume))
             tty.wait("? Refresh · Scout asks")
             tty.wait("Preview only  Main branch")
             tty.wait("Draft held")
@@ -167,7 +178,7 @@ class AgentBubbles(Tree):
             tty.wait("│    Keep this!".ljust(38) + "│")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
             for label in ("? Refresh", "1 report ›", "+O Resume",
-                          "Esc interrupt", "Waiting for you", "First line", "Second line"):
+                          "Esc interrupt", "Waiting", "First line", "Second line"):
                 self.assertIn(label, screen)
             for label in ("ask user Refresh", "Waiting for input", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review", "+O Resume question"):
                 self.assertNotIn(label, screen)
@@ -371,7 +382,8 @@ class AgentBubbles(Tree):
             tty.wait("Later")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
             self.assertIn("1 to review", screen)
-            self.assertIn("↳ start 2 subagents", screen)
+            self.assertIn("▸ start 2 subagents", screen)
+            self.assertNotIn("▸ ↳ start 2 subagents", screen)
             self.assertNotIn("/ask-user", screen)
             for label in ("ask user Branch", "Waiting for input", "Needs your input", "Esc interrupt", "cach…"):
                 self.assertNotIn(label, screen)
