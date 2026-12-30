@@ -8,7 +8,17 @@ priv enum UpdateHit { Outside, Open, Dismiss }
 @derive(Copy, Eq)
 pub enum QuestionAction { Answer, Later, Resume }
 
-priv struct Reminder { id: str, row: u64, right: u64, review: bool }
+priv struct Reminder {
+    id: str, row: u64, right: u64, review: bool,
+    subject: Option<(u64, u64)> = .None,
+}
+
+priv fn Reminder.hit(r: Reminder, row: Option<u64>, x: u64) -> bool {
+    let y = row ?? return false
+    if y == r.row { return x < r.right }
+    let (start, end) = r.subject ?? return false
+    y + 1 == r.row && x >= start && x < end
+}
 
 priv struct UpdateStatus { label: str = "", live: bool = false, review: bool = false, switcher: str = "" }
 
@@ -93,7 +103,7 @@ priv fn bubble_key(mut p: Panel, input: tui.Input, now: u64) -> Option<UserActio
     // reminder remains clickable by its painted ID, even during a burst.
     if p.bubbles.reminder is .Some(target) {
         let open = if input is .Mouse(event) {
-            event.button == .Left && event.x < target.right && p.local_row(event.y) == .Some(target.row)
+            event.button == .Left && target.hit(p.local_row(event.y), event.x)
         } else { p.bubbles.end == 0 && p.keys.matches("app.agent.openUpdate", input.name()) }
         if open {
             if input.repeated() { return .Some(.None) }
@@ -202,13 +212,14 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let fallback = question && keys.hint("app.agent.openUpdate").is_empty()
     let route = if !question && !status.is_empty() && tui.width(status) + 2 <= free { " $status " }
         else if fallback && free >= 19 { " Reopen /ask-user " } else if fallback && free >= 13 { " /ask-user " } else { "" }
+    let aside = theme.paint(if question { "muted" } else { "dim" }, route)
     let border = if question { "warning" } else { "borderMuted" }
     if narrow {
         let space = if route.is_empty() { "" } else { std.text.repeat(" ", free + 4 - tui.width(route)) }
-        rows.push(" $head$space${theme.paint("muted", route)}")
+        rows.push(" $head$space$aside")
     } else {
         let rule = std.text.repeat("─", free - tui.width(route))
-        rows.push("$indent${theme.paint(border, "╭─ ")}$head${theme.paint(border, " $rule")}${theme.paint("muted", route)}${theme.paint(border, "╮")}")
+        rows.push("$indent${theme.paint(border, "╭─ ")}$head${theme.paint(border, " $rule")}$aside${theme.paint(border, "╮")}")
     }
     let cells = if narrow { width - 5 } else { width - 4 }
     let side = theme.paint(border, "│")
@@ -237,7 +248,7 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     }
     if tui.width(primary) + tui.width(secondary) + 2 > room { secondary = "" }
     if tui.width(primary) + 1 > room { primary = "" }
-    if !question && tui.width(primary) + tui.width(secondary) + tui.width(name) + 5 <= room { open = "Open $name ›" }
+    if !question && tui.width(primary) + tui.width(secondary) + 7 <= room { open = "Open chat" }
     let left = update_action(theme, primary, open, true, b.hover == .Open)
     let right = update_action(theme, secondary, dismiss, false, b.hover == .Dismiss)
     let gap = width - 8 - tui.width(tui.plain(left)) - tui.width(tui.plain(right))
@@ -267,6 +278,13 @@ priv fn question_resume_hint(p: Panel, room: u64) -> str {
     if room >= 19 { "/ask-user to resume" } else { "/ask-user" }
 }
 
+/// Only the public title belongs in a reminder. Redact before eliding so
+/// a narrow grid cannot reveal the start of a sensitive line.
+priv fn reminder_subject(title: str) -> str {
+    let name = tui.line(plugins.redact(title)).trim()
+    if name.is_empty() || name.contains("[REDACTED]") { "Question" } else { move name }
+}
+
 /// A completed caller stays in the activity tree solely because its
 /// question is open. Keep both hit rows and fold the review count and
 /// waiting indicator into them. Live work and unrelated alerts stay put.
@@ -293,28 +311,49 @@ priv fn deferred_question(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool 
     if tui.width(interrupt) + 14 > width { return false }
     let right = width - tui.width(interrupt) - 1
     let route = question_resume_hint(p, right - 3)
-    let detail = tui.line(q.title)
+    let detail = reminder_subject(q.title)
     let review = folded && w.review == 1 && w.sole_review == q.parent
-    let show_title = tui.width(route) + 10 <= right
+    let target = Reminder { id: q.id.clone(), row, right, review }
+    let reserved = tui.width(route) + (if interrupt.is_empty() { 5 } else { 6 })
+    let above = folded && reserved + std.num.min(12, tui.width(detail)) > right
     if folded {
         let sender = w.live[1 - i]
-        // The completed assignment and unanswered question have distinct
-        // actions. A checkmark here would also appear to settle the question.
-        let report = if review { "1 report to review" } else { "Open chat ›" }
+        let report = if !review { "Open chat ›" } else if above { "1 new report" } else { "1 report to review" }
         let room = width - tui.width(report) - 6
-        let name = sender.caption(room)
-        let title = if !show_title && tui.width(name) + tui.width(detail) + 3 <= room { "$name · $detail" } else { name }
+        let reserve = if above { 3 + std.num.min(tui.width(detail), (room - 3) / 2) } else { 0 }
+        let name = tui.end_elide(tui.line(plugins.redact(sender.title)), room - reserve)
         let icon = tui.avatar(p.theme, sender.profile)
-        let text = tui.pad(title, room + 2)
-        rows[0] = "$icon ${p.theme.paint("text", text)}${p.theme.paint("muted", report)}"
+        let text = "$icon ${p.theme.paint("text", name)}"
+        if above {
+            // Only the subject opens the question. The sender and report
+            // retain their usual conversation target on the same row.
+            let topic = tui.end_elide(detail, room - tui.width(name) - 3)
+            text.push(p.theme.paint("dim", " · "))
+            let start = tui.width(tui.plain(text))
+            target.subject = .Some((start, start + tui.width(topic)))
+            text.push(p.theme.paint("warning", topic))
+        }
+        let gap = width - 1 - tui.width(report) - tui.width(tui.plain(text))
+        rows[0] = "$text${std.text.repeat(" ", gap)}${p.theme.paint("muted", report)}"
     }
-    let label = if show_title {
-        "${tui.end_elide(detail, right - tui.width(route) - 5)}  "
+    let label = if !above && reserved + 3 <= right {
+        "${tui.end_elide(detail, right - reserved)}  "
     } else { "" }
     let hint = tui.pad(route, right - tui.width(label) - 3)
-    rows[row] = " ${p.theme.paint("warning", "?")} ${p.theme.paint("text", label)}${p.theme.paint("accent", hint)}${p.theme.paint("dim", interrupt)}"
-    p.bubbles.reminder = .Some(Reminder { id: q.id.clone(), row, right, review })
+    rows[row] = " ${p.theme.paint("warning", "? $label")}${p.theme.paint("accent", hint)}${p.theme.paint("dim", interrupt)}"
+    p.bubbles.reminder = .Some(move target)
     folded || root
+}
+
+test "a deferred subject is safe to shorten and keeps the adjacent report clickable" {
+    assert reminder_subject("Refresh") == "Refresh"
+    assert reminder_subject("   ") == "Question"
+    assert reminder_subject("Retry after token=private") == "Question"
+    let r = Reminder { id: "request", row: 1, right: 24, review: true, subject: .Some((11, 18)) }
+    assert r.hit(.Some(0), 11) && r.hit(.Some(0), 17)
+    assert !r.hit(.Some(0), 10) && !r.hit(.Some(0), 18)
+    assert r.hit(.Some(1), 8) && !r.hit(.Some(1), 24)
+    assert !r.hit(.Some(2), 13) && !r.hit(.None, 13)
 }
 
 test "an update counts only painted time and a hover or modal pauses it" {

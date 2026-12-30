@@ -14,7 +14,7 @@ class Interface(Harness):
     def test_phone_palette_groups_are_navigation_not_search_filters(self):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("kept draft\x12")
-            tty.wait("Search all actions")
+            tty.wait("Type to search actions")
             tty.wait("↑↓ move")
             tty.wait("Quick access")
             tty.wait("Tab section")

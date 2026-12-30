@@ -7,6 +7,7 @@ priv struct Visual {
     anchor: u64,
     head: u64,
     follow: bool,
+    from_draft: bool = false,
     more: bool = false,
     rows: Vec<str> = [],
 }
@@ -18,14 +19,15 @@ pub fn Viewport.visual(v: Viewport) -> bool { v.selection.visual.is_some() }
 pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> {
     let columns = size.columns
     let selection = v.selection.visual ?? return []
-    let exit = if selection.more || columns < 37 { "Esc back" } else { "Esc Normal" }
+    let exit = if selection.more || columns < 37 { "Esc back" }
+        else if selection.from_draft { "Esc edit" } else { "Esc Normal" }
     if v.selection.selected.is_none() {
         let first = if columns >= 42 { "Text changed · v retry" } else { "v retry" }
         return [mode_row(theme, columns, .{ mode: "VISUAL", primary: first, exit, middle: "" })]
     }
     let count = selection.rows.len()
     let quote = if count > 1 { "Enter quote $count rows" } else { "Enter quote" }
-    let toggle = if selection.more { "i edit" } else { "? more" }
+    let toggle = if selection.more { "? less" } else { "? more" }
     if columns >= 64 || size.rows < 8 {
         let extra = if selection.more { "$quote · y copy · Ctrl+U/D half page · gg/G ends" } else { "$quote · y copy" }
         return [mode_row(theme, columns, .{ mode: "VISUAL", primary: "j/k extend", exit, middle: toggle, extra })]
@@ -116,8 +118,20 @@ pub fn Viewport.begin_visual(mut v: Viewport, mut b: Browse, chat: Chat) {
             if !plain(chat.rows[row]).trim().is_empty() { break row }
         } else { return }
     }
+    let from_draft = !b.active
     b = Browse { active: true }
-    v.select_rows(chat, Visual { anchor: selected, head: selected, follow: v.follow }, selected)
+    v.select_rows(chat, Visual { anchor: selected, head: selected, follow: v.follow, from_draft }, selected)
+}
+
+/// The palette can select lines directly. Only a reader who entered
+/// through Normal should be left in Normal when the selection ends.
+priv fn Viewport.restore_reader(v: Viewport, mut b: Browse) {
+    if v.selection.visual is .Some(s) && s.from_draft { b = Browse {} }
+}
+
+pub fn Viewport.leave_visual(mut v: Viewport, mut b: Browse) {
+    v.restore_reader(mut b)
+    v.clear_selection()
 }
 
 pub fn Viewport.visual_key(mut v: Viewport, mut b: Browse, chat: Chat, input: Input, keys: Bindings) -> VisualAction {
@@ -142,19 +156,20 @@ pub fn Viewport.visual_key(mut v: Viewport, mut b: Browse, chat: Chat, input: In
         return .Handled
     }
     if key is "escape" | "q" || keys.matches("app.navigation", key) {
-        v.clear_selection()
+        v.leave_visual(mut b)
         return .Handled
     }
     v.sync_visual(chat)
     if v.selection.selected.is_none() {
-        if key == "v" { v.clear_selection(); v.begin_visual(mut b, chat) }
+        if key == "v" { v.leave_visual(mut b); v.begin_visual(mut b, chat) }
         return .Handled
     }
-    if key == "v" { v.clear_selection(); return .Handled }
+    if key == "v" { v.leave_visual(mut b); return .Handled }
     if key is "y" | "enter" || keys.matches("tui.input.copy", key) {
         let text = v.selection(chat) ?? return .Handled
         if text.trim().is_empty() { return .Handled }
-        if key != "enter" { return .Copy(text) }
+        // The clipboard callback still needs the range to mark the copy.
+        if key != "enter" { v.restore_reader(mut b); return .Copy(text) }
         v.clear_selection()
         b = Browse {}
         return .Quote(text)
@@ -183,6 +198,30 @@ pub fn Viewport.visual_key(mut v: Viewport, mut b: Browse, chat: Chat, input: In
 pub fn Editor.quote(mut e: Editor, text: str) {
     let gap = if e.at == 0 || e.text.byte(e.at - 1) == '\n' { "" } else { "\n" }
     e.insert("$gap> ${text.replace("\n", "\n> ")}\n")
+}
+
+test "selecting from a draft restores the editor even after retry or copy" {
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let keys = Bindings.load()
+    for reader in [false, true] {
+        let v = Viewport.new()
+        let b = Browse { active: reader }
+        let chat = Chat.new()
+        chat.rows = [" first", " last"]
+        let _ = v.render(mut chat, [], theme, .{ columns: 38, rows: 9 }, "never")
+        v.begin_visual(mut b, chat)
+        let expected = if reader { "Esc Normal" } else { "Esc edit" }
+        assert plain(v.visual_hints(theme, .{ columns: 38, rows: 9 })[0]).contains(expected)
+        chat.rows[1] = " changed"
+        assert v.visual_key(mut b, chat, .Text("y"), keys) is .Handled
+        assert v.visual_key(mut b, chat, .Text("v"), keys) is .Handled
+        assert v.visual_key(mut b, chat, .Text("y"), keys) is .Copy(value) && value == "changed"
+        assert b.active == reader && v.copy_target(chat).is_some()
+        v.clear_selection()
+        v.begin_visual(mut b, chat)
+        v.leave_visual(mut b)
+        assert b.active == reader && !v.visual()
+    }
 }
 
 test "visual mode selects whole rendered rows and rebases a stable selection as the stream grows" {

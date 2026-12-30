@@ -350,8 +350,10 @@ class NormalNavigation(Harness):
         with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="End of items") as tty:
             tty.send("draft\x1bn")
             tty.wait("NORMAL j/k scroll  ? more   i edit")
-            tty.wait("v select    s jump   / find")
+            tty.wait("v select")
+            tty.wait("Ctrl+R actions")
             tty.send("?")
+            tty.wait("? less")
             for hint in ("Move   h/l prompts", "/ find", "gg/G ends", "Text   v select/quote", "s jump",
                          "Tools  J/K focus", "Enter toggle", "Open   Ctrl+R actions"):
                 tty.wait(hint)

@@ -12,6 +12,8 @@ import clipboard
 import terminal
 from cli import Harness
 
+ATTACHMENTS_KEY = "Option+A" if sys.platform == "darwin" else "Alt+A"
+
 
 def row_of(tty, label, *, history=False):
     """Find the last absolute screen row painted with a given label."""
@@ -106,7 +108,7 @@ class Interaction(Harness):
             tty.send("\x1b[3~")
             tty.wait("\x1b_Ga=d")
             tty.send("\x1b")
-            tty.wait("Option+A manage" if sys.platform == "darwin" else "Alt+A manage")
+            tty.wait(f"{ATTACHMENTS_KEY} preview")
             tty.send("\x12")
             tty.wait("Command palette")
             tty.send("\x1b")
@@ -163,7 +165,7 @@ class Interaction(Harness):
             tty.send("\x1ba\x1b[3~")
             tty.wait("x remove")
             tty.send("\x1b")
-            tty.wait("Option+A manage" if sys.platform == "darwin" else "Alt+A manage")
+            tty.wait(f"{ATTACHMENTS_KEY} preview")
             tty.send("\r")
             tty.until(lambda: len(self.requests) == 2, "single remaining attachment")
             tty.wait("Done ✓")
@@ -360,7 +362,7 @@ class Interaction(Harness):
         self.image.write_bytes(attachments.bitmap())
         with self.terminal("--no-session", model="lab/demo-alpha", columns=100, rows=26) as tty:
             tty.send("keep draft\x16")
-            tty.wait("Ctrl+Y manage")
+            tty.wait("Ctrl+Y preview")
             for key in ("\r", "\x1b\r", "\x1b[106;5u"):
                 tty.send("\x19")
                 tty.wait("▼")
@@ -370,7 +372,7 @@ class Interaction(Harness):
                 tty.resize(100, 26)
                 tty.wait("▼")
                 tty.send("\x1b[O\x1b[I" + key)
-                tty.wait("Ctrl+Y manage")
+                tty.wait("Ctrl+Y preview")
                 self.assertFalse(self.requests)
             tty.send(" intact\r")
             tty.wait("Done ✓")
@@ -390,7 +392,7 @@ class Interaction(Harness):
             tty.send("\x1b[D")
             tty.wait("╭─ Image 1 ")
             tty.send("\x1b")
-            tty.wait("Option+A manage" if sys.platform == "darwin" else "Alt+A manage")
+            tty.wait(f"{ATTACHMENTS_KEY} preview")
             tty.send(" intact\r")
             tty.wait("Done ✓")
         self.assertEqual(len(self.requests), 1)
@@ -408,6 +410,7 @@ class Interaction(Harness):
 
             tty.send("review 界\x16")
             card = row_of(tty, "Image 1")
+            tty.wait(f"{ATTACHMENTS_KEY} preview")
             tty.wait(",p=1,q=2,C=1")
             tty.send(hover(7, card + 1))
             hovered = preview_height()
@@ -507,7 +510,8 @@ class Interaction(Harness):
                     with self.terminal("--no-session", mode=mode, model="lab/demo-alpha") as tty:
                         tty.send("\x16")
                         tty.wait("Image 1")
-                        tty.wait("Option+A manage" if sys.platform == "darwin" else "Alt+A manage")
+                        verb = "preview" if mode == "fullscreen" and protocol != "none" else "manage"
+                        tty.wait(f"{ATTACHMENTS_KEY} {verb}")
                         self.assertEqual(b"\x1b[?1003h" in tty.log,
                                          mode == "fullscreen")
                         if protocol == "kitty":
@@ -620,11 +624,11 @@ class Interaction(Harness):
         }))
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             tty.send("draft\x16")
-            tty.wait("Ctrl+Y manage")
+            tty.wait("Ctrl+Y preview")
             tty.send("\x19")
             tty.wait("Ctrl+T edit")
             tty.send("\x14")
-            tty.wait("Ctrl+Y manage")
+            tty.wait("Ctrl+Y preview")
             tty.send("\x12")
             tty.wait("Ctrl+T close")
             tty.send("\x14")
@@ -671,10 +675,10 @@ class Interaction(Harness):
                 tty.send("j")
                 tty.wait("› Subagent profiles")
                 tty.send(click(5, query))
-                tty.wait("Search settings")
+                tty.wait("Type to search settings")
                 tty.send("ijk/l")
                 tty.wait("/ ijk/l")
-                tty.wait("Esc browse")
+                tty.wait("Esc list")
                 tty.send("\x1b[27u")
                 tty.wait("› Subagent profiles")
                 tty.send("k")
@@ -725,13 +729,13 @@ class Interaction(Harness):
                 tty.send("kept draft\x12")
                 tty.wait("Command palette")
                 tty.send("hotkeys\r")
-                tty.wait("Search action or key")
+                tty.wait("Type to search keys")
                 tty.wait("Esc palette")
                 tty.send("quote")
                 field = row_of(tty, "Ctrl+U clear")
                 self.assertEqual(row_of(tty, "/ quote▏"), field)
                 tty.send(click(clear_x, field))
-                tty.wait("Search action or key")
+                tty.wait("Type to search keys")
                 tty.wait("Tab section")
                 tty.send("quote")
                 tty.wait("Select rows")
@@ -792,13 +796,13 @@ class Interaction(Harness):
                 tty.wait("Esc back")
                 self.assertEqual(row_of(tty, "› Auto-compact", history=True), first)
                 tty.send("?/")
-                self.assertEqual(row_of(tty, "Search settings"), query)
+                self.assertEqual(row_of(tty, "Type to search settings"), query)
                 tty.send("image")
                 filtered = row_of(tty, "/ image")
                 self.assertGreaterEqual(filtered, query)
                 first_match = row_of(tty, "› Image protocol")
                 self.assertEqual(first_match, filtered + 2)
-                tty.wait("Esc browse")
+                tty.wait("Esc list")
                 tty.send(hover(5, first_match + 1))
                 tty.wait("› Image width")
                 tty.send(" prot")
@@ -935,7 +939,7 @@ class Interaction(Harness):
             tty.send("\x7f")
             tty.wait("x remove")
             tty.send("\r")
-            tty.wait("Option+A manage" if sys.platform == "darwin" else "Alt+A manage")
+            tty.wait(f"{ATTACHMENTS_KEY} preview")
             tty.send("!echo test\r")
             tty.wait("Remove attached images")
             self.assertFalse(self.requests)

@@ -25,7 +25,7 @@ python3 "$visual/capture.py" --scenario gallery
 | `overview` | Two real file reads, syntax colors, assistant reply, draft and footer |
 | `chat` (default) | Streaming and completed text, tool hover, Ctrl+R palette, contextual quote search, restart notice, preserved draft and Normal mode help |
 | `agents` | Two live subagents, direct Alt+J switcher, roster, All work, conversation, filtering chat actions over a draft and toggling the list with Tab |
-| `keys` | A shortcut lookup from the palette, action search, return to the same filter and draft |
+| `keys` | A shortcut lookup, return to the same filter and draft, then selecting lines from the draft and from Normal mode |
 | `handoff` | A specific agent report, a three-line draft, Later and reopening the same question with Alt+O |
 | `lanes`, `bubbles` | Activity traces from simultaneous streams, selection, direct entry, a finding and a deferred-input prompt |
 | `navigation` | Jump labels, file preview, read-only source view, Visual selection and quoted draft |

@@ -67,7 +67,7 @@ class Visual(Harness):
             tty.send("?")
             tty.wait("gg/G ends")
             tty.wait("Esc back")
-            tty.wait("i edit")
+            tty.wait("? less")
             tty.send("\x1b")
             tty.wait("Enter quote 2 rows")
             tty.send("\x1b[A\x1b[B\x17\x1b[200~replace\x1b[201~\x1b")

@@ -6,7 +6,7 @@ import unittest
 
 import terminal
 from interaction import click, row_of
-from questionnaires import asynchronous, request
+from questionnaires import asynchronous, question, request
 from subagents import Tree, content, launch, start
 
 
@@ -23,7 +23,7 @@ class AgentBubbles(Tree):
             tty.send("inspect\r")
             tty.wait("Scout · Finding")
             tty.wait("Two writes race.")
-            tty.wait("Open Scout ›")
+            tty.wait("Open chat")
             tty.wait("1 to review")
             self.assertNotIn("Scout · Message", terminal.CONTROL.sub(b"", tty.log).decode(errors="replace"))
             tty.send("main draft")
@@ -132,7 +132,7 @@ class AgentBubbles(Tree):
             tty.send("review\r")
             tty.wait("1 to review")
             tty.until(lambda: len(self.roots) >= 3, "parent received the report")
-            self.scripts = [("ask_user", request(askedBy="Scout"))]
+            self.scripts = [("ask_user", request(question(title="Refresh"), askedBy="Scout"))]
             tty.send("ask me\r")
             tty.wait("Scout asks")
             tty.wait("Later")
@@ -140,10 +140,16 @@ class AgentBubbles(Tree):
             tty.wait("Keep this!")
             tty.send(click(34, row_of(tty, "Later", history=True)))
             tty.wait("+O Resume")
+            tty.wait("1 new report")
+            tty.send(click(14, row_of(tty, "Scout · Refresh")))
+            tty.wait("Preview")
+            tty.wait("Draft held")
+            tty.send("b")
+            tty.wait("+O Resume")
             tty.resize(39, 24)
             tty.wait("Keep this!")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
-            for label in ("ask user Branch", "Scout", "1 report to review", "+O Resume",
+            for label in ("ask user Refresh", "Scout · Refresh", "1 new report", "+O Resume",
                           "Esc interrupt", "First line", "Second line"):
                 self.assertIn(label, screen)
             for label in ("Waiting for input", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review"):
@@ -161,6 +167,8 @@ class AgentBubbles(Tree):
             tty.wait("Keep this!")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
             self.assertIn(b"1 report to review", screen)
+            self.assertIn(b"? Refresh  ", screen)
+            self.assertNotIn(b"1 new report", screen)
             self.assertNotIn(b"1 to review", screen)
             self.assertNotIn(b"/ask-user", screen)
             self.assertNotIn(b"Waiting for input", screen)

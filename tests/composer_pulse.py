@@ -68,7 +68,7 @@ class ComposerPulse(Tree):
             tty.wait("Done ✓")
             self.assertTrue(self.arrived.wait(3))
             tty.send("/subagents\r")
-            tty.wait("Main › Scout")
+            tty.wait("Agents › Scout")
             tty.send("\r")
             tty.wait("Enter send")
             tty.start = len(tty.log)

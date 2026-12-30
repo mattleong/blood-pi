@@ -182,11 +182,11 @@ def agents(t):
     t.wait("Enter chat", absent=True)
     t.send("/subagents")
     t.key("enter")
-    t.snap("dashboard", "◆ Main", pictures=None)
+    t.snap("dashboard", "← Back to chat", pictures=None)
     t.send("2")
     t.snap("work", "▾ Agents", pictures=None)
     t.send("1")
-    t.wait("◆ Main")
+    t.wait("← Back to chat")
     t.wait("▾ Agents", absent=True)
     t.key("enter")
     if t.cols in (38, 104):
@@ -206,7 +206,7 @@ def agents(t):
     t.wait("guard.", absent=True)
     t.key("tab")
     if t.cols < 60:
-        t.snap("sidebar", "◆ Main", pictures=None)
+        t.snap("sidebar", "← Back to chat", pictures=None)
     else:
         t.wait("Race review", absent=True)
         t.snap("collapsed", "Checking the refresh", pictures=None)
@@ -445,6 +445,27 @@ def run_scenario(t, h):
         t.snap("back", "Command palette")
         t.key("escape")
         t.snap("restored", "timeout.")
+        # Take the same action directly from the draft and then from
+        # the reader. Esc should step back to the caller in each case.
+        t.send("\x12")
+        t.wait("Command palette")
+        send_line(t, "quote lines")
+        t.snap("select", "Esc edit" if t.cols >= 37 else "VISUAL")
+        t.key("escape")
+        t.wait("VISUAL", absent=True)
+        t.wait("NORMAL", absent=True)
+        t.send("\x1bn")
+        t.wait("NORMAL")
+        t.send("\x12")
+        t.wait("In this chat")
+        t.snap("reading", "Copy or quote lines")
+        send_line(t, "quote lines")
+        t.snap("reader", "Esc Normal" if t.cols >= 37 else "VISUAL")
+        t.key("escape")
+        t.wait("NORMAL")
+        t.send("i")
+        t.wait("NORMAL", absent=True)
+        t.wait("timeout.")
         return
     if t.scenario == "lanes":
         t.wait("underway")
@@ -503,10 +524,16 @@ def run_scenario(t, h):
         send_line(t, "/compare before.png after.png")
         t.snap("after", "Compare  after.png", pictures=1)
         t.send("\x1b[32;1:1u")
+        if t.cols >= 38:
+            t.wait("Space held")
         t.snap("before", "Compare  before.png", pictures=1)
         t.update_picture("\x1b[32;1:3u")
         t.wait("Compare  after.png")
+        if t.cols >= 38:
+            t.wait("Hold Space")
         t.update_picture("d")
+        if t.cols >= 38:
+            t.wait("d Diff ✓" if t.cols < 42 else "d Diff [✓]")
         t.snap("changes", "pixels changed", pictures=1)
         t.send("q")
         t.wait("read session.ts")
@@ -519,7 +546,7 @@ def run_scenario(t, h):
         t.snap("inspect", "Checking the refresh", pictures=None)
         t.send("1")
         t.wait("Retry tests", absent=True)
-        t.snap("agents", "◆ Main", pictures=None)
+        t.snap("agents", "← Back to chat", pictures=None)
         t.send("2")
         t.wait("Retry tests")
         return

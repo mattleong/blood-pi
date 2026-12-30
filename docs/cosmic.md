@@ -25,7 +25,7 @@ In fullscreen, hover over an item to preview it or click to open it. Scroll over
 
 ### Live agent updates
 
-Each profile has a stable two-cell avatar beside the agent's name in the sidebar, live activity, updates and the recipient prompt. Kitty graphics show pixel characters. Other terminals use text silhouettes. The primary conversation keeps its plain `›`.
+Each profile has a stable two-cell avatar in the sidebar, live activity, updates and the recipient prompt. Kitty graphics show pixel characters. Other terminals use text silhouettes. The primary conversation keeps its plain `›`.
 
 The live rows above your draft show what each agent is doing. **Responding** means the agent is streaming text. Press Alt+J (Option+J on macOS) or click the **Agents** shortcut to switch between live agents. You can also choose **Switch agents** in the command palette or press `a` in Normal mode. Rebind the direct shortcut with `app.agent.switcher`. Existing bindings take priority if there is a conflict.
 
@@ -57,11 +57,12 @@ In either list, Enter opens the selected agent’s chat. Press `l` for the assig
 | w | Cycle through questions and requests for a parent reply |
 | Option+↑ ↓ on macOS, Alt+↑ ↓ elsewhere | Switch agents while in a conversation |
 | Esc | Leave a conversation without stopping the agent |
-| q | Close the workspace |
+| q | Leave the workspace without stopping work |
+| x | Request a stop for the selected running agent and its subagents, then confirm |
 
 In the agent sidebar, ● means running, ○ means queued or paused, ? signals a question, ✓ means complete and ! signals a failure or blockage. A number next to a session counts unread messages. Open the conversation to clear it. A review count marks agent results awaiting review. Opening the agent conversation clears the marker for that assignment. A ! flags delivery trouble and ⚠ flags a possible stall. The stall warning is advisory. It appears after two minutes without activity, five minutes in a tool, or three consecutive tool failures. The main prompt summarizes outstanding items in one line and drops the line when clear.
 
-In fullscreen, click a live row or a name in the agent list to open its conversation. Click **Main** to return to your original prompt. The 25-column list sits beside the chat on wide terminals. Below 70 columns it starts hidden. Press Tab to show it above the chat and Tab again to hide it. The prompt still names the recipient, and Enter still sends to that recipient. Click a different name or use Option+↑/↓ (Alt+↑/↓ outside macOS) to switch conversations.
+In fullscreen, click a live row or a name in the agent list to open its conversation. Click **Back to chat** to return to your original prompt. The 25-column list sits beside the chat on wide terminals. Below 70 columns it starts hidden. Press Tab to show it above the chat and Tab again to hide it. On phones, the header names the recipient and the avatar marks the draft. The draft keeps its name label if the header shortens the name. Enter sends to the displayed agent. Click a different name or use Option+↑/↓ (Alt+↑/↓ outside macOS) to switch conversations.
 
 Below 20 columns or 14 rows on a narrow terminal, Tab returns to the full Agents view so the chat can keep its available space. Press Enter on an agent to resume. Esc in a chat returns to the view shown in its header. Previewing the highlighted agent in the list leaves unread results marked for review.
 

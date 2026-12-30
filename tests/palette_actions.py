@@ -46,7 +46,8 @@ class PaletteActions(Harness):
                 tty.wait("Find in chat")
                 tty.send("quote lines")
                 tty.wait("Copy or quote lines")
-                tty.wait(("Option" if sys.platform == "darwin" else "Alt") + "+U then v")
+                chord = "Option" if sys.platform == "darwin" else "Alt"
+                tty.wait(chord + ("+U→v" if columns == 38 else "+U then v"))
                 tty.send("\r")
                 tty.wait("VISUAL")
                 tty.send("kk\r")
@@ -58,10 +59,51 @@ class PaletteActions(Harness):
                 tty.wait("Jump to a visible item")
                 tty.send("\r")
                 tty.wait("Type label")
-                tty.send("q")
-                tty.wait("NORMAL")
-                tty.send("i")
+                tty.wait("Esc edit")
+                tty.send("qFollow-up")
+                tty.wait("Follow-up")
+                tty.wait("> Alpha")
                 tty.wait("draft")
+                tty.send("\x03")
+                tty.wait_editor(24)
+        self.assertEqual(len(self.requests), 2)
+
+    def test_cancel_rejoins_the_original_editor_or_reader_at_both_widths(self):
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
+                tty.send("question\r")
+                tty.wait("Omega")
+                tty.send("drft\x1b[D\x1b[D\x12quote lines\r")
+                tty.wait("VISUAL")
+                tty.wait("Esc edit")
+                tty.send("?")
+                tty.wait("? less")
+                tty.send("\x1b[27u")
+                tty.wait("Esc edit")
+                tty.send("\x1b[27ua")
+                tty.wait("draft")
+                tty.send("\x12jump file\r")
+                tty.wait("Type label")
+                tty.wait("Esc edit")
+                tty.send("\x1b[27u-")
+                tty.wait("dra-ft")
+                # Even recent commands shouldn't push local actions off
+                # the first screen when the user is reading the chat.
+                tty.send("\x1bn\x12")
+                tty.wait("Command palette")
+                self.assertLess(row_of(tty, "In this chat"), row_of(tty, "Find in chat"))
+                tty.wait("Copy or quote lines")
+                tty.send("quote lines\r")
+                tty.wait("Esc Normal")
+                tty.send("\x1b[27u")
+                tty.wait("NORMAL")
+                tty.send("\x12jump file\r")
+                tty.wait("Type label")
+                tty.wait("Esc Normal")
+                tty.send("\x1b[27u")
+                tty.wait("NORMAL")
+                tty.send("i!")
+                tty.wait("dra-!ft")
                 tty.send("\x03")
                 tty.wait_editor(24)
         self.assertEqual(len(self.requests), 2)
@@ -132,7 +174,7 @@ class PaletteActions(Harness):
 class AgentActions(subagents.Tree):
     terminal = terminal.TerminalTests.terminal
 
-    def chat(self, tty):
+    def chat(self, tty, *, narrow=False):
         self.scripts = [subagents.start(subagents.launch(name="Scout", task="Review the refresh path."))]
         self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which branch?"})]
         tty.send("investigate\r")
@@ -140,17 +182,19 @@ class AgentActions(subagents.Tree):
         tty.send("/subagents\r")
         tty.wait("Enter chat")
         tty.send("\r")
-        tty.wait("Scout › ")
+        tty.wait("Scout")
+        tty.wait("⡯⢽ › " if narrow else "Scout › ")
         tty.wait("Enter reply")
 
     def test_agent_actions_keep_the_draft_and_cannot_run_session_commands(self):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
-            self.chat(tty)
+            self.chat(tty, narrow=True)
             tty.wait("Ctrl+R menu")
             tty.send("drft\x1b[D\x1b[D")
             line = row_of(tty, "drft")
-            tty.send(click(13, line))
+            tty.send(click(7, line))
             tty.wait("Actions · Scout")
+            tty.wait("demo via lab")
             tty.wait("Copy or quote lines")
             tty.wait("Esc chat")
             tty.send("/quit")
@@ -158,6 +202,11 @@ class AgentActions(subagents.Tree):
             tty.send("\x1b[27ua")
             tty.wait("draft")
             tty.send("\x12quote lines\r")
+            tty.wait("VISUAL")
+            tty.wait("Esc edit")
+            tty.send("\x1b[27u-")
+            tty.wait("dra-ft")
+            tty.send("\x7f\x12quote lines\r")
             tty.wait("VISUAL")
             tty.send("\r")
             # The selected line is inserted at the original caret, not at
@@ -196,6 +245,7 @@ class AgentActions(subagents.Tree):
             tty.wait("Actions · Scout")
             tty.resize(38, 24)
             tty.wait("Actions · Scout")
+            tty.wait("demo via lab")
             tty.send("\x11?")
             tty.wait("held!?")
             self.assertEqual(len(self.children), 1)

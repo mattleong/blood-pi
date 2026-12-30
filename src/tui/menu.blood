@@ -204,7 +204,7 @@ pub fn Menu.step(mut menu: Menu, delta: i64) {
 /// A temporary search starts from the current list, which may itself be
 /// filtered. Escape restores its editor and cursor as well as its selection.
 pub fn Menu.filter_return(menu: Menu) -> str {
-    if menu.origin is .Some(previous) && !previous.query.text.is_empty() { "restore" } else { "browse" }
+    if menu.origin is .Some(previous) && !previous.query.text.is_empty() { "restore" } else { "list" }
 }
 
 priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
@@ -246,11 +246,15 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
     }
     let prefix = std.mem.take(mut menu.prefix)
     if menu.searchable && keys.matches("app.navigation", name) {
-        if menu.vi {
-            if menu.search_active { menu.search_active = false; menu.origin = .None }
-            else { menu.edit_query() }
+        // Keep the current filter, selection and caret when moving between
+        // browsing and typing. Both kinds of list use the same transition.
+        if menu.browsing() { menu.edit_query() }
+        else {
+            menu.search_active = false
+            menu.normal = !menu.vi
+            menu.origin = .None
+            menu.more = false
         }
-        else { menu.normal = !menu.normal }
         return .Pending
     }
     if menu.vi && menu.search_active && action == "cancel" {
@@ -343,13 +347,20 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         _ if name == "tab" => menu.step(1),
         _ if name == "shift+tab" => menu.step(-1),
         _ => {
-            if menu.normal && !(input is .Paste(_)) { return .Pending }
-            menu.normal = false
-            if menu.vi && menu.searchable { menu.edit_query() }
+            if menu.browsing() {
+                if !menu.searchable || menu.normal && !(input is .Paste(_)) { return .Pending }
+                // Unknown terminal events must not silently change how
+                // the next j/k or Enter will be interpreted.
+                if !(input is .Text(_) | .RepeatText(_) | .Paste(_)) && keys.action("tui.editor", name).is_empty() {
+                    return .Pending
+                }
+                menu.edit_query()
+            }
             let before = menu.query.text.clone()
-            if escaped && menu.searchable { menu.query.replace(menu.query.at - 1, menu.query.at, "?") }
-            if menu.searchable && (escaped || menu.query.handle(input, keys, columns)) {
+            if escaped { menu.query.replace(menu.query.at - 1, menu.query.at, "?") }
+            if escaped || menu.query.handle(input, keys, columns) {
                 if menu.query.text == before { return .Pending }
+                menu.more = false
                 let pattern = menu.query.text.clone()
                 if menu.tree {
                     let key = if menu.current() is .Some(row) { row.key.clone() } else { "" }
@@ -447,7 +458,9 @@ priv fn Menu.section_list(mut menu: Menu, theme: Theme, cells: u64, budget: u64,
     let end = first
     // Give a new section a breath above its rule. The gap, heading and
     // first choice enter the viewport together or wait for the next page.
-    let separated = budget >= 9 && menu.groups != .Space
+    // The rule alone separates the two command groups on a short phone
+    // screen. Keep the last chat action visible beside the quick choices.
+    let separated = budget >= 9 && menu.groups != .Space && !(menu.palette && menu.compact_list(cells) && budget <= 10)
     loop {
         let used: u64 = 0
         end = first
@@ -683,6 +696,36 @@ test "settings navigation changes only the selected adjustable field outside sea
     }
 }
 
+test "menu search toggles preserve the filter, selection and insertion point in both list styles" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        for vi in [true, false] {
+            let menu = Menu.new([Choice.item("a", "jack"), Choice.item("b", "jill")])
+            menu.vi = vi
+            menu.settings = vi
+            if vi {
+                assert menu.handle(.Ignored, keys, 38) is .Pending && menu.browsing()
+                assert menu.handle(.Focus(true), keys, 38) is .Pending && menu.browsing()
+                assert menu.handle(.Text("/"), keys, 38) is .Pending && !menu.browsing()
+            }
+            assert menu.handle(.Text("j"), keys, 38) is .Pending && menu.query.text == "j"
+            assert menu.handle(.Key("down"), keys, 38) is .Pending && menu.selected == 1
+            assert menu.handle(.Key("left"), keys, 38) is .Pending && menu.query.at == 0
+            assert menu.handle(.Text("?"), keys, 38) is .Pending && menu.more
+            assert menu.handle(.Key("alt+n"), keys, 38) is .Pending && menu.browsing() && !menu.more
+            assert menu.selected == 1 && menu.query.at == 0 && menu.query.text == "j"
+            assert menu.handle(.Text("i"), keys, 38) is .Pending && !menu.browsing()
+            assert menu.handle(.Text("k"), keys, 38) is .Pending && menu.query.text == "kj"
+            assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.query.text == "k/j"
+            if vi {
+                assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing()
+                assert menu.selected == 1 && menu.query.at == 0 && menu.query.text == "j"
+            }
+            assert menu.handle(.Key("escape"), keys, 38) is .Cancel
+        }
+    }
+}
+
 test "menu search restores a filtered list and original cursor after editing or replacing" {
     provide { SystemDictionary } {
         let keys = Bindings.load()
@@ -709,7 +752,7 @@ test "menu search restores a filtered list and original cursor after editing or 
         assert menu.current() is .Some(restored) && restored.key == "b"
         menu.restore("missing", "")
         assert menu.visible.is_empty()
-        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.filter_return() == "browse"
+        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.filter_return() == "list"
         assert menu.handle(.Text("a"), keys, 38) is .Pending
         assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.query.text.is_empty()
         assert menu.visible.len() == 3 && menu.selected == 0 && menu.browsing()
