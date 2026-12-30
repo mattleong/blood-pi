@@ -61,6 +61,24 @@ class MetricsTest(unittest.TestCase):
         self.assertIsNone(frame["model"])  # A related model is not a match.
         self.assertIsNone(frame["draft"])  # Quoted text outside the editor.
 
+    def test_reader_rails_report_folded_drafts_separately(self):
+        def rail(gap):
+            return SCREEN.replace("│  › " + DRAFT, "╭─ Draft" + gap + DRAFT + " ──╮")
+
+        result = self.capture({"browse": rail(" "), "selection": rail("  "),
+                               "tools": SCREEN, "more": "╭─ Draft " + DRAFT + " ──╮\njust text"})
+        frames = result["frames"]
+        self.assertEqual(frames[PREFIX + "browse"]["parked_draft"], [6, 10])
+        self.assertEqual(frames[PREFIX + "selection"]["parked_draft"], [6, 11])
+        self.assertIsNone(frames[PREFIX + "browse"]["draft"])
+        self.assertIsNone(frames[PREFIX + "more"]["parked_draft"])
+        output = StringIO()
+        with redirect_stdout(output):
+            metrics.describe(result)
+        self.assertIn("draft visible 3/4 (2 folded)", output.getvalue())
+        self.assertNotIn("draft moved", output.getvalue())
+        self.assertIn("draft not visible", output.getvalue())
+
     def test_estimated_width_markers_and_repeated_hints(self):
         text = "/…/project\ncut…\nEnter select · Enter select\n" + "界" * 20 + "\n👩‍💻\nlab/demo 8% used"
         frame = self.capture({"palette": text})["frames"][PREFIX + "palette"]

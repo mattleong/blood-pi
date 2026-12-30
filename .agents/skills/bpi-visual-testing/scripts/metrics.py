@@ -133,13 +133,21 @@ def measure(folder, name, scenario, state, size, anchors):
         return next(positions(reversed(footer), pattern), None)
 
     draft, states = DRAFTS.get(scenario, ("", ()))
+    # A reader replaces the editable prompt with a folded preview. Match
+    # its complete rail at the foot of the screen, never quoted history.
+    parked = None
+    if state in states and len(lines) >= 2 and lines[-1].startswith("╰"):
+        border = re.fullmatch(r"╭─ Draft  ?(" + re.escape(draft) + r") ─*╮", lines[-2])
+        if border:
+            parked = [len(lines) - 1, border.start(1) + 1]
     hints = Counter(part.strip() for line in lines for part in line.split(" · ")
                     if HINT.fullmatch(part.strip()))
     return dict(
         anchors={key: list(positions(enumerate(lines, 1), re.escape(key))) for key in anchors},
         provider=locate(r"(?<![\w-])lab(?![\w-])"), model=locate(r"(?<![\w-])demo(?![\w-])"),
         context=locate(CONTEXT), draft_expected=state in states,
-        draft=locate(r"(?<=› )" + re.escape(draft)) if state in states else None,
+        draft=locate(r"(?<=› )" + re.escape(draft)) if state in states and not parked else None,
+        parked_draft=parked,
         ellipsis_rows=rows(lambda line: "…" in line.replace("/…/", "/")),
         path_elision_rows=rows(lambda line: "/…/" in line),
         repeated_hints=sorted(key for key, count in hints.items() if count > 1),
@@ -211,7 +219,10 @@ def describe(report):
         eligible = [f for f in frames.values() if key != "draft" or f["draft_expected"]]
         label = "context indicator (including ?)" if key == "context" else key
         if eligible:
-            print(f"  {label} visible {sum(bool(f[key]) for f in eligible)}/{len(eligible)}")
+            visible = sum(bool(f[key]) for f in eligible)
+            folded = sum(bool(f["parked_draft"]) for f in eligible) if key == "draft" else 0
+            note = f" ({folded} folded)" if folded else ""
+            print(f"  {label} visible {visible + folded}/{len(eligible)}{note}")
     contrast = [(f["weakest_text"]["ratio"], name, f["weakest_text"]["row"])
                 for name, f in frames.items() if f["weakest_text"]]
     print(f"  measured text contrast in {len(contrast)} frames")
@@ -227,7 +238,7 @@ def describe(report):
         missing = [key for key in ("provider", "model", "context") if not frame[key]]
         if missing:
             notes.append(f'no footer match for {", ".join(missing)}')
-        if frame["draft_expected"]:
+        if frame["draft_expected"] and not frame["parked_draft"]:
             if not frame["draft"]:
                 notes.append("draft not visible")
             elif frame["draft"] != drafts.setdefault(tuple(frame["case"]), frame["draft"]):
