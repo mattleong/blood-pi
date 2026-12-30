@@ -18,7 +18,7 @@ Restart reopens the selected session branch and restores the model, thinking lev
 
 ### Recovery
 
-Success confirmations for restart, copy, reload and saved preferences normally disappear after three seconds. Errors and warnings remain available for review.
+A check mark confirms a successful restart, copy, reload or preference change for about two seconds. Repeated confirmations share one count. Consecutive identical informational notices also show a count in the transcript. Warnings and errors stay available for review.
 
 Blood pi writes a private, one-use handoff under `restarts/<id>.json` in the agent directory. It contains your draft and attachments. Saved sessions are reopened from their original file. Fresh sessions and `--no-session` conversations travel inside the handoff, which is deleted on successful restoration. Treat a leftover file as sensitive.
 
@@ -73,7 +73,7 @@ Terminals usually send drops as pasted paths. Pasting just the absolute paths or
 
 On macOS you can also copy files in Finder and press Ctrl+V. Mixed Finder selections insert paths on separate lines. In shell mode, copied paths are quoted as individual arguments.
 
-In fullscreen, hover over a thumbnail to see a larger preview above its card. Move away or press Esc to dismiss it. Typing continues in your draft. The preview needs a terminal that reports pointer movement and enough space above the card to enlarge the image.
+In fullscreen, hover over a thumbnail to see a larger preview above its card. The preview shows image dimensions and the filename when available. With multiple images, the counter identifies the current attachment. Move away, press Esc or type in your draft to dismiss the preview. The preview needs a terminal that reports pointer movement and enough space above the card to enlarge the image.
 
 - Click **×** to remove a picture in fullscreen. Click the card or press F2 (`app.attachments`) to focus it. Backspace at the beginning of the draft focuses the last card.
 - Move with Left and Right or Tab and Shift+Tab. Delete or Backspace removes the focused image. Esc or Enter returns to the editor.
@@ -106,14 +106,16 @@ The palette and inspector can open while a response streams. Commands and settin
 
 ## Change a setting
 
-Type `/settings` to browse, or include a search such as `/settings max depth`. The list includes individual settings from enabled plugins, subagent roles and saved profile sets. Tab opens the section picker. Choose **All** to return to the full list.
+Type `/settings` to browse, or include a search such as `/settings max depth`. The list includes individual settings from enabled plugins, subagent roles and saved profile sets. Tab opens the section picker. Choose **All** to return to the full list. Each section remembers its filter and selection until you close settings. Switches show **On** or **Off**. **Configure ›** opens a group of options.
 
-- Press `/` to start a new search. Spaces work inside a query. Use the arrow keys to pick a match and Enter to edit it. Returning from an editor keeps your filter and selection.
+- Press `/` to start a new search or `i` to edit the current filter. Spaces work inside a query. Underlines show where your query matches a visible label. You can also find items by their section or internal setting name. Use the arrow keys to pick a match and Enter to edit it. Returning from an editor keeps your filter and selection.
 - While browsing, use `j` and `k` to move. Where the shortcut bar shows **h/l change**, use `h` and `l` or ← and → to cycle values. Core settings save immediately. Enter or Space toggles a switch or opens the available choices.
 - Check the save destination in a scoped editor. Tab changes the destination where offered. For [subagent profiles](cosmic.md#edit-subagent-profiles), save the primary and fallbacks together with Ctrl+S.
-- Esc leaves search before closing the menu. Press `q` while browsing to go back.
+- Press `?` while browsing to see more shortcuts. Esc closes help or clears the search and returns to your previous row. Press `q` while browsing to go back.
 
 ## Use Vim keys
+
+In normal mode or while navigating a recovery card, press `?` to switch between shortcut hints. This leaves the draft and selected action in place.
 
 In fullscreen chat or a subagent conversation, press Alt+N or F3 (`app.navigation`) to enter Normal mode. The mode line replaces a border or hint. Your draft stays in place. While you edit, letters such as `j` and `k` still type normally.
 
@@ -143,7 +145,7 @@ Click a control in fullscreen, or press Alt+N or F3 followed by `[e` for the mos
 
 ## Inspect a hover preview
 
-In fullscreen, rest the pointer for about 280 ms over the model, context meter, repository, usage totals, a live agent or a tool call. The preview shows details for that target. Typing, moving away or pressing Esc dismisses it. Hover can highlight searchable menu entries and Activity rows. Moving the pointer never submits a prompt, switches conversations or accepts a confirmation.
+In fullscreen, rest the pointer for about 280 ms over the model, context meter, repository, usage totals, a live agent or a tool call. The preview leaves the target row visible and uses open space when available. A tool preview omits a target already visible in full. Typing, moving away or pressing Esc dismisses it. Hover can highlight searchable menu entries and Activity rows. Moving the pointer never submits a prompt, switches conversations or accepts a confirmation.
 
 Hover a source path to preview up to five syntax-highlighted lines. A suffix like `:42` starts the preview at line 42. Previews are local and limited to recognized source files inside the working directory, up to 256 KiB. Hidden paths, binary files and some credential filenames are excluded. Redaction is best effort. The preview doesn't add file contents to your prompt. Mouse features require a terminal that forwards motion reports.
 
@@ -155,9 +157,9 @@ The source bars are shares of the local token estimate. Provider accounting can 
 
 ## Follow work
 
-The working row shows the current operation, elapsed time, and a streaming rate when available. A tilde marks a live estimate. The rate after a response uses reported output tokens. Retry delays count down. File operations show a basename and shell commands keep arguments private. Select **Reduce motion** in `/settings` for a steady marker.
+The working row starts with the current operation. Elapsed time and a streaming rate can appear after the first second. A tilde marks a smoothed live estimate. The rate after a response uses reported output tokens. Retry delays count down. File operations show a basename and shell commands keep arguments private. Select **Reduce motion** in `/settings` for a steady marker.
 
-With code previews enabled, three or more consecutive successful inspections, file changes with diffs, matching MCP results or routine CodeMode runs can fold into a single row. MCP results indicate receipt. Successful agent and background task reports share a summary when they arrive in one batch or in consecutive notices at most one second apart. A reply or other intervening message keeps the reports separate. Errors, warnings, images and incomplete results stay separate. Press Ctrl+O to expand all results, or click a group in fullscreen. Turn off **Group tool calls** in `/settings` to show individual calls. Grouping only changes the display.
+With code previews enabled, three or more consecutive successful inspections, file changes with diffs, matching MCP results or routine CodeMode runs can fold into a single row. A pair of consecutive successful reads also folds once the answer starts. Both filenames appear when space permits. MCP results indicate receipt. Successful agent and background task reports share a summary when they arrive in one batch or in consecutive notices at most one second apart. A reply or other intervening message keeps the reports separate. Errors, warnings, images and incomplete results stay separate. Press Ctrl+O to expand all results, or click a group in fullscreen. Turn off **Group tool calls** in `/settings` to show individual calls. Grouping only changes the display.
 
 ## Read equations and diagrams
 

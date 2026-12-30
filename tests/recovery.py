@@ -75,7 +75,11 @@ class Recovery(Harness):
             tty.wait("Retry now ")
             tty.send("draft ]e")
             tty.wait("draft ]e")
-            tty.send(NEXT + "d")
+            tty.send(NEXT + "?")
+            tty.wait("y copy")
+            tty.send("?")
+            tty.wait("Enter run")
+            tty.send("d")
             tty.wait("reset in 30s")
             tty.send("y")
             copy = self.home / "copied"

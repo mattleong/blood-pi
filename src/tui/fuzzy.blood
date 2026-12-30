@@ -80,13 +80,18 @@ priv fn fuzzy_filter(choices: Vec<Choice>, query: str) -> Vec<u64> {
     let terms = std.text.split_whitespace(std.text.lower(query).replace("/", " "))
     if terms.is_empty() { return [i for i in 0..choices.len()] }
     let hits: Vec<(i64, u64)> = []
-    let prefer_default = "default".starts_with(std.text.lower(query.trim()))
+    let exact = std.text.lower(query.trim())
+    let prefer_default = "default".starts_with(exact)
     for i in 0..choices.len() {
         let item = choices[i]
         // A setting can share a command's name (e.g. Context). The slash
         // and extra search tags must not demote an exact command match.
         if terms.len() == 1 && !item.command_name.is_empty() && terms[0] == std.text.lower(item.command_name) {
             hits.push((std.i64.MIN, i))
+            continue
+        }
+        if item.model.is_none() && std.text.lower(item.title) == exact {
+            hits.push((std.i64.MIN + 1, i))
             continue
         }
         let field = if item.model.is_some() { std.text.lower(item.tags) }
@@ -126,4 +131,54 @@ test "fuzzy rank prefers word starts, exact names and swapped model numbers" {
     assert fuzzy_score("4claude", "claude4").is_some()
     assert fuzzy_score("猫", "🍐猫") == .Some(2)
     assert fuzzy_score("cat", "cau").is_none()
+}
+
+/// Decorate only complete matches in visible text. A tag-only match must
+/// not underline unrelated letters. Never split a terminal grapheme.
+pub fn matched_label(label: str, query: str) -> str {
+    if query.trim().is_empty() || label.is_empty() { return label.clone() }
+    let marked = [false for _ in 0..label.len()]
+    let lower = std.text.lower(label)
+    for term in std.text.split_whitespace(std.text.lower(query).replace("/", " ")) {
+        if lower.len() == label.len() && (try lower.find(term)) is .Ok(start) {
+            for i in start..start + term.len() { marked[i] = true }
+            continue
+        }
+        let hits: Vec<u64> = []
+        let at: u64 = 0
+        let i: u64 = 0
+        while i < label.len() && at < term.len() {
+            let end = std.text.next_grapheme(label, i)
+            let next = std.text.next_grapheme(term, at)
+            if std.text.lower(label[i..end]) == term[at..next] {
+                hits.push(i)
+                at = next
+            }
+            i = end
+        }
+        if at == term.len() { for hit in hits { marked[hit] = true } }
+    }
+    let result = ""
+    let active = false
+    let offset: u64 = 0
+    while offset < label.len() {
+        if marked[offset] != active {
+            active = !active
+            result.push(if active { "\x1b[4m" } else { "\x1b[24m" })
+        }
+        let end = std.text.next_grapheme(label, offset)
+        result.push(label[offset..end])
+        offset = end
+    }
+    if active { result.push("\x1b[24m") }
+    result
+}
+
+test "visible search emphasis preserves graphemes and exact names beat tags" {
+    let text = matched_label("Clock 猫", "ck猫")
+    assert plain(text) == "Clock 猫" && text.contains("\x1b[4m猫\x1b[24m")
+    assert matched_label("Clock", "cloud") == "Clock"
+    assert matched_label("resize images", "image").starts_with("resize \x1b[4mimage")
+    let choices: Vec<Choice> = [Choice.item("1", "Theme layout"), Choice { key: "2", title: "Theme", tags: "style" }]
+    assert fuzzy_filter(choices, "theme") == [1, 0]
 }

@@ -112,7 +112,8 @@ HOOKS = {
     'footer_settings': Hook('(cfg: Config) -> chrome.Settings needs { std.sys.Fs, std.sys.Stdio }', 'cfg',
                             'chrome.Settings { enabled: false }', plan='', public=True),
     'composer': Hook('(data: chrome.Footer, s: chrome.Settings, repo: chrome.Repository, theme: tui.Theme, '
-                     'size: tui.Size, links: bool) -> chrome.Composer', 'data, s, repo, theme, size, links',
+                     'size: tui.Size, links: bool, focus: tui.EditorFocus) -> chrome.Composer',
+                     'data, s, repo, theme, size, links, focus',
                      'chrome.Composer { width: size.columns }', plan='', public=True),
     'mcp_command': Hook('(paths: Paths, args: Vec<str>) -> u8 needs { Interactive } fails { Problem }', 'paths, args',
                         'fail problem("MCP support is not installed.")', plan=''),

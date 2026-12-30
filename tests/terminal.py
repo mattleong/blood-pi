@@ -263,10 +263,15 @@ class TerminalTests(Harness):
                         tty.wait("\x1b_Ga=p")
                         self.assertIn(b"c=10,r=5", tty.log)
                         self.assertIn(png.encode(), tty.log)
+                        # "Done" streams before the second usage event. That
+                        # repaint can also delete and replace the image.
+                        tty.wait("↑200")
                         tty.send("\x1b[1;5H")
+                        tty.wait("Jump to latest message")
                         tty.wait("\x1b_Ga=d")
                         tty.send("\x1b[1;5F")
                         tty.wait("\x1b_Ga=p")
+                        tty.wait("c=10,r=5")
                     elif program == "iTerm.app":
                         tty.wait("\x1b]1337;File=inline=1;")
                         self.assertIn(b";width=10;height=5:", tty.log)
@@ -650,7 +655,7 @@ class TerminalTests(Harness):
             tty.send("Mermaid")
             tty.wait("Mermaid diagrams")
             tty.send("\r")
-            tty.wait("off")
+            tty.wait("Off")
             tty.send("/off\r")
             tty.wait("~~~mermaid")
             self.assertEqual(json.loads((self.agent / "settings.json").read_text())["markdown"]["mermaid"], "off")
@@ -984,7 +989,8 @@ echo https://gist.github.com/example/abc
             tty.send("/settings\r")
             tty.wait("Auto-compact")
             tty.send("\r")
-            tty.wait("false")
+            tty.wait("Saved · Auto-compact")
+            self.assertFalse(json.loads((self.agent / "settings.json").read_text())["compaction"]["enabled"])
             tty.send("\x1b")
             tty.wait_editor()
             tty.send("first request\r")
@@ -1006,7 +1012,7 @@ echo https://gist.github.com/example/abc
         with self.terminal("--continue") as tty:
             tty.send("/settings\r")
             tty.wait("Auto-compact")
-            self.assertRegex(CONTROL.sub(b"", tty.log), rb"Auto-compact\s+false")
+            self.assertRegex(CONTROL.sub(b"", tty.log), rb"Auto-compact\s+Off")
             tty.send("\x1b")
             tty.wait_editor()
 

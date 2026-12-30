@@ -74,7 +74,7 @@ class Split(Tree):
             screen.peer, parent.peer = parent, screen
             if expected:
                 screen.wait("Which branch?")
-                screen.wait("reply to agent-")
+                screen.wait("Enter reply")
                 self.assertFalse(self.socket_dir.exists())
                 self.assertNotIn(b"test-fixture", screen.log)
             yield screen
@@ -146,7 +146,7 @@ class Split(Tree):
                 pane.send("avoid Fridays\r")
                 pane.wait("Edit note — avoid Fridays")
                 pane.send("2")
-                pane.wait("reply to agent-")
+                pane.wait("Enter reply")
                 tty.wait("Done ✓")
                 self.until(lambda: "dev (Dev)" in content(self.roots[-1]), tty)
                 self.assertIn("Note: avoid Fridays", content(self.roots[-1]))
@@ -162,7 +162,7 @@ class Split(Tree):
                 # Let the parent produce a status update while the split is focused.
                 time.sleep(.2)
                 pane.send("b")
-                pane.wait("reply to agent-")
+                pane.wait("Enter reply")
                 tty.send("/ask-user\r")
                 tty.wait("Edit note — keep dry runs")
                 tty.send("1")
@@ -251,7 +251,7 @@ class Split(Tree):
                 # Drain the parent PTY until the new input dock is mounted.
                 tty.wait("When to deploy?")
                 tty.wait("0 / 4,000 characters")
-                pane.wait("reply to agent-")
+                pane.wait("Enter reply")
                 self.assertNotIn(b"Which region?", pane.log)
                 tty.send("Thursday\r")
                 self.until(lambda: "- schedule: Thursday" in content(self.roots[-1]), tty)
@@ -306,7 +306,7 @@ class Split(Tree):
             tty.wait("Interrupt")
             tty.send("p")
             tty.send("o")
-            tty.wait("reply to agent-")
+            tty.wait("Enter reply")
             self.assertNotIn(b"Open pane", tty.log)
             self.assertFalse((self.dir / "split").exists())
             tty.send("\x1b")

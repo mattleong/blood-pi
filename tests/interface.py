@@ -96,7 +96,7 @@ class Interface(Harness):
             tty.send("inspect\r")
             tty.wait("4 reads")
             self.assertIn(b"\x1b[38;2;184;219;255minspect", tty.log)
-            self.assertIn(b"\x1b[38;2;188;163;255mExplored", tty.log)
+            self.assertIn(b"\x1b[38;2;170;183;207mExplored", tty.log)
             tty.wait("◆ Thinking")
             tty.send("\x12")
             tty.wait("Command palette")
@@ -112,6 +112,10 @@ class Interface(Harness):
             tty.resize(100, 36)
             tty.wait("Research complete.")
             tty.send("\x1b")
+            tty.wait_editor(36)
+            # A shorter transcript can stay above the inspector. Force a
+            # full frame to check it independently of dirty-row updates.
+            tty.resize(99, 36)
             tty.wait("4 reads")
             tty.send("\x0f")
             tty.wait("a note")

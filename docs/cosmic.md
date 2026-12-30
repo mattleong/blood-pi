@@ -39,11 +39,11 @@ Open `/subagents` for the agent tree and inspector. A single line shows each age
 | Esc | Leave a conversation without stopping the agent |
 | q | Return to the main conversation from the inspector |
 
-A number next to a session counts unread messages. Open the conversation to clear it. A • marks an agent result awaiting review. Opening the agent conversation clears the marker for that assignment. A ! flags delivery trouble and ⚠ flags a possible stall. The stall warning is advisory. It appears after two minutes without activity, five minutes in a tool, or three consecutive tool failures. The main prompt summarizes outstanding items in one line and drops the line when clear.
+In the agent sidebar, ● means running, ○ means queued or paused, ? signals a question, ✓ means complete and ! signals a failure or blockage. A number next to a session counts unread messages. Open the conversation to clear it. A • marks an agent result awaiting review. Opening the agent conversation clears the marker for that assignment. A ! flags delivery trouble and ⚠ flags a possible stall. The stall warning is advisory. It appears after two minutes without activity, five minutes in a tool, or three consecutive tool failures. The main prompt summarizes outstanding items in one line and drops the line when clear.
 
 In fullscreen, click an agent in the sidebar or in the live activity rows above the main prompt to open its conversation. Click the sidebar header to collapse it, **Agents** to reopen it, or **Main** to return to your original prompt. Below 70 columns the list and conversation use separate screens. Tab returns to the list from a conversation.
 
-Type into the selected agent’s editor and press Enter to send guidance, answer its question or resume a resumable agent. Each agent keeps its unsent text while you switch. If the assignment changes while you type, check the draft before pressing Enter again. A reply uses the existing worker and its permissions. You can still expand tool output with Ctrl+O and toggle thinking with Ctrl+T.
+Type into the selected agent’s editor and press Enter to send guidance, answer its question or resume a resumable agent. Each agent keeps its draft and caret while you switch. Returning to the same assignment resumes your reading position if you scrolled away from the bottom. The dashboard and Activity remember their own filters and selections for the session. An explicit link or a new request for input can take priority. Press `?` in the dashboard for all actions and `t` for technical details, including identifiers. If the assignment changes while you type, check the draft before pressing Enter again. A reply uses the existing worker and its permissions. You can still expand tool output with Ctrl+O and toggle thinking with Ctrl+T.
 
 The status above the editor follows your latest message. The inspector keeps the last five with short excerpts. The same states apply to Intercom between updated blood pi sessions.
 
@@ -80,7 +80,7 @@ The choice is stored as `footer.layout` in `~/.blood-pi/agent/extensions/pi-cosm
 
 ## Answer a question
 
-Ask the agent to check with you before making a decision. `ask_user` pauses for one questionnaire. A question may accept a single choice, several choices or text. Use the arrows and Enter, or number keys for choices. Space toggles selections on a multiple-choice question. Press `n` to add a note. Move between tabs with Tab and Shift+Tab. Review all answers before confirming a multi-question form.
+Ask the agent to check with you before making a decision. `ask_user` pauses for one questionnaire. While the form is open it replaces its own pending tool card and the waiting indicator. The final receipt stays in the transcript. A question may accept a single choice, several choices or text. Use the arrows and Enter, or number keys for choices. Space toggles selections on a multiple-choice question. Press `n` to add a note. Move between tabs with Tab and Shift+Tab. Review all answers before confirming a multi-question form.
 
 During text entry use Shift+Enter for a newline and Ctrl+G for an external editor. In fullscreen, clicking an option moves focus without answering. Esc backs out of text entry or closes help first. Outside text entry, `b` hides the form and retains the draft in the session. Reopen it through `/ask-user`. Esc on the main form cancels it. Keep credentials out of answers. The agent receives them and the conversation can be saved.
 

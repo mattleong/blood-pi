@@ -11,6 +11,7 @@ priv struct Bubble {
     priv body: str = "",
     priv detail: str = "",
     priv report: bool = false,
+    priv repeats: u64 = 1,
     priv dim: bool = false,
     priv warm: Option<f64> = .None,
     priv card: Option<ToolCard> = .None,
@@ -24,6 +25,7 @@ pub struct Chat {
     pub recovery: Recovery = Recovery {},
     priv items: Vec<Bubble> = [],
     priv tools: Map<str, u64> = Map.new(),
+    priv docked: Option<u64> = .None,
     priv agent_questions: Vec<QuestionRow> = [],
     priv peers: pi.intercom.Names = pi.intercom.Names.new(),
     priv streaming: Option<u64> = .None,
@@ -72,9 +74,28 @@ pub fn Chat.invalidate(mut chat: Chat, from: u64 = 0) {
     chat.offsets.truncate(start)
 }
 
+/// The form supplies the entire pending question. Keep the receipt in
+/// history and leave concurrent requests and completed calls untouched.
+pub fn Chat.question_dock(mut chat: Chat, call: str) {
+    let owner: Option<u64> = if call.is_empty() { .None } else { try chat.tools.get(call) }
+    if owner == chat.docked { return }
+    if chat.docked is .Some(i) { chat.invalidate(i) }
+    if owner is .Some(i) { chat.invalidate(i) }
+    chat.docked = owner
+}
+
 pub fn Chat.note(mut chat: Chat, message: str, level: str = "info") {
     let kind: Kind = match level {
         "warning" => .Warning, "error" => .Error, "markdown" | "session" => .Markdown, "notice" => .Notice, _ => .Info,
+    }
+    if kind == .Info && chat.streaming.is_none() && !chat.items.is_empty() {
+        let last = chat.items.len() - 1
+        let prev = chat.items[last]
+        if prev.kind == .Info && prev.card.is_none() && prev.heading.is_empty() && prev.warm.is_none() && prev.body == message {
+            chat.invalidate(last)
+            chat.items[last].repeats += 1
+            return
+        }
     }
     let report = level == "session"
     if report { chat.report_due = true }
@@ -189,6 +210,7 @@ pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
         .Assistant(a) => {
             let notices: Vec<Bubble> = []
             if chat.streaming is .Some(start) {
+                chat.reply_boundary(start)
                 chat.invalidate(start)
                 // Only the model's provisional bubbles are being replaced.
                 // Commands and notices received alongside the stream survive.
@@ -202,7 +224,10 @@ pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
             }
             for block in a.content {
                 match block {
-                    .Text { text, .. } if !text.trim().is_empty() => chat.items.push(Bubble { kind: .Assistant, body: text.clone() }),
+                    .Text { text, .. } if !text.trim().is_empty() => {
+                        chat.items.push(Bubble { kind: .Assistant, body: text.clone() })
+                        chat.reply_boundary(chat.items.len() - 1)
+                    },
                     .Thinking { thinking, .. } => chat.items.push(Bubble { kind: .Thinking, body: thinking.clone() }),
                     .ToolCall { id, name, arguments, .. } => {
                         // Providers may reuse an id on a later turn.
@@ -256,10 +281,22 @@ pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
     }
 }
 
+/// Re-evaluate the preceding reads once per answer boundary, never on
+/// each token. A cancelled stream can also remove the provisional answer.
+priv fn Chat.reply_boundary(mut chat: Chat, index: u64) {
+    if !chat.group_tools { return }
+    let end = index
+    while end > 0 && chat.items[end - 1].kind == .Thinking { end -= 1 }
+    if end >= 2 && end - 2 < chat.offsets.len() && chat.read_pair(end - 2, end) {
+        chat.invalidate(end - 2)
+    }
+}
+
 priv fn Chat.delta(mut chat: Chat, kind: Kind, text: str) {
     let n = chat.items.len()
     if n == 0 || chat.streaming == .Some(n) || chat.items[n - 1].kind != kind {
         chat.items.push(Bubble { kind, body: text.clone() })
+        if kind == .Assistant { chat.reply_boundary(n) }
     } else {
         chat.invalidate(n - 1)
         chat.items[n - 1].body.push(text)
@@ -363,6 +400,7 @@ priv fn render(item: Bubble, theme: Theme, cells: u64, expanded: bool, gallery: 
                 .Thinking => "thinkingText", .Notice => "customMessageText", _ => "muted",
             }
             let text = plain(item.body.trim_end())
+            if item.repeats > 1 { text.push(" ×${item.repeats}") }
             for range in wrap_ranges(text, cells) {
                 let row = theme.paint(role, clip(text[range.start..range.end].clone(), cells))
                 if item.kind == .Thinking { rows.push("$ITALIC$row\x1b[23m") } else { rows.push(row.clone()) }
@@ -410,6 +448,7 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
             paint_issue(mut chat.recovery.issues[index], mut chat.rows, theme, gap, room, selected, button)
             continue
         }
+        if item.kind == .Pending && chat.docked == .Some(i) { continue }
         if item.kind == .Thinking && chat.hide_thinking { continue }
         if i >= group_end && chat.group_tools && !item.group.is_empty() {
             group_end = chat.group_end(i)
@@ -452,8 +491,8 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
             while previous > 0 && chat.items[previous - 1].kind == .Thinking { previous -= 1 }
         }
         let joined = item.card.is_some() && previous > 0 && chat.items[previous - 1].card.is_some()
-        if !joined && i >= group_end { chat.rows.push("") }
-        let pad = !bg.is_empty() && (item.kind != .User || columns >= 60)
+        if !joined && i >= group_end { transcript_gap(mut chat.rows, item.kind == .User) }
+        let pad = !bg.is_empty() && item.kind != .User
         if pad && !joined { chat.rows.push(theme.background(bg, empty)) }
         for row in move output {
             let text = if prompt { "$gap${theme.paint("accent", "▎")} $row" }
@@ -491,6 +530,7 @@ test "incremental assistant content is replaced once at message end" {
 /// MessageEnd replaces this preview using the same path as live streaming.
 pub fn Chat.preview(mut chat: Chat, text: str) {
     if chat.streaming is .Some(i) {
+        chat.reply_boundary(i)
         chat.invalidate(i)
         chat.items.truncate(i)
         chat.provisional.clear()
@@ -544,4 +584,53 @@ test "prompts, replies and inline accents keep their roles when reflowed" {
         assert data.contains("${theme.color("mdCode")}code") && data.contains("${theme.color("mdLink")}docs")
         for row in chat.rows { assert std.text.str_width(plain(row)) <= width }
     }
+}
+
+test "repeated informational notices collapse without losing a warning" {
+    let chat = Chat.new()
+    let theme = Theme.load("cosmic", .None, false)?
+    chat.note("Synced")
+    chat.layout(theme, 40)
+    chat.note("Synced")
+    chat.note("Careful", "warning")
+    chat.note("Careful", "warning")
+    chat.layout(theme, 40)
+    assert chat.items.len() == 3 && plain(std.text.join(chat.rows, "")).contains("Synced ×2")
+}
+
+test "two reads fold only while a reply follows and can be expanded" {
+    if !pi.plugins.Plan.base().supports(.ToolPreviews) { return }
+    let chat = Chat.new()
+    chat.policy = .Some(pi.previews.Policy {})
+    let theme = Theme.load("minimal", .None, false)?
+    for i in 0..2 {
+        let _ = chat.tool("$i", "read", pi.wire.object([("path", .Str("input-$i"))]))
+        chat.tool_output("$i", "read", [pi.ai.Block.text("example")], .None, .Success)
+        chat.layout(theme, 72)
+    }
+    assert !flat(chat).contains("2 reads")
+    chat.preview("Answer")
+    chat.layout(theme, 72)
+    assert flat(chat).contains("2 reads") && flat(chat).contains("input-1")
+    assert chat.toggle_at(chat.offsets[0] + 1)
+    chat.layout(theme, 72)
+    assert flat(chat).contains("example")
+    chat.preview("")
+    chat.layout(theme, 72)
+    assert !flat(chat).contains("2 reads") && flat(chat).contains("input-0")
+}
+
+test "question dock suppresses only its own pending call" {
+    let chat = Chat.new()
+    let theme = Theme.load("minimal", .None, false)?
+    let _ = chat.tool("q", "ask_user", .Null)
+    let _ = chat.tool("r", "read", pi.wire.object([("path", .Str("keep.blood"))]))
+    chat.layout(theme, 60)
+    let before = flat(chat)
+    chat.question_dock("q")
+    chat.layout(theme, 60)
+    assert flat(chat) != before && flat(chat).contains("keep.blood")
+    chat.question_dock("")
+    chat.layout(theme, 60)
+    assert flat(chat) == before
 }

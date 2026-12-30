@@ -53,30 +53,26 @@ pub fn Viewer.update(mut view: Viewer, move page: Page) needs { std.sys.Fs } {
     view.dirty = true
 }
 
-priv fn dashboard_hints(theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64, sender: str, id: str) -> str {
-    let submit = keys.hint("tui.input.submit", "$sender $id")
+priv fn dashboard_hints(theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64, sender: str) -> str {
+    let submit = keys.hint("tui.input.submit", sender)
     let sidebar = keys.hint("tui.input.tab", "sidebar")
     let switcher = if std.os.macos() { "⌥↑↓ switch" } else { "Alt+↑↓ switch" }
-    if pi.tui.width(submit) + pi.tui.width(sidebar) + pi.tui.width(switcher) + 6 > width {
-        submit = keys.hint("tui.input.submit", if sender == "reply to" { "reply" } else { sender })
-    }
     theme.shortcuts("$submit · $sidebar · $switcher", width)
 }
 
 priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64, dashboard: bool) -> str {
     let card = view.card
-    let sender = if card.resumable { "resume" } else if card.question.is_empty() { "message" } else { "reply to" }
-    if dashboard { return dashboard_hints(theme, keys, width, sender, card.id) }
+    let sender = if card.resumable { "resume" } else if card.question.is_empty() { "message" } else { "reply" }
+    if dashboard { return dashboard_hints(theme, keys, width, sender) }
     let leave = if !view.external { "back" } else if view.writer || card.state.finished() { "close" } else { "stop" }
     let hints: Vec<str> = [
-        keys.hint("tui.input.submit", "$sender ${card.id}"),
+        keys.hint("tui.input.submit", sender),
         keys.hint("tui.select.cancel", if view.external { "hide" } else { "back" }),
     ]
     if !view.editor.text.is_empty() { hints.push("Ctrl+C clear") }
     else if card.state.receives() { hints.push("Ctrl+C interrupt") }
     if view.external { hints.push("Ctrl+D $leave") }
-    hints.push(keys.hint("app.tools.expand", "tools"))
-    hints.push(keys.hint("app.thinking.toggle", "thinking"))
+    if hints.len() < 4 { hints.push(keys.hint("app.tools.expand", "tools")) }
     let hint = " ${std.text.join([s.clone() for s in hints if !s.is_empty()], " · ")}"
     theme.shortcuts(hint, width)
 }
@@ -86,10 +82,11 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let width = size.columns
     let card = view.card
     let dashboard = !heading.is_empty()
-    let title = if !dashboard { " ${card.name} · ${card.profile} · ${card.route} · ${card.tokens} tokens" } else { " $heading" }
+    let name = if card.name.is_empty() { "Agent" } else { card.name.clone() }
+    let title = if !dashboard { " $name · ${card.profile}" } else { " $heading" }
     let status = card.state.display()
-    let composer = card.footer.composer(view.style, view.repository, theme, size, view.chat.format.links)
-    let area = composer.area(0, if card.name.is_empty() { card.id } else { card.name })
+    let composer = card.footer.composer(view.style, view.repository, theme, size, view.chat.format.links, if view.browse.active { .Navigation } else { .Recipient })
+    let area = composer.area(0, name)
     view.editor_width = area.cells
     view.editor_left = area.left
     view.editor_right = width - composer.side
@@ -99,13 +96,16 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let prompt = composer.draw(theme, area, field, height)
     let rows: Vec<str> = []
     if size.rows > 3 { rows.push(theme.paint("accent", pi.tui.clip(pi.tui.line(title), width))) }
+    let facts: Vec<str> = []
+    if dashboard && !card.profile.is_empty() { facts.push(card.profile.clone()) }
+    if composer.shape == .Bare || card.footer.model == "no-model" { facts.push(card.route.clone()) }
+    if card.tokens > 0 { facts.push("${pi.plugins.display_tokens(card.tokens)} tokens") }
     let instruction = if !view.info.is_empty() { view.info.clone() }
         else if card.delivery is .Some(stage) { if view.resumed { "resumed · ${stage.label()}" } else { "Message · ${stage.label()}" } }
         else if !card.question.is_empty() && !dashboard { card.question.clone() }
         else if !card.error.is_empty() { card.error.clone() }
-        else if dashboard { "${card.profile} · ${card.route} · ${pi.plugins.display_tokens(card.tokens)} tokens" }
-        else if !card.activity.is_empty() { card.activity.clone() }
-        else { card.id.clone() }
+        else if !dashboard && !card.activity.is_empty() { card.activity.clone() }
+        else { std.text.join(facts, " · ") }
     let reserved = rows.len() + prompt.rows.len() + 2
     let room = std.num.max(size.rows, reserved) - reserved
     view.chat.layout(theme, width, room)
@@ -119,12 +119,13 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
             let owner = if waiting.is_empty() { status.label() } else { waiting }
             let state = " ${status.glyph()} $owner"
             let room = std.num.max(width, pi.tui.width(state)) - pi.tui.width(state)
-            let tail = if pi.tui.width(text) + 3 <= room || !view.info.is_empty() || !card.error.is_empty() || card.delivery.is_some() { " · $text" } else { "" }
+            let tail = if text.is_empty() { "" } else if pi.tui.width(text) + 3 <= room || !view.info.is_empty() || !card.error.is_empty() || card.delivery.is_some() { " · $text" } else { "" }
             let role = if !waiting.is_empty() { "accent" } else { status.role() }
             let ink = if view.info.is_empty() && card.delivery is .Some(stage) { stage.role() } else { "muted" }
             rows.push("${theme.paint(role, pi.tui.clip(state, width))}${theme.paint(ink, pi.tui.clip(tail, room))}")
         } else {
-            let label = " ${status.glyph()} ${status.label()} · $text"
+            let label = " ${status.glyph()} ${status.label()}"
+            if !text.is_empty() { label.push(" · $text") }
             rows.push(theme.paint(status.role(), pi.tui.clip(label, width)))
         }
     }
@@ -135,7 +136,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     cursor.y += view.editor_top
     rows.append_move(move prompt.rows)
     if rows.len() < size.rows {
-        rows.push(if view.browse.active { pi.tui.Browse.hint(theme, width) } else { view.hints(theme, keys, width, dashboard) })
+        rows.push(if view.browse.active { view.browse.hint(theme, width, false) } else { view.hints(theme, keys, width, dashboard) })
     }
     let pictures = view.chat.gallery.visible(view.viewport.top, std.num.min(room, view.viewport.height), start)
     view.size = size

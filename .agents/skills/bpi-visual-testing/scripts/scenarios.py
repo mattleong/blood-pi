@@ -154,6 +154,10 @@ def run_scenario(t, h):
     t.snap("tools", "timeout.")
     if t.scenario == "overview":
         return
+    # Once the reply arrives a successful pair folds. Target the real
+    # read heading after expansion, even on a phone-width terminal.
+    t.send("\x0f")
+    t.snap("expanded", "read session.ts")
     t.send(hover(4, t.row("read session.ts")))
     t.snap("hover", "Duration")
     t.send(hover(1, 1))

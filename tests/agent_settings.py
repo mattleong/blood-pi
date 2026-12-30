@@ -286,6 +286,30 @@ class AgentSettings(Tree):
             tty.wait_editor()
         self.assertFalse((self.agent / "pi-subagents.json").exists())
 
+    def test_settings_help_and_per_section_filter(self):
+        with self.terminal("--no-session", "--approve", columns=48) as tty:
+            tty.send("/settings\r")
+            tty.wait("? more")
+            tty.send("?")
+            tty.wait("gg/G first/last")
+            tty.send("?")
+            tty.wait("? more")
+            tty.send("/reduce motion")
+            tty.wait("› Reduce motion")
+            tty.send("\t")
+            tty.wait("Choose section")
+            tty.send("/Subagents\r")
+            tty.wait("Settings · Subagents")
+            tty.send("\t")
+            tty.wait("Choose section")
+            tty.send("/All\r")
+            tty.wait("Settings · All")
+            tty.wait("reduce motion")
+            tty.wait("› Reduce motion")
+            tty.send("q")
+            tty.wait_editor()
+        self.assertFalse(self.requests)
+
     def test_settings_scope_switch_and_plugin_fields(self):
         with self.terminal("--no-session", "--approve") as tty:
             tty.send("/settings\r")

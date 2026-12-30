@@ -1,12 +1,15 @@
 namespace pi
 
 priv fn prepare_composer(mut p: Panel, size: tui.Size) {
-    if p.footer_width == size.columns && (!p.cosmic || p.footer_height == size.rows) { return }
+    let focus: tui.EditorFocus = if p.browse.active || p.image_focus.is_some() || p.chat.recovery.focused() { .Navigation }
+        else if p.editor.text.starts_with("!") { .Shell }
+        else if p.editor.text.is_empty() { .Idle } else { .Writing }
+    if p.composer.focus == focus && p.footer_width == size.columns && (!p.cosmic || p.footer_height == size.rows) { return }
     if p.cosmic {
-        p.composer = p.footer.custom.composer(p.style, p.repo.probe.repo, p.theme, size, p.caps.links)
+        p.composer = p.footer.custom.composer(p.style, p.repo.probe.repo, p.theme, size, p.caps.links, focus)
     } else {
         let content = p.footer.custom.render(p.style, p.repo.probe.repo, p.theme, size.columns, p.caps.links)
-        p.composer = chrome.Composer { width: size.columns, standalone: true, content }
+        p.composer = chrome.Composer { width: size.columns, standalone: true, focus, content }
     }
     p.footer_width = size.columns
     p.footer_height = size.rows
@@ -17,14 +20,17 @@ priv fn bottom_rows(p: Panel, width: u64, prompt: bool = false) -> Vec<str> {
     if !p.style.enabled { return [] }
     let lines: Vec<str> = if prompt { [] }
         else { p.footer.custom.render(p.style, p.repo.probe.repo, p.theme, width, p.caps.links).rows }
-    if p.style.visible("extensions") {
-        for key in p.status.keys_view() {
-            if (try p.status.get(key)) is .Ok(value) && !value.is_empty() {
-                lines.push(p.theme.paint("muted", tui.clip(value, width)))
-            }
+    if !(prompt && p.full) { status_rows(p, width, mut lines) }
+    lines
+}
+
+priv fn status_rows(p: Panel, width: u64, mut rows: Vec<str>) {
+    if !p.style.enabled || !p.style.visible("extensions") { return }
+    for key in p.status.keys_view() {
+        if (try p.status.get(key)) is .Ok(value) && !value.is_empty() {
+            rows.push(p.theme.paint("muted", tui.clip(value, width)))
         }
     }
-    lines
 }
 
 priv fn widgets(p: Panel, above: bool, columns: u64, mut rows: Vec<str>) {
@@ -68,14 +74,19 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
         let attention = p.activity.attention(p.theme, width, p.unread_messages, p.delivery_alerts)
         if !attention.is_empty() { rows.push(move attention) }
     }
+    // In fullscreen, status changes consume transcript space above the
+    // prompt. The cursor stays on the same line as providers come and go.
+    if p.full { status_rows(p, width, mut rows) }
+    let lane = rows.len()
     for queued in p.queued { rows.push(p.theme.paint("warning", tui.clip(" ${tui.line(queued)}", width))) }
-    if !p.busy.is_empty() {
+    if !p.busy.is_empty() && !p.presenting_form {
         let ticks = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
         let icon = if p.settings.reduced_motion { "◆" } else { ticks[(now / 85_000_000) % ticks.len()] }
         let duration = (now - std.num.min(p.started, now)) / 1_000_000_000
         let interrupt = if p.chat.interrupt_key.is_empty() { "" } else { " • ${p.chat.interrupt_key} to interrupt" }
-        let label = if p.busy == "Working…" { p.working.label(now) } else { "${tui.line(p.busy)} · ${duration}s" }
-        let hint = if tui.width(label) + tui.width(interrupt) + 4 <= width { interrupt } else { "" }
+        let label = if p.busy == "Working…" { p.working.label(now) } else if duration == 0 { tui.line(p.busy) } else { "${tui.line(p.busy)} · ${duration}s" }
+        let used = tui.width(label) + tui.width(interrupt) + 3
+        let hint = if !interrupt.is_empty() && used < width { "${std.text.repeat(" ", width - used - 1)}$interrupt" } else { "" }
         let role = if label.starts_with("Retry ") || label.starts_with("Waiting for input") { "warning" } else { "accent" }
         let message = p.theme.paint(role, tui.clip(" $icon $label", width))
         rows.push("$message${p.theme.paint("dim", hint)}")
@@ -86,8 +97,11 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
     }
     widgets(p, true, width, mut rows)
     if p.expires > now {
-        let text = tui.clip(p.confirmation, std.num.max(width, 3) - 3)
+        let text = tui.clip(p.receipt(), std.num.max(width, 3) - 3)
         rows.push("${p.theme.paint("success", tui.clip(" ✓ ", width))}${p.theme.paint("muted", text)}")
+    }
+    if !p.full && p.cosmic && size.rows >= 12 && !p.editor.text.is_empty() && rows.len() == lane {
+        rows.push("")
     }
     if p.build.notice != .Hidden {
         p.build.row = rows.len()
@@ -99,7 +113,7 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
     let focused = p.chat.recovery.focused()
     let window = p.editor.prompt(area.cells, size.rows, p.hardware || p.image_focus.is_some() || p.browse.active || focused)
     if focused { rows.push(p.chat.recovery.hint(p.theme, width)) }
-    else if p.browse.active { rows.push(tui.Browse.hint(p.theme, width)) }
+    else if p.browse.active { rows.push(p.browse.hint(p.theme, width)) }
     let prompt = p.composer.draw(p.theme, area, window, size.rows, p.editor.text.starts_with("!"))
     let pictures: Vec<tui.Placement> = []
     if !p.chat.gallery.drafts.is_empty() {
