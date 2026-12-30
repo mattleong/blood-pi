@@ -1,6 +1,7 @@
 """Trust decisions precede model selection and stay scoped to the chosen folder."""
 
 import json
+import re
 from cli import Harness
 import terminal
 
@@ -9,6 +10,16 @@ class Trust(Harness):
     terminal = terminal.TerminalTests.terminal
     prompt = "Trust project folder?"
     editor = "/ commands"
+
+    def wait_explanation(self, tty, explanation):
+        # A wrapped line can be unchanged between two choices. Read the
+        # most recent paint of each row, even when only its neighbor changed.
+        def visible():
+            rows = {}
+            for y, row in re.findall(rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;\d+H|$)", tty.log, re.S):
+                rows[int(y)] = terminal.CONTROL.sub(b"", row).strip()
+            return explanation.encode() in b" ".join(rows[i] for i in sorted(rows))
+        tty.until(visible, explanation)
 
     def setUp(self):
         super().setUp()
@@ -132,12 +143,13 @@ class Trust(Harness):
         with self.terminal("--no-session", model="", columns=57, rows=46, ready=self.prompt) as tty:
             tty.wait("project")
             tty.wait("› Trust project folder")
-            tty.wait("Enter save trust")
+            tty.wait("Enter save project trust")
             tty.send("\x1b[B")
             tty.wait("Trust parent folder?")
             tty.wait("› Trust parent folder")
             tty.wait(self.dir.name)
-            tty.wait("Trust all projects under this folder by default")
+            tty.wait("Enter save parent trust")
+            self.wait_explanation(tty, "Subfolders inherit trust. MCP servers can run commands.")
             tty.send("\x1b[B")
             tty.wait(self.prompt)
             tty.wait("› Trust (this session only)")
@@ -154,13 +166,13 @@ class Trust(Harness):
                     "tui.select.confirm": "ctrl+y" if label == "Ctrl+Y" else "enter",
                 }))
                 with self.terminal("--no-session", model="", columns=38, rows=24, ready=self.prompt) as tty:
-                    tty.wait(label + " save trust")
+                    tty.wait(label + " save project trust")
                     tty.send("\x1b")
                     tty.wait(self.editor)
                     tty.send("/trust\r" + key + "j")
                     tty.wait("Trust parent folder?")
                     tty.wait("› Trust parent folder")
-                    tty.wait(label + " save trust")
+                    tty.wait(label + " save parent trust")
                     self.assertFalse(self.store.exists())
                     repeat = "\x1b[13;1:2u" if label == "Enter" else "\x1b[121;5:2u"
                     tty.send(repeat + "k")
@@ -171,16 +183,21 @@ class Trust(Harness):
                 self.assertFalse(self.store.exists())
 
     def test_medium_width_trust_never_elides_what_will_load_or_where(self):
-        for columns in (59, 80, 104):
+        for columns in (38, 59, 80, 104):
             with self.subTest(columns=columns), self.terminal(
                     "--no-session", model="", columns=columns, rows=24, ready=self.prompt) as tty:
-                tty.wait("Load project settings, resources and MCP servers")
+                self.wait_explanation(tty, "Load local settings and resources. MCP can run commands.")
+                tty.wait("Enter save project trust")
                 tty.wait("Do not trust (this session only)")
                 tty.send("j")
                 tty.wait("Trust parent folder?")
                 tty.wait("› Trust parent folder")
-                tty.until(lambda: b"Trust all projects under this folder by default"
-                          in terminal.CONTROL.sub(b"", tty.log), "complete parent trust scope")
+                tty.wait("Enter save parent trust")
+                self.wait_explanation(tty, "Subfolders inherit trust. MCP servers can run commands.")
+                tty.send("jj")
+                tty.wait("Skip project resources?")
+                tty.wait("Enter save choice")
+                self.wait_explanation(tty, "Skip project settings, resources and MCP servers.")
                 tty.send("\x1b")
                 tty.wait(self.editor)
         self.assertFalse(self.store.exists())

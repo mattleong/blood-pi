@@ -2,6 +2,7 @@
 import base64
 import json
 from pathlib import Path
+import threading
 import time
 import unittest
 
@@ -382,8 +383,12 @@ class OpenAI(Native):
         self.assertEqual(self.received, [])
 
     def test_image_abort_during_response_then_reuse_session(self):
+        # The model fixture sets request_started for the preceding chat call.
+        # Wait for the actual image request before aborting its response.
+        image_started = threading.Event()
+
         def delay(method, path):
-            self.request_started.set()
+            image_started.set()
             return 200, image(), self.release
 
         self.subscribe(delay)
@@ -392,12 +397,14 @@ class OpenAI(Native):
             r.call("prompt", message="generate an image")
             r.until(lambda e: e["type"] == "tool_execution_update" and
                     "Generating image" in str(e.get("partialResult")))
-            self.assertTrue(self.request_started.wait(3))
+            self.assertTrue(image_started.wait(3))
+            self.assertEqual(self.received[0][3]["input"][0]["content"][0]["text"], "moving water")
             r.abort_turn()
             self.release.set()
             self.assertFalse((self.cwd / ".blood-pi/generated-images").exists())
             self.assertIn("generated", self.command(r, "image dry land"))
         self.assertEqual(len(self.received), 2)
+        self.assertEqual(self.received[1][3]["input"][0]["content"][0]["text"], "dry land")
         self.assertEqual(len(list((self.cwd / ".blood-pi/generated-images").iterdir())), 1)
 
     def test_overlapping_image_command_progress_and_abort_cleanup(self):

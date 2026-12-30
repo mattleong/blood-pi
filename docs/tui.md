@@ -121,6 +121,8 @@ Escape interrupts a streaming model response first. If the command is still runn
 
 ## Find an action
 
+To look up a key, open `/hotkeys` or search for `keys` in Ctrl+R. In fullscreen, type an action or chord to filter the guide. Try `/hotkeys quote` or `/hotkeys ctrl+r`. Tab and Shift+Tab move between sections with an empty search. The selected row shows alternate bindings or how to reach the right mode. Enter and Esc leave the guide without running an action. If you came from the palette, your search is still there. Esc again returns to the draft. Use `/hotkeys --text` for a reference in the transcript. Regular mode always uses the text version.
+
 In searchable pickers, type to filter, use ↑ and ↓ to move, and Page Up or Page Down to move by the visible list height. Home and End move to the first and last item when the filter is empty. Use Ctrl+Home and Ctrl+End while editing a filter. Enter chooses the highlighted item. Esc backs out. See `/hotkeys` for remapped keys.
 
 Press `?` in a picker to see its controls, including while filtering. Alt+K (`app.menu.help`) also works. To search for a question mark, paste it or type `\?`. Esc closes the guide first and preserves your filter and selection.
@@ -144,9 +146,9 @@ Type `/settings` to browse, or include a search such as `/settings max depth`. T
 
 ## Use Vim keys
 
-In Normal mode or while navigating a recovery card, press `?` to switch between shortcut hints. This leaves the draft and selected action in place. On narrow screens, **↵ toggle** means Enter expands or collapses the focused tool. When no live agent switcher is available, open the command palette with Ctrl+R, type `/subagents` and press Enter to view agents without replacing your draft.
+In fullscreen chat or a subagent conversation, press Alt+N (`app.navigation`) to enter Normal mode. Press **`i` to resume typing** at the same cursor position from Normal, Visual, Jump, a preview or the read-only file viewer. Esc steps back one level in those views. While you edit or search, letters such as `i`, `j` and `k` type normally.
 
-In fullscreen chat or a subagent conversation, press Alt+N (`app.navigation`) to enter Normal mode. The mode line replaces a border or hint. Your draft stays in place. While you edit, letters such as `j` and `k` still type normally.
+Press `?` in Normal mode or on a recovery card to expand the controls. On narrow screens, **↵ toggle** means Enter expands or collapses the focused tool. From the primary chat, press Ctrl+R and search for `/hotkeys` to look up shortcuts or `/subagents` to view agents. Press Enter to open the result without replacing your draft. With live agents in Cosmic, `a` opens the switcher directly from Normal mode.
 
 | Normal mode | Action |
 | --- | --- |

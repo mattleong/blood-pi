@@ -288,7 +288,7 @@ class NormalNavigation(Harness):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w"}))
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             tty.send("unsent draft\x1bn?")
-            tty.wait("Ctrl+W → /subagents → Enter")
+            tty.wait("Ctrl+W → /subagents, /hotkeys")
             tty.send("\x17")
             tty.wait("Command palette")
             tty.send("/subagents\r")
@@ -337,10 +337,13 @@ class NormalNavigation(Harness):
             ("read", {"path": f"file-{i}.txt"}, f"hidden body {i}") for i in range(3)
         ] + [("bash", {"command": "pwd"}, "hidden working directory")])
         with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="End of items") as tty:
-            tty.send("draft\x1bn?")
-            for hint in ("Move   j/k line", "h/l turn", "gg/G ends", "Text   v select/quote", "s jump",
-                         "Tools  J/K focus ↵ toggle  Ctrl+O all", "Pages  Ctrl+U/D half", "Ctrl+B/F full",
-                         "Agents Ctrl+R → /subagents → Enter"):
+            tty.send("draft\x1bn")
+            tty.wait("NORMAL j/k scroll  i edit   ? help")
+            tty.wait("v select    s jump   J/K tools")
+            tty.send("?")
+            for hint in ("Read   j/k line", "h/l turn", "gg/G ends", "Text   v select/quote", "s jump",
+                         "Tools  J/K focus  ↵ toggle Ctrl+O all", "Agents a switch when live",
+                         "More   Ctrl+R → /subagents, /hotkeys"):
                 tty.wait(hint)
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")

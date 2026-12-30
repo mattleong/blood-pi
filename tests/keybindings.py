@@ -55,7 +55,7 @@ class Keybindings(Harness):
             tty.send("/hotkeys\r")
             tty.wait("Ctrl+Q")
             self.assertIn(b"38;2;89;197;200m", tty.log)
-            tty.send("\x11")
+            tty.send("\x1b[27u\x11")
             tty.wait("Models · /login to add providers")
             tty.send("\x1b[B\r")
             tty.wait("Model: demo-alpha")
@@ -68,11 +68,10 @@ class Keybindings(Harness):
             tty.send("/hotkeys\r")
             tty.wait("Ctrl+E")
             tty.wait("Open model selector")
-            # The guide can exceed one page. Check its heading at the
-            # beginning of the transcript, then return to the editor.
-            tty.send("\x1bngg")
             tty.wait("Keyboard Shortcuts")
-            tty.send("Gi")
+            # The fullscreen guide leaves the transcript untouched.
+            tty.send("\x1b[27ua prompt\r")
+            tty.wait("Done ✓")
             tty.send("\x05")
             tty.wait("Tool output: expanded")
             self.path.write_text(json.dumps({"app.tools.expand": "ctrl+y", "app.model.select": "ctrl+q",
@@ -82,9 +81,52 @@ class Keybindings(Harness):
             tty.send("/hotkeys\r")
             tty.wait("Ctrl+Q")
             tty.wait("Unbound")
-            tty.send("\x11")
+            tty.send("\x1b[27u\x11")
             tty.wait("demo-alpha via lab")
             tty.send("\x03")
+
+    def test_key_guide_is_searchable_by_action_or_key_and_never_runs_it(self):
+        self.path.write_text(json.dumps({"app.navigation": "ctrl+y", "app.model.select": "ctrl+q"}))
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("/hotkeys ctrl+q\r")
+            tty.wait("Keyboard Shortcuts")
+            tty.wait("Open model selector")
+            tty.send("\r")
+            tty.wait_editor(24)
+            self.assertNotIn(b"/login to add providers", tty.log)
+            tty.send("my drft\x1b[D\x1b[D\x12")
+            tty.wait("Command palette")
+            tty.send("keymap")
+            tty.wait("/hotkeys")
+            tty.send("\r")
+            tty.wait("Search action or key")
+            tty.send("\t")
+            tty.wait("Switch live agents")
+            tty.send("quote")
+            tty.wait("Select rows")
+            tty.wait("Ctrl+Y then v")
+            tty.send("?")
+            tty.wait("? less")
+            tty.send("\x1b[27u")
+            tty.wait("? more")
+            tty.send("\x1b[27u")
+            tty.wait("Command palette")
+            tty.wait("keymap")
+            tty.send("\x1b[27ua")
+            tty.wait("my draft")
+            tty.send("\x03")
+            tty.wait_editor(24)
+        self.assertFalse(self.requests)
+
+    def test_text_key_reference_remains_available_in_fullscreen(self):
+        with self.terminal("--no-session", columns=112, rows=30) as tty:
+            tty.send("/hotkeys --text\r")
+            tty.wait("Clear draft")
+            tty.send("\x1bngg")
+            tty.wait("Keyboard Shortcuts")
+            tty.wait("Open model selector")
+            tty.send("Gi")
+            tty.wait_editor(30)
 
     def test_invalid_file_warning_recovers_after_reload(self):
         self.path.write_text('{"app.exit": ["ctrl+q"],}')

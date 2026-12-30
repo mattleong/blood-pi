@@ -84,8 +84,8 @@ class Recovery(Harness):
     def test_scrolling_off_an_error_requires_review_before_retry(self):
         self.responses = [(429, "rate limit")]
         with self.terminal("--no-session", columns=82, rows=16) as tty:
-            tty.send("/hotkeys\r")
-            tty.wait("Run shell command")
+            tty.send("/hotkeys --text\r")
+            tty.wait("Clear draft")
             tty.send("one failed request\r")
             tty.wait("Retry now")
             tty.send("keep draft" + NEXT)

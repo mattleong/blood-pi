@@ -1,19 +1,25 @@
 namespace pi
 
+priv const PROFILE_ACCESS_NOTE: str = "Shell and MCP may still write."
+
 priv fn candidate_label(c: agents.Candidate) -> str {
     let level = if c.effort is .Some(e) { e.name() } else { "default" }
     let speed = match c.speed { .Priority => " · fast", .Ultrafast => " · ultrafast", .Normal => "" }
-    "${c.model}:$level$speed · ${c.context.name()} · ${c.access.name()}"
+    let tools = if c.access == .Writer { "on" } else { "off" }
+    "edit/write $tools · ${c.model}:$level$speed · ${c.context.name()}"
 }
 
 priv fn select_candidate_model(a: Agent, initial: str) -> Option<str> needs { Display } fails { Problem } {
-    let choices: Vec<tui.Choice> = [tui.Choice { key: "parent", title: "Parent model", help: "Follow the calling agent's model." }]
+    let parent = if agents.capabilities(a, "parent") is .Some(model) { "Inherits the model at launch. Currently ${model.key}." }
+        else { "No parent model is available right now." }
+    let choices: Vec<tui.Choice> = [tui.Choice { key: "parent", title: "Parent model", help: parent }]
     for model in a.registry.models {
         if model.kind != .Chat || !a.registry.available.contains(model.provider) { continue }
         choices.push(tui.model_choice(model, .Selector))
     }
-    choices.push(tui.Choice.item("custom", "Other provider/model…"))
+    choices.push(tui.Choice { key: "custom", title: "Other provider/model…", help: "Enter the provider and model ID as provider/model." })
     let menu = tui.Menu.options(move choices, "Route to model", initial)
+    menu.note = PROFILE_ACCESS_NOTE.clone()
     menu.model_picker = true
     menu.instructions = [("tui.select.confirm", "choose"), ("", "/ search"), ("tui.select.cancel", "back")]
     let .Accept { key: selected, .. } = Display.choose(move menu)? else { return .None }
@@ -58,13 +64,35 @@ priv fn change_route_field(mut c: agents.Candidate, a: Agent, key: str, directio
             (hint, tiers, speed)
         },
     }
-    let next = if direction == 0 { pick_text(title, choices, value)? ?? return }
-        else { cycle_setting(choices, value, direction) }
+    let next = if direction == 0 {
+        let items = [tui.Choice.item(label, label) for label in choices]
+        if key == "access" {
+            for item in mut items {
+                item.help = if item.key == "On" { "Allow edit and write tools." } else { "Disable edit and write tools." }
+            }
+        }
+        let menu = tui.Menu.options(move items, title, value)
+        menu.note = PROFILE_ACCESS_NOTE.clone()
+        let .Accept { key: result, .. } = Display.choose(move menu)? else { return }
+        result
+    } else { cycle_setting(choices, value, direction) }
     match key {
         "effort" => c.effort = ai.Thinking.parse(next),
         "context" => c.context = match next { "fresh" => .Fresh, "fork" => .Fork, _ => .Auto },
         "access" => c.access = if next == "On" { .Writer } else { .ReadOnly },
         _ => c.speed = match next { "fast" => .Priority, "ultrafast" => .Ultrafast, _ => .Normal },
+    }
+}
+
+/// Match the launcher's model-specific effort and role context policies.
+/// Planner and worker can switch between fresh and fork at launch.
+priv fn route_context(profile: agents.Profile, mode: agents.History) -> (str, str) {
+    match mode {
+        .Auto if profile is .Explorer | .Reviewer => ("auto · fresh", "This role starts without the parent's messages."),
+        .Auto if profile == .Oracle => ("auto · fork", "This role needs a saved branch that fits the model."),
+        .Auto => ("auto", "Fork on the same model if the saved branch fits."),
+        .Fresh => ("fresh", "Start without the parent's messages."),
+        .Fork => ("fork", "Copy the saved branch if it fits the model."),
     }
 }
 
@@ -83,46 +111,56 @@ priv fn route_choices(a: Agent, profile: agents.Profile, route: agents.Resolved,
         let c = draft[index]
         let caps = agents.capabilities(a, c.model)
         let model = if c.model == "parent" && caps is .Some(parent) { "Parent · ${parent.key}" } else { c.model.clone() }
-        let effort = if c.effort is .Some(level) { level.name() } else { "default" }
+        let effort = if c.effort is .Some(level) { level.name() }
+            else if caps.is_some() && (try agents.resolve_model(a, c.model)) is .Ok(i) {
+                "default · ${a.registry.models[i].clamp(profile.level()).name()}"
+            } else { "default" }
+        let (context, context_help) = route_context(profile, c.context)
         let tier = match c.speed { .Normal => "normal", .Priority => "fast", .Ultrafast => "ultrafast" }
         let hint = if caps.is_none() { "Unavailable now. Choose another model or keep this route." }
-            else { "Choose or inherit a model." }
+            else if c.model == "parent" { "Uses the parent model at launch." }
+            else { "Uses this model even if the parent changes." }
         items.push(tui.Choice { key: "model", title: "Model", detail: model, help: hint })
-        items.push(tui.Choice { key: "effort", title: "Effort", detail: effort, help: "Default uses the profile's reasoning policy." })
-        items.push(tui.Choice { key: "context", title: "Context", detail: c.context.name(), help: "Fresh starts empty. Fork inherits the current branch." })
+        items.push(tui.Choice { key: "effort", title: "Effort", detail: effort, help: "Default uses the role's effort within the model's limits." })
+        items.push(tui.Choice { key: "context", title: "Context", detail: context, help: context_help })
         items.push(tui.Choice {
             key: "access", title: "Edit & write", detail: if c.access == .Writer { "On" } else { "Off" },
             tags: "Write intent read-only writer",
-            help: if c.access == .Writer { "Enables the edit and write tools." } else { "Shell and MCP can still write files." },
+            help: if c.access == .Writer { "Allows edit and write tools." } else { "Disables edit and write tools." },
         })
         items.push(tui.Choice { key: "speed", title: "OpenAI tier", detail: tier, help: "Available tiers depend on the selected model." })
         let verb = if session { "Save to this session" } else { "Save to $target" }
         items.push(tui.Choice {
             key: "save", title: verb, role: "success", group: "save", verb: "save",
             tags: if session { "Apply to this session" } else { "" },
-            help: if session { "Save the whole route here. Saved sets stay unchanged." }
-                else { "Update the saved set. This session stays unchanged." },
+            help: if session { "Save all models for this role in this session only." }
+                else { "Save all models to the set. This session stays unchanged." },
         })
     }
     if draft.len() < 32 {
         items.push(tui.Choice { key: "add", title: if draft.is_empty() { "Add a model" } else { "Add fallback" },
             group: "save", verb: "choose", help: if draft.is_empty() { "Choose a primary model to enable this profile." }
-            else { "Choose the next model to try if this one fails." } })
+            else { "Only used if earlier models are unavailable at launch." } })
     }
     if draft.len() > 1 {
-        if index > 0 { items.push(tui.Choice { key: "earlier", title: "Move earlier", group: "save" }) }
-        if index + 1 < draft.len() { items.push(tui.Choice { key: "later", title: "Move later", group: "save" }) }
+        if index > 0 { items.push(tui.Choice { key: "earlier", title: "Move earlier", group: "save", verb: "move",
+            help: if index == 1 { "Make this model primary when you save." } else { "Try this model one place earlier at launch." } }) }
+        if index + 1 < draft.len() { items.push(tui.Choice { key: "later", title: "Move later", group: "save", verb: "move",
+            help: if index == 0 { "Make the first fallback primary when you save." } else { "Try this model one place later at launch." } }) }
         items.push(tui.Choice { key: "remove", title: "Remove this candidate", group: "save", role: "warning", verb: "remove",
             help: "Remove from the draft. Save to apply the change." })
     }
     if !draft.is_empty() {
         items.push(tui.Choice { key: "disable", title: "Disable this profile", group: "manage", role: "warning", verb: "disable",
-            help: if session { "Turn off ${profile.name()} for this session only." } else { "Turn off ${profile.name()} in $target." } })
+            help: if session { "Immediately disable ${profile.name()} in this session." } else { "Immediately disable ${profile.name()} in $target." } })
     }
     if !session || a.native.slots.agents.policy is .Some(p) && p.changed.contains(profile.name()) {
-        let reset = if session { "Clear this session's override" } else { "Inherit from the lower scope" }
+        let reset = if session { "Clear this session's override" } else { "Restore inherited settings" }
         items.push(tui.Choice { key: "reset", title: reset, group: "manage", role: "warning", verb: "reset",
-            help: "Use the inherited route for ${profile.name()}." })
+            tags: "Inherit from the lower scope",
+            help: if session { "Immediately return to this session's base profile." }
+                else if target.starts_with("project · ") { "Use the global default or built-in profile immediately." }
+                else { "Immediately restore the built-in profile." } })
     }
     if undo { items.push(tui.Choice { key: "undo", title: "Undo edits from this visit", group: "manage" }) }
     (title, items)
@@ -143,6 +181,7 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
         menu.settings = true
         menu.groups = .Space
         menu.max_rows = 16
+        if !draft.is_empty() { menu.note = PROFILE_ACCESS_NOTE.clone() }
         menu.status = std.mem.take(mut message)
         menu.adjustable = ["effort", "context", "access", "speed"]
         menu.instructions = [("tui.select.confirm", "edit")]

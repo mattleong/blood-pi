@@ -12,7 +12,7 @@ from subagents import Tree, launch, start, tools
 SCENARIOS = (
     "overview", "home", "empty", "chat", "long", "suggest", "attachments", "dialog", "recovery",
     "inspect", "settings", "profiles", "pickers", "drafts", "decisions", "style", "syntax", "agents", "activity",
-    "navigation", "lanes", "bubbles", "compare", "pulse", "feedback",
+    "navigation", "lanes", "bubbles", "compare", "pulse", "feedback", "keys", "handoff",
 )
 PROMPT = "Check the session refresh logic."
 DRAFT = "Add a test for a timeout."
@@ -54,6 +54,25 @@ def serve(h, scenario, peer, req):
                            launch(name="Race review", profile="reviewer", task="Check for races."))
         else:
             peer.chunk({"content": "Both reviews are underway."})
+    elif scenario == "handoff":
+        if child:
+            h.child_turn += 1
+            if h.child_turn == 1:
+                action = "agent_contact_parent", {"kind": "progress", "message": "Two requests can refresh the same token."}
+            else:
+                peer.chunk({"content": "Concurrent refreshes can race."})
+        elif step == 1:
+            action = start(launch(name="Scout", task="Review the refresh path."))
+        elif h.confirm_policy:
+            h.confirm_policy = False
+            policy = question(key="retry", title="Refresh", prompt="Should we share a single retry?", choices=[
+                dict(value="share", label="Share one retry", description="Both callers wait.", preview="One shared request."),
+                dict(value="separate", label="Retry separately", description="Let each caller retry.")])
+            action = "ask_user", request(policy, askedBy="Scout")
+        else:
+            h.parent_turn += 1
+            reports = ("Scout is checking the refresh path.", "Both calls read the same token.", "One retry can serve both calls.")
+            peer.chunk({"content": reports[min(h.parent_turn - 1, 2)]})
     elif scenario == "pulse":
         peer.chunk({"content": "Refresh retries **twice**. A 401 ends the session immediately."})
     elif scenario == "recovery":
@@ -127,6 +146,8 @@ export async function refresh() {
                 dict(value="none", label="Never retry", description="Return the first error to the caller.")])
             h.scripts = [("ask_user", request(policy))]
         else:
+            h.child_turn = h.parent_turn = 0
+            h.confirm_policy = False
             h.serve_model = lambda peer, req: serve(h, scenario, peer, req)
         if scenario == "attachments":
             h.provider(dict(baseUrl=h.url, apiKey="test-fixture", api="openai-completions",
@@ -151,6 +172,10 @@ export async function refresh() {
 def agents(t):
     t.wait("underway")
     t.snap("live", "Token audit", pictures=None)
+    t.send("\x1bj")
+    t.snap("switch", "Enter chat", pictures=None)
+    t.key("escape")
+    t.wait("Enter chat", absent=True)
     t.send("/subagents")
     t.key("enter")
     t.snap("dashboard", "◆ Main", pictures=None)
@@ -374,6 +399,21 @@ def run_scenario(t, h):
         t.send("l")
         t.snap("saved", "Auto-compact disabled")
         return
+    if t.scenario == "keys":
+        t.wait("immediately")
+        t.send(DRAFT)
+        t.wait("timeout.")
+        t.send("\x12")
+        t.wait("Command palette")
+        send_line(t, "hotkeys")
+        t.snap("guide", "Keyboard Shortcuts")
+        t.send("quote")
+        t.snap("results", "Select rows")
+        t.key("escape")
+        t.snap("back", "Command palette")
+        t.key("escape")
+        t.snap("restored", "timeout.")
+        return
     if t.scenario == "lanes":
         t.wait("underway")
         t.send(DRAFT)
@@ -383,9 +423,32 @@ def run_scenario(t, h):
         time.sleep(1.6)
         t.snap("live", "Enter chat", pictures=None)
         t.send("j")
-        t.snap("move", "2/2", pictures=None)
+        # The narrow switcher keeps room for the open and back keys.
+        # Verify the actual cursor beside the second agent in that layout.
+        t.snap("move", "›    Race review" if t.cols < 52 else "2/2", pictures=None)
         t.key("enter")
         t.snap("enter", "Reading concurrent", pictures=None)
+        return
+    if t.scenario == "handoff":
+        t.snap("finding", "Scout · Finding", pictures=None)
+        t.send("\x1bx")
+        t.wait("Scout · Finding", absent=True)
+        t.wait("1 to review")
+        h.confirm_policy = True
+        send_line(t, "Confirm the retry policy.")
+        t.wait("Scout asks")
+        t.send("\x1b[200~Cover the race.\nKeep both calls.\nAdd a timeout.\x1b[201~")
+        t.snap("question", "timeout.", pictures=None)
+        t.send("\x1bx")
+        t.wait("Scout asks", absent=True)
+        # The question closes before the activity tree receives its status.
+        # Capture a settled, actionable reminder on either target grid.
+        t.wait("Ctrl+R → /ask-user" if t.cols == 38 else "/ask-user to resume")
+        t.snap("later", "timeout.", pictures=None)
+        t.send("\x12")
+        t.wait("Command palette")
+        send_line(t, "/ask-user")
+        t.snap("return", "One shared request.", pictures=None)
         return
     if t.scenario == "bubbles":
         t.snap("finding", "Scout · Finding", pictures=None)

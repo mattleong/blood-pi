@@ -60,7 +60,7 @@ class Visual(Harness):
             tty.send("left right\x1b[D\x1bn?")
             tty.wait("v select")
             tty.send("v")
-            for hint in ("VISUAL", "y copy", "Enter quote", "j/k extend", "Esc cancel"):
+            for hint in ("VISUAL", "y copy", "Enter quote", "j/k extend", "Esc back", "i edit"):
                 tty.wait(hint)
             tty.send("\x1b[A\x1b[B\x17\x1b[200~replace\x1b[201~\x1b")
             tty.wait("NORMAL")
@@ -69,6 +69,17 @@ class Visual(Harness):
             tty.until(lambda: len(self.requests) == 2, "original draft")
             tty.wait("Omega")
         self.assertEqual(self.requests[-1][2]["messages"][-1]["content"][0]["text"], "left righ!t")
+
+    def test_visual_edit_returns_to_original_caret_without_quoting(self):
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("prompt\r")
+            tty.wait("Omega")
+            tty.send("draft!\x1b[D\x1bnv")
+            tty.wait("i edit")
+            tty.send("ki\x1b[13;1:2u kept")
+            tty.wait("draft kept!")
+            self.assertEqual(len(self.requests), 1)
+            tty.send("\x15\x0b")
 
     def test_changing_stream_requires_reselection(self):
         with self.terminal("--no-session") as tty:
@@ -107,6 +118,11 @@ class AgentVisual(subagents.Tree):
             tty.send("o")
             tty.wait("Enter reply")
             tty.send("draft\x1bnv")
+            tty.wait("VISUAL")
+            tty.send("i\x1b[13;1:2u kept")
+            tty.wait("draft kept")
+            self.assertFalse(any("Parent reply:" in subagents.content(child) for child in self.children))
+            tty.send("\x17\x7f\x1bnv")
             tty.wait("VISUAL")
             tty.send("y")
             tty.wait("Copied")

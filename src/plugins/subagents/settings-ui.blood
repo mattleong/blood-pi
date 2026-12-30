@@ -1,5 +1,15 @@
 namespace pi
 
+priv fn agent_stored_value(data: std.json.Value, key: str) -> std.json.Value {
+    if key.starts_with("max") { return wire.field(wire.field(data, "nesting"), key) }
+    wire.field(data, if key == "writerWorkspace" { "writerWorkspaceMode" } else { key })
+}
+
+priv fn agent_summary(field: plugins.Field, data: std.json.Value) -> str {
+    let raw = field.show(wire.field(data, field.key))
+    if raw == "shared-checkout" { "Shared" } else { tui.setting_label(raw) }
+}
+
 priv fn agent_settings_menu(mut a: Agent) needs { App } fails { Problem } {
     let fields = agents.fields()
     let scope = "session"
@@ -12,21 +22,34 @@ priv fn agent_settings_menu(mut a: Agent) needs { App } fails { Problem } {
         let active = p.effective()
         let global = agents.sheet(a.config.paths.global(agents.FILE))
         let project = if a.config.trusted { agents.sheet(a.config.paths.project(agents.FILE)) } else { std.json.Value.Null }
+        let session = agents.latest(a.session)
         let user = agents.Policy.from_documents(global, .Null).effective()
         let local = agents.Policy.from_documents(global, project).effective()
         let choices: Vec<tui.Choice> = []
         for field in fields {
             let target = agent_scope(a.config, scope, field.key)
             let values = match target { "global" => user, "project" => local, _ => active }
-            let value = tui.setting_label(field.show(wire.field(values, field.key)))
-            let current = tui.setting_label(field.show(wire.field(active, field.key)))
-            let detail = if current != value { "$value · $target  (active $current)" }
-                else if field.key is "sessionHost" | "writerWorkspace" { "$value · $target · future launches" }
-                else { "$value · $target" }
-            choices.push(.{ key: field.key.clone(), title: field.label.clone(), detail, help: field.help.clone(), tags: field.key.clone() })
+            let saved = match target { "global" => global, "project" => project, _ => session }
+            let inherited = agent_stored_value(saved, field.key) is .Null
+            let value = agent_summary(field, values)
+            let current = agent_summary(field, active)
+            let scope_label = if !inherited { target.clone() }
+                else if target == "global" { "built-in" }
+                else { "inherited" }
+            let launch = field.key is "sessionHost" | "writerWorkspace"
+            let detail = if current != value { "$value · $scope_label · active $current" }
+                else if launch && target != scope { "$value · $target" }
+                else { "$value · $scope_label" }
+            let help = if launch { "Saves to $target for future launches." } else { field.help.clone() }
+            let title = match field.key {
+                "writerWorkspace" => "Writer folder", "sessionHost" => "Session host", _ => field.label.clone(),
+            }
+            choices.push(.{ key: field.key.clone(), title, detail, help, tags: "${field.key} ${field.label}" })
         }
-        choices.push(tui.Choice.item("scope", "Save changes in", scope))
-        choices.push(tui.Choice.item("profiles", "Subagent profiles", p.badge()))
+        choices.push(tui.Choice { key: "scope", title: "Save scope", tags: "Save changes in", detail: scope.clone(), verb: "choose",
+            help: "Choose where to store subsequent changes." })
+        choices.push(tui.Choice { key: "profiles", title: "Profiles", tags: "Subagent profiles", detail: p.badge(), verb: "open",
+            help: "Edit this session's profiles or open a saved set." })
         let menu = tui.Menu.new(move choices, "Subagents settings · $scope")
         menu.vi = true
         menu.settings = true
@@ -61,7 +84,6 @@ priv fn edit_agent_field(mut a: Agent, key: str, initial: str) -> str needs { Ap
     let fields = agents.fields()
     let index = fields.find_index { f => f.key == key } ?? return ""
     let scope = agent_scope(a.config, initial, key)
-    let name = if key == "writerWorkspace" { "writerWorkspaceMode" } else { key.clone() }
     loop {
         let p = a.native.slots.agents.policy ?? fail problem("Check pi-subagents.json.")
         let active = p.effective()
@@ -70,7 +92,7 @@ priv fn edit_agent_field(mut a: Agent, key: str, initial: str) -> str needs { Ap
         verify_agent_scope(a, target)?
         let expected: Option<agents.Document> = if target == "session" { .None } else { .Some(agents.Document.read(agents.path(a.config, target)?)?) }
         let data = if expected is .Some(doc) { doc.data.clone() } else { agents.latest(a.session) }
-        let current = if key.starts_with("max") { wire.field(wire.field(data, "nesting"), name) } else { wire.field(data, name) }
+        let current = agent_stored_value(data, key)
         let fallback = if target == "session" && a.native.slots.agents.base_policy is .Some(base) { base.effective() }
             else if target == "global" { agents.Policy {}.effective() }
             else if target == "project" { user.clone() } else { active.clone() }
@@ -96,8 +118,11 @@ priv fn agent_preference_rows(a: Agent, values: bool) -> Vec<tui.Choice> needs {
     ]
     for profile in move agents.profiles() {
         let name = profile.name()
-        let item = profile_row(profile, p.resolve(profile), p.changed.contains(name))
-        rows.push(preference_row(tui.Choice.item("profiles $name", "Profile · $name", if values { item.detail.clone() } else { "" }), "Subagents", item.help))
+        let route = p.resolve(profile)
+        let item = profile_row(profile, route, p.changed.contains(name))
+        let help = if route.route is .Candidates(_) { "Controls edit and write tools. $PROFILE_ACCESS_NOTE" }
+            else { item.help.clone() }
+        rows.push(preference_row(tui.Choice.item("profiles $name", "Profile · $name", if values { item.detail.clone() } else { "" }), "Subagents", help))
     }
     for item in move sets {
         rows.push(preference_row(tui.Choice.item("set ${item.key}", "Set · ${item.title}", item.detail), "Saved profiles", item.help))

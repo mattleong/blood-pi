@@ -24,7 +24,9 @@ python3 "$visual/capture.py" --scenario gallery
 | --- | --- |
 | `overview` | Two real file reads, syntax colors, assistant reply, draft and footer |
 | `chat` (default) | Streaming and completed text, tool hover, Ctrl+R palette, contextual quote search, restart notice, preserved draft and Normal mode help |
-| `agents` | Two live subagents, selected conversation, Tab toggling the sidebar or narrow list |
+| `agents` | Two live subagents, direct Alt+J switcher, roster, conversation and Tab toggling the sidebar or narrow list |
+| `keys` | A shortcut lookup from the palette, action search, return to the same filter and draft |
+| `handoff` | A specific agent report, a three-line draft, Later and reopening the same question from the palette |
 | `lanes`, `bubbles` | Activity traces from simultaneous streams, selection, direct entry, a finding and a deferred-input prompt |
 | `navigation` | Jump labels, file preview, read-only source view, Visual selection and quoted draft |
 | `compare` | Two captures from this run, the pinned after view, a Space-down peek and changed-region outlines |
@@ -41,7 +43,7 @@ python3 "$visual/capture.py" --scenario gallery
 | `drafts` | Leave a draft in a saved session, open a second session, find the pencil in Resume and restore the original draft |
 | `style`, `syntax` | Live footer and code preview, applied value and filter |
 | `gallery` | Thirteen overview cases varying one setting at a time across every theme, footer and grid |
-| `all` | All 25 interaction scenarios at the selected settings |
+| `all` | All 27 interaction scenarios at the selected settings |
 
 - `--theme` accepts `system` (default), `dark`, `light`, `blood`, `cosmic`, `minimal` or `all`.
 - `--layout` accepts `rounded` (default), `columns`, `side`, `single` or `all`.

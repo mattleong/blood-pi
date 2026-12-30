@@ -163,7 +163,7 @@ class Terminal:
             env.update(PATH=f"{clipboard}:/bin", WAYLAND_DISPLAY="fixture", PI_CLIPBOARD_OSC52="0")
         session = ["--session", h.directory / "Review retry logic.jsonl"] if self.scenario == "drafts" else ["--no-session"]
         command = [binary, "--model", "lab/demo", *session, "--offline", "--approve"]
-        if self.scenario in ("attachments", "agents", "activity", "compare", "lanes", "bubbles"):
+        if self.scenario in ("attachments", "agents", "activity", "compare", "lanes", "bubbles", "handoff"):
             env["PI_IMAGE_PROTOCOL"] = "kitty"
             self.transcript = h.dir / "terminal.log"
             # Set the nested PTY's grid AND pixel dimensions. Updating just

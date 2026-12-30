@@ -72,6 +72,40 @@ class AgentBubbles(Tree):
             self.assertIn("dev (Dev)", content(self.roots[-1]))
             self.assertNotIn("still writing", content(self.roots[-1]))
 
+    def test_narrow_later_keeps_one_reminder_and_resumes_without_consuming_a_multiline_draft(self):
+        self.scripts = [start(launch(name="Scout"))]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("review\r")
+            tty.wait("1 to review")
+            tty.until(lambda: len(self.roots) >= 3, "parent received the report")
+            self.scripts = [("ask_user", request(askedBy="Scout"))]
+            tty.send("ask me\r")
+            tty.wait("Scout asks")
+            tty.wait("Later")
+            tty.send("\x1b[200~First line\nSecond line\nKeep this!\x1b[201~\x1b[D")
+            tty.wait("Keep this!")
+            tty.send(click(34, row_of(tty, "Later", history=True)))
+            tty.wait("Ctrl+R → /ask-user")
+            tty.resize(39, 24)
+            tty.wait("Keep this!")
+            screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
+            for label in ("ask user Branch", "Scout · Branch", "1 to review", "Ctrl+R → /ask-user",
+                          "Esc interrupt", "First line", "Second line"):
+                self.assertIn(label, screen)
+            for label in ("Waiting for input", "? 1 ·", "Scout asks"):
+                self.assertNotIn(label, screen)
+            tty.send("\x12/ask-user\r")
+            tty.wait("Preview")
+            tty.send("2")
+            tty.until(lambda: "dev (Dev)" in content(self.roots[-1]), "resumed answer delivered")
+            self.assertNotIn("Keep this!", content(self.roots[-1]))
+            tty.wait("Keep this!")
+            tty.send(" draft\r")
+            tty.until(lambda: "Keep this draft!" in content(self.roots[-1]), "restored draft submitted")
+            tty.wait("Done ✓")
+        self.assertEqual(self.roots[-1]["messages"][-1]["content"][0]["text"],
+                         "First line\nSecond line\nKeep this draft!")
+
     def test_later_keeps_async_question_in_activity_and_honors_remaps(self):
         (self.agent / "keybindings.json").write_text(json.dumps({
             "app.agent.openUpdate": "ctrl+q", "app.agent.dismissUpdate": "ctrl+z",

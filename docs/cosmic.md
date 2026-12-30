@@ -27,9 +27,11 @@ In fullscreen, click a row to focus it. Scroll over the list to move between ite
 
 Each profile has a stable two-cell avatar beside the agent's name in the sidebar, live activity, updates and the recipient prompt. Kitty graphics show pixel characters. Other terminals use text silhouettes. The primary conversation keeps its plain `›`.
 
-In fullscreen, click **Agents** on the working row or the first live agent. From the editor, press Alt+J (Option+J on macOS), open the command palette and choose **Switch agents**, or press Alt+N then `a`. Rebind the direct shortcut with `app.agent.switcher`. Existing bindings take priority if there is a conflict. Each lane shows the current work and, when space permits, the model, elapsed time and recent activity. The trace reads from left to right. Each cell represents one second of model and tool events, up to eight seconds. At phone width, the agent’s role takes priority over the graph. A dot means a quiet second. The bars measure activity, never an estimated percentage complete.
+The live rows above your draft show what each agent is doing. **Responding** means the agent is streaming text. Press Alt+J (Option+J on macOS) or click the **Agents** shortcut to switch between live agents. You can also choose **Switch agents** in the command palette or press `a` in Normal mode. Rebind the direct shortcut with `app.agent.switcher`. Existing bindings take priority if there is a conflict.
 
-Use `j`/`k` or the wheel to move. Press Enter or click a lane to open that agent. Press `a`, Esc or `q` to collapse the lanes, or `i` to edit your draft.
+In **Agents · Switch**, move with `j`/`k`, the arrow keys or the wheel. Press Enter to chat or click a row. Esc, `a` or `q` closes the switcher. Press `i` to return to editing the main draft. The switcher keeps your draft intact.
+
+The role appears beside the current activity on phones when space permits. Wider terminals show the model, elapsed time and a trace of model and tool events. Each cell represents one second, up to eight seconds, with the latest at the right. A dot means a quiet second.
 
 A subagent's explicit progress note or message to the primary agent can appear above the editor. Ordinary reads, tool calls and streaming text stay in the activity display. Updates appear one at a time, with room for up to 32 queued notices. Click the update or press Alt+O to open its conversation. Alt+X dismisses it. Findings disappear after five visible seconds. Hover pauses the timer. You can review recent progress in Activity or reopen the conversation.
 
@@ -37,7 +39,9 @@ A locally routed questionnaire from a named subagent takes priority and stays vi
 
 ### Work with a subagent
 
-Open `/subagents` for the Agents dashboard. Press `l` for details, or Enter to chat. The edit/write label reports whether the two file tools are enabled. Shell and MCP tools can still modify files if available. A single line shows each agent’s name, status and nesting. A question mark marks a questionnaire or an agent waiting on its parent. The inspector identifies who needs to answer. The dashboard includes questionnaires attached to agents. Use `/activity` for the full list of questions and background tasks.
+Open `/subagents` for **Agents**, the list of active and finished conversations. Enter opens the selected chat. Press `l` for the assignment and details, or `m` for a quick note that returns to the list after sending. To see all work, including background tasks and questionnaires, press `A` or click **A all work**. This opens Activity when `cosmic-ui` is enabled. Esc returns to Agents after you close any open details and clear the filter. Press `q` to go straight back to the main chat.
+
+**Edit/write off** describes the two file tools. Shell and MCP tools can still modify files if available. Check the access note above the agent’s composer before sending a request.
 
 | Key | In the dashboard |
 |---|---|
@@ -45,7 +49,8 @@ Open `/subagents` for the Agents dashboard. Press `l` for details, or Enter to c
 | Enter or o | Open the selected agent’s live conversation |
 | m | Send a quick note or reply without opening the conversation |
 | t | Toggle technical details, including the workspace and write access |
-| Tab | Hide or show the 25-column sidebar |
+| Tab | Show or hide the agent list |
+| A | Open all work in Activity |
 | a | Jump to the next item needing attention, including items in folded branches |
 | w | Cycle through questions and requests for a parent reply |
 | Option+↑ ↓ on macOS, Alt+↑ ↓ elsewhere | Switch agents while in a conversation |
@@ -54,7 +59,9 @@ Open `/subagents` for the Agents dashboard. Press `l` for details, or Enter to c
 
 In the agent sidebar, ● means running, ○ means queued or paused, ? signals a question, ✓ means complete and ! signals a failure or blockage. A number next to a session counts unread messages. Open the conversation to clear it. A review count marks agent results awaiting review. Opening the agent conversation clears the marker for that assignment. A ! flags delivery trouble and ⚠ flags a possible stall. The stall warning is advisory. It appears after two minutes without activity, five minutes in a tool, or three consecutive tool failures. The main prompt summarizes outstanding items in one line and drops the line when clear.
 
-In fullscreen, click an agent in the sidebar or in the live activity rows above the main prompt to open its conversation. Click the sidebar header to collapse it, **Agents** to reopen it, or **Main** to return to your original prompt. Below 70 columns the list and conversation use separate screens. When space permits, the list previews the highlighted agent’s assignment or latest result, access and status. Browsing the preview leaves unread results marked for review. Enter opens the conversation and Tab returns to the list. The agent’s name stays beside the prompt even when the header has to shrink.
+In fullscreen, click a live row or a name in the agent list to open its conversation. Click **Main** to return to your original prompt. The 25-column list sits beside the chat on wide terminals. Below 70 columns it starts hidden. Press Tab to show it above the chat and Tab again to hide it. The prompt still names the recipient, and Enter still sends to that recipient. Click a different name or use Option+↑/↓ (Alt+↑/↓ outside macOS) to switch conversations.
+
+Below 20 columns or 14 rows on a narrow terminal, Tab returns to the full Agents view so the chat can keep its available space. Press Enter on an agent to resume. Esc in a chat returns to the view shown in its header. Previewing the highlighted agent in the list leaves unread results marked for review.
 
 Type into the selected agent’s editor and press Enter to send guidance, answer its question or resume a resumable agent. Each agent keeps its draft and caret while you switch. Returning to the same assignment resumes your reading position if you scrolled away from the bottom. The dashboard and Activity remember their own filters and selections for the session. An explicit link or a new request for input can take priority. Press `?` in the dashboard for all actions and `t` for technical details, including identifiers. If the assignment changes while you type, check the draft before pressing Enter again. A reply uses the existing worker and its permissions. You can still expand tool output with Ctrl+O and toggle thinking with Ctrl+T.
 
@@ -119,12 +126,15 @@ A finished child can remain available for another message. Its saved status can 
 
 In Activity press Enter or `o` on a live agent to open its conversation. Use `l` to inspect it, `m` to send a message, `e` to rename, `i` to interrupt a run, `u` to resume it or `x` to stop the agent and its descendants. Interrupting one agent leaves its children running. A saved transcript can preserve results, while live workers belong to the running parent.
 
-Esc in a conversation returns to Activity or hides a Rex reader pane. The worker keeps running. Ctrl+C clears a nonempty reply. With an empty reply it interrupts an active worker.
+Esc in a conversation returns to Agents or Activity, or hides a Rex reader pane. The worker keeps running. Ctrl+C clears a nonempty reply. With an empty reply it interrupts an active worker.
 
 ### Edit subagent profiles
 
 - `/subagents profiles` lists the five roles. A star here marks a session override. Open a role directly with `/subagents profiles reviewer` or search for it with Ctrl+R.
-- In the editor, press Enter on **Model** to choose a model. Use `j` and `k` to move, then `h` and `l` or ← and → to adjust effort, context, **Edit & write** and OpenAI tier. Turning off the edit and write tools still permits changes through shell and MCP if available. **Add fallback** starts with a model picker. Tab switches candidates. Use Alt+↑ or Alt+↓ to reorder them.
+- Press Enter on **Model** to choose a model. **Parent model** follows the caller’s model at each launch. Choosing a specific model keeps it fixed. Use `j` and `k` to move, then `h` and `l` or ← and → to adjust the other fields.
+- **Effort** shows the role’s default at a level the current model supports. Under **Context**, `auto` starts explorers and reviewers fresh. An oracle needs a saved branch it can fork. Planners and workers can fork a saved branch on the same model when it fits, otherwise they start fresh.
+- Turning **Edit & write** off withholds the `edit` and `write` tools. Shell commands and MCP tools can still change files if available. Each model in the profile has its own setting.
+- **Add fallback** opens the model picker. At launch, bpi selects the first eligible model. Once the task starts, a failure does not trigger a retry on another model. Tab switches candidates. Use Alt+↑ or Alt+↓ to reorder them.
 - A star in the editor heading marks unsaved changes. Press Ctrl+S or choose the matching **Save** row to save the primary and all fallbacks together. **Session only** keeps the change in this session. A named set updates its saved configuration. Esc backs out without saving a draft. The separate disable, reset and undo actions take effect immediately. You can clear a session override only when one exists.
 - **Save as a set** snapshots all five routes. From the role list, press Tab for saved sets or use `/subagents profiles saved` with an optional filter such as `project Studio`. This list includes global and trusted project sets. Enter edits the highlighted set. Tab opens actions such as preview, copy, rename, change default and delete.
 - Editing a saved role updates its file. You can undo that change while the set stays open. To use the saved routes now, press Tab on the set’s role list and confirm. This replaces the current branch’s route overrides with a snapshot of the set. Returning to configured defaults drops both the snapshot and your session route edits.

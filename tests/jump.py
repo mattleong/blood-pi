@@ -54,6 +54,23 @@ class JumpTests(Harness):
             tty.wait("Done ✓")
         self.assertEqual(self.requests[-1][2]["messages"][-1]["content"][0]["text"], "kept draf!t")
 
+    def test_edit_exits_each_jump_depth_without_opening_copying_or_submitting(self):
+        (self.cwd / "review.py").write_text("answer = 42\n")
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("review.py:1\r")
+            tty.wait("Done ✓")
+            tty.send("draft!\x1b[D")
+            for steps, cue, addition in (("", "Type label", "1"), ("a", "Enter view", "2"), ("a\r", "j/k scroll", "3")):
+                tty.send("\x1bns" + steps)
+                tty.wait(cue)
+                tty.wait("i edit")
+                tty.send("i\x1b[13;1:2u" + addition)
+                tty.wait("draft" + "123"[:int(addition)] + "!")
+                self.assertEqual(len(self.requests), 1)
+            tty.send("\x15\x0b")
+        self.assertFalse(self.opened.exists())
+        self.assertFalse(self.copied.exists())
+
     def test_tool_group_jump_toggles_without_consuming_draft(self):
         self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
         log = fixture(self, [("read", {"path": f"file-{i}.txt"}, f"hidden body {i}") for i in range(3)])
@@ -242,6 +259,10 @@ class AgentJumps(Tree):
             tty.send("\r")
             tty.wait("Enter reply")
             tty.send("first draft\x1bns")
+            tty.wait("Type label")
+            tty.send("i\x1b[13;1:2u!")
+            tty.wait("first draft!")
+            tty.send("\x7f\x1bns")
             tty.wait("Type label")
             tty.send("s")
             tty.wait("Beta › ")

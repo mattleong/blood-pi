@@ -20,6 +20,7 @@ pub struct Bubbles {
     left: u64 = 0,
     right: u64 = 0,
     dismiss: u64 = 0,
+    portrait: u64 = 0,
 }
 
 pub fn Bubbles.enqueue(mut b: Bubbles, move update: agents.Update) {
@@ -106,7 +107,7 @@ priv fn update_action(theme: tui.Theme, key: str, label: str, primary: bool, foc
 pub fn Bubbles.avatar(b: Bubbles) -> Option<tui.Placement> {
     if b.end <= b.first + 1 { return .None }
     let update = if b.question is .Some(q) { q } else { b.pending.get(0) ?? return .None }
-    .Some(tui.avatar_placement(update.profile, b.left + 3, b.first))
+    .Some(tui.avatar_placement(update.profile, b.portrait, b.first))
 }
 
 pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size: tui.Size, now: u64, mut rows: Vec<str>) {
@@ -116,8 +117,12 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let tone = if question { "warning" } else { "accent" }
     let kind = if update.message { "Message" } else { "Finding" }
     b.first = rows.len()
-    b.left = if size.columns > 38 { 1 } else { 0 }
-    let width = std.num.min(size.columns - b.left, std.num.clamp(tui.width(update.text) + 4, 46, 60))
+    // On a phone, let the composer own the frame. Hang the body and
+    // actions below the sender so the two prompts are easy to distinguish.
+    let narrow = size.columns < 48
+    b.left = if narrow { 0 } else { 1 }
+    b.portrait = if narrow { 1 } else { b.left + 3 }
+    let width = if narrow { size.columns } else { std.num.min(size.columns - b.left, std.num.clamp(tui.width(update.text) + 4, 46, 60)) }
     b.right = b.left + width
     if width < 21 || size.rows < 9 {
         let dismiss = if width < 5 { "" } else if question && width >= 18 { " Later" } else { " ×" }
@@ -137,19 +142,29 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let head = "${tui.avatar(theme, update.profile)} ${theme.paint(tone, name)}${theme.paint("muted", suffix)}"
     let free = width - 8 - tui.width(name) - tui.width(suffix)
     let route = if question && free >= 19 { " Reopen /ask-user " } else if question && free >= 13 { " /ask-user " } else { "" }
-    let rule = std.text.repeat("─", free - tui.width(route))
     let border = if question { "warning" } else { "borderMuted" }
-    rows.push("$indent${theme.paint(border, "╭─ ")}$head${theme.paint(border, " $rule")}${theme.paint("muted", route)}${theme.paint(border, "╮")}")
-    let cells = width - 4
+    if narrow {
+        let space = if route.is_empty() { "" } else { std.text.repeat(" ", free + 4 - tui.width(route)) }
+        rows.push(" $head$space${theme.paint("muted", route)}")
+    } else {
+        let rule = std.text.repeat("─", free - tui.width(route))
+        rows.push("$indent${theme.paint(border, "╭─ ")}$head${theme.paint(border, " $rule")}${theme.paint("muted", route)}${theme.paint(border, "╮")}")
+    }
+    let cells = if narrow { width - 5 } else { width - 4 }
     let side = theme.paint(border, "│")
     let lines = tui.wrap_ranges(update.text, cells)
+    if narrow && size.rows >= 15 && lines.len() == 2 && tui.width(update.text[lines[1].start..]) < cells / 3 {
+        let balanced = tui.wrap_ranges(update.text, (tui.width(update.text) + 1) / 2 + 4)
+        if balanced.len() == 2 { lines = move balanced }
+    }
     let count = std.num.min(lines.len(), if size.rows >= 15 { 2u64 } else { 1u64 })
     for i in 0..count {
         let span = lines[i]
         let end = if i + 1 == count { update.text.len() } else { span.end }
-        let text = update.text[span.start..end].trim_end()
+        let text = update.text[span.start..end].trim()
         let line = tui.end_elide(text, cells)
-        rows.push("$indent$side ${theme.paint("text", tui.pad(line, cells))} $side")
+        if narrow { rows.push("    ${theme.paint("text", line)}") }
+        else { rows.push("$indent$side ${theme.paint("text", tui.pad(line, cells))} $side") }
     }
     let open = if question { "Answer" } else { "Open" }
     let dismiss = if question { "Later" } else { "Dismiss" }
@@ -166,11 +181,50 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let left = update_action(theme, primary, open, true, b.hover == .Open)
     let right = update_action(theme, secondary, dismiss, false, b.hover == .Dismiss)
     let gap = width - 8 - tui.width(tui.plain(left)) - tui.width(tui.plain(right))
-    let join = theme.paint(border, " ${std.text.repeat("─", gap)} ")
-    rows.push("$indent${theme.paint(border, "╰─ ")}$left$join$right${theme.paint(border, " ─╯")}")
-    b.dismiss = b.right - 4 - tui.width(tui.plain(right))
+    if narrow {
+        rows.push("    $left${std.text.repeat(" ", gap + 3)}$right")
+        b.dismiss = b.right - 2 - tui.width(tui.plain(right))
+    } else {
+        let join = theme.paint(border, " ${std.text.repeat("─", gap)} ")
+        rows.push("$indent${theme.paint(border, "╰─ ")}$left$join$right${theme.paint(border, " ─╯")}")
+        b.dismiss = b.right - 4 - tui.width(tui.plain(right))
+    }
     b.end = rows.len()
     b.tick(now)
+}
+
+/// After Later, a completed caller stays in the activity tree solely
+/// because its question is still open. Keep the two existing hit rows,
+/// folding the review count and any sole waiting indicator into them.
+/// A live caller, another request or an unrelated alert keeps its own UI.
+priv fn deferred_question(p: Panel, width: u64, mut rows: Vec<str>) -> bool {
+    if width < 32 || width >= 60 || !p.full || rows.len() != 2 || p.bubbles.question.is_some() { return false }
+    let w = p.activity
+    if w.live.len() != 2 || !w.failures.is_empty() || w.issues + w.stalled + p.unread_messages + p.delivery_alerts != 0 { return false }
+    let i = w.live.find_index { item => item.kind == .Question } ?? return false
+    let q = w.live[i]
+    let sender = w.live[1 - i]
+    if q.state != .User || q.in_pane || !q.actions.any({ a => a.key == "u" }) ||
+            sender.kind != .Agent || sender.state != .Done || sender.id != q.parent || sender.unread != 0 ||
+            p.activity_rows.agent_at(w, 0) != .Some(sender.id.clone()) { return false }
+    let busy = !p.busy.is_empty()
+    if busy && (p.busy != "Working…" || !p.working.only_question(p.bubbles.question_call, q.id)) { return false }
+    let interrupt = if busy { p.keys.hint("app.interrupt", "interrupt") } else { "" }
+    let palette = p.keys.hint("app.palette")
+    let route = if p.editor.text.is_empty() || palette.is_empty() { "/ask-user to resume" } else { "$palette → /ask-user" }
+    if tui.width(route) + tui.width(interrupt) + 6 > width { return false }
+    let review = if w.review == 0 { "" } else { "${w.review} to review" }
+    if width < tui.width(review) + 12 { return false }
+    let room = width - tui.width(review) - 8
+    let name = sender.caption(room)
+    let detail = tui.line(q.title)
+    let title = if tui.width(name) + tui.width(detail) + 3 <= room { "$name · $detail" } else { name }
+    let icon = tui.avatar(p.theme, sender.profile)
+    let text = tui.pad(title, room + 2)
+    rows[0] = "$icon ${p.theme.paint("success", "✓")} ${p.theme.paint("text", text)}${p.theme.paint("uiValue", review)}"
+    let hint = tui.pad(route, width - tui.width(interrupt) - 4)
+    rows[1] = " ${p.theme.paint("warning", "?")} ${p.theme.paint("muted", hint)}${p.theme.paint("dim", interrupt)}"
+    true
 }
 
 test "an update counts only painted time and a hover or modal pauses it" {
@@ -226,4 +280,27 @@ test "the agent update bubble wraps at terminal cells and never times out a ques
             }
         }
     }
+}
+
+test "a narrow update aligns wrapped words, avatar and remapped action targets" {
+    let keys = tui.Bindings.load(std.json.Value.parse(r#"{"app.agent.openUpdate":"ctrl+q","app.agent.dismissUpdate":"ctrl+z","app.suspend":[]}"#)?)
+    let theme = tui.Theme.load("cosmic", .TrueColor, false)?
+    let update = agents.Update { id: "sender", name: "Scout", profile: "explorer", text: "Two requests can refresh the same token." }
+    let b = Bubbles {}
+    b.enqueue(update.clone())
+    let rows: Vec<str> = ["other work"]
+    b.render(theme, keys, .{ columns: 38, rows: 24 }, 0, mut rows)
+    assert rows.len() == 5 && b.avatar() is .Some(pic) && pic.x == 1 && pic.y == 1
+    assert tui.plain(rows[2]) == "    Two requests can refresh"
+    assert tui.plain(rows[3]) == "    the same token."
+    assert tui.plain(rows[4]).contains("Ctrl+Q Open") && tui.plain(rows[4]).contains("Ctrl+Z Dismiss")
+    assert b.hit(.Some(4), 4) == .Open && b.hit(.Some(4), 35) == .Dismiss
+    let _ = b.activate(true)
+    rows.clear()
+    b.question = .Some(move update)
+    b.render(theme, keys, .{ columns: 38, rows: 24 }, 1, mut rows)
+    assert tui.plain(rows[0]).contains("Reopen /ask-user")
+    assert tui.plain(rows[3]).contains("Ctrl+Q Answer") && tui.plain(rows[3]).contains("Ctrl+Z Later")
+    assert b.hit(.Some(3), 4) == .Open && b.hit(.Some(3), 35) == .Dismiss
+    assert b.hit(.Some(4), 35) == .Outside
 }
