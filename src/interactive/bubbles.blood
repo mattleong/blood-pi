@@ -12,6 +12,8 @@ priv struct Reminder {
     id: str, row: u64, right: u64, review: bool,
     subject: Option<(u64, u64)> = .None,
     interrupt: Option<(u64, u64)> = .None,
+    avatar: Option<tui.Placement> = .None,
+    report: Option<(u64, u64, str)> = .None,
 }
 
 priv fn Reminder.hit(r: Reminder, row: Option<u64>, x: u64) -> bool {
@@ -21,15 +23,18 @@ priv fn Reminder.hit(r: Reminder, row: Option<u64>, x: u64) -> bool {
     y + 1 == r.row && x >= start && x < end
 }
 
-/// The interrupt hint is keyboard-only, even when it shares a row with
-/// the sender's clickable report.
+priv fn Reminder.report_at(r: Reminder, row: Option<u64>, x: u64) -> Option<str> {
+    let (left, right, id) = r.report ?? return .None
+    if row == .Some(r.row) && x >= left && x < right { .Some(id.clone()) } else { .None }
+}
+
+/// A standalone wait can still show a keyboard-only interrupt hint.
 priv fn Reminder.on_interrupt(r: Reminder, row: Option<u64>, x: u64) -> bool {
     let (y, left) = r.interrupt ?? return false
     row == .Some(y) && x >= left
 }
 
-/// A report preview must never invite a click over its neighboring
-/// question, the interrupt shortcut or the empty gap between controls.
+/// A report preview must never cover a neighboring question or shortcut.
 priv fn reminder_cell(b: Bubbles, row: u64, x: u64) -> bool {
     let r = b.reminder ?? return false
     r.hit(.Some(row), x) || r.on_interrupt(.Some(row), x)
@@ -44,6 +49,7 @@ pub struct Bubbles {
     question: Option<agents.Update> = .None,
     question_call: str = "",
     question_review: bool = false,
+    parked_prompt: Option<(str, str)> = .None,
     reminder: Option<Reminder> = .None,
     remaining: u64 = UPDATE_TIME,
     deadline: u64 = 0,
@@ -132,6 +138,12 @@ priv fn bubble_key(mut p: Panel, input: tui.Input, now: u64) -> Option<UserActio
     if p.bubbles.reminder is .Some(target) {
         let open = if input is .Mouse(event) {
             let row = p.local_row(event.y)
+            if event.button == .Left && target.report_at(row, event.x) is .Some(agent) {
+                if p.activity.live.any({ item => item.kind == .Agent && item.id == agent }) {
+                    return .Some(.OpenAgent(move agent))
+                }
+                return .Some(.None)
+            }
             if event.button == .Left && target.on_interrupt(row, event.x) { return .Some(.None) }
             event.button == .Left && target.hit(row, event.x)
         } else { p.keys.matches("app.agent.openUpdate", input.name()) }
@@ -189,6 +201,7 @@ priv fn update_action(theme: tui.Theme, key: str, label: str, role: str) -> str 
 }
 
 pub fn Bubbles.avatar(b: Bubbles) -> Option<tui.Placement> {
+    if b.reminder is .Some(target) { return target.avatar.clone() }
     if b.end <= b.first + 1 || b.portrait == 0 { return .None }
     let update = if b.question is .Some(q) { q } else { b.pending.get(0) ?? return .None }
     .Some(tui.avatar_placement(update.profile, b.portrait, b.first))
@@ -244,12 +257,13 @@ priv fn question_heading(theme: tui.Theme, keys: tui.Bindings, update: agents.Up
     // action gets a button, as it does on the deferred reminder.
     let fixed = tui.width(tui.plain(icon)) + tui.width(tui.plain(sender)) + 7
     if std.os.macos() && fixed + tui.width(answer) + tui.width(later) > width {
-        answer = answer.replace("Option+", "⌥")
-        later = later.replace("Option+", "⌥")
+        answer = answer.replace("Option+", "Opt+")
+        later = later.replace("Option+", "Opt+")
     }
     let used = fixed + tui.width(answer) + tui.width(later)
-    if used > width { return .None }
-    let gap = width - used + 1
+    if used > width + 1 { return .None }
+    let separation = if used > width { " " } else { "  " }
+    let gap = if used > width { 1u64 } else { width - used + 1 }
     if gap > 5 {
         sender.push(theme.paint("muted", " asks"))
         gap -= 5
@@ -258,7 +272,7 @@ priv fn question_heading(theme: tui.Theme, keys: tui.Bindings, update: agents.Up
     let open = question_button(theme, action, hover == .Open)
     let secondary = theme.paint("muted", later)
     if hover == .Dismiss { secondary = theme.focused(secondary) }
-    .Some(("$icon $sender${std.text.repeat(" ", gap)}$open  $secondary", width - 2 - tui.width(later)))
+    .Some(("$icon $sender${std.text.repeat(" ", gap)}$open$separation$secondary", width - 2 - tui.width(later)))
 }
 
 pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size: tui.Size, now: u64,
@@ -354,8 +368,9 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let secondary = tui.line(keys.hint("app.agent.dismissUpdate"))
     let room = width - 8 - tui.width(open) - tui.width(dismiss)
     if tui.width(primary) + tui.width(secondary) + 2 > room {
-        primary = primary.replace("Option+", "⌥")
-        secondary = secondary.replace("Option+", "⌥")
+        let modifier = if question { "Opt+" } else { "⌥" }
+        primary = primary.replace("Option+", modifier)
+        secondary = secondary.replace("Option+", modifier)
     }
     if tui.width(primary) + tui.width(secondary) + 2 > room { secondary = "" }
     if tui.width(primary) + 1 > room { primary = "" }
@@ -380,7 +395,7 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
 /// including when the user has already started a separate draft.
 priv fn question_resume_hint(p: Panel, room: u64) -> str {
     let direct = tui.line(p.keys.hint("app.agent.openUpdate", "Resume"))
-    if tui.width(direct) > room { direct = direct.replace("Option+", "⌥") }
+    if tui.width(direct) > room { direct = direct.replace("Option+", "Opt+") }
     if !direct.is_empty() && tui.width(direct) <= room { return direct }
     let palette = tui.line(p.keys.hint("app.palette"))
     let route = "$palette → Resume"
@@ -477,9 +492,60 @@ pub fn Panel.waiting_context(mut p: Panel, width: u64, mut rows: Vec<str>) -> bo
     true
 }
 
-/// A completed caller stays in the activity tree solely because its
-/// question is open. Keep both hit rows and fold the review count and
-/// waiting indicator into them. Live work and unrelated alerts stay put.
+/// Use the public title if the full prompt isn't available for this exact
+/// request. A redacted prompt should never be truncated into a partial clue.
+priv fn parked_subject(b: Bubbles, q: activity.Item) -> str {
+    if b.parked_prompt is .Some((id, prompt)) && id == q.id &&
+            !prompt.is_empty() && !prompt.contains("[REDACTED]") { return prompt.clone() }
+    reminder_subject(q.title)
+}
+
+/// A completed sender and its pending question occupy exactly two rows.
+/// Reuse those rows for the decision. No report is consumed by this view.
+priv fn parked_decision(p: Panel, sender: activity.Item, q: activity.Item, width: u64, mut rows: Vec<str>) -> Reminder {
+    let theme = p.theme
+    let owner = reminder_sender(p.activity, q)
+    let name = if owner.is_empty() { "Agent" } else { move owner }
+    let prompt = parked_subject(p.bubbles, q)
+    let review = p.activity.review == 1 && p.activity.sole_review == sender.id
+    let target = Reminder { id: q.id.clone(), row: 1, right: width, review }
+    let joined = tui.width(name) + tui.width(prompt) + 12
+    let together = width >= 48 && joined < width
+    let x = if together { 2u64 } else { 1u64 }
+    let icon = tui.avatar(theme, sender.profile)
+    let asks = theme.paint("muted", " asks")
+    let route = question_resume_hint(p, width - 13)
+    let action = question_button(theme, question_action_hint(theme, "", route, together))
+    target.avatar = .Some(tui.avatar_placement(sender.profile, x, 0))
+    if together {
+        rows[0] = "  $icon ${theme.paint("warning", name)}$asks  ${theme.paint("text", prompt)}"
+        let bar = "  $action"
+        target.right = tui.width(tui.plain(bar))
+        let edge = std.num.max(46, joined)
+        let report = "Report ›"
+        let cells = tui.width(report)
+        if review && target.right + 3 + cells <= edge {
+            let left = edge - cells
+            target.report = .Some((left, edge, sender.id.clone()))
+            bar.push(std.text.repeat(" ", left - target.right))
+            bar.push(theme.paint("muted", report))
+        }
+        rows[1] = move bar
+    } else {
+        let room = width - 7 - tui.width(tui.plain(action))
+        let label = theme.paint("warning", tui.end_elide(name, room))
+        if tui.width(name) + 5 <= room { label.push(asks) }
+        rows[0] = " $icon $label  $action"
+        let line = tui.end_elide(prompt, width - 5)
+        rows[1] = "    ${tui.BOLD}${theme.paint("text", line)}\x1b[22m"
+        target.right = tui.width(tui.plain(rows[1]))
+    }
+    target.subject = .Some((x, tui.width(tui.plain(rows[0]))))
+    move target
+}
+
+/// Fold only the completed caller of the local request. Live work,
+/// unrelated alerts and pending messages keep their normal controls.
 priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> bool {
     let width = size.columns
     p.bubbles.reminder = .None
@@ -492,77 +558,36 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
     let busy = !p.busy.is_empty()
     let solo = w.failures.is_empty() && w.issues + w.stalled + p.unread_messages + p.delivery_alerts == 0 &&
         (!busy || p.busy == "Working…" && p.working.only_question(p.bubbles.question_call, q.id))
-    let folded = solo && w.live.len() == 2 && rows.len() == 2 && row == 1 && !q.parent.is_empty()
-    if folded {
+    if solo && w.live.len() == 2 && rows.len() == 2 && row == 1 && !q.parent.is_empty() {
         let sender = w.live[1 - i]
-        folded = sender.kind == .Agent && sender.state == .Done && sender.id == q.parent && sender.unread == 0 &&
-            p.activity_rows.agent_at(w, 0) == .Some(sender.id.clone())
+        if sender.kind == .Agent && sender.state == .Done && sender.id == q.parent && sender.unread == 0 &&
+                p.activity_rows.agent_at(w, 0) == .Some(sender.id.clone()) {
+            let decision = parked_decision(p, sender, q, width, mut rows)
+            p.bubbles.reminder = .Some(move decision)
+            return true
+        }
     }
     let root = solo && w.live.len() == 1 && w.review == 0 && q.parent.is_empty()
-    let holding = busy && (folded || root)
+    let holding = busy && root
     let stop_key = if holding { p.interrupt_hint() } else { "" }
     if tui.width(stop_key) + 14 > width { return false }
     let detail = reminder_subject(q.title)
     let topic_cells = std.num.min(12, tui.width(detail))
-    let review = folded && w.review == 1 && w.sole_review == q.parent
     let route = question_resume_hint(p, width - 4)
     let question_cells = tui.width(route) + topic_cells + 7
     let context = if stop_key.is_empty() { "Waiting for you" } else { "Waiting for you   $stop_key" }
-    // An earlier report is complete. Show the decision itself as the
-    // reason for this wait, never a waiting status beside the report.
-    // A standalone request has no sender row to carry the interrupt key.
-    let aside = root && holding && width >= tui.width(context) + question_cells
-    let stacked = root && holding && !aside && size.rows >= 22 &&
+    let aside = holding && width >= tui.width(context) + question_cells
+    let stacked = holding && !aside && size.rows >= 22 &&
         width >= question_cells && width >= tui.width(context) + 2
     let origin = reminder_sender(w, q)
     let named = !origin.is_empty() && tui.width(detail) + tui.width(origin) + tui.width(route) + 10 <= width
     let interrupt = if aside { context.clone() } else if stacked { "" } else { stop_key.clone() }
     let right = width - tui.width(interrupt) - 1
-    let target = Reminder { id: q.id.clone(), row, right, review }
-    // Keep an unmistakable gap before the keyboard-only stop action.
-    let sender_cells = if named { 5u64 } else { 12u64 }
-    let report = if review { "Report ready" } else { "Open chat" }
-    if right < sender_cells + tui.width(report) + 2 { report = if review { "Report" } else { "Chat" } }
-    let report_cells = tui.width(report) + 2
-    let separate_stop = folded && !interrupt.is_empty() && right >= report_cells + sender_cells
-    if !separate_stop && !interrupt.is_empty() { route = question_resume_hint(p, right - 3) }
-    let grouped = separate_stop && tui.width(route) + topic_cells + 7 <= width
-    if grouped { target.right = width - 1 }
+    let target = Reminder { id: q.id.clone(), row, right, review: false }
+    if !interrupt.is_empty() { route = question_resume_hint(p, right - 3) }
     let reserved = tui.width(route) + 6
-    let above = folded && reserved + topic_cells > target.right
-    if folded {
-        let sender = w.live[1 - i]
-        let text = tui.avatar(p.theme, sender.profile)
-        if !named {
-            let room = if grouped { right - report_cells - 7 } else { width - report_cells - 6 }
-            let reserve = if above { 3 + std.num.min(tui.width(detail), (room - 3) / 2) } else { 0 }
-            let name = tui.end_elide(tui.line(plugins.redact(sender.title)), room - reserve)
-            text.push(" ${p.theme.paint("muted", name)}")
-            if above {
-                // Only the subject opens the question. The sender and report
-                // retain their usual conversation target on the same row.
-                let topic = tui.end_elide(detail, room - tui.width(name) - 3)
-                text.push(" ")
-                let start = tui.width(tui.plain(text))
-                target.subject = .Some((start, start + 2 + tui.width(topic)))
-                text.push(question_action_hint(p.theme, topic, ""))
-            }
-        }
-        let gap = if named { 1u64 } else if grouped { 2u64 }
-            else { width - 1 - report_cells - tui.width(tui.plain(text)) }
-        text.push("${std.text.repeat(" ", gap)}${p.theme.paint("muted", report)}")
-        text.push(p.theme.paint("muted", " ›"))
-        let end = tui.width(tui.plain(text))
-        // Neither the blank gap nor the stop hint opens the report.
-        target.interrupt = .Some((0, end))
-        if grouped {
-            let space = std.text.repeat(" ", right - end)
-            text.push("$space${p.theme.paint("dim", interrupt)}")
-        }
-        rows[0] = move text
-    }
-    let topic = if !above && reserved + 3 <= target.right { tui.end_elide(detail, target.right - reserved) } else { "" }
-    if !topic.is_empty() && (grouped || interrupt.is_empty()) {
+    let topic = if reserved + 3 <= target.right { tui.end_elide(detail, target.right - reserved) } else { "" }
+    if !topic.is_empty() && interrupt.is_empty() {
         if stacked {
             let context_line = tui.pad(" Waiting for you", width - 1 - tui.width(stop_key))
             rows[row] = p.theme.paint("dim", "$context_line$stop_key")
@@ -571,18 +596,17 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
             rows.push("")
         }
         let owner = if named { move origin } else { "" }
-        let line = reminder_row(p.theme, topic, owner, route, target.right, root && holding && !aside && !stacked)
+        let line = reminder_row(p.theme, topic, owner, route, target.right, holding && !aside && !stacked)
         target.right = tui.width(tui.plain(line))
         rows[target.row] = move line
     } else {
-        let lead = if above { "   " } else { " " }
         let label = if topic.is_empty() { "" } else { "$topic  " }
         let hint = tui.pad(route, target.right - 3 - tui.width(label))
-        let stop = if grouped { "" } else { p.theme.paint("dim", interrupt) }
-        rows[row] = "$lead${question_action_hint(p.theme, label, hint, !above)}$stop"
+        let stop = p.theme.paint("dim", interrupt)
+        rows[row] = " ${question_action_hint(p.theme, label, hint)}$stop"
     }
     p.bubbles.reminder = .Some(move target)
-    folded || root
+    root
 }
 
 test "a deferred decision separates the sender and keeps its full resume action" {
@@ -603,21 +627,32 @@ test "a deferred decision separates the sender and keeps its full resume action"
     }
 }
 
-test "a deferred subject is safe to shorten and keeps the adjacent report clickable" {
+test "a parked decision uses only its current sanitized prompt and the painted report" {
     assert reminder_subject("Refresh") == "Refresh"
     assert reminder_subject("   ") == "Question"
     assert reminder_subject("Retry after token=private") == "Question"
-    let r = Reminder { id: "request", row: 1, right: 24, review: true, subject: .Some((9, 18)) }
+    let q = activity.Item { kind: .Question, owner: "root", id: "request", title: "Retry", state: .User, revision: 1 }
+    let b = Bubbles { parked_prompt: .Some(("previous", "stale question")) }
+    assert parked_subject(b, q) == "Retry"
+    b.parked_prompt = .Some(("request", "Try [REDACTED]?"))
+    assert parked_subject(b, q) == "Retry"
+    b.parked_prompt = .Some(("request", "Which files should we retry?"))
+    assert parked_subject(b, q) == "Which files should we retry?"
+    let r = Reminder { id: "request", row: 1, right: 24, review: true, subject: .Some((9, 18)),
+        report: .Some((38, 46, "scout")) }
     assert r.hit(.Some(0), 9) && r.hit(.Some(0), 11) && r.hit(.Some(0), 17)
     assert !r.hit(.Some(0), 8) && !r.hit(.Some(0), 18)
     assert r.hit(.Some(1), 8) && !r.hit(.Some(1), 24)
     assert !r.hit(.Some(2), 13) && !r.hit(.None, 13)
     assert !r.on_interrupt(.Some(0), 30)
+    assert r.report_at(.Some(0), 40).is_none() && !r.hit(.Some(1), 40)
+    assert r.report_at(.Some(1), 37).is_none() && r.report_at(.Some(1), 46).is_none()
+    assert r.report_at(.Some(1), 38) == .Some("scout") && r.report_at(.Some(1), 45) == .Some("scout")
 }
 
-test "a folded report ends before the gap and the keyboard-only interrupt hint" {
+test "standalone waiting keeps the keyboard-only interrupt hint out of the resume target" {
     for row in [1u64, 2] {
-        let end = tui.width("⡯⢽ Report ready ›")
+        let end = tui.width(" Waiting for you")
         let r = Reminder { id: "request", row, right: 37, review: true, interrupt: .Some((0, end)) }
         assert !r.hit(.Some(0), 12) && !r.on_interrupt(.Some(0), 12)
         assert !r.on_interrupt(.Some(0), end - 1) && r.on_interrupt(.Some(0), end)
@@ -762,7 +797,7 @@ test "a compact question keeps its sender and puts Later only on the painted con
         let rows: Vec<str> = ["other work"]
         b.render(theme, keys, .{ columns, rows: 24 }, 1, mut rows)
         let joined = columns >= 49
-        let paired = columns < 48 && (columns >= 38 || std.os.macos())
+        let paired = columns < 48
         let actions = if paired { 1u64 } else if joined { 2u64 } else { 3u64 }
         let prompt = if joined { 1u64 } else { 2u64 }
         assert rows.len() == (if paired || joined { 3 } else { 4 }) && b.action_row == actions
@@ -778,7 +813,7 @@ test "a compact question keeps its sender and puts Later only on the painted con
             assert b.hit(.Some(actions), 4) == .Open
         }
         if paired && std.os.macos() && columns < 44 {
-            assert bar.contains("Scout asks") && bar.contains("⌥O Answer") && bar.contains("⌥X Later")
+            assert bar.contains("Opt+O Answer") && bar.contains("Opt+X Later") && !bar.contains("⌥")
         } else {
             assert bar.contains(keys.hint("app.agent.openUpdate", "Answer"))
             assert bar.contains(keys.hint("app.agent.dismissUpdate", "Later"))

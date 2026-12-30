@@ -1,0 +1,106 @@
+namespace pi
+
+/// A reply can offer two direct actions in unused space. Keep them out
+/// of the transcript so selection, search and replay see only the answer.
+@derive(Copy, Eq)
+priv enum ReplyAction { Quote, Copy }
+
+priv fn ReplyAction.label(action: ReplyAction) -> str {
+    if action == .Quote { "Quote reply" } else { "Copy" }
+}
+
+@derive(Copy)
+priv struct ReplyLinks {
+    revision: u64,
+    row: u64,
+    quote: tui.Span,
+    copy: tui.Span,
+}
+
+priv fn ReplyLinks.at(links: ReplyLinks, x: u64, y: u64) -> Option<ReplyAction> {
+    if y != links.row { return .None }
+    if x >= links.quote.start && x < links.quote.end { return .Some(.Quote) }
+    if x >= links.copy.start && x < links.copy.end { return .Some(.Copy) }
+    .None
+}
+
+priv fn reply_links(theme: tui.Theme, revision: u64, columns: u64, left: u64, end: u64,
+                    mut rows: Vec<str>) -> Option<ReplyLinks> {
+    // Leave room for both the paragraph break and the editor guide.
+    if end + 4 > rows.len() { return .None }
+    let row = end + 1
+    if !rows[row].is_empty() { return .None }
+    let first = ReplyAction.Quote.label()
+    let second = ReplyAction.Copy.label()
+    let quote = tui.Span { start: left, end: left + first.len() }
+    let copy = tui.Span { start: quote.end + 3, end: quote.end + 3 + second.len() }
+    if copy.end >= columns { return .None }
+    let gap = theme.paint("dim", " · ")
+    let a = reply_link(theme, first)
+    let b = reply_link(theme, second)
+    rows[row] = "${std.text.repeat(" ", left)}$a$gap$b"
+    .Some(ReplyLinks { revision, row, quote, copy })
+}
+
+priv fn highlight_reply(action: ReplyAction, theme: tui.Theme, mut row: str) {
+    let label = action.label()
+    row = row.replace(label, theme.focused(label))
+}
+
+priv fn reply_link(theme: tui.Theme, text: str) -> str {
+    if theme.depth == .None { "\x1b[4m$text\x1b[24m" }
+    else { theme.paint("uiValue", text) }
+}
+
+priv fn offer_reply_links(p: Panel) -> bool {
+    p.cosmic && p.full && has_prompt(p) && !p.browse.active && !p.lanes.expanded() &&
+        p.viewport.follow && !p.viewport.searching() && !p.viewport.visual() &&
+        !p.finished && !p.exiting && p.login.is_none() && p.image_focus.is_none() &&
+        p.busy.is_empty() && p.queued.is_empty() && p.paste_ticket == 0 && !p.completion.active() &&
+        !p.chat.recovery.pending() && !p.chat.recovery.focused() && !p.presenting_form &&
+        p.bubbles.reminder.is_none() && p.bubbles.end == 0 && p.viewport.copy_target(p.chat).is_none() &&
+        p.chat.ends_in_reply(p.editor)
+}
+
+priv fn reply_action(p: Panel, event: tui.Mouse) -> Option<ReplyAction> {
+    let links = p.reply_links ?? return .None
+    let action = links.at(event.x, event.y) ?? return .None
+    if p.block_cut != 0 || links.revision != p.chat.revision || !offer_reply_links(p) { return .None }
+    .Some(action)
+}
+
+priv fn use_reply(mut p: Panel, action: ReplyAction) -> UserAction {
+    // Materialize the answer only on a genuine hit. A stream replacement,
+    // a new command or a session switch invalidates the painted target.
+    let text = p.chat.reply_for_draft(p.editor) ?? return .None
+    p.reply_links = .None
+    p.viewport.clear_selection()
+    if action == .Copy {
+        let target = p.chat.copy_reply(text)
+        return .Copy { text: move text, target }
+    }
+    p.clear_confirmation()
+    p.completion.close()
+    p.editor.quote(text)
+    .None
+}
+
+test "reply actions occupy only their painted cells and never displace a line" {
+    let theme = tui.Theme.load("cosmic", .TrueColor, false)?
+    let rows: Vec<str> = ["Answer", "", "", "", ""]
+    let links = reply_links(theme, 3, 38, 1, 1, mut rows) ?? fail problem("missing reply actions")
+    assert tui.plain(rows[2]) == " Quote reply · Copy" && rows.len() == 5
+    assert rows[0] == "Answer" && rows[1].is_empty() && rows[3].is_empty() && rows[4].is_empty()
+    assert links.at(0, 2).is_none() && links.at(2, 1).is_none()
+    assert links.at(1, 2) == .Some(.Quote) && links.at(11, 2) == .Some(.Quote)
+    for x in 12..15 { assert links.at(x, 2).is_none() }
+    assert links.at(15, 2) == .Some(.Copy) && links.at(18, 2) == .Some(.Copy)
+    assert links.at(19, 2).is_none()
+    highlight_reply(.Quote, theme, mut rows[2])
+    assert tui.plain(rows[2]) == " Quote reply · Copy"
+    assert rows[2].contains(theme.focused("Quote reply")) && !rows[2].contains(theme.focused("Copy"))
+    assert reply_links(theme, 4, 104, 1, 1, mut rows).is_none()
+    rows[2] = ""
+    assert reply_links(theme, 4, 19, 1, 1, mut rows).is_none()
+    assert reply_links(theme, 4, 104, 1, 2, mut rows).is_none()
+}

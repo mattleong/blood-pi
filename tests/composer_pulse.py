@@ -76,7 +76,7 @@ class ComposerPulse(Tree):
             tty.wait("Enter resume")
             tty.until(lambda: "╭" in tips(tty) and "│" in tips(tty), "agent reply pulse")
             tty.send("\x1b")
-            tty.wait("Enter chat")
+            tty.wait("Enter open chat")
             tty.send("q")
             tty.wait_editor()
 

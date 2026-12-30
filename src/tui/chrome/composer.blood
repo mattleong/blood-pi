@@ -185,6 +185,22 @@ priv fn Prompt.marker(mut prompt: Prompt, c: Composer, theme: pi.tui.Theme, hidd
     } else { prompt.rows.push(theme.paint(c.focus.rail(), line)) }
 }
 
+/// Match transcript quotations while leaving Markdown and the caret
+/// intact. The arrow occupies the first cell of the existing indent.
+priv fn draft_quote(theme: pi.tui.Theme, input: str, kind: pi.tui.QuoteRow) -> str {
+    // A software caret on '>' encloses the marker in reverse video.
+    // In that case its closing sequence precedes the first space.
+    let wrap = kind == .Continuation
+    let cut = if wrap || input.starts_with(">") { 1u64 } else { input.find(" ") ?? input.len() }
+    let marker = if wrap { "↳" } else { input[..cut].clone() }
+    // Without a reported background, system neutrals can use ANSI faint.
+    // Keep terminal contrast for editable text and distinguish it by slant.
+    let faint = theme.color("mdQuote") == "\x1b[2m"
+    let edge = theme.paint(if faint { "text" } else { "mdQuoteBorder" }, marker)
+    let body = theme.paint(if faint { "text" } else { "mdQuote" }, input[cut..].clone())
+    "$edge${pi.tui.ITALIC}$body\x1b[23m"
+}
+
 pub fn Composer.draw(c: Composer, theme: pi.tui.Theme, area: InputArea, window: pi.tui.EditorWindow,
                      height: u64, shell: bool = false, pulse: Pulse = Pulse {}) -> Prompt {
     let result = Prompt {}
@@ -213,8 +229,8 @@ pub fn Composer.draw(c: Composer, theme: pi.tui.Theme, area: InputArea, window: 
         let label = if i == before { prefix } else { indent }
         let row = if i >= before && i < before + n {
             let input = window.frame.rows[i - before]
-            if !shell && window.quote_wraps.contains(i - before) && input.starts_with("  ") {
-                "$label${theme.paint("dim", "↳ ")}${input[2..]}"
+            if !shell && window.quotes.lookup(i - before) is .Some(kind) {
+                "$label${draft_quote(theme, input, kind)}"
             } else { "$label$input" }
         } else { "" }
         if side && i < 3 {
@@ -278,10 +294,13 @@ test "only the composer marks soft quote wraps, including when the opener has sc
     let field = editor.prompt(area.cells, 24, true)
     let prompt = c.draw(theme, area, field, 24)
     assert field.frame.rows[1] == "  gamma delta"
-    assert prompt.rows[prompt.top + 1] == "  ${theme.paint("dim", "↳ ")}gamma delta"
+    assert prompt.rows[prompt.top].contains(theme.paint("mdQuoteBorder", ">"))
+    assert prompt.rows[prompt.top].contains(theme.paint("mdQuote", " alpha beta "))
+    let arrow = theme.paint("mdQuoteBorder", "↳")
+    assert prompt.rows[prompt.top + 1] == "  $arrow${pi.tui.ITALIC}${theme.paint("mdQuote", " gamma delta")}\x1b[23m"
     assert prompt.rows[prompt.top + 2] == "    plain"
     let shell = c.draw(theme, area, field, 24, true)
-    assert !shell.rows[shell.top + 1].contains("↳")
+    assert shell.rows[shell.top].ends_with("> alpha beta ") && shell.rows[shell.top + 1] == "    gamma delta"
     editor.point(area.cells, 1, 0)
     assert editor.prompt(area.cells, 24).frame.cursor.x == 2
     assert editor.take() == draft
@@ -289,7 +308,57 @@ test "only the composer marks soft quote wraps, including when the opener has sc
     editor.reset("> ${std.text.repeat("猫", 50)}")
     let end = editor.prompt(area.cells, 5)
     let scrolled = c.draw(theme, area, end, 5)
-    assert end.above > 0 && scrolled.rows[scrolled.top].contains(theme.paint("dim", "↳ "))
+    assert end.above > 0 && scrolled.rows[scrolled.top].contains("$arrow${pi.tui.ITALIC}")
+    editor.reset("abcdefghijkl > keep me")
+    let prose = c.draw(theme, area, editor.prompt(area.cells, 24, true), 24)
+    assert prose.rows[prose.top + 1] == "  > keep me"
+}
+
+test "draft quote colors leave the caret, literal Markdown, and the next line intact" {
+    let custom = std.json.Value.parse(r#"{"colors":{"mdQuote":121,"mdQuoteBorder":153}}"#)?
+    let theme = pi.tui.Theme.load("custom", .Indexed, false, custom)?
+    let c = Composer { width: 38 }
+    let area = c.area(0)
+    let editor = pi.tui.Editor.new()
+    let draft = "> 👩‍💻 **x**\nMy reply"
+    editor.reset(draft)
+    for (x, glyph) in [(0u64, ">"), (1, " "), (2, "👩‍💻"), (5, "*")] {
+        editor.point(area.cells, 0, x)
+        let field = editor.prompt(area.cells, 24)
+        let prompt = c.draw(theme, area, field, 24)
+        let row = prompt.rows[prompt.top]
+        let start = row.find(pi.tui.REVERSE) ?? fail pi.problem("missing draft caret")
+        assert field.frame.cursor.x == x && pi.tui.width(pi.tui.plain(row[..start])) == area.left + x
+        assert row.contains("${pi.tui.REVERSE}$glyph\x1b[27m") && row.ends_with("\x1b[23m")
+        assert row.contains("\x1b[38;5;153m") && row.contains("\x1b[38;5;121m")
+        assert pi.tui.plain(row).ends_with("> 👩‍💻 **x**") && editor.value() == draft
+        assert prompt.rows[prompt.top + 1] == "    My reply"
+    }
+    editor.replace(0, 2, "")
+    let plain = c.draw(theme, area, editor.prompt(area.cells, 24, true), 24)
+    assert plain.rows[plain.top].ends_with("👩‍💻 **x**") && !plain.rows[plain.top].contains(pi.tui.ITALIC)
+}
+
+test "quoted paste markers retain their full caret and readable system and light colors" {
+    let editor = pi.tui.Editor.new()
+    let paste = std.text.repeat("a", 1200)
+    editor.reset("> ")
+    editor.paste(paste)
+    for name in ["system", "light", "cosmic"] {
+        let theme = pi.tui.Theme.load(name, .TrueColor, false)?
+        for width in [38u64, 104] {
+            let c = Composer { width }
+            let area = c.area(0)
+            editor.point(area.cells, 0, 2)
+            let field = editor.prompt(area.cells, 24)
+            let prompt = c.draw(theme, area, field, 24)
+            let row = prompt.rows[prompt.top]
+            assert row.contains("${pi.tui.REVERSE}[paste #1 1200 chars]\x1b[27m")
+            assert row.contains(pi.tui.ITALIC) && !row.contains("\x1b[2m")
+            if name != "system" { assert row.contains(theme.color("mdQuote")) }
+            assert editor.at == 2 && editor.value() == "> $paste"
+        }
+    }
 }
 
 test "standalone editor positions its footer after the draft and both borders" {

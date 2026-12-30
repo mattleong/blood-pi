@@ -59,10 +59,19 @@ priv fn chord_label(binding: str, title: str, cells: u64) -> str {
     binding.clone()
 }
 
+/// The palette offers a direct action. Teach an alternate route through
+/// Browse in help or a binding lookup, without crowding that action.
+priv fn Menu.show_binding(menu: Menu, binding: str) -> bool {
+    !menu.palette || menu.key_guide || menu.more || !binding.contains(" → ") ||
+        menu.query.text.contains("+") || menu.query.text.contains("→") || menu.query.text.contains("->")
+}
+
 /// Unfiltered groups already teach the prefix in their heading. Filtered
 /// results stand alone, so give them the full route when there's room.
 priv fn Menu.key_detail(menu: Menu, choice: Choice, cells: u64) -> str {
-    if menu.local_actions { return chord_label(choice.detail, choice.title, cells) }
+    if menu.local_actions {
+        return if menu.show_binding(choice.detail) { chord_label(choice.detail, choice.title, cells) } else { "" }
+    }
     if menu.key_guide && !menu.query.text.is_empty() && !choice.scope.is_empty() {
         let route = chord_label("${choice.scope}${choice.detail}", choice.title, cells)
         if width(choice.title) + width(route) + 4 <= cells { return route }
@@ -76,8 +85,9 @@ priv fn Choice.key_fits(item: Choice, chord: str, cells: u64) -> bool {
     !chord.is_empty() && width(item.title) + width(chord) + 4 <= cells
 }
 
-pub fn Choice.caption(item: Choice, cells: u64) -> str {
+pub fn Menu.caption(menu: Menu, item: Choice, cells: u64) -> str {
     if item.source_badge() { return item.compact_detail.clone() }
+    if !menu.show_binding(item.shortcut) { return item.detail.clone() }
     let key = chord_label(item.shortcut, item.title, cells)
     if key.is_empty() || item.key_fits(key, cells) { item.detail.clone() }
     else if item.detail.is_empty() { key }
@@ -122,7 +132,9 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<
         let choice = menu.choices[menu.visible[i]]
         let title = menu.item_title(choice, width)
         let focused = i == menu.selected
-        let shortcut = if menu.palette && (show_keys || focused) { chord_label(choice.shortcut, title, total) } else { "" }
+        let shortcut = if menu.palette && (show_keys || focused) && menu.show_binding(choice.shortcut) {
+            chord_label(choice.shortcut, title, total)
+        } else { "" }
         let chord = choice.key_fits(shortcut, total)
         let keys = menu.key_guide || menu.local_actions
         let binding = if keys && (show_keys || focused) { menu.key_detail(choice, total) } else { "" }
@@ -134,10 +146,13 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<
         if compact && chord {
             let used = pi.tui.width(name) + pi.tui.width(shortcut) + 2
             suffix = "${std.text.repeat(" ", total - std.num.min(used, total))}${theme.paint("accent", shortcut)}"
-        } else if menu.palette && (compact || menu.local_actions) && choice.source_badge() ||
+        } else if menu.palette && (compact || menu.local_actions) && (choice.source_badge() ||
+            matches && menu.visible.len() > 1 && binding.is_empty() && choice.key is "chat quote" | "chat lines") ||
             compact && (menu.session_order.is_some() && menu.visible[i] < menu.sessions.len() ||
                 menu.model_detail_fits(choice, pi.tui.width(title), total)) {
-            let value = if menu.model_picker || menu.palette { line(choice.detail) } else { menu.sessions[menu.visible[i]].age }
+            let value = if menu.palette && choice.key == "chat quote" { "Markdown" }
+                else if menu.palette && choice.key == "chat lines" { "Rendered" }
+                else if menu.model_picker || menu.palette { line(choice.detail) } else { menu.sessions[menu.visible[i]].age }
             let used = pi.tui.width(name) + pi.tui.width(value) + 2
             // Keep complete names when there isn't space for both.
             if used + 2 <= total && !value.is_empty() {
@@ -454,7 +469,8 @@ priv fn Menu.heading(menu: Menu, theme: Theme, cells: u64, short: bool, divider:
     let n = menu.visible.len()
     let limit = menu.list_width(cells)
     let all = menu.palette && menu.query.text.is_empty()
-    let status = if menu.normal { "BROWSE" } else if !section && n > 0 && !(menu.palette && n == 1) &&
+    let status = if menu.normal { "BROWSE" } else if menu.quick_count.is_some() && menu.query.text.is_empty() { "" }
+        else if !section && n > 0 && !(menu.palette && n == 1) &&
         (!all || menu.selected > 0) && (n > menu.max_rows || !menu.query.text.is_empty()) {
         "(${menu.selected + 1}/$n)"
     } else { "" }
@@ -529,7 +545,7 @@ priv fn Menu.description(menu: Menu, cells: u64) -> (str, str) {
             return (choice.compact_detail.clone(), "muted")
         }
     }
-    if menu.palette && compact { return (choice.caption(menu.list_width(cells)), "muted") }
+    if menu.palette && compact { return (menu.caption(choice, menu.list_width(cells)), "muted") }
     if !menu.searchable && compact && !choice.detail.is_empty() { return (choice.detail.clone(), "muted") }
     if compact && !choice.compact_detail.is_empty() { return (choice.compact_detail.clone(), "muted") }
     let total = menu.list_width(cells)
@@ -784,7 +800,9 @@ priv fn Menu.context_controls(mut menu: Menu, theme: Theme, cells: u64, inset: u
                              mut rows: Vec<str>, hints: u64) -> Option<Vec<GuideRow>> {
     let (y, label, shortcut, tap, controls) = if menu.section_bar is .Some((key, bar)) {
         if menu.headers.is_empty() || menu.headers[0] != menu.list_top { return .None }
-        let group = line(menu.group_at(menu.list_first))
+        let available = menu.list_width(cells)
+        let room = available - std.num.min(available, width("$key section") + 7)
+        let group = menu.group_label(menu.list_first, room)
         if group.is_empty() { return .None }
         (menu.list_top, "  ${theme.paint("muted", group)}", "$key section", MenuTap.Section, bar.clone())
     } else if menu.title_bar is .Some((key, action, bar)) {
@@ -1437,7 +1455,7 @@ test "menu search clicks edit the displayed grapheme without activating a choice
     }
 }
 
-test "narrow palettes reveal shortcuts on focus and in help, keeping whole keys aligned" {
+test "palettes reveal direct shortcuts on focus and Browse routes in help" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     let menu = Menu.new([
         Choice { key: "select", title: "Copy or quote lines", detail: "Select text", shortcut: "Option+N → v" },
@@ -1447,26 +1465,27 @@ test "narrow palettes reveal shortcuts on focus and in help, keeping whole keys 
     menu.palette = true
     for cells in [12u64, 22, 34, 38, 39, 56, 57, 62, 78, 92, 130] {
         let rows = menu.items(theme, cells, 3)
+        let edge = menu.list_width(cells)
+        assert menu.caption(menu.choices[0], edge) == "Select text"
         menu.more = true
         let expanded = menu.items(theme, cells, 3)
-        menu.more = false
-        let edge = menu.list_width(cells)
         for i in 0..rows.len() {
             let row = plain(rows[i])
             let full = plain(expanded[i])
             let choice = menu.choices[i]
             let shortcut = if i == 0 && edge < 48 { "Option+N→v" } else { choice.shortcut.clone() }
             assert width(row) <= edge && width(full) <= edge
-            if cells < 57 && i != menu.selected { assert !row.contains("+") }
+            if i == 0 || cells < 57 && i != menu.selected { assert !row.contains("+") }
             else { assert row == full }
             if width(choice.title) + width(shortcut) + 4 <= edge {
                 assert full.ends_with(shortcut) && width(full) == edge
-                assert choice.caption(edge) == choice.detail
+                assert menu.caption(choice, edge) == choice.detail
             } else {
                 assert !full.contains("+")
-                assert choice.caption(edge).starts_with(shortcut)
+                assert menu.caption(choice, edge).starts_with(shortcut)
             }
         }
+        menu.more = false
     }
 }
 
@@ -1495,7 +1514,7 @@ test "menu guides keep key phrases together and local actions retain their short
         let first = actions.list_top
         assert rows.len() <= 13 && rows.any { row => plain(row).contains("Type to search actions") }
         if columns == 38 { assert rows.len() <= 9 && first == 3 }
-        assert plain(rows[first]).contains("Copy or quote lines") && plain(rows[first]).contains(route)
+        assert plain(rows[first]).contains("Copy or quote lines") && !plain(rows[first]).contains(route)
         if columns == 38 {
             assert plain(rows[first + 1]).contains("╰ Copy a range.") && actions.hit(first + 1) == .Some(0)
             assert plain(rows[first + 2]).contains("Search this conversation")
@@ -1516,7 +1535,10 @@ test "menu guides keep key phrases together and local actions retain their short
             assert filtered.len() == 8 && actions.hit(first) == .Some(0)
             assert plain(filtered[first + 1]).contains("Find earlier turns.") && actions.hit(first + 1) == .Some(0)
         }
-        assert filtered.any { row => plain(row).contains(find) }
+        assert !filtered.any { row => plain(row).contains(find) }
+        actions.more = true
+        assert actions.rows(theme, size).any { row => plain(row).contains(find) }
+        actions.more = false
         assert !filtered.any { row => plain(row).contains("commands, settings and models") }
         for row in filtered { assert width(plain(row)) <= columns }
     }
@@ -1629,7 +1651,7 @@ test "picker guides keep the primary action and its real return targets on the l
             menu.vi = draft
             menu.model_picker = !session
             if session { menu.session_order = .Some(.Threaded) }
-            let verb = if draft { "set draft" } else if session { "open" } else { "use now" }
+            let verb = if draft { "use in draft" } else if session { "open" } else { "use now" }
             menu.instructions = [("tui.select.confirm", verb.clone()), ("tui.select.cancel", "back")]
             if draft { menu.instructions.insert(1, ("app.models.save", "save role")) ?? fail pi.problem("missing save") }
             let baseline = 0u64
@@ -1641,7 +1663,8 @@ test "picker guides keep the primary action and its real return targets on the l
                 if !expanded { baseline = y }
                 let text = plain(rows[y])
                 assert y == baseline && text.trim_start().starts_with("Enter $verb")
-                let exit = if expanded { "Esc back · ? less" } else if session { "Esc close · ? more" } else { "Esc back · ? more" }
+                let exit = if draft && columns == 38 { if expanded { "Esc back  ? less" } else { "Esc back  ? more" } }
+                    else if expanded { "Esc back · ? less" } else if session { "Esc close · ? more" } else { "Esc back · ? more" }
                 assert text.ends_with(exit)
                 assert width(text) == columns - 1 && menu.hit(y).is_none()
                 if draft { assert plain(rows[y - 1]).contains(if expanded { "i edit" } else { "Ctrl+S save role" }) }
@@ -1922,19 +1945,36 @@ test "a second tap in any visible part of a phone action keeps the original choi
     }
 }
 
+test "adjacent filtered quote actions distinguish original and rendered text without mode chords" {
+    let theme = Theme.load("cosmic", .None, false)?
+    let menu = Menu.new([
+        Choice { key: "chat quote", title: "Quote last reply", detail: "Insert full Markdown at cursor" },
+        Choice { key: "chat lines", title: "Copy or quote lines", detail: "Select rendered lines",
+            shortcut: "Option+N → v", tags: "Option+N→v" },
+    ], "Command palette")
+    menu.palette = true
+    menu.restore("quote", "chat quote")
+    let rows = menu.items(theme, 36, 2)
+    assert rows.any { row => plain(row).contains("Quote last reply") && plain(row).ends_with("Markdown") }
+    assert rows.any { row => plain(row).contains("Copy or quote lines") && plain(row).ends_with("Rendered") }
+    menu.restore("Option+N→v", "")
+    let lookup = menu.items(theme, 36, 2)
+    assert lookup.len() == 1 && plain(lookup[0]).ends_with("Option+N→v")
+}
+
 test "narrow palettes distinguish stored reads from disk previews without clipping file names" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     let menu = Menu.new([
-        Choice { key: "source read 1", title: "View session.ts", detail: "Snapshot", compact_detail: "Read the saved tool result" },
-        Choice { key: "source 2 retry.ts", title: "View retry.ts:2", detail: "On disk", compact_detail: "Read the file in your project" },
-        Choice { key: "source read 3", title: "View src/retry/session-retry.ts", detail: "Snapshot", compact_detail: "Read the saved tool result" },
+        Choice { key: "source read 1", title: "View session.ts", detail: "Snapshot", compact_detail: "Saved tool output" },
+        Choice { key: "source 2 retry.ts", title: "View retry.ts:2", detail: "On disk", compact_detail: "Current project file" },
+        Choice { key: "source read 3", title: "View src/retry/session-retry.ts", detail: "Snapshot", compact_detail: "Saved tool output" },
     ], "Command palette")
     menu.palette = true
     let rows = menu.items(theme, 36, 3)
     assert plain(rows[0]).ends_with("Snapshot") && plain(rows[1]).ends_with("On disk")
     assert plain(rows[2]).ends_with("View src/retry/session-retry.ts")
-    assert menu.choices[0].caption(36) == "Read the saved tool result"
-    assert menu.choices[1].caption(36) == "Read the file in your project"
+    assert menu.caption(menu.choices[0], 36) == "Saved tool output"
+    assert menu.caption(menu.choices[1], 36) == "Current project file"
 }
 
 test "the next section destination uses the full remapped target and wraps around" {
@@ -2117,7 +2157,7 @@ test "moving Save into the title does not remove the final model or profile choi
             menu.model_picker = true
             menu.settings = draft
             menu.vi = draft
-            menu.instructions = [("tui.select.confirm", if draft { "set draft" } else { "use now" }),
+            menu.instructions = [("tui.select.confirm", if draft { "use in draft" } else { "use now" }),
                 ("app.models.save", if draft { "save role" } else { "set default" }), ("tui.select.cancel", "back")]
             menu.shortcuts = [("app.models.save", .Save)]
             pi.menu_controls(mut menu, keys, columns)

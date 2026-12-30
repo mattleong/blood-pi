@@ -156,6 +156,8 @@ pub struct Menu {
     pub feedback: str = "",
     /// A successful edit marks its own value, independent of cursor motion.
     pub saved_key: str = "",
+    /// When a form has a dedicated Save action, label it with its binding.
+    pub save_row: str = "",
     priv saved_until: u64 = 0,
     priv origin: Option<FilterOrigin> = .None,
     priv heading: Option<(Size, u64)> = .None,
@@ -495,8 +497,8 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         return menu.start_search()
     }
     if name == "eof" || action == "cancel" { return .Cancel }
-    if !menu.searchable && action == "confirm" && input.repeated() { return .Pending }
     if action == "confirm" || name == "l" && menu.browsing() && menu.searchable || menu.settings && name == "space" && menu.browsing() {
+        if (!menu.searchable || menu.palette) && input.repeated() { return .Pending }
         let choice = menu.current() ?? return .Pending
         return .Accept { key: choice.key, query: menu.query.text.clone() }
     }
@@ -596,7 +598,7 @@ pub fn Menu.list(mut menu: Menu, theme: Theme, width: u64, count: u64, mut rows:
             let start = rows.len()
             let limit: u64 = if spare > 0 { 2 } else { 1 }
             let item = menu.choices[menu.visible[index]]
-            detail_lines(theme, item.caption(menu.list_width(width)), width, limit, mut rows)
+            detail_lines(theme, menu.caption(item, menu.list_width(width)), width, limit, mut rows)
             if rows.len() > start + 1 { spare -= 1 }
             for y in start..rows.len() { menu.continuations.push(y) }
             index += 1
@@ -608,6 +610,20 @@ pub fn Menu.group_at(menu: Menu, index: u64) -> str {
     if index < (menu.quick_count ?? 0) { return "Quick access" }
     if menu.groups != .None { return menu.choices[menu.visible[index]].group.clone() }
     menu.choices[menu.visible[index]].section.clone()
+}
+
+/// On the All page, report position in the focused section. Keep the
+/// section name and navigation binding intact before adding the count.
+pub fn Menu.group_label(menu: Menu, index: u64, room: u64) -> str {
+    let name = line(menu.group_at(index))
+    if menu.quick_count.is_none() || !menu.query.text.is_empty() ||
+        menu.group_at(menu.selected) != name { return name }
+    let start = menu.selected
+    let end = start + 1
+    while start > 0 && menu.group_at(start - 1) == name { start -= 1 }
+    while end < menu.visible.len() && menu.group_at(end) == name { end += 1 }
+    let label = "$name ${menu.selected - start + 1}/${end - start}"
+    if end - start > 1 && width(label) <= room { label } else { name }
 }
 
 priv fn Menu.section_step(mut menu: Menu, previous: bool) {
@@ -632,6 +648,11 @@ priv fn Menu.separator(menu: Menu, index: u64, first: u64) -> bool {
     menu.group_at(index) != menu.group_at(index - 1)
 }
 
+priv fn Menu.quick_gap(menu: Menu, index: u64, first: u64) -> bool {
+    index > first && index < (menu.quick_count ?? 0) &&
+        menu.choices[menu.visible[index]].group != menu.choices[menu.visible[index - 1]].group
+}
+
 /// Count headings as screen rows, never as choices. Repeat a section's
 /// heading when the first visible setting is partway through that group.
 priv fn Menu.section_list(mut menu: Menu, theme: Theme, cells: u64, budget: u64, mut rows: Vec<str>, counter: bool,
@@ -650,7 +671,8 @@ priv fn Menu.section_list(mut menu: Menu, theme: Theme, cells: u64, budget: u64,
         while end < menu.visible.len() {
             // The second group can carry the section shortcut instead of
             // using a separate control row. Only spend that row once.
-            let cost: u64 = if !menu.separator(end, first) { 1 } else if end == first { 2 }
+            let cost: u64 = if menu.quick_gap(end, first) { 2 }
+                else if !menu.separator(end, first) { 1 } else if end == first { 2 }
                 else if separated { 3 } else if can_share {
                     can_share = false
                     if menu.fits_section_hint(end, cells) { 1 } else { 2 }
@@ -666,7 +688,10 @@ priv fn Menu.section_list(mut menu: Menu, theme: Theme, cells: u64, budget: u64,
     menu.page = end - first
     let index = first
     for row in move menu.items(theme, cells, menu.page, .Some(first), counter) {
-        if index < end && menu.separator(index, first) {
+        if index < end && menu.quick_gap(index, first) {
+            menu.headers.push(rows.len())
+            rows.push("")
+        } else if index < end && menu.separator(index, first) {
             if separated && index > first {
                 menu.headers.push(rows.len())
                 rows.push("")
@@ -675,7 +700,7 @@ priv fn Menu.section_list(mut menu: Menu, theme: Theme, cells: u64, budget: u64,
             if menu.groups == .Space { rows.push("") }
             else {
                 let available = menu.list_width(cells)
-                let title = clip(menu.group_at(index), available - 5)
+                let title = clip(menu.group_label(index, available - 5), available - 5)
                 let rule = std.text.repeat("─", available - 3 - pi.tui.width(title))
                 rows.push("  ${theme.paint("muted", title)} ${theme.paint("border", rule)}")
             }
@@ -868,6 +893,17 @@ test "menu paging uses the painted height and keeps home and end for text editin
         assert menu.selected == 1 && menu.query.at == 0
         let _ = menu.handle(.Key("ctrl+home"), keys, 12)
         assert menu.selected == 0
+    }
+}
+
+test "palette navigation repeats but a held confirm cannot accept an action" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":"ctrl+y"}"#)?)
+        let menu = Menu.new([Choice.item("quote", "Quote"), Choice.item("file", "View")])
+        menu.palette = true
+        assert menu.handle(.RepeatKey("ctrl+y"), keys, 38) is .Pending
+        assert menu.handle(.RepeatKey("down"), keys, 38) is .Pending && menu.selected == 1
+        assert menu.handle(.Key("ctrl+y"), keys, 38) is .Accept { key: "file", .. }
     }
 }
 
@@ -1273,9 +1309,39 @@ test "palette section jumps wrap and give way to filtered navigation" {
     }
 }
 
+test "quick settings show local progress and unselectable gaps without breaking filtering" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let menu = Menu.new([Choice { key: "$i", title: "Field $i", group: if i < 3 { "session" } else { "appearance" },
+        section: "General" } for i in 0..26], "Settings · All")
+    menu.quick_count = .Some(6)
+    menu.settings = true
+    menu.vi = true
+    menu.instructions = [("tui.select.confirm", "edit"), ("tui.input.tab", "section"), ("tui.select.cancel", "done")]
+    for columns in [38u64, 104] {
+        menu.restore("", "0")
+        pi.menu_controls(mut menu, Bindings.load(), columns)
+        let rows = menu.rows(theme, .{ columns, rows: 23 })
+        assert !plain(rows[0]).contains("/26)")
+        let heading = plain(rows[menu.list_top])
+        assert heading.contains("Quick access 1/6") && heading.contains("Tab section")
+        let gap = menu.list_top + 4
+        assert menu.hit(gap - 1) == .Some(2) && menu.hit(gap).is_none() && menu.hit(gap + 1) == .Some(3)
+        menu.selected = 3
+        let next = menu.rows(theme, .{ columns, rows: 23 })
+        assert plain(next[menu.list_top]).contains("Quick access 4/6")
+        assert menu.hit(gap + 1) == .Some(3)
+        menu.restore("Field 3", "3")
+        pi.menu_controls(mut menu, Bindings.load(), columns)
+        let filtered = menu.rows(theme, .{ columns, rows: 23 })
+        assert menu.headers.is_empty() && menu.hit(menu.list_top) == .Some(0)
+        assert plain(filtered[menu.list_top]).contains("Field 3")
+    }
+}
+
 test "section headers do not take clicks and the focus survives every page boundary" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
-    let menu = Menu.new([Choice { key: "$i", title: "Field $i", detail: "On", section: "Group ${i / 3}" } for i in 0..27])
+    let menu = Menu.new([Choice { key: "$i", title: "Field $i", detail: "On", section: "Group ${i / 3}",
+        group: if i < 2 { "session" } else { "appearance" } } for i in 0..27])
     menu.quick_count = .Some(4)
     menu.settings = true
     menu.vi = true

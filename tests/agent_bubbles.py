@@ -6,7 +6,7 @@ import time
 import unittest
 
 import terminal
-from interaction import click, row_of
+from interaction import click, hover, label_cell, row_of
 from questionnaires import asynchronous, question, request
 from subagents import Tree, content, launch, start
 
@@ -74,7 +74,7 @@ class AgentBubbles(Tree):
                 self.assertNotIn("Scout · Thinking".encode(), screen)
                 self.assertIn(b"+J ", screen)
             tty.send(click(98, row_of(tty, "Scout · Finding")))
-            tty.wait("Switch agents")
+            tty.wait("1 details")
             tty.send("\x1b")
             tty.wait("Scout · Finding")
             self.release.set()
@@ -150,25 +150,23 @@ class AgentBubbles(Tree):
             self.assertEqual(actions, row_of(tty, "Scout"))
             self.assertEqual(actions + 1, row_of(tty, prompt))
             if sys.platform == "darwin":
-                self.assertEqual(actions, row_of(tty, "⌥O Answer"))
-                self.assertEqual(actions, row_of(tty, "⌥X Later"))
+                self.assertEqual(actions, row_of(tty, "Opt+O Answer"))
+                self.assertEqual(actions, row_of(tty, "Opt+X Later"))
             else:
                 self.assertEqual(actions, row_of(tty, "Alt+O Answer"))
                 self.assertEqual(actions, row_of(tty, "Alt+X Later"))
             tty.send("\x1b[200~First line\nSecond line\nKeep this!\x1b[201~\x1b[D")
             tty.wait("Keep this!")
             tty.send(click(34, row_of(tty, "Later", history=True)))
-            tty.wait("+O Resume")
-            report = row_of(tty, "Report ready ›")
+            tty.wait_frame("+O Resume")
             resume = row_of(tty, "+O Resume")
-            self.assertEqual(report, row_of(tty, "Esc interrupt"))
-            self.assertEqual(resume, row_of(tty, "? Refresh · Scout"))
+            self.assertEqual(resume, row_of(tty, "Scout asks"))
+            self.assertEqual(resume + 1, row_of(tty, prompt, history=True))
             shortcut = "Option+O Resume" if sys.platform == "darwin" else "Alt+O Resume"
             self.assertEqual(resume, row_of(tty, shortcut))
-            self.assertEqual(resume, report + 1)
-            # Both the blank gap and interrupt shortcut are inert. The
-            # sender inside the decision opens the form, not the report.
-            tty.send(click(19, report) + click(30, report) + click(15, resume))
+            # Hovering the action or tapping its trailing space cannot
+            # reopen the form. Tapping the question always does.
+            tty.send(hover(22, resume) + click(37, resume) + click(15, resume + 1))
             tty.wait("? Refresh · Scout asks")
             tty.wait("Preview only  Main branch")
             tty.wait("Draft held")
@@ -179,17 +177,17 @@ class AgentBubbles(Tree):
             # the whole draft. Wait for its newly sized row instead.
             tty.wait("│    Keep this!".ljust(38) + "│")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
-            for label in ("? Refresh · Scout", "Report ready ›", "+O Resume",
-                          "Esc interrupt", "First line", "Second line"):
+            for label in ("Scout asks", prompt, "+O Resume", "First line", "Second line"):
                 self.assertIn(label, screen)
-            for label in ("ask user Refresh", "Waiting", "? 1 ·", "1 question ·", "Scout asks",
+            for label in ("ask user Refresh", "Waiting", "? 1 ·", "1 question ·", "? Refresh",
+                          "Report ready", "Report ›", "Esc interrupt",
                           "/ask-user", "✓ Scout", "1 to review", "+O Resume question"):
                 self.assertNotIn(label, screen)
             tty.send("\x1bn")
             tty.wait("ask user Refresh")
             tty.wait("deferred")
             tty.send("i")
-            tty.wait("Esc interrupt")
+            tty.wait("Keep this!")
             tty.send("\x1bo")
             tty.wait("Preview")
             tty.wait("Draft held")
@@ -202,14 +200,15 @@ class AgentBubbles(Tree):
             tty.wait("+O Resume")
             tty.wait("Keep this!")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
-            self.assertIn("Report ready ›".encode(), screen)
+            self.assertIn("Report ›".encode(), screen)
             self.assertIn(b"+O Resume", screen)
             self.assertNotIn(b"+O Resume question", screen)
-            self.assertIn(f"? Refresh · Scout asks    {shortcut}".encode(), screen)
+            self.assertIn(f"Scout asks  {prompt}".encode(), screen)
+            self.assertIn(shortcut.encode(), screen)
             self.assertNotIn(b"Waiting", screen)
-            self.assertEqual(row_of(tty, "Report ready ›"), row_of(tty, "Esc interrupt"))
-            self.assertNotEqual(row_of(tty, "Report ready ›"), row_of(tty, "? Refresh"))
-            self.assertEqual(row_of(tty, "? Refresh"), row_of(tty, "+O Resume"))
+            self.assertNotIn(b"Esc interrupt", screen)
+            self.assertEqual(row_of(tty, "Report ›"), row_of(tty, "+O Resume"))
+            self.assertEqual(row_of(tty, prompt) + 1, row_of(tty, "+O Resume"))
             self.assertNotIn(b"1 new report", screen)
             self.assertNotIn(b"1 to review", screen)
             self.assertNotIn(b"/ask-user", screen)
@@ -230,6 +229,42 @@ class AgentBubbles(Tree):
             tty.wait("Done ✓")
         self.assertEqual(self.roots[-1]["messages"][-1]["content"][0]["text"],
                          "First line\nSecond line\nKeep this draft!")
+
+    def test_parked_report_opens_the_sender_without_answering_or_losing_the_draft(self):
+        self.scripts = [start(launch(name="Scout"))]
+        with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
+            tty.send("review\r")
+            tty.wait("1 to review")
+            tty.until(lambda: len(self.roots) >= 3, "parent received the report")
+            self.scripts = [("ask_user", request(askedBy="Scout"))]
+            tty.send("ask me\r")
+            tty.wait_frame("Later")
+            tty.send("\x1bx")
+            tty.wait_frame("Report ›")
+            x, y = label_cell(tty, "Report ›")
+            self.assertEqual(y, row_of(tty, "+O Resume"))
+            # The gap and an ordinary hover leave keyboard focus on main.
+            tty.send(hover(x, y) + click(x - 1, y) + "main draft")
+            tty.wait_frame("main draft")
+            self.assertNotIn(b"Preview", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send(click(x, y))
+            tty.wait("Scout › ")
+            tty.wait_frame("Esc chat")
+            tty.send(click(*label_cell(tty, "Esc chat", history=True)))
+            tty.wait_frame("+O Resume")
+            tty.wait("main draft")
+            # Returning from the conversation restores the cached editor
+            # before the next activity refresh publishes the read receipt.
+            tty.until(lambda: "Report ›" not in tty.painted_rows(), "read report cleared")
+            self.assertIn("+O Resume", tty.painted_rows())
+            self.assertIn("main draft", tty.painted_rows())
+            tty.send("\x1bo")
+            tty.wait("Preview")
+            tty.send("2\r")
+            tty.until(lambda: "dev (Dev)" in content(self.roots[-1]), "answer delivered after reading report")
+            self.assertNotIn("main draft", content(self.roots[-1]))
+            tty.wait("main draft")
+            tty.send("\x15")
 
     def test_later_keeps_async_question_in_activity_and_honors_remaps(self):
         (self.agent / "keybindings.json").write_text(json.dumps({
@@ -288,7 +323,8 @@ class AgentBubbles(Tree):
             tty.wait("Ctrl+R → Resume")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
             self.assertEqual(screen.count("Ctrl+R → Resume".encode()), 1)
-            self.assertEqual(row_of(tty, "Ctrl+R → Resume"), row_of(tty, "? Branch · Scout"))
+            self.assertEqual(row_of(tty, "Ctrl+R → Resume"), row_of(tty, "Scout asks"))
+            self.assertEqual(row_of(tty, "Ctrl+R → Resume") + 1, row_of(tty, "Which branch?"))
             self.assertNotIn(b"/ask-user", screen)
             self.assertNotIn(b"+O Resume", screen)
             tty.send("\x12")
@@ -346,7 +382,8 @@ class AgentBubbles(Tree):
             tty.wait("2 to review")
             tty.resize(38, 24)
             tty.wait("+O Resume")
-            self.assertEqual(row_of(tty, "+O Resume"), row_of(tty, "? Branch · Scout"))
+            self.assertEqual(row_of(tty, "+O Resume"), row_of(tty, "Scout asks"))
+            self.assertNotIn(b"2 to review", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertNotIn("Pilot · Finding".encode(), terminal.CONTROL.sub(b"", tty.log))
             self.assertNotIn("Ctrl+R → Resume".encode(), terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertNotIn("Ctrl+R → /ask-user".encode(), terminal.CONTROL.sub(b"", tty.log[tty.start:]))
@@ -372,7 +409,7 @@ class AgentBubbles(Tree):
             tty.wait("main draft")
             tty.send("\x15")
 
-    def test_question_quiets_only_its_sender_and_retains_the_receipt_in_history(self):
+    def test_phone_question_defers_review_counts_and_retains_the_receipt_in_history(self):
         self.scripts = [start(launch(name="Token audit", task="Review the token cache."),
                               launch(name="Race review", task="Check for races."))]
         with self.terminal("--no-session", "--approve", columns=105) as tty:
@@ -388,7 +425,7 @@ class AgentBubbles(Tree):
             tty.wait("Token audit asks")
             tty.wait("Later")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
-            self.assertIn("1 to review", screen)
+            self.assertNotIn("1 to review", screen)
             self.assertIn("▸ start 2 subagents", screen)
             self.assertNotIn("▸ ↳ start 2 subagents", screen)
             self.assertNotIn("/ask-user", screen)
@@ -396,7 +433,8 @@ class AgentBubbles(Tree):
                 self.assertNotIn(label, screen)
             tty.send("\x1bx")
             tty.wait("+O Resume")
-            tty.wait("2 to review")
+            tty.wait("Which branch?")
+            self.assertNotIn(b"2 to review", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertNotIn(b"Report ready", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1bn")
             tty.wait("ask user Branch")
@@ -405,6 +443,7 @@ class AgentBubbles(Tree):
             tty.send("1\r")
             tty.until(lambda: "main (Main)" in content(self.roots[-1]), "answer delivered after deferral")
             tty.wait("Done ✓")
+            tty.wait("2 to review")
 
     def test_async_wait_is_represented_by_its_question_until_answered(self):
         def wait_for_request(_peer, req):

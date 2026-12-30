@@ -251,7 +251,7 @@ class NormalNavigation(Harness):
                 tty.wait("Browse chat")
                 tty.wait("Return to the draft")
                 tty.send(click(5, hint))
-                tty.wait("BROWSE")
+                tty.wait_frame(" Browse   ")
                 tty.send("ia")
                 self.assertEqual(row_of(tty, "draft"), editor)
                 self.assertNotIn(b"Esc browse", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
@@ -272,7 +272,7 @@ class NormalNavigation(Harness):
                 tty.send("drft\x1b[D\x1b[D")
                 original = row_of(tty, "Ctrl+W actions")
                 tty.send("\x1b[27u")
-                tty.wait_frame("BROWSE")
+                tty.wait_frame(" Browse   ")
                 tty.send("i\x0f")
                 tty.wait_frame("Tool output: expanded")
                 tty.wait("file contents 0")
@@ -300,7 +300,7 @@ class NormalNavigation(Harness):
             tty.wait("unsent draft")
             self.assertNotIn(b"Esc browse", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b[27u")
-            tty.wait("BROWSE")
+            tty.wait_frame(" Browse   ")
             tty.send("i\x03")
         self.assertFalse(self.requests)
 
@@ -314,7 +314,7 @@ class NormalNavigation(Harness):
             with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("Add tail\x1b[D\x1b[D\x1b[D\x1b[D\x1b[27u\x1b[27;1:2u")
-                tty.wait("BROWSE")
+                tty.wait_frame(" Browse   ")
                 tty.send("v")
                 tty.wait("Enter quote")
                 tty.send("\r")
@@ -337,7 +337,7 @@ class NormalNavigation(Harness):
                 tty.wait("unique-file.txt")
                 tty.send(" and review.\tNow")
                 tty.wait("review.Now")
-                self.assertNotIn(b"BROWSE", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                self.assertNotIn(b" Browse   ", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\x1b[27u")
                 tty.wait("Enter expand")
                 tty.wait("v select")
@@ -363,7 +363,7 @@ class NormalNavigation(Harness):
     def test_normal_mode_protects_the_draft_and_cursor(self):
         with self.terminal("--no-session") as tty:
             tty.send("one two\x1b[D\x1b[D\x1b[D\x1bn")
-            tty.wait("BROWSE")
+            tty.wait_frame(" Browse   ")
             # Delete both ways, clear twice, insert a newline, paste and
             # submit a follow-up. All belong to the editor, even on repeat.
             tty.send("\x17\x0b\x03\x03\n\x1b[200~replace\x1b[201~\x1b\r\r\x1b[119;5:2u?")
@@ -383,11 +383,11 @@ class NormalNavigation(Harness):
         }))
         with self.terminal("--no-session") as tty:
             tty.send("keep this\x1bm")
-            tty.wait("BROWSE")
+            tty.wait_frame(" Browse   ")
             tty.send("\x05\x0b\x17")
             tty.wait("Command palette")
             tty.send("\x1b")
-            tty.wait("BROWSE")
+            tty.wait_frame(" Browse   ")
             tty.send("\x19")
             tty.wait("Tool output: expanded")
             self.assertFalse(self.requests)
@@ -490,7 +490,7 @@ class NormalNavigation(Harness):
         ] + [("bash", {"command": "pwd"}, "hidden working directory")])
         with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="End of items") as tty:
             tty.send("draft\x1bn")
-            tty.wait("BROWSE")
+            tty.wait_frame(" Browse   ")
             tty.wait("j/k scroll")
             tty.wait("Esc draft")
             tty.wait("? more")
@@ -505,7 +505,7 @@ class NormalNavigation(Harness):
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertNotIn(b"a live agents", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")
-            # The top BROWSE row is stable while help opens and closes.
+            # Help closes without moving the primary action or return key.
             tty.wait_frame("Esc draft   ? more")
             tty.send("J\r")
             tty.wait("hidden body 2")
