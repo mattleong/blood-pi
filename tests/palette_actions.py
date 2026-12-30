@@ -33,6 +33,25 @@ class PaletteActions(Harness):
                 tty.wait_editor(24)
         self.assertFalse(self.requests)
 
+    def test_shortcuts_by_name_or_short_prefix_preserve_the_draft(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w"}))
+        for width in (38, 104):
+            with self.subTest(width=width), self.terminal("--no-session", columns=width, rows=24) as tty:
+                tty.wait("Ctrl+W  Find actions and shortcuts")
+                for query in ("k", "ke", "keys", "shortcuts", "/hotkeys"):
+                    tty.send("my drft\x1b[D\x1b[D\x17")
+                    tty.wait("Command palette")
+                    tty.wait("Keyboard shortcuts")
+                    tty.send(query + "\r")
+                    tty.wait("Keyboard Shortcuts")
+                    tty.send("\x1b[27u")
+                    tty.wait("Command palette")
+                    tty.send("\x1b[27ua")
+                    tty.wait("my draft")
+                    tty.send("\x03")
+                    tty.wait_editor(24)
+        self.assertFalse(self.requests)
+
     def test_visible_actions_preserve_draft_and_respect_remaps(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.navigation": "alt+u"}))
         for columns in (38, 104):
@@ -49,7 +68,7 @@ class PaletteActions(Harness):
                 chord = "Option" if sys.platform == "darwin" else "Alt"
                 tty.wait(chord + ("+U→v" if columns == 38 else "+U → v"))
                 tty.send("\r")
-                tty.wait("Draft › Select")
+                tty.wait("SELECT")
                 tty.send("kk\r")
                 tty.wait("> Alpha")
                 tty.wait("draft")
@@ -74,7 +93,7 @@ class PaletteActions(Harness):
                 tty.send("question\r")
                 tty.wait("Omega")
                 tty.send("drft\x1b[D\x1b[D\x12quote lines\r")
-                tty.wait("Draft › Select")
+                tty.wait("SELECT")
                 tty.wait("Esc edit")
                 tty.send("?")
                 tty.wait("? less")
@@ -202,12 +221,12 @@ class AgentActions(subagents.Tree):
             tty.send("\x1b[27ua")
             tty.wait("draft")
             tty.send("\x12quote lines\r")
-            tty.wait("Draft › Select")
+            tty.wait("SELECT")
             tty.wait("Esc edit")
             tty.send("\x1b[27u-")
             tty.wait("dra-ft")
             tty.send("\x7f\x12quote lines\r")
-            tty.wait("Draft › Select")
+            tty.wait("SELECT")
             tty.send("\r")
             # The selected line is inserted at the original caret, not at
             # the end of the draft. Both halves must survive the quote.
@@ -238,7 +257,7 @@ class AgentActions(subagents.Tree):
             tty.send(click(32, row))
             tty.wait("Copy or quote lines")
             tty.send(click(32, row))
-            tty.wait("Draft › Select")
+            tty.wait("SELECT")
             tty.send("i!")
             tty.wait("held!")
             tty.send("\x11")

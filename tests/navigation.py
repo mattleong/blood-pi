@@ -208,7 +208,9 @@ class TreeTests(Harness):
         self.settings({"branchSummary": {"skipPrompt": True}})
         with self.terminal(*self.sessions, ready="Reference image") as tty:
             tty.send("pending turn\r")
-            self.assertTrue(self.request_started.wait(2))
+            # Drain the terminal while the pending turn is admitted. A
+            # full PTY output buffer can block the first provider request.
+            tty.until(self.request_started.is_set, "pending model request", timeout=2)
             tty.send("/tree\r")
             tty.wait("Session tree")
             self.pause = False
@@ -262,7 +264,7 @@ class NormalNavigation(Harness):
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(self.requests[0][2]["messages"][-1]["content"][0]["text"], "keep this draft")
 
-    def test_normal_mode_interrupt_still_reaches_running_turn(self):
+    def test_normal_escape_returns_to_typing_and_only_the_next_explicit_interrupt_stops_a_turn(self):
         self.pause = True
         for chord, key in (("escape", "\x1b"), ("ctrl+g", "\x07")):
             with self.subTest(chord=chord):
@@ -285,13 +287,20 @@ class NormalNavigation(Harness):
                     tty.send("\x1b")
                     tty.wait("? more")
                     tty.resize(96, 28)
-                    tty.wait("Esc interrupt" if chord == "escape" else "Ctrl+G interrupt")
                     tty.wait("i edit")
+                    if chord == "escape":
+                        self.assertNotIn(b"Esc interrupt", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                        tty.send("\x1b[27u\x1b[27;1:2u typed")
+                        tty.wait("pending draft typed")
+                        tty.wait("Esc interrupt")
+                        self.assertNotIn(b"Aborted", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                    else:
+                        tty.wait("Ctrl+G interrupt")
                     tty.send(key)
                     tty.wait("Aborted")
                     self.release.set()
-                    tty.send("i kept")
-                    tty.wait("pending draft kept")
+                    tty.send(" kept" if chord == "escape" else "i kept")
+                    tty.wait("pending draft typed kept" if chord == "escape" else "pending draft kept")
                     tty.send("\x15")
         self.assertEqual(len(self.requests), 2)
 
@@ -349,7 +358,10 @@ class NormalNavigation(Harness):
         ] + [("bash", {"command": "pwd"}, "hidden working directory")])
         with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="End of items") as tty:
             tty.send("draft\x1bn")
-            tty.wait("NORMAL j/k scroll  ? more   i edit")
+            tty.wait("NORMAL")
+            tty.wait("j/k scroll")
+            tty.wait("i edit")
+            tty.wait("? more")
             tty.wait("v select")
             tty.wait("Ctrl+R actions")
             tty.send("?")

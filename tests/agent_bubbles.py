@@ -109,6 +109,8 @@ class AgentBubbles(Tree):
             tty.wait("Scout asks")
             tty.wait("Which branch?")
             tty.wait("Later")
+            self.assertEqual(row_of(tty, "Scout asks"), row_of(tty, "Which branch?"))
+            self.assertEqual(row_of(tty, "Later"), row_of(tty, "Which branch?") + 1)
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
             self.assertNotIn(b"Preview", screen)
             self.assertNotIn(b"/ask-user", screen)
@@ -140,8 +142,10 @@ class AgentBubbles(Tree):
             tty.wait("Keep this!")
             tty.send(click(34, row_of(tty, "Later", history=True)))
             tty.wait("+O Resume")
-            tty.wait("1 new report")
-            tty.send(click(14, row_of(tty, "Scout · Refresh")))
+            tty.wait("1 new report ›")
+            # The question mark beside the title is part of the resume
+            # target. The adjacent sender and report still open the chat.
+            tty.send(click(10, row_of(tty, "Scout ? Refresh")))
             tty.wait("? Refresh · Scout asks")
             tty.wait("Preview  Main branch")
             tty.wait("Draft held")
@@ -150,7 +154,8 @@ class AgentBubbles(Tree):
             tty.resize(39, 24)
             tty.wait("Keep this!")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
-            for label in ("ask user Refresh", "Scout · Refresh", "1 new report", "+O Resume",
+            # At 39 columns the shorter Alt label can fit beside the topic.
+            for label in ("ask user Refresh", "? Refresh", "1 new report ›", "+O Resume",
                           "Esc interrupt", "First line", "Second line"):
                 self.assertIn(label, screen)
             for label in ("Waiting for input", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review"):
@@ -167,7 +172,8 @@ class AgentBubbles(Tree):
             tty.wait("+O Resume")
             tty.wait("Keep this!")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
-            self.assertIn(b"1 report to review", screen)
+            self.assertIn("1 report to review ›".encode(), screen)
+            self.assertIn(b"+O Resume question", screen)
             self.assertIn(b"? Refresh  ", screen)
             self.assertNotIn(b"1 new report", screen)
             self.assertNotIn(b"1 to review", screen)

@@ -191,40 +191,48 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<
 /// hint. Keep the legend and movement keys outside the pointer target.
 priv fn Menu.search_line(menu: Menu, theme: Theme, width: u64) -> (str, u64, u64) {
     let cells = menu.list_width(width)
+    let browse = menu.browsing()
     let tail = ""
     if !menu.session_legend.is_empty() && menu.query.text.is_empty() && pi.tui.width(menu.session_legend) + 17 <= cells {
         tail = theme.paint("muted", menu.session_legend)
     }
     if menu.visible.len() > 1 {
         let keys = menu.movement
-        let hint = if menu.browsing() { "j/k move" } else if !keys.is_empty() { "$keys move" } else { "" }
+        let hint = if browse { "j/k move" } else if !keys.is_empty() { "$keys move" } else { "" }
         let room = cells - pi.tui.width(plain(tail))
-        if menu.browsing() && menu.query.text.is_empty() && !keys.is_empty() && pi.tui.width(keys) + 29 <= room {
-            hint = "$keys or j/k move"
-        }
         let gap: u64 = if tail.is_empty() { 0 } else { 3 }
         if !hint.is_empty() && pi.tui.width(hint) + 17 + gap <= room {
             if !tail.is_empty() { tail.push("   ") }
+            if browse && menu.query.text.is_empty() && !keys.is_empty() && pi.tui.width(keys) + 29 + gap <= room {
+                tail.push("${theme.paint("accent", keys)}${theme.paint("muted", " or ")}")
+            }
             tail.push(theme.shortcuts(hint, room))
         }
     }
-    // Show the clear control only if the entire query still fits. Movement
-    // stays fixed on the right as the editable field grows.
+    // Keep the field edge stationary when the clear control appears. The
+    // movement hint and session legend sit outside the field and its hit area.
+    let used = pi.tui.width(plain(tail))
+    let gap: u64 = if browse { 3 } else { 2 }
+    let limit = if used == 0 { cells } else { cells - used - gap }
     let clear_width: u64 = 0
-    if !menu.clear_hint.is_empty() && !menu.more && !menu.browsing() && !menu.query.text.is_empty() {
+    if !menu.clear_hint.is_empty() && !menu.more && !browse && !menu.query.text.is_empty() {
         let clear = pi.tui.width(menu.clear_hint)
-        let suffix = if tail.is_empty() { "" } else { "   $tail" }
-        if pi.tui.width(line(menu.query.text)) + clear + 6 + pi.tui.width(plain(suffix)) <= cells {
-            tail = "${theme.shortcuts(menu.clear_hint, clear)}$suffix"
+        if pi.tui.width(line(menu.query.text)) + clear + 6 <= limit {
+            limit -= clear + 3
             clear_width = clear
         }
     }
-    let used = pi.tui.width(plain(tail))
-    // The empty prompt can use one more column without shifting the caret.
-    // A populated query keeps the full gap before the clickable clear key.
-    let gap: u64 = if !menu.browsing() && menu.query.text.is_empty() { 2 } else { 3 }
-    let limit = if used == 0 { cells } else { cells - used - gap }
     let row = menu.query_prompt(theme, limit)
+    if !browse {
+        let length = pi.tui.width(plain(row))
+        row.push(std.text.repeat(" ", limit - std.num.min(length, limit)))
+        if clear_width > 0 { row.push("   ${theme.shortcuts(menu.clear_hint, clear_width)}") }
+        // Some themes use the same background for user input and the
+        // selection. Keep one selected row in those themes.
+        if (theme.bg.get("userMessageBg") ?? "") != (theme.bg.get("selectedBg") ?? "") {
+            row = theme.background("userMessageBg", row)
+        }
+    }
     if used > 0 {
         row.push("${std.text.repeat(" ", cells - used - pi.tui.width(plain(row)))}$tail")
     }
@@ -249,18 +257,19 @@ priv fn Menu.query_prompt(menu: Menu, theme: Theme, width: u64) -> str {
             if prompt.len() + 4 > width {
                 prompt = if width >= 18 { "Type to search" } else if width >= 13 { "Type here" } else { "Search" }
             }
-            row.push(theme.paint("dim", " $prompt"))
+            row.push(theme.paint("muted", " $prompt"))
         }
         return row
     }
     if menu.query.text.is_empty() {
-        if width < 8 { return theme.paint("accent", clip("/", width)) }
-        return theme.shortcuts("/ search", width)
+        if menu.search_key.is_empty() { return theme.paint("muted", clip("Search", width)) }
+        if pi.tui.width(menu.search_key) + 7 > width { return theme.paint("accent", clip(menu.search_key, width)) }
+        return theme.shortcuts("${menu.search_key} search", width)
     }
     let hint = "/ ${line(menu.query.text)}"
-    let edit = "i edit"
+    let edit = "${menu.edit_key} edit"
     let row = theme.paint("muted", clip(hint, width))
-    if pi.tui.width(hint) + 3 + edit.len() <= menu.list_width(width) {
+    if !menu.edit_key.is_empty() && pi.tui.width(hint) + 3 + pi.tui.width(edit) <= menu.list_width(width) {
         row.push("${theme.paint("dim", " · ")}${theme.shortcuts(edit, width)}")
     }
     row
@@ -294,7 +303,7 @@ priv fn query_line(editor: Editor, cells: u64, theme: Theme) -> str {
     // there is only a thin insertion bar, which needs foreground ink.
     if right == editor.at { return "$prompt$before${theme.paint("accent", caret)}" }
     let after = clip(line(editor.text[right..]), room - width(before) - width(caret), "")
-    "$prompt$before$REVERSE$caret$RESET$after"
+    "$prompt$before$REVERSE$caret\x1b[27m$after"
 }
 
 /// Keep the end of a path visible on small screens. A decision to trust
@@ -483,25 +492,36 @@ priv fn Menu.list_capacity(menu: Menu, cells: u64, height: u64, descriptions: bo
     std.num.min(limit, step)
 }
 
-/// Give a short model or session list a little more room only when all
-/// choices fit. Like section headers, these gaps are never mouse targets.
-priv fn Menu.space_picker(mut menu: Menu, mut rows: Vec<str>) {
-    for i in 1..menu.visible.len() {
-        let gap = menu.list_top + i + menu.headers.len()
-        rows.insert(gap, "") ?? return
-        menu.headers.push(gap)
-    }
+/// A separate action such as typing a custom model ID warrants a break.
+/// Regular choices stay together whether the list has four or forty rows.
+priv fn Menu.separate_action(mut menu: Menu, mut rows: Vec<str>) {
+    let gap = menu.list_top + menu.visible.len() - 1
+    rows.insert(gap, "") ?? return
+    menu.headers.push(gap)
+}
+
+/// Let the title and final shortcut carry the two framing rules on short
+/// palettes. Use their existing gutters so the text and caret stay aligned.
+priv fn palette_edge(theme: Theme, row: str, columns: u64, heading: bool) -> str {
+    let label = row.trim_start()
+    let prefix = if heading { "─" } else { "── " }
+    let used = width(prefix) + width(plain(label))
+    if used > columns { return row.clone() }
+    let edge = if used + 2 <= columns { std.text.repeat("─", columns - used - 1) } else { "" }
+    let out = "${theme.paint("borderMuted", prefix)}$label"
+    if !edge.is_empty() { out.push(" ${theme.paint("borderMuted", edge)}") }
+    out
 }
 
 /// On a short palette, move the first group beside the title if the
 /// counter leaves room. Its original row remains a non-clickable gap.
 /// A second section can host its own shortcut, freeing a full line for
 /// separation without moving the query or shortening the visible list.
-priv fn Menu.palette_sections(mut menu: Menu, theme: Theme, cells: u64, mut rows: Vec<str>, hints: u64) -> Option<str> {
+priv fn Menu.palette_sections(mut menu: Menu, theme: Theme, cells: u64, mut rows: Vec<str>, hints: u64, top: u64) -> Option<str> {
     if menu.headers.is_empty() || menu.headers[0] != menu.list_top { return .None }
     let first = line(menu.group_at(menu.list_first))
-    if !menu.title.is_empty() && !first.is_empty() && width(plain(rows[1])) + 3 + width(first) <= cells {
-        rows[1].push(theme.paint("muted", " · $first"))
+    if !menu.title.is_empty() && !first.is_empty() && width(plain(rows[top])) + 3 + width(first) <= cells {
+        rows[top].push(theme.paint("muted", " · $first"))
         rows[menu.list_top] = ""
     }
     let (shortcut, controls) = menu.section_bar ?? return .None
@@ -528,7 +548,10 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let room = cells - std.num.min(cells, 2)
     let rows = Vec.with_capacity<str>(height)
     let field: Option<QueryField> = .None
-    let framed = height >= 8 && (!menu.searchable || height >= 10)
+    let narrow = cells >= 22 && cells < 57 && height >= 21
+    let compact_frame = narrow && height < 26 && cells >= 34 && menu.searchable && menu.palette &&
+        menu.groups == .Headings && !menu.title.is_empty()
+    let framed = !compact_frame && height >= 8 && (!menu.searchable || height >= 10)
     let rule = theme.paint("borderMuted", std.text.repeat("─", width))
     if framed { rows.push(rule.clone()) }
     if height >= 4 { rows.append_move(menu.heading(theme, cells, height < 12)) }
@@ -551,7 +574,6 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     }
     // A heading serves as the separator below search. When a filter
     // removes it, leave the first result at the same vertical position.
-    let narrow = cells >= 22 && cells < 57 && height >= 21
     let compact_groups = narrow && height < 26 && grouped && !filtered
     let spacer = height >= 13 && menu.searchable && (!grouped || filtered || height >= 21 && !compact_groups)
     if spacer { rows.push("") }
@@ -598,17 +620,18 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let picker = menu.model_picker || menu.session_order.is_some()
     let ceiling = if narrow && menu.searchable && (grouped || picker) { height - 4 } else { height }
     let n = menu.visible.len()
-    let extra: u64 = if picker && cells >= 22 && menu.groups == .None && !filtered && !menu.loading &&
-        n >= 2 && n <= 5 && n <= desired && base + bar + desired + n - 1 + 4 <= height { n - 1 } else { 0 }
+    let extra: u64 = if menu.model_picker && cells >= 22 && menu.groups == .None && !filtered && !menu.loading &&
+        n >= 2 && n <= desired && base + bar + desired + 5 <= height &&
+        !menu.choices[menu.visible[n - 1]].verb.is_empty() && menu.choices[menu.visible[n - 2]].verb.is_empty() { 1 } else { 0 }
     let sheet = std.num.min(ceiling, base + bar + desired + extra)
     let budget = std.num.min(std.num.max(sheet, base + hints + 1) - base - hints, desired)
     let aside_top = rows.len() - heading
     menu.list(theme, cells, budget, mut rows, false)
-    if share && menu.palette_sections(theme, cells, mut rows, hints) is .Some(controls) {
+    if share && menu.palette_sections(theme, cells, mut rows, hints, ending) is .Some(controls) {
         help = [move controls]
         hints = 1
     }
-    if extra > 0 && budget >= n && base + hints + n + extra <= sheet { menu.space_picker(mut rows) }
+    if extra > 0 && budget >= n && base + hints + n + extra <= sheet { menu.separate_action(mut rows) }
     menu.query_field = field
     if beside {
         menu.list_end = inset + menu.list_width(cells)
@@ -668,7 +691,12 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
             if !rows[i].is_empty() { rows[i] = " ${rows[i]}" }
         }
     }
-    if framed { rows.push(move rule) }
+    if compact_frame {
+        rows[0] = palette_edge(theme, rows[0], width, true)
+        let last = rows.len() - 1
+        if rows[last].is_empty() { rows[last] = move rule }
+        else if hints > 0 { rows[last] = palette_edge(theme, rows[last], width, false) }
+    } else if framed { rows.push(move rule) }
     rows
 }
 
@@ -708,6 +736,27 @@ test "menu search keeps the caret visible within narrow terminals" {
         assert width(plain(row)) <= n
         if n > 0 { assert row.contains(REVERSE) }
         if n >= 4 { assert row.contains("${REVERSE}界") }
+    }
+}
+
+test "menu search marks only the editable surface and keeps clear inside its edge" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let panel = theme.bg.get("userMessageBg") ?? fail pi.problem("missing input color")
+    let menu = Menu.new([Choice.item("a", "Alpha"), Choice.item("b", "Alpine")])
+    for cells in [36u64, 102] {
+        menu.normal = false
+        menu.restore("", "")
+        let (empty, start, _) = menu.search_line(theme, cells)
+        assert empty.starts_with(panel) && plain(empty).contains("▏ Type to search")
+        menu.restore("al", "")
+        menu.clear_hint = "Ctrl+U clear"
+        let (filled, length, clear) = menu.search_line(theme, cells)
+        assert clear > 0 && length + 3 + clear == start
+        assert filled.starts_with(panel) && plain(filled).contains("/ al▏")
+        assert filled.contains("\x1b[49m  ") && plain(filled).ends_with("↑↓ move")
+        menu.normal = true
+        let (browse, _, _) = menu.search_line(theme, cells)
+        assert !browse.contains(panel) && plain(browse).contains("/ al · i edit")
     }
 }
 
@@ -860,7 +909,7 @@ test "searchable sheets respect tiny and split terminals and keep targets on cho
     }
 }
 
-test "short palettes keep six transcript rows, control targets and wrapped descriptions" {
+test "short palettes keep eight transcript rows, control targets and wrapped descriptions" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     let keys = Bindings.load()
     for (first, second, split) in [("Quick access", "In this chat", 3u64), ("In this chat", "Quick access", 5),
@@ -880,11 +929,14 @@ test "short palettes keep six transcript rows, control targets and wrapped descr
             menu.restore("", "0")
             pi.menu_controls(mut menu, keys, columns)
             let rows = menu.rows(theme, size)
-            if columns < 59 { assert rows.len() + 6 <= size.rows && menu.page == 6 }
+            let title: u64 = if columns < 59 { 0 } else { 1 }
+            if columns < 59 { assert rows.len() + 8 <= size.rows && menu.page == 6 }
             else { assert rows.len() + 4 <= size.rows && menu.page == 8 }
             assert menu.hit(menu.list_top).is_none()
             if columns == 38 {
-                assert plain(rows[1]).contains(first) && rows[menu.list_top].is_empty()
+                assert plain(rows[title]).contains(first) && rows[menu.list_top].is_empty()
+                assert menu.query_at(title + 1, 3) && !menu.query_at(title, 3)
+                assert width(plain(rows[title])) == columns && width(plain(rows[rows.len() - 1])) == columns
                 let rule = rows.find_index { row => plain(row).contains(second) } ?? fail pi.problem("missing section")
                 assert rows[rule - 1].is_empty() && plain(rows[rule]).ends_with("Tab section")
                 assert menu.hit(rule - 1).is_none() && menu.hit(rule).is_none() && menu.hit(rule + 1) == .Some(split)
@@ -894,7 +946,7 @@ test "short palettes keep six transcript rows, control targets and wrapped descr
             assert menu.hit(last) == .Some(5) && menu.hover(last)
             let next = menu.rows(theme, size)
             assert next.len() == rows.len() && menu.hit(last) == .Some(5)
-            assert plain(next[last]).contains("› Action 5") && plain(next[1]).contains("(6/14)")
+            assert plain(next[last]).contains("› Action 5") && plain(next[title]).contains("(6/14)")
             if columns == 38 { assert next.any { row => plain(row).contains("palette wraps") } }
             assert next.any { row => plain(row).contains("Esc close") }
             for row in next { assert width(plain(row)) <= columns }
@@ -903,6 +955,7 @@ test "short palettes keep six transcript rows, control targets and wrapped descr
             let found = menu.rows(theme, size)
             assert found.len() < rows.len() && menu.hit(menu.list_top) == .Some(0)
             assert plain(found[menu.list_top]).contains("Action 5")
+            assert menu.query_at(title + 1, 3) && !menu.query_at(menu.list_top, 3)
             assert menu.hit(last).is_none()
             assert !found.any { row => plain(row).contains("Tab section") }
         }
@@ -947,7 +1000,7 @@ test "a wide reading palette keeps quick access after chat actions and a recent 
     }
 }
 
-test "short model and session pickers space every choice or none and keep gaps inert" {
+test "short model and session pickers keep options together with space around the list" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     for session in [false, true] {
         let menu = Menu.new([Choice { key: "$i", title: "Option $i", compact_detail: "Details" } for i in 0..4], "Picker")
@@ -958,20 +1011,45 @@ test "short model and session pickers space every choice or none and keep gaps i
             let size = Size { columns, rows: 23 }
             let rows = menu.rows(theme, size)
             let top = menu.list_top
-            assert rows.len() + 4 <= size.rows
+            assert rows.len() + 8 <= size.rows
+            assert rows[top - 1].is_empty() && menu.hit(top - 1).is_none()
             for i in 0..4 {
-                let y = top + 2 * i
+                let y = top + i
                 assert plain(rows[y]).contains("Option $i") && menu.hit(y) == .Some(i)
-                assert rows[y + 1].is_empty() && menu.hit(y + 1).is_none()
             }
+            assert rows[top + 4].is_empty() && menu.hit(top + 4).is_none()
             menu.step(1)
             let next = menu.rows(theme, size)
             assert next.len() == rows.len() && menu.list_top == top
-            assert menu.hit(top + 2 * menu.selected) == .Some(menu.selected)
+            assert menu.hit(top + menu.selected) == .Some(menu.selected)
             let short = menu.rows(theme, .{ columns, rows: 18 })
             assert short.len() <= 18 && menu.hit(menu.list_top + 1) == .Some(1)
             assert menu.hit(menu.list_top + 4).is_none()
         }
+    }
+}
+
+test "short model lists separate a trailing action without giving the gap a pointer target" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let menu = Menu.options([Choice.item("parent", "Parent model"), Choice.item("alpha", "Alpha"),
+        Choice.item("beta", "Beta"), Choice { key: "custom", title: "Other provider/model…", verb: "type ID" }],
+        "Model · explorer · Session", "parent")
+    menu.model_picker = true
+    menu.show_aside = true
+    menu.note = "Shell/MCP may write if enabled."
+    menu.instructions = [("tui.select.confirm", "update draft"), ("tui.select.cancel", "back")]
+    for columns in [38u64, 104] {
+        pi.menu_controls(mut menu, Bindings.load(), columns)
+        let size = Size { columns, rows: 23 }
+        let rows = menu.rows(theme, size)
+        let top = menu.list_top
+        assert rows.len() + 6 <= size.rows && rows.any { row => plain(row).contains(menu.note) }
+        assert menu.hit(top + 2) == .Some(2) && menu.hit(top + 3).is_none()
+        assert rows[top + 3].is_empty() && menu.hit(top + 4) == .Some(3)
+        assert menu.point(top + 3, 80) is .Pending
+        menu.step(1)
+        let next = menu.rows(theme, size)
+        assert next.len() == rows.len() && menu.list_top == top && menu.hit(top + 4) == .Some(3)
     }
 }
 

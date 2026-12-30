@@ -107,6 +107,8 @@ pub struct Menu {
     pub local_actions: bool = false,
     pub key_guide: bool = false,
     pub movement: str = "↑↓",
+    pub search_key: str = "/",
+    pub edit_key: str = "i",
     pub clear_hint: str = "",
     priv suggestions: SuggestionKind = .None,
     pub more: bool = false,
@@ -209,6 +211,15 @@ pub fn Menu.filter_return(menu: Menu) -> str {
     if menu.origin is .Some(previous) && !previous.query.text.is_empty() { "restore" } else { "list" }
 }
 
+/// A search accelerator must not take over the user's selection, section
+/// or menu shortcuts. The query row uses this same rule for its hints.
+pub fn Menu.search_available(menu: Menu, keys: Bindings, key: str) -> bool {
+    let section = menu.tabs || menu.groups == .Headings && menu.query.text.is_empty()
+    menu.searchable && keys.action("tui.select", key).is_empty() &&
+        !keys.matches("app.menu.help", key) && !(section && keys.matches("tui.input.tab", key)) &&
+        !menu.shortcuts.any({ pair => keys.matches(pair.0, key) })
+}
+
 priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
     // An empty result has no previous selection to restore. Leave a way
     // back to the complete list after a failed command-line filter.
@@ -288,7 +299,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
             "g" | "gg" => { menu.selected = 0; return .Pending },
             "G" => { menu.selected = std.num.max(1, menu.visible.len()) - 1; return .Pending },
             "q" | "h" => return .Cancel,
-            "/" | "i" if menu.searchable => {
+            "/" | "i" if menu.search_available(keys, name) => {
                 menu.edit_query(name == "/")
                 return .Pending
             },
@@ -322,9 +333,13 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         menu.section_step(!tab)
         return .Pending
     }
-    // A leading slash in these search fields is equivalent to the
-    // Normal-mode search key. Keep absolute paths intact in Resume.
-    if (menu.palette || menu.model_picker || menu.key_guide) && name == "/" && action.is_empty() && !menu.browsing() && menu.query.text.is_empty() {
+    // Fuzzy lists accept / as the same accelerator as their Vim counterparts.
+    // Already-open Vim searches, paths, the tree and pasted text are literal.
+    if name == "/" && !menu.vi && !menu.browsing() && menu.query.text.is_empty() &&
+        menu.session_order.is_none() && !menu.tree && menu.suggestions == .None &&
+        menu.search_available(keys, name) && keys.action("tui.editor", name).is_empty() &&
+        !keys.matches("tui.input.newLine", name) {
+        menu.more = false
         return .Pending
     }
     if name == "eof" || action == "cancel" { return .Cancel }
@@ -695,6 +710,35 @@ test "settings navigation changes only the selected adjustable field outside sea
         assert menu.current() is .Some(back) && back.key == "profile"
         assert menu.handle(.Text("?"), keys, 50) is .Pending && menu.more
         assert menu.handle(.Key("escape"), keys, 50) is .Pending && !menu.more
+    }
+}
+
+test "menu search accepts slash commands without taking literal paths or pasted text" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        for kind in ["palette", "keys", "models", "options"] {
+            let menu = Menu.new([Choice.item("model", "/model"), Choice.item("other", "Other")])
+            menu.palette = kind == "palette"
+            menu.key_guide = kind == "keys"
+            menu.model_picker = kind == "models"
+            menu.more = true
+            assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.query.text.is_empty() && !menu.more
+            assert menu.handle(.Text("model"), keys, 38) is .Pending && menu.visible == [0]
+            assert menu.handle(.Key("home"), keys, 38) is .Pending && menu.query.at == 0
+            assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.query.text == "/model" && menu.query.at == 1
+            menu.restore("", "")
+            assert menu.handle(.Paste("/model"), keys, 38) is .Pending && menu.query.text == "/model"
+        }
+        let resume = Menu.new([Choice.item("one", "One"), Choice.item("two", "Two")])
+        resume.session_order = .Some(.Threaded)
+        resume.sessions = [
+            .{ id: "one", cwd: "/projects/demo", name: "one", messages: "", modified: 1 },
+            .{ id: "two", cwd: "/other", name: "two", messages: "", modified: 2 },
+        ]
+        for part in ["/", "projects", "/", "demo"] {
+            assert resume.handle(.Text(part.clone()), keys, 38) is .Pending
+        }
+        assert resume.query.text == "/projects/demo" && resume.visible == [0]
     }
 }
 

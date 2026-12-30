@@ -136,9 +136,9 @@ priv fn bubble_key(mut p: Panel, input: tui.Input, now: u64) -> Option<UserActio
 
 /// Questions keep the same cue when deferred. A routine update never
 /// competes for it, including when a later finding owns the open key.
-priv fn question_action_hint(theme: tui.Theme, subject: str, hint: str) -> str {
+priv fn question_action_hint(theme: tui.Theme, subject: str, hint: str, marked: bool = true) -> str {
     let row = tui.Rich.new()
-    row.add("? $subject", "warning", tui.BOLD)
+    if marked { row.add("? $subject", "warning", tui.BOLD) }
     row.add(hint, "accent", tui.BOLD)
     row.clipped(theme, tui.width(row.text))
 }
@@ -150,7 +150,7 @@ priv fn update_action(theme: tui.Theme, key: str, label: str, role: str) -> str 
 }
 
 pub fn Bubbles.avatar(b: Bubbles) -> Option<tui.Placement> {
-    if b.end <= b.first + 1 { return .None }
+    if b.end <= b.first + 1 || b.portrait == 0 { return .None }
     let update = if b.question is .Some(q) { q } else { b.pending.get(0) ?? return .None }
     .Some(tui.avatar_placement(update.profile, b.portrait, b.first))
 }
@@ -216,14 +216,27 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let indent = std.text.repeat(" ", b.left)
     let suffix = if question { " asks" } else if width < 28 { "" } else { " · $kind" }
     let name = tui.end_elide(update.name, width - 8 - tui.width(suffix))
-    let head = "${tui.avatar(theme, update.profile)} ${theme.paint(tone, name)}${theme.paint("muted", suffix)}"
+    let icon = tui.avatar(theme, update.profile)
+    let head = "$icon ${theme.paint(tone, name)}${theme.paint("muted", suffix)}"
     let free = width - 8 - tui.width(name) - tui.width(suffix)
     let fallback = question && keys.hint("app.agent.openUpdate").is_empty()
     let route = if !question && !status.is_empty() && tui.width(status) + 2 <= free { " $status " }
         else if fallback && free >= 19 { " Reopen /ask-user " } else if fallback && free >= 13 { " /ask-user " } else { "" }
     let aside = theme.paint(if question { "muted" } else { "dim" }, route)
     let border = if question { "warning" } else { "borderMuted" }
-    if narrow {
+    // Share the first line only when both the full sender and the full
+    // question fit. Keep the second row and its tap targets stationary.
+    let together = narrow && question && !fallback && !update.name.is_empty() && !update.text.is_empty() &&
+        tui.width(update.name) + tui.width(update.text) + 2 <= width
+    if together {
+        let spare = width - tui.width(update.name) - tui.width(update.text) - 2
+        let lead = if spare >= 4 { " $icon " } else {
+            b.portrait = 0
+            if spare > 0 { " " } else { "" }
+        }
+        let asks = if spare >= 9 { theme.paint("muted", suffix) } else { "" }
+        rows.push("$lead${theme.paint(tone, update.name)}$asks  ${theme.paint("text", update.text)}")
+    } else if narrow {
         let space = if route.is_empty() { "" } else { std.text.repeat(" ", free + 4 - tui.width(route)) }
         rows.push(" $head$space$aside")
     } else {
@@ -232,7 +245,7 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     }
     let cells = if narrow { width - 5 } else { width - 4 }
     let side = theme.paint(border, "│")
-    let lines = tui.wrap_ranges(update.text, cells)
+    let lines: Vec<tui.Span> = if together { [] } else { tui.wrap_ranges(update.text, cells) }
     if narrow && size.rows >= 15 && lines.len() == 2 && tui.width(update.text[lines[1].start..]) < cells / 3 {
         let balanced = tui.wrap_ranges(update.text, (tui.width(update.text) + 1) / 2 + 4)
         if balanced.len() == 2 { lines = move balanced }
@@ -282,8 +295,11 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
 
 /// A single local request can be resumed from the editor. Other live
 /// updates own the open key while painted, so keep the palette fallback.
-priv fn question_resume_hint(p: Panel, room: u64) -> str {
+priv fn question_resume_hint(p: Panel, room: u64, subject: str) -> str {
     let direct = if p.bubbles.pending.is_empty() { tui.line(p.keys.hint("app.agent.openUpdate", "Resume")) } else { "" }
+    if !direct.is_empty() && subject != "Question" && tui.width("$subject  $direct question ") <= room {
+        direct.push(" question")
+    }
     if tui.width(direct) > room { direct = direct.replace("Option+", "⌥") }
     if !direct.is_empty() && tui.width(direct) <= room { return direct }
     let palette = tui.line(p.keys.hint("app.palette"))
@@ -323,18 +339,18 @@ priv fn deferred_question(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool 
             p.activity_rows.agent_at(w, 0) == .Some(sender.id.clone())
     }
     let root = solo && w.live.len() == 1 && w.review == 0 && q.parent.is_empty()
-    let interrupt = if busy && (folded || root) { tui.line(p.keys.hint("app.interrupt", "interrupt")) } else { "" }
+    let interrupt = if busy && (folded || root) { p.interrupt_hint() } else { "" }
     if tui.width(interrupt) + 14 > width { return false }
     let right = width - tui.width(interrupt) - 1
-    let route = question_resume_hint(p, right - 3)
     let detail = reminder_subject(q.title)
+    let route = question_resume_hint(p, right - 3, detail)
     let review = folded && w.review == 1 && w.sole_review == q.parent
     let target = Reminder { id: q.id.clone(), row, right, review }
     let reserved = tui.width(route) + (if interrupt.is_empty() { 5 } else { 6 })
     let above = folded && reserved + std.num.min(12, tui.width(detail)) > right
     if folded {
         let sender = w.live[1 - i]
-        let report = if !review { "Open chat ›" } else if above { "1 new report" } else { "1 report to review" }
+        let report = if !review { "Open chat ›" } else if above || width < 48 { "1 new report ›" } else { "1 report to review ›" }
         let room = width - tui.width(report) - 6
         let reserve = if above { 3 + std.num.min(tui.width(detail), (room - 3) / 2) } else { 0 }
         let name = tui.end_elide(tui.line(plugins.redact(sender.title)), room - reserve)
@@ -344,19 +360,20 @@ priv fn deferred_question(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool 
             // Only the subject opens the question. The sender and report
             // retain their usual conversation target on the same row.
             let topic = tui.end_elide(detail, room - tui.width(name) - 3)
-            text.push(p.theme.paint("dim", " · "))
+            text.push(" ")
             let start = tui.width(tui.plain(text))
-            target.subject = .Some((start, start + tui.width(topic)))
-            text.push(p.theme.paint("warning", topic))
+            target.subject = .Some((start, start + 2 + tui.width(topic)))
+            text.push(question_action_hint(p.theme, topic, ""))
         }
         let gap = width - 1 - tui.width(report) - tui.width(tui.plain(text))
-        rows[0] = "$text${std.text.repeat(" ", gap)}${p.theme.paint("muted", report)}"
+        rows[0] = "$text${std.text.repeat(" ", gap)}${p.theme.paint("dim", report)}"
     }
     let label = if !above && reserved + 3 <= right {
         "${tui.end_elide(detail, right - reserved)}  "
     } else { "" }
     let hint = tui.pad(route, right - tui.width(label) - 3)
-    rows[row] = " ${question_action_hint(p.theme, label, hint)}${p.theme.paint("dim", interrupt)}"
+    let lead = if above { "   " } else { " " }
+    rows[row] = "$lead${question_action_hint(p.theme, label, hint, !above)}${p.theme.paint("dim", interrupt)}"
     p.bubbles.reminder = .Some(move target)
     folded || root
 }
@@ -365,9 +382,9 @@ test "a deferred subject is safe to shorten and keeps the adjacent report clicka
     assert reminder_subject("Refresh") == "Refresh"
     assert reminder_subject("   ") == "Question"
     assert reminder_subject("Retry after token=private") == "Question"
-    let r = Reminder { id: "request", row: 1, right: 24, review: true, subject: .Some((11, 18)) }
-    assert r.hit(.Some(0), 11) && r.hit(.Some(0), 17)
-    assert !r.hit(.Some(0), 10) && !r.hit(.Some(0), 18)
+    let r = Reminder { id: "request", row: 1, right: 24, review: true, subject: .Some((9, 18)) }
+    assert r.hit(.Some(0), 9) && r.hit(.Some(0), 11) && r.hit(.Some(0), 17)
+    assert !r.hit(.Some(0), 8) && !r.hit(.Some(0), 18)
     assert r.hit(.Some(1), 8) && !r.hit(.Some(1), 24)
     assert !r.hit(.Some(2), 13) && !r.hit(.None, 13)
 }
@@ -424,6 +441,31 @@ test "the agent update bubble wraps at terminal cells and never times out a ques
                 assert b.activate(true) is .AgentQuestion { id: "request", action: .Later }
             }
         }
+    }
+}
+
+test "a phone question shares a row with its sender only when both fit" {
+    let theme = tui.Theme.load("cosmic", .TrueColor, false)?
+    let keys = tui.Bindings.load()
+    let b = Bubbles { question: .Some(agents.Update {
+        id: "request", name: "Scout", profile: "explorer", text: "Should we share a single retry?",
+    }) }
+    for columns in [38u64, 37, 42, 47] {
+        let rows: Vec<str> = ["other work"]
+        b.render(theme, keys, .{ columns, rows: 24 }, 1, mut rows)
+        let actions = rows.len() - 1
+        if columns == 37 {
+            assert actions == 3 && tui.plain(rows[1]).contains("Scout asks")
+            assert tui.plain(rows[2]).contains("Should we share a single retry?")
+        } else {
+            assert actions == 2 && tui.plain(rows[1]).contains("Scout")
+            assert tui.plain(rows[1]).contains("Should we share a single retry?")
+        }
+        assert b.avatar().is_some() == (columns != 38)
+        assert rows.all { row => tui.width(tui.plain(row)) <= columns }
+        assert b.hit(.Some(actions - 1), columns - 2) == .Open
+        assert b.hit(.Some(actions), 4) == .Open && b.hit(.Some(actions), columns - 2) == .Dismiss
+        assert b.hit(.Some(actions + 1), 4) == .Outside
     }
 }
 

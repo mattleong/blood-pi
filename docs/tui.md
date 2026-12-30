@@ -52,7 +52,7 @@ Type `/` to browse commands. Use Tab to complete the selection. Type `@` followe
 | Ctrl+X | Copy the latest assistant message |
 | Ctrl+R | Search chat actions, commands, settings and models |
 | Alt+J | Switch between live agents in fullscreen |
-| Ctrl+O | Expand or collapse tool results |
+| Ctrl+O | Expand or collapse tool results. On the welcome screen, toggle the shortcut guide |
 | Ctrl+T | Toggle thinking block visibility |
 | Shift+Tab | Cycle thinking level |
 | Ctrl+L | Select a model |
@@ -102,6 +102,8 @@ The fullscreen viewer compares images locally. It requires **Show images** and K
 | Arrows or `H` `J` `K` `L` | Pan both versions together |
 | Esc or `q` | Close the viewer |
 
+When zoomed in, two short tracks show the visible extent of the image horizontally and vertically. The solid segment shows the part in view. Arrows indicate the directions you can still pan. Both images use the same crop.
+
 Space toggles on terminals that send only a plain space. The viewer requests key releases using the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) and restores the normal keyboard mode on exit.
 
 The viewer aligns the top left corners and pads different sizes with transparent pixels. The count compares full-resolution RGBA pixels. Nearby changes share an outline so text edits are easier to see. Local files are limited to 32 MiB each and the aligned canvas to 16,777,216 pixels. Only the active pair is decoded for comparison. Zoom and position stay fixed when switching sides.
@@ -110,7 +112,7 @@ The viewer aligns the top left corners and pads different sizes with transparent
 
 Over SSH or Mosh, bpi also sends copied text to the terminal using OSC 52. Set `PI_CLIPBOARD_OSC52=1` to request this locally. This route accepts up to 75,000 bytes of text and requires terminal support.
 
-Esc closes completion, stops an active turn or returns to the bottom of the transcript. Pressing Esc twice in the empty editor opens the session tree by default. Ctrl+C copies a fullscreen selection or clears the editor. Two presses within half a second exit. You can also press Ctrl+D on an empty editor or use `/quit`.
+In the editor, Esc closes completion, stops an active turn or returns to the bottom of the transcript. Pressing Esc twice in the empty editor opens the session tree by default. Ctrl+C copies a fullscreen selection or clears the editor. Two presses within half a second exit. You can also press Ctrl+D on an empty editor or use `/quit`.
 
 While a reply streams, Enter steers the next turn and Alt+Enter waits for the agent to finish its tool calls. A queued skill or template uses its contents at the time you submitted it. Alt+Up puts the queue back in the editor. A prompt entered during manual compaction starts once compaction finishes.
 
@@ -118,13 +120,13 @@ You can open `/tree` and search while the current response continues. The agent 
 
 Run a shell command with `!command`. Its output streams alongside a pending reply and enters the transcript after that turn. Use `!!command` to keep the command and its output out of later model requests. Both forms are recorded in saved sessions. The terminal shows the last 20 screen lines as the command runs. Ctrl+O expands earlier output, including commands waiting for an assistant reply to finish. If the result exceeds the context limit, look for the full output path below it.
 
-Escape interrupts a streaming model response first. If the command is still running, press Escape again to stop it. While only a shell is running, Escape cancels it directly. The hints use your configured interrupt and expansion keys.
+From the editor, Escape interrupts a streaming model response first. If the command is still running, press Escape again to stop it. While only a shell is running, Escape cancels it directly. The hints use your configured interrupt and expansion keys.
 
 ## Find an action
 
-In fullscreen, press Ctrl+R or click `›` on the first line of the composer. With quiet startup, you can also click the palette hint in the empty composer. It disappears when you start typing. In an agent conversation, this opens actions for that chat. Search the transcript, copy or quote lines, browse messages, jump to a visible item or expand tool output. The menu only offers actions that apply to the current chat. Esc dismisses the menu and preserves the draft and cursor.
+In fullscreen, press Ctrl+R or click `›` on the first line of the composer. With quiet startup, you can also click the **actions** hint in the empty composer. It disappears when you start typing. In an agent conversation, this opens actions for that chat. Search the transcript, copy or quote lines, browse messages, jump to a visible item or expand tool output. The menu only offers actions that apply to the current chat. Esc dismisses the menu and preserves the draft and cursor.
 
-To look up a key, open `/hotkeys` or search for `keys` in Ctrl+R. In fullscreen, type an action or chord to filter the guide. Try `/hotkeys quote` or `/hotkeys ctrl+r`. An arrow between shortcuts means to press them in sequence. You can search for `Alt+N then v` or `Option+N → v` with the default bindings. Tab and Shift+Tab move between sections with an empty search. The selected row shows alternate bindings or how to reach the right mode. Enter and Esc leave the guide without running an action. If you came from the palette, your search is still there. Esc again returns to the draft. Use `/hotkeys --text` for a reference in the transcript. Regular mode always uses the text version.
+To look up a key, press Ctrl+R and type `keys`, then Enter. You can also open `/hotkeys` directly. In fullscreen, type an action or chord to filter the guide. Try `/hotkeys quote` or `/hotkeys ctrl+r`. An arrow between shortcuts means to press them in sequence. You can search for `Alt+N then v` or `Option+N → v` with the default bindings. Tab and Shift+Tab move between sections with an empty search. The selected row shows alternate bindings or how to reach the right mode. Enter and Esc leave the guide without running an action. If you came from the palette, your search is still there. Esc again returns to the draft. Use `/hotkeys --text` for a reference in the transcript. Regular mode always uses the text version.
 
 When the field says **Type to search**, type to filter immediately. On a list with **/ search**, press `/` first. Use ↑ and ↓ to move, and Page Up or Page Down to move by the visible list height. Home and End move to the first and last item when the filter is empty. Use Ctrl+Home and Ctrl+End while editing a filter. Enter chooses the highlighted item. The Esc hint names what you will return to or what will be cleared. See `/hotkeys` for remapped keys.
 
@@ -157,7 +159,7 @@ Type `/settings` to browse, or include a search such as `/settings max depth`. T
 
 In fullscreen chat or a subagent conversation, press Alt+N (`app.navigation`) to enter Normal mode. Press **`i` to resume typing** at the same cursor position from Normal, Visual, Jump, a preview or the read-only file viewer. While you edit or search, letters such as `i`, `j` and `k` type normally.
 
-Press `?` to see more controls. Esc closes the guide first, then steps back one level at a time. From the reader it returns to the preview, then the labels, then the draft or Normal mode. Use `q` in the reader to go directly to the labels. **While a turn is running, Esc in Normal mode with the guide closed interrupts the turn by default.** Use `i` to resume typing while it runs.
+Press `?` to see more controls. Esc closes the guide first, then steps back one level at a time. From the reader it returns to the preview, then the labels, then the draft or Normal mode. Use `q` in the reader to go directly to the labels. Esc in Normal mode always returns to the draft, even during streaming. To stop a running turn from the reader, press `i` then Esc. A separately bound interrupt key such as Ctrl+G still works in Normal mode.
 
 From the primary chat, press Ctrl+R and search for `/hotkeys` to look up shortcuts or `/subagents` to view agents. Press Enter to open the result without replacing your draft. With live agents in Cosmic, `a` opens the switcher directly from Normal mode.
 
@@ -178,13 +180,13 @@ From the primary chat, press Ctrl+R and search for `/hotkeys` to look up shortcu
 | `[e` / `]e` | Jump to the previous / next active error in the primary conversation |
 | `/` | Find in the transcript. Esc closes search first |
 | `i` or `q` | Return to editing |
-| Esc | Close the guide, interrupt a running turn or return to editing when idle |
+| Esc | Close the guide or return to editing without stopping an active turn |
 
 **Jump to an item.** Press `s` and type the one or two letters shown. A tool toggles in place. An agent opens its conversation. A path or link shows its destination. Press `y` to copy the reference, Backspace to reset a partial label or Esc to go back. The control row shows where you started and where Esc leads. Press `?` for additional keys. Labels stay tied to their original targets through streaming updates. Press Esc then `s` for a fresh set.
 
 For a source preview, Enter opens a read-only snapshot at the referenced line. Long lines wrap by default. A `↳` in the gutter marks a continuation. Press `w` to toggle wrapping. Scroll by display row with `j`/`k` or the mouse wheel, use the page keys or jump with `gg`/`G`. Pan with `h`/`l`. Press `0` to return to the left edge and restore your wrap setting. The reader shares the [hover preview](#inspect-a-hover-preview) file restrictions and limits each line to 512 bytes. Links open in the browser only when you press Enter with **Enter open** visible. The destination must fit in the preview and pass the URL checks.
 
-**Select and ask.** Press `v` on a focused tool or on the current page. Extend the selection with `j`/`k`, half-page or page keys, or `gg`/`G`. Press `y` to copy, or Enter to insert a Markdown quote at the draft cursor for review. The quote is one undoable edit and works in a subagent reply too. Esc cancels the selection. **Draft › Select** takes you back to editing and **Normal › Select** takes you back to reading. If the selected text changes during streaming or reflow, press `v` to reselect it.
+**Select and ask.** Press `v` on a focused tool or on the current page. Extend the selection with `j`/`k`, half-page or page keys, or `gg`/`G`. Press `y` to copy, or Enter to insert a Markdown quote at the draft cursor for review. The quote is one undoable edit and works in a subagent reply too. Esc cancels the selection. The right side of the controls shows whether Esc returns to editing or Normal mode. Press `i` to resume typing from either route. In the draft, `↳` marks a wrapped quotation. The arrow stays out of the message. If the selected text changes during streaming or reflow, press `v` to reselect it.
 
 In the command palette and searchable lists, Alt+N switches between typing and navigation without clearing the filter. In navigation, use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `i` to edit the filter, Enter to select and `q` to go back. In Settings, `/` starts a fresh filter and `h` and `l` adjust values where indicated. In other lists, `l` selects and `h` goes back. A confirmation still requires the confirm key. In the tree and session picker, leave navigation before using editing shortcuts such as Ctrl+D to delete a session.
 

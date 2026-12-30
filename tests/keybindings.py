@@ -25,6 +25,24 @@ class Keybindings(Harness):
             tty.wait("Done ✓")
         self.assertEqual(self.requests[0][-1]["messages"][-1]["content"][0]["text"], "Zalpha")
 
+    def test_vim_picker_search_respects_a_remapped_slash(self):
+        self.path.write_text(json.dumps({"tui.select.down": ["down", "/"]}))
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("/settings\r")
+            tty.wait("i search")
+            tty.wait("› Auto-compact")
+            tty.send("/")
+            tty.wait("› Subagent profiles")
+            tty.send("i")
+            tty.wait("▏ Type to search settings")
+            tty.send("theme")
+            tty.wait("/ theme▏")
+            tty.send("\x1b[27u")
+            tty.wait("› Subagent profiles")
+            tty.send("q")
+            tty.wait_editor(24)
+        self.assertFalse(self.requests)
+
     def test_picker_help_tracks_the_resolved_binding_and_filter_mode(self):
         self.path.write_text(json.dumps({"app.menu.help": "ctrl+y", "app.navigation": "ctrl+q"}))
         with self.terminal("--no-session", columns=104, rows=28) as tty:
@@ -64,7 +82,12 @@ class Keybindings(Harness):
         self.path.write_text(json.dumps({"expandTools": "ctrl+y", "app.tools.expand": "ctrl+e",
                                         "toggleThinking": "ctrl+h", "unrelated": "alt+d"}))
         with self.terminal("--no-session", columns=120, rows=100) as tty:
-            tty.wait("Ctrl+E shortcuts")
+            tty.wait("Ctrl+R  Find actions and shortcuts")
+            tty.send("\x05")
+            tty.wait("hide this guide")
+            tty.wait("Ctrl+E")
+            tty.send("\x05")
+            tty.wait("Ctrl+R  Find actions and shortcuts")
             tty.send("/hotkeys\r")
             tty.wait("Ctrl+E")
             tty.wait("Select model")

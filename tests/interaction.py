@@ -271,7 +271,7 @@ class Interaction(Harness):
     def test_quiet_start_palette_hint_uses_only_its_painted_cells_and_vanishes_on_input(self):
         self.settings({"quietStartup": True, "editorPaddingX": 0})
         (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w"}))
-        hint = "Ctrl+W palette"
+        hint = "Ctrl+W actions"
         for columns, rows in ((38, 24), (104, 28)):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows, ready=hint) as tty:
                 y = row_of(tty, hint)
@@ -298,7 +298,7 @@ class Interaction(Harness):
                 self.assertNotIn(hint.encode(), terminal.CONTROL.sub(b"", tty.log[tty.start:]))
         (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": []}))
         with self.terminal("--no-session", ready="demo") as tty:
-            self.assertNotIn(b"palette", terminal.CONTROL.sub(b"", tty.log))
+            self.assertNotIn(b"actions", terminal.CONTROL.sub(b"", tty.log))
 
     def test_layout_hit_targets_follow_the_editor_and_provider(self):
         folder = self.agent / "extensions"

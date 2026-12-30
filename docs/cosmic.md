@@ -29,7 +29,7 @@ Each profile has a stable two-cell avatar in the sidebar, live activity, updates
 
 The live rows above your draft show what each agent is doing. **Responding** means the agent is streaming text. Press Alt+J (Option+J on macOS) or click the **Agents** shortcut to switch between live agents. You can also choose **Switch agents** in the command palette or press `a` in Normal mode. Rebind the direct shortcut with `app.agent.switcher`. Existing bindings take priority if there is a conflict.
 
-In the quick switcher, move with `j`/`k`, the arrow keys or the wheel. Press Enter or click a row to chat. Press `1` or click **1 Agents** to preview the selected agent in the full list. Esc returns to the switcher while the selected assignment is still live. Esc, `a` or `q` closes the switcher. Press `i` to return to editing your main draft.
+In the quick switcher, move with `j`/`k`, the arrow keys or the wheel. Press Enter or click a row to chat. Press `1` or click **1 Agents** to preview the selected agent in the full list. Esc returns to the switcher while the selected assignment is still live. The switcher shows where Esc returns you. **Esc edit** restores your draft and **Esc Normal** returns to Normal mode, including when you opened the switcher through Ctrl+R. You can also close the switcher with `a` or `q`. Press `i` to return to editing your main draft.
 
 Each row pairs an agent’s name with its current activity. A **Task** row shows the latest output of a background process. On wider screens, an agent using a different model or provider shows its route when space permits. The switcher adds roles when both the name and status fit. On wide terminals it also shows the model, elapsed time and a trace of model and tool events. Each cell represents one second, up to eight seconds, with the latest at the right. A dot means a quiet second.
 
@@ -43,7 +43,7 @@ In fullscreen, click the reminder or press the displayed **Resume** shortcut (Al
 
 In either list, Enter opens the selected agent’s chat. Press `l` for the assignment and details or `m` for a quick note that returns to the list after sending. For a temporary look at All work from Agents, the earlier `A` shortcut still returns to Agents on Esc.
 
-**Edit/write off** disables those two tools. Shell and MCP tools can still change files when enabled. **Edit/write allowed** means the role permits those tools. Only enabled tools are available. Check the access note above the agent’s composer before sending a request.
+**Edit/write tools off** disables those two tools. Enabled shell or MCP tools can still change files. On phones, look for **edit/write off** beside the project name and the warning directly above it. **Edit/write allowed** means the role permits those tools. Only enabled tools are available. Check the access note above the agent’s composer before sending a request.
 
 | Key | In the dashboard |
 |---|---|
@@ -117,7 +117,7 @@ Try `/parallel-review src/agent` for a targeted review, `/gather-context <task>`
 
 `agent_start` accepts a batch. Each entry supplies a task and profile. The five profiles are `explorer`, `planner`, `reviewer`, `oracle` and `worker`. A worker can write. Give a reader a focused task using fresh context, or choose `fork` to carry over the current branch. `auto` lets the profile policy decide. A start receipt acknowledges admission. Use `agent_await` with run IDs for completion and `agent_read` with agent IDs for inspection. `agent_send` sends a message. `agent_lifecycle` interrupts a run or stops a family.
 
-A read-only role cannot use the `edit` and `write` tools. Its conversation shows **edit/write off**. A launch note lists any withheld tools and explains when the role already shares the checkout. A request for a private worktree needs a writer. The inspector displays the agent’s access alongside the assignment. Allowed shell commands and MCP tools can still modify files, even for a read-only role. To limit an agent to inspection, restrict its role’s `tools.allow` list and review any MCP tools you include.
+A read-only role cannot use the `edit` and `write` tools. Its conversation identifies the blocked tools beside the composer. A launch note lists any withheld tools and explains when the role already shares the checkout. A request for a private worktree needs a writer. The inspector displays the agent’s access alongside the assignment. Allowed shell commands and MCP tools can still modify files, even for a read-only role. To limit an agent to inspection, restrict its role’s `tools.allow` list and review any MCP tools you include.
 
 Subagents run as Blood tasks within the session. The child’s usage card includes a turn after its tools finish. The session records charges when the provider responds. An empty answer, an output limit, or a provider error leaves the assignment failed. `agent_read` can show partial output. Check existing changes before explicitly asking the agent to continue, since it may already have written files. There’s no automatic retry on the next profile candidate after a task was issued.
 

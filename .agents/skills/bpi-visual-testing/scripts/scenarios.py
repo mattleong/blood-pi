@@ -464,9 +464,9 @@ def run_scenario(t, h):
         t.send("\x12")
         t.wait("Command palette")
         send_line(t, "quote lines")
-        t.snap("select", "Draft › Select" if t.cols >= 37 else "VISUAL")
+        t.snap("select", "SELECT" if t.cols >= 37 else "VISUAL")
         t.key("escape")
-        t.wait("Draft › Select" if t.cols >= 37 else "VISUAL", absent=True)
+        t.wait("SELECT" if t.cols >= 37 else "VISUAL", absent=True)
         t.wait("NORMAL", absent=True)
         t.send("\x1bn")
         t.wait("NORMAL")
@@ -474,7 +474,7 @@ def run_scenario(t, h):
         t.wait("In this chat")
         t.snap("reading", "Copy or quote lines")
         send_line(t, "quote lines")
-        t.snap("reader", "Normal › Select" if t.cols >= 37 else "VISUAL")
+        t.snap("reader", "SELECT" if t.cols >= 37 else "VISUAL")
         t.key("escape")
         t.wait("NORMAL")
         t.send("i")
@@ -506,11 +506,12 @@ def run_scenario(t, h):
         t.wait("1 to review")
         h.confirm_policy = True
         send_line(t, "Confirm the retry policy.")
-        t.wait("Scout asks")
+        t.wait("Option+O Answer")
         t.send("\x1b[200~Cover the race.\nKeep both calls.\nAdd a timeout.\x1b[201~")
-        t.snap("question", "timeout.", pictures=None)
+        # At 38 cells the full sender and question use the portrait cells.
+        t.snap("question", "timeout.", pictures=0 if t.cols == 38 else None)
         t.send("\x1bx")
-        t.wait("Scout asks", absent=True)
+        t.wait("Option+O Answer", absent=True)
         # The question closes before the activity tree receives its status.
         # Capture a settled, actionable reminder on either target grid.
         t.wait("Option+O Resume")
@@ -525,9 +526,9 @@ def run_scenario(t, h):
         t.wait("Scout · Finding", absent=True)
         h.scripts = [("ask_user", request(question(title="Refresh", prompt="Should we share a single retry?"), askedBy="Scout"))]
         send_line(t, "Confirm the retry policy.")
-        t.wait("Scout asks")
+        t.wait("Option+O Answer")
         t.send(DRAFT)
-        t.snap("question", "timeout.", pictures=None)
+        t.snap("question", "timeout.", pictures=0 if t.cols == 38 else None)
         return
     if t.scenario == "compare":
         before = t.snap("original", "immediately")
@@ -577,7 +578,7 @@ def run_scenario(t, h):
         t.send("q")
         t.wait("Type label")
         t.send("qvkkk")
-        t.snap("visual", "Normal › Select" if t.cols >= 37 else "VISUAL")
+        t.snap("visual", "SELECT" if t.cols >= 37 else "VISUAL")
         t.key("enter")
         t.snap("quote", "> - 500")
         return

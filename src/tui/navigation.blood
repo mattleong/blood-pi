@@ -12,11 +12,9 @@ pub struct Browse {
 @derive(Copy, Eq)
 pub enum ReaderSurface { Chat, ChatWithAgents, Agent, QuickNote }
 
-/// A selection or jump can start in either the draft or the reader.
-/// Keep the origin on the left and the actual return key on the right.
-/// Narrow callers put the controls in the next row.
+/// Name the active tool once. Esc retraces the last step, and i gets
+/// back to the draft from any depth. Give editing a stable right edge.
 priv struct ReaderPath {
-    origin: str,
     action: str,
     exit: str,
     controls: str = "",
@@ -24,18 +22,21 @@ priv struct ReaderPath {
 }
 
 priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath) -> str {
-    let title = theme.paint("accent", "$BOLD${path.action}\x1b[22m")
-    let left = " ${theme.paint("muted", path.origin)} ${theme.paint("dim", "›")} $title"
+    let left = " ${theme.paint("accent", "$BOLD${path.action}\x1b[22m")}"
     let toggle = if path.more { "? less" } else { "? more" }
-    let right = "${theme.shortcuts(toggle, 6)}   ${theme.shortcuts(path.exit, columns)}"
+    let gap = if columns >= 64 { "   " } else { "  " }
+    let back = if path.exit is "Esc edit" | "i edit" { theme.shortcuts(path.exit, columns) }
+        else { "${theme.shortcuts(path.exit, columns)}$gap${theme.shortcuts("i edit", 6)}" }
+    let right = "${theme.shortcuts(toggle, 6)}$gap$back"
     let used = width(plain(left)) + width(plain(right))
     if used + 1 > columns {
-        return theme.mode_hints(path.action, columns, path.exit, "")
+        return mode_row(theme, columns, .{ mode: path.action.clone(), primary: path.controls.clone(), exit: path.exit.clone(), middle: toggle })
     }
     let room = columns - used
-    if !path.controls.is_empty() && width(path.controls) + 6 <= room {
-        left.push("   ${theme.shortcuts(path.controls, room)}")
-        room -= 3 + width(path.controls)
+    if !path.controls.is_empty() && width(path.controls) + 2 <= room {
+        let pad = if columns >= 64 { gap.clone() } else { " " }
+        left.push("$pad${theme.shortcuts(path.controls, room)}")
+        room -= pad.len() + width(path.controls)
     }
     "$left${std.text.repeat(" ", std.num.max(1, room - 1))}$right"
 }
@@ -88,31 +89,30 @@ priv fn normal_strip(theme: Theme, size: Size, first: str, choices: Vec<str>, mo
     let toggle = if more { "? less" } else { "? more" }
     let exit = if more { "Esc back" } else { "i edit" }
     let body = std.text.join(choices, " · ")
-    if cells >= 64 && width(first) + width(body) + width(exit) + width(toggle) + 17 <= cells {
-        return [mode_row(theme, cells, .{ mode: "NORMAL", primary: first.clone(), exit, middle: toggle, extra: body })]
+    if cells >= 37 && size.rows >= 9 && !more {
+        let all = if body.is_empty() { first.clone() } else { "$first · $body" }
+        let inline = width(all) + 30 <= cells
+        let header = reader_path(theme, cells, .{
+            action: "NORMAL", exit: "i edit", controls: if inline { move all } else { first.clone() },
+        })
+        let rows: Vec<str> = [move header]
+        if !inline && width(body) + 8 <= cells {
+            guide_group(mut rows, theme, cells, "", body, true)
+        } else if !inline {
+            // A long remap must not push a third row over the draft.
+            let row = theme.shortcuts(body, cells - 9)
+            if !row.is_empty() { rows.push("        $row") }
+        }
+        return rows
     }
     let primary = if cells < 36 && !more { "? more" } else { first.clone() }
     let middle = if primary == toggle { "" } else { toggle.clone() }
     let rows: Vec<str> = [mode_row(theme, cells, .{ mode: "NORMAL", primary: primary.clone(), exit, middle })]
     if size.rows < 9 || cells < 8 { return rows }
-    if cells < 37 {
-        let commands = if cells < 23 && !more { "? more · $first · $body" }
-            else if primary == first { body.clone() } else { "$first · $body" }
-        let row = theme.shortcuts(commands, cells - 1)
-        if !row.is_empty() { rows.push(" $row") }
-        return rows
-    }
-    // Leave longer chords to the expanded guide. Never break a key or
-    // hide the composer behind a third row.
-    let line: Vec<str> = []
-    let used = 8u64
-    for choice in choices {
-        let length = width(choice) + if line.is_empty() { 0 } else { 2 }
-        if used + length > cells { continue }
-        line.push(choice.clone())
-        used += length
-    }
-    guide_group(mut rows, theme, cells, "", std.text.join(line, " · "), true)
+    let commands = if cells < 23 && !more { "? more · $first · $body" }
+        else if primary == first { body.clone() } else { "$first · $body" }
+    let row = theme.shortcuts(commands, cells - 1)
+    if !row.is_empty() { rows.push(" $row") }
     rows
 }
 
@@ -157,7 +157,13 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
         else if search { choices.push("/ find") }
         return normal_strip(theme, size, if b.tool.is_some() { "Enter toggle" } else { "j/k scroll" }, choices, false)
     }
-    let rows: Vec<str> = [mode_row(theme, columns, .{ mode: "NORMAL", primary: "j/k scroll", exit: "Esc back", middle: "? less", extra: "i edit" })]
+    let head = if columns >= 37 {
+        reader_path(theme, columns, .{ action: "NORMAL", controls: if columns < 45 { "j/k" } else { "j/k scroll" },
+            exit: "Esc back", more: true })
+    } else {
+        mode_row(theme, columns, .{ mode: "NORMAL", primary: "j/k scroll", exit: "Esc back", middle: "? less", extra: "i edit" })
+    }
+    let rows: Vec<str> = [move head]
     let text: Vec<str> = []
     if select { text.push(if compare && room < 33 { "v select" } else { "v select/quote" }) }
     if jump { text.push(if room < 40 { "s jump" } else { "s jump labels" }) }
@@ -441,7 +447,8 @@ test "normal mode hints fit, respect remaps and never advertise unavailable cont
     chat.layout(theme, size.columns)
     b.more = false
     let inline = b.hints(theme, size, chat, keys)
-    assert plain(inline[0]) == " NORMAL j/k scroll  ? more   i edit"
+    let head = plain(inline[0])
+    assert head.starts_with(" NORMAL") && head.contains("j/k scroll") && head.contains("? more") && head.ends_with("i edit")
     assert plain(inline[1]).trim() == "v select        Ctrl+R actions"
     let live = plain(std.text.join(b.hints(theme, size, chat, keys, .ChatWithAgents), "\n"))
     for action in ["a agents", "Ctrl+R actions", "i edit"] { assert live.contains(action) }
