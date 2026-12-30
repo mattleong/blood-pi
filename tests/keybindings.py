@@ -279,7 +279,7 @@ class Keybindings(Harness):
         with self.terminal("--no-session", rows=40) as tty:
             tty.send("/model\r")
             tty.wait("Ctrl+Y set default")
-            tty.wait("Ctrl+T select")
+            tty.wait("Ctrl+T use now")
             tty.send("\x13demo-alpha")
             tty.wait("demo-alpha")
             tty.send("\x19")

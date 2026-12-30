@@ -37,7 +37,7 @@ class AgentBubbles(Tree):
             tty.send("\x1bo")
             tty.wait("Scout › ")
             tty.wait("Enter resume")
-            tty.send(click(5, 2))
+            tty.send(click(101, row_of(tty, "Esc chat")))
             tty.wait("main draft")
             tty.send("\x15")
 
@@ -73,7 +73,7 @@ class AgentBubbles(Tree):
                 self.assertNotIn("Scout · Thinking".encode(), screen)
                 self.assertIn(b"+J ", screen)
             tty.send(click(98, row_of(tty, "Scout · Finding")))
-            tty.wait("Quick switch")
+            tty.wait("Switch agents")
             tty.send("\x1b")
             tty.wait("Scout · Finding")
             self.release.set()
@@ -158,15 +158,14 @@ class AgentBubbles(Tree):
             tty.wait("Keep this!")
             tty.send(click(34, row_of(tty, "Later", history=True)))
             tty.wait("+O Resume")
-            report = row_of(tty, "1 report ›")
+            report = row_of(tty, "Report ready ›")
             resume = row_of(tty, "+O Resume")
             self.assertEqual(report, row_of(tty, "Esc interrupt"))
             self.assertEqual(resume, row_of(tty, "? Refresh · Scout"))
-            self.assertEqual(report, row_of(tty, "Waiting"))
             self.assertEqual(resume, report + 1)
-            # Both the waiting status and interrupt shortcut are inert.
-            # The name inside the decision opens the form, not the report.
-            tty.send(click(17, report) + click(30, report) + click(15, resume))
+            # Both the blank gap and interrupt shortcut are inert. The
+            # sender inside the decision opens the form, not the report.
+            tty.send(click(19, report) + click(30, report) + click(15, resume))
             tty.wait("? Refresh · Scout asks")
             tty.wait("Preview only  Main branch")
             tty.wait("Draft held")
@@ -177,10 +176,10 @@ class AgentBubbles(Tree):
             # the whole draft. Wait for its newly sized row instead.
             tty.wait("│    Keep this!".ljust(38) + "│")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
-            for label in ("? Refresh · Scout", "1 report ›", "+O Resume",
-                          "Esc interrupt", "Waiting", "First line", "Second line"):
+            for label in ("? Refresh · Scout", "Report ready ›", "+O Resume",
+                          "Esc interrupt", "First line", "Second line"):
                 self.assertIn(label, screen)
-            for label in ("ask user Refresh", "Waiting for input", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review", "+O Resume question"):
+            for label in ("ask user Refresh", "Waiting", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review", "+O Resume question"):
                 self.assertNotIn(label, screen)
             tty.send("\x1bn")
             tty.wait("ask user Refresh")
@@ -199,13 +198,13 @@ class AgentBubbles(Tree):
             tty.wait("+O Resume")
             tty.wait("Keep this!")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
-            self.assertIn("1 report to review ›".encode(), screen)
+            self.assertIn("Report ready ›".encode(), screen)
             self.assertIn(b"+O Resume", screen)
             self.assertNotIn(b"+O Resume question", screen)
             self.assertIn("? Refresh · Scout  ".encode(), screen)
-            self.assertEqual(row_of(tty, "Waiting for you"), row_of(tty, "Esc interrupt"))
-            self.assertEqual(row_of(tty, "1 report to review ›"), row_of(tty, "Esc interrupt"))
-            self.assertNotEqual(row_of(tty, "Waiting for you"), row_of(tty, "? Refresh"))
+            self.assertNotIn(b"Waiting", screen)
+            self.assertEqual(row_of(tty, "Report ready ›"), row_of(tty, "Esc interrupt"))
+            self.assertNotEqual(row_of(tty, "Report ready ›"), row_of(tty, "? Refresh"))
             self.assertEqual(row_of(tty, "? Refresh"), row_of(tty, "+O Resume"))
             self.assertNotIn(b"1 new report", screen)
             self.assertNotIn(b"1 to review", screen)
@@ -364,7 +363,7 @@ class AgentBubbles(Tree):
             tty.wait("Release is ready.")
             tty.send("\x1bo")
             tty.wait("Pilot › ")
-            tty.send(click(5, 2))
+            tty.send(click(101, row_of(tty, "Esc chat")))
             tty.wait("main draft")
             tty.send("\x15")
 
@@ -393,7 +392,7 @@ class AgentBubbles(Tree):
             tty.send("\x1bx")
             tty.wait("+O Resume")
             tty.wait("2 to review")
-            self.assertNotIn(b"1 report to review", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            self.assertNotIn(b"Report ready", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1bn")
             tty.wait("ask user Branch")
             tty.send("i/ask-user\r")

@@ -32,7 +32,7 @@ class BrowseActions(Harness):
             with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("drft\x1b[D\x1b[D\x1bn")
-                tty.wait("v select lines")
+                tty.wait_frame("v select")
                 before = interaction.label_cell(tty, "? more", history=True)
                 tty.wait("Esc draft")
                 tty.wait("i edit")
@@ -48,22 +48,58 @@ class BrowseActions(Harness):
                 tap(tty, "/ find text", history=True, offset=9)
                 tty.wait("Find in transcript")
                 tap(tty, "Esc browse")
-                tty.wait("v select lines")
-                tap(tty, "v select lines", history=True, offset=12)
+                tty.wait_frame("v select")
+                tap(tty, "v select", history=True, offset=7)
                 tty.wait("Enter quote line")
                 tap(tty, "? more", history=True)
-                tty.wait("Ctrl+B page up")
-                tty.wait("Ctrl+F page down")
-                tty.wait("y copy")
+                tty.wait_frame("Esc close help")
+                if columns == 38:
+                    self.assertIn("Ctrl+B/F page", tty.painted_rows())
+                    self.assertIn("Ctrl+U/D half", tty.painted_rows())
+                else:
+                    self.assertIn("Ctrl+B page up", tty.painted_rows())
+                    self.assertIn("Ctrl+F page down", tty.painted_rows())
+                self.assertIn("y copy", tty.painted_rows())
                 tap(tty, "k extend up", offset=8)
                 tty.wait("Enter quote 2 lines")
                 tap(tty, "Esc close help", history=True, offset=12)
-                tty.wait("? more")
-                tty.wait("y copy")
+                tty.wait_frame("? more")
+                self.assertIn("y copy", tty.painted_rows())
                 tap(tty, "i edit", history=True)
                 tty.send("a")
                 tty.wait("draft")
                 tty.send("\x03")
+        self.assertFalse(self.requests)
+
+    def test_selection_returns_to_its_caller_and_edit_keeps_the_caret(self):
+        log = fixture(self, [("read", {"path": "probe.txt"}, "probe body")])
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("prbe!\x1b[D\x1b[D\x1b[D\x12")
+                tty.wait("Command palette")
+                tty.send("quote lines")
+                tty.wait("Copy or quote lines")
+                tty.send("\r")
+                tty.wait_frame("Esc draft")
+                self.assertIn("Enter quote line", tty.painted_rows())
+                tap(tty, "Esc draft", history=True, offset=7)
+                tty.send("o")
+                tty.wait("probe!")
+                tty.send("\x1bnv")
+                tty.wait_frame("Esc browse")
+                if columns == 38:
+                    self.assertIn("i edit draft", tty.painted_rows())
+                    self.assertEqual(interaction.row_of(tty, "Enter quote line", history=True),
+                                     interaction.row_of(tty, "y copy", history=True))
+                tap(tty, "Esc browse", history=True, offset=7)
+                tty.wait_frame("BROWSE")
+                tap(tty, "v select", history=True)
+                tty.wait_frame("SELECT")
+                tap(tty, "i edit", history=True, offset=10 if columns == 38 else 4)
+                tty.send("x")
+                tty.wait("proxbe!")
+                tty.send("\x15\x0b")
         self.assertFalse(self.requests)
 
     def test_transcript_search_actions_do_not_cover_the_result_or_consume_a_draft(self):
@@ -190,7 +226,7 @@ class BrowseActions(Harness):
                 tty.send("\r")
                 tap(tty, "? more", history=True, offset=-1)
                 tap(tty, "? more", history=True)
-                tty.wait("J next tool")
+                tty.wait("J/K tools" if columns == 38 else "J next tool")
                 self.assertNotIn(b"beta details", tty.log)
                 tap(tty, "Esc close help")
                 tty.wait("? more")
@@ -212,20 +248,25 @@ class BrowseActions(Harness):
                 badge = re.search(r"a(?:[↓↑]| probe\.py:2)", painted)
                 self.assertIsNotNone(badge, painted)
                 tap(tty, badge.group(), history=True, offset=0)
-                tty.wait("READ")
-                tty.wait("second = 1")
-                tty.wait("Esc browse")
+                tty.wait_frame("READ")
+                self.assertIn("second = 1", tty.painted_rows())
+                self.assertIn("Esc browse", tty.painted_rows())
                 self.assertNotIn(b"Enter view", tty.log[tty.start:])
                 tap(tty, "? more", history=True)
-                for label in ("Source", "s labels", "h/l pan", "0 left edge", "gg first", "G last",
-                              "w toggle wrap", "Ctrl+U half up", "Ctrl+D half down", "Ctrl+B page up",
-                              "Ctrl+F page down", "y copy path", "Esc close help"):
-                    tty.wait(label)
+                tty.wait_frame("Esc close help")
+                travel = ("0 edge", "Ctrl+U/D half", "Ctrl+B/F page") if columns == 38 else (
+                    "0 left edge", "Ctrl+U half up", "Ctrl+D half down", "Ctrl+B page up", "Ctrl+F page down")
+                for label in ("Source", "s labels", "h/l pan", "gg first", "G last",
+                              "w toggle wrap", "y copy path", *travel):
+                    self.assertIn(label, tty.painted_rows())
+                if columns == 38:
+                    self.assertLessEqual(interaction.row_of(tty, "? less", history=True) -
+                                         interaction.row_of(tty, "Source", history=True), 5)
                 tap(tty, "s labels", history=True, offset=6)
                 tty.wait("Type label or tap")
                 tap(tty, badge.group(), history=True, offset=0)
                 tty.wait("READ")
-                tap(tty, "Esc browse", offset=8)
+                tap(tty, "Esc browse", history=True, offset=8)
                 tty.wait("BROWSE")
                 tap(tty, "Esc draft", offset=6)
                 tty.send(" safely")
@@ -247,9 +288,15 @@ class BrowseActions(Harness):
                 tty.wait("marker_100")
                 tap(tty, "gg first", history=True, offset=5)
                 tty.wait("marker_001")
-                tap(tty, "Ctrl+F page down", history=True, offset=12)
+                if columns == 38:
+                    tap(tty, "Ctrl+B/F page", history=True, offset=7)
+                else:
+                    tap(tty, "Ctrl+F page down", history=True, offset=12)
                 tty.wait("marker_020")
-                tap(tty, "Ctrl+B page up", history=True, offset=9)
+                if columns == 38:
+                    tap(tty, "Ctrl+B/F page", history=True, offset=5)
+                else:
+                    tap(tty, "Ctrl+B page up", history=True, offset=9)
                 tty.wait("marker_001")
                 tap(tty, "Esc close help", history=True)
                 tty.wait("? more")

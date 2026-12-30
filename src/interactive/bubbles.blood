@@ -28,6 +28,13 @@ priv fn Reminder.on_interrupt(r: Reminder, row: Option<u64>, x: u64) -> bool {
     row == .Some(y) && x >= left
 }
 
+/// A report preview must never invite a click over its neighboring
+/// question, the interrupt shortcut or the empty gap between controls.
+priv fn reminder_cell(b: Bubbles, row: u64, x: u64) -> bool {
+    let r = b.reminder ?? return false
+    r.hit(.Some(row), x) || r.on_interrupt(.Some(row), x)
+}
+
 priv struct UpdateStatus { label: str = "", live: bool = false, review: bool = false, switcher: str = "" }
 
 /// A modal or a question can interrupt an update. Only visible, unhovered
@@ -471,43 +478,29 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
     let detail = reminder_subject(q.title)
     let topic_cells = std.num.min(12, tui.width(detail))
     let review = folded && w.review == 1 && w.sole_review == q.parent
-    let report = if !review { "Open chat ›" } else if width < 48 { "1 report ›" } else { "1 report to review ›" }
     let route = question_resume_hint(p, width - 4)
     let question_cells = tui.width(route) + topic_cells + 7
     let context = if stop_key.is_empty() { "Waiting for you" } else { "Waiting for you   $stop_key" }
-    let aside = holding && width >= question_cells &&
-        width >= tui.width(context) + (if folded { tui.width(report) + 14 } else { question_cells })
-    // Keep the same owner and public title together in the dock, palette
-    // and form. The report retains its avatar and separate conversation tap.
+    // An earlier report is complete. Show the decision itself as the
+    // reason for this wait, never a waiting status beside the report.
+    // A standalone request has no sender row to carry the interrupt key.
+    let aside = root && holding && width >= tui.width(context) + question_cells
+    let stacked = root && holding && !aside && size.rows >= 22 &&
+        width >= question_cells && width >= tui.width(context) + 2
     let identity = reminder_identity(w, q, detail)
     let named = identity != detail && tui.width(identity) + tui.width(route) + 7 <= width
-    if named && holding && !aside {
-        let short = if stop_key.is_empty() { "Waiting" } else { "Waiting  $stop_key" }
-        // Avatar, space, report, at least one gap and a free last cell.
-        named = tui.width(report) + tui.width(short) + 5 <= width
-        if named {
-            context = move short
-            aside = true
-        }
-    }
     if named { detail = move identity }
-    // Reclaim the phone's third row only if it costs neither the full
-    // sender and subject nor the remapped interrupt and resume shortcuts.
-    let tail = "  Waiting"
-    let compact = folded && holding && !aside && width < 48 &&
-        width >= tui.width(detail) + tui.width(route) + tui.width(tail) + 7 &&
-        width >= tui.width(stop_key) + tui.width(report) + 8 + std.num.max(5, tui.width(tui.line(w.live[1 - i].title)))
-    let stacked = holding && !aside && !compact && size.rows >= 22 && width >= question_cells && width >= tui.width(context) + 2
     let interrupt = if aside { context.clone() } else if stacked { "" } else { stop_key.clone() }
     let right = width - tui.width(interrupt) - 1
     let target = Reminder { id: q.id.clone(), row, right, review }
-    let separate_stop = folded && !interrupt.is_empty() && (named || right >= tui.width(report) + 12)
+    // Keep an unmistakable gap before the keyboard-only stop action.
+    let sender_cells = if named { 5u64 } else { 12u64 }
+    let report = if review { "Report ready ›" } else { "Open chat ›" }
+    if right < sender_cells + tui.width(report) { report = if review { "Report ›" } else { "Chat ›" } }
+    let separate_stop = folded && !interrupt.is_empty() && right >= tui.width(report) + sender_cells
     if !separate_stop && !interrupt.is_empty() { route = question_resume_hint(p, right - 3) }
     let grouped = separate_stop && tui.width(route) + topic_cells + 7 <= width
-    if grouped {
-        target.interrupt = .Some((0, right))
-        target.right = width - 1
-    }
+    if grouped { target.right = width - 1 }
     let reserved = tui.width(route) + 6
     let above = folded && reserved + topic_cells > target.right
     if folded {
@@ -528,11 +521,14 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
                 text.push(question_action_hint(p.theme, topic, ""))
             }
         }
-        let gap = if named { 1u64 } else if grouped || stacked { 2u64 }
+        let gap = if named { 1u64 } else if grouped { 2u64 }
             else { width - 1 - tui.width(report) - tui.width(tui.plain(text)) }
-        text.push("${std.text.repeat(" ", gap)}${p.theme.paint("dim", report)}")
+        text.push("${std.text.repeat(" ", gap)}${p.theme.paint(if review { "success" } else { "muted" }, report)}")
+        let end = tui.width(tui.plain(text))
+        // Neither the blank gap nor the stop hint opens the report.
+        target.interrupt = .Some((0, end))
         if grouped {
-            let space = std.text.repeat(" ", right - tui.width(tui.plain(text)))
+            let space = std.text.repeat(" ", right - end)
             text.push("$space${p.theme.paint("dim", interrupt)}")
         }
         rows[0] = move text
@@ -546,11 +542,10 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
     if !above && !label.is_empty() && (grouped || interrupt.is_empty()) {
         // Only the current turn actually awaiting this answer is paused.
         // Never shorten the subject or a custom shortcut to make room.
-        let status = if holding && !aside && !stacked && !compact { "Waiting  " } else { "" }
+        let status = if root && holding && !aside && !stacked { "Waiting  " } else { "" }
         if tui.width(label) + tui.width(hint) + tui.width(status) + 4 > target.right { status = "" }
         let fixed = 4 + tui.width(status) + tui.width(hint)
-        let outside = if compact { tui.width(tail) } else { 0 }
-        if width < 48 { label = tui.pad(label, target.right - fixed - outside) }
+        if width < 48 { label = tui.pad(label, target.right - fixed) }
         if stacked {
             let context_line = tui.pad(" Waiting for you", width - 1 - tui.width(stop_key))
             rows[row] = p.theme.paint("dim", "$context_line$stop_key")
@@ -560,7 +555,6 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
         }
         target.right = tui.width(label) + fixed
         rows[target.row] = question_button(p.theme, question_action_hint(p.theme, label, hint, true, status))
-        if compact { rows[target.row].push(p.theme.paint("dim", tail)) }
     } else {
         let lead = if above { "   " } else { " " }
         rows[row] = "$lead${question_action_hint(p.theme, label, tui.pad(hint, space), !above)}$stop"
@@ -581,11 +575,14 @@ test "a deferred subject is safe to shorten and keeps the adjacent report clicka
     assert !r.on_interrupt(.Some(0), 30)
 }
 
-test "a folded interrupt hint never opens the sender or consumes a question tap" {
+test "a folded report ends before the gap and the keyboard-only interrupt hint" {
     for row in [1u64, 2] {
-        let r = Reminder { id: "request", row, right: 37, review: true, interrupt: .Some((0, 24)) }
+        let end = tui.width("⡯⢽ Report ready ›")
+        let r = Reminder { id: "request", row, right: 37, review: true, interrupt: .Some((0, end)) }
         assert !r.hit(.Some(0), 12) && !r.on_interrupt(.Some(0), 12)
-        assert !r.on_interrupt(.Some(0), 23) && r.on_interrupt(.Some(0), 24)
+        assert !r.on_interrupt(.Some(0), end - 1) && r.on_interrupt(.Some(0), end)
+        let b = Bubbles { reminder: .Some(r.clone()) }
+        assert !reminder_cell(b, 0, end - 1) && reminder_cell(b, 0, end) && reminder_cell(b, row, 2)
         assert !r.hit(.Some(0), 30) && r.on_interrupt(.Some(0), 30)
         assert r.hit(.Some(row), 1) && r.hit(.Some(row), 30) && !r.on_interrupt(.Some(row), 30)
         assert !r.hit(.Some(row), 37) && !r.on_interrupt(.None, 30)

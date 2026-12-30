@@ -113,6 +113,8 @@ class Visual(Harness):
             tty.send("?")
             tty.wait("gg first")
             tty.wait("j extend down")
+            tty.wait("Ctrl+U/D half")
+            tty.wait("Ctrl+B/F page")
             tty.wait("Esc close help")
             tty.wait("? less")
             tty.send("\x1b")

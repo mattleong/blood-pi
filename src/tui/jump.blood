@@ -36,7 +36,11 @@ priv struct Tag {
 
 pub struct JumpTargets {
     priv visible: Vec<Tag> = [],
+    priv window: Option<ChatWindow> = .None,
 }
+
+@derive(Copy)
+priv struct ChatWindow { revision: u64, start: u64, end: u64 }
 
 pub fn JumpTargets.is_empty(map: JumpTargets) -> bool { map.visible.is_empty() }
 
@@ -102,6 +106,10 @@ pub fn JumpTargets.references(mut map: JumpTargets, row: str, left: u64, y: u64,
 pub fn JumpTargets.chat(v: Viewport, chat: Chat, left: u64 = 0, top: u64 = 0) -> JumpTargets {
     let map = JumpTargets {}
     if v.columns < 2 { return map }
+    if v.search.is_none() && v.top + v.height > v.header.len() && !chat.needs_layout() {
+        map.window = .Some(ChatWindow { revision: chat.revision, start: v.top - std.num.min(v.top, v.header.len()),
+            end: v.top + v.height - v.header.len() })
+    }
     for y in 0..v.height {
         if !v.in_chat(y) { continue }
         let row = v.top + y - v.header.len()
@@ -219,28 +227,22 @@ priv fn Jump.route(j: Jump) -> ReaderPath {
 /// A snapshot has its own motion keys. Keep file actions, horizontal
 /// movement and page travel visible together, including on a phone.
 priv fn file_guide(j: Jump, theme: Theme, size: Size) -> Vec<str> {
-    let file = ReaderGroup { title: "Source", commands: ["y copy path"] }
+    let file = ReaderGroup { title: "Source" }
     if j.can_relabel() { file.commands.push("s labels") }
     file.commands.push("w toggle wrap")
-    let page = ReaderGroup { title: "Page" }
     let groups: Vec<ReaderGroup> = []
     if size.columns >= 80 {
         groups.push(move file)
         groups.push(ReaderGroup { title: "Move", commands: ["gg first", "G last", "h/l pan", "0 left edge"] })
+        groups.push(ReaderGroup { title: "Page", commands: [
+            "Ctrl+U half up", "Ctrl+D half down", "Ctrl+B page up", "Ctrl+F page down",
+        ] })
     } else {
-        file.commands.push("h/l pan")
-        file.commands.push("0 left edge")
+        file.commands.push("h/l pan  0 edge")
         groups.push(move file)
-        page.title = "Move"
-        page.commands.push("gg first  G last")
+        groups.push(ReaderGroup { title: "Move", commands: ["gg first  G last", "Ctrl+U/D half", "Ctrl+B/F page"] })
     }
-    for key in ["Ctrl+U half up", "Ctrl+D half down", "Ctrl+B page up", "Ctrl+F page down"] {
-        page.commands.push(key.clone())
-    }
-    groups.push(move page)
-    let route = j.route()
-    route.extra = ""
-    let bar = reader_rows(theme, size.columns, route)
+    let bar = reader_rows(theme, size.columns, j.route())
     reader_guide(theme, size, groups, move bar)
 }
 
@@ -252,11 +254,12 @@ priv fn Jump.path(j: Jump, theme: Theme, cells: u64) -> (str, str) {
         let (header, _) = reader_path(theme, cells, route)
         return (move header, jump_help(j, theme, cells))
     }
-    // Keep the label grid fixed. While help is open, two examples can
-    // replace the instruction and a third fits beside the exit keys.
+    // The label grid must stay fixed. Keep a single example beside
+    // the instruction, or let multiple examples take its place.
     route.extra = jump_keys(j, true)
     if j.detail.is_none() && j.prefix.is_empty() {
         let examples = route.extra.split(" · ")
+        if examples.len() == 1 { route.controls = "Type label" }
         if examples.len() >= 2 {
             route.controls = "${examples[0]}  ${examples[1]}"
             route.extra = if examples.len() > 2 { examples[2].clone() } else { "" }
@@ -446,6 +449,7 @@ priv fn paint_jumps(mut j: Jump, theme: Theme, mut frame: Frame, columns: u64, l
 /// but a replacement at the same screen location can never inherit it.
 pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: Frame, size: Size,
                   room: u64, left: u64 = 0) {
+    let window = map.window
     // The source guide borrows transcript rows. Retain their identities
     // until the guide closes, then revalidate against the full viewport.
     if !j.more || !reading_file(j) {
@@ -463,7 +467,7 @@ pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: F
     }
     if std.mem.take(mut j.detail) is .Some(detail) {
         if std.mem.take(mut detail.file) is .Some(opened) {
-            show_source(mut opened, theme, mut frame, size, left, room)
+            show_source(mut opened, theme, mut frame, size, left, room, window)
             detail.file = .Some(move opened)
             j.detail = .Some(move detail)
         } else if j.tags.find_index({ t => t.target is .Reference(value) && value == detail.value }) is .Some(index) {
@@ -517,7 +521,7 @@ priv fn Jump.guide_key(j: Jump, event: Mouse) -> str {
         if over(row, cell, "s labels") && j.can_relabel() { return "s" }
         if over(row, cell, "q jump") { return "q" }
         if over(row, cell, "w toggle wrap") { return "w" }
-        if over(row, cell, "0 left edge") { return "0" }
+        if over(row, cell, "0 left edge") || over(row, cell, "0 edge") { return "0" }
         if over(row, cell, "h/l pan") { return if over(row, cell, "h/") { "h" } else { "l" } }
         if over(row, cell, "gg/G ends") { return if over(row, cell, "gg/") { "home" } else { "end" } }
         return ""
@@ -736,7 +740,7 @@ test "jump controls give the actual keys and keep their way back at every readin
             assert width(line) <= columns && width(plain(keys)) <= columns
             let text = plain("$route $keys")
             let back = if columns < 80 { plain(keys) } else { line.clone() }
-            assert line.contains("JUMP") && line.contains("i edit")
+            assert line.contains("JUMP") && back.contains("i edit")
             assert back.ends_with(if more { "Esc close help   ? less" } else { "Esc browse   ? more" })
             if columns >= 80 || !more { assert line.contains("Type label or tap") }
             if more && columns >= 80 { assert text.contains("s toggle tool") && text.contains("f inspect") }
@@ -754,7 +758,12 @@ test "files return to the caller and unavailable paths keep their destination pr
         b.labels.tags = [.{ x: 0, y: 0, target: .Reference("app.ts"), label: "s" }]
         let origin = reader_exit(!active)
         let (prompt, exits) = b.labels.path(theme, 38)
-        assert plain(prompt).ends_with("i edit") && plain(exits).ends_with("$origin   ? more")
+        assert plain(prompt).contains("Type label or tap") && plain(exits).ends_with("$origin   ? more")
+        assert plain(exits).contains("i edit")
+        b.labels.more = true
+        let (example, _) = b.labels.path(theme, 38)
+        assert plain(example).contains("s inspect")
+        b.labels.more = false
         for reading in [false, true] {
             let exit = if reading { reader_exit(!active) } else { "Esc jump" }
             let file = PreviewSource { name: "app.ts", lang: "ts", start: 0, top: .{ line: 0 }, lines: ["first"] }
@@ -765,7 +774,7 @@ test "files return to the caller and unavailable paths keep their destination pr
                 let line = plain(header)
                 assert line.contains(if reading { "READ" } else { "PATH" })
                 let back = if columns < 80 { plain(actions) } else { line.clone() }
-                assert back.ends_with("$exit   ? more") && line.contains("i edit")
+                assert back.ends_with("$exit   ? more") && back.contains("i edit")
                 assert width(line) <= columns && width(plain(actions)) <= columns
                 let primary = if reading { "j/k scroll" } else { "y copy path" }
                 assert line.contains(primary) && plain("$header $actions").contains("y copy path")
@@ -823,16 +832,22 @@ test "the source guide keeps the caller's labels and the complete movement contr
             detail: .Some(Peek { value: "app.ts", file: .Some(move file), web: false }),
         } }
         let count = b.hints(theme, .{ columns, rows: 24 }, chat, keys).len()
-        assert count <= 10 && count >= 3
+        assert count <= 6 && count >= 3
         b.labels.hint_rows = count
         b.labels.hint_row = 23 - count
         let frame = Frame { rows: ["left" for _ in 0..24] }
         frame.rows[23] = "draft!"
         b.labels.paint(JumpTargets {}, theme, mut frame, .{ columns: columns + 4, rows: 24 }, 23 - count, 4)
         let text = plain(std.text.join(frame.rows, "\n"))
-        for command in ["gg first", "G last", "Ctrl+U half up", "Ctrl+D half down", "Ctrl+B page up", "Ctrl+F page down",
-                        "h/l pan", "0 left edge", "w toggle wrap", "y copy path", "s labels", "READ", "Esc close help"] {
+        for command in ["gg first", "G last", "h/l pan", "w toggle wrap", "y copy path", "s labels", "READ", "Esc close help"] {
             assert text.contains(command)
+        }
+        if columns < 80 {
+            assert text.contains("0 edge") && text.contains("Ctrl+U/D half") && text.contains("Ctrl+B/F page")
+        } else {
+            for command in ["0 left edge", "Ctrl+U half up", "Ctrl+D half down", "Ctrl+B page up", "Ctrl+F page down"] {
+                assert text.contains(command)
+            }
         }
         for row in 0..23 {
             assert plain(frame.rows[row]).starts_with("left") && width(plain(frame.rows[row])) <= columns + 4

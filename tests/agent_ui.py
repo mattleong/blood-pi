@@ -12,7 +12,7 @@ from interaction import click, hover, row_of
 from subagents import Tree, content, launch, start, tools
 
 
-SWITCH = "Option+J Agents" if sys.platform == "darwin" else "Alt+J Agents"
+SWITCH = "Option+J switch" if sys.platform == "darwin" else "Alt+J switch"
 
 
 class Activity(Tree):
@@ -53,8 +53,11 @@ class Activity(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("launch both\r")
             tty.wait("Done ✓")
-            tty.wait_frame("Live work")
-            tty.wait("Alpha  Thinking")
+            named = "⡯⢽ Alpha" + " " * 12 + "⡯⢽ Beta"
+            tty.wait_frame(named)
+            pair = row_of(tty, "⡯⢽ Beta", history=True)
+            self.assertEqual(pair, row_of(tty, "⡯⢽ Alpha", history=True))
+            self.assertEqual(pair - 1, row_of(tty, "2 thinking", history=True))
             tty.send("\x1b[200~First line\nSecond line\x1b[201~")
             tty.wait_frame("2 thinking")
             row = row_of(tty, "2 thinking", history=True)
@@ -68,7 +71,7 @@ class Activity(Tree):
             tty.wait_frame("2 thinking")
             tty.wait("Second line")
             tty.send(click(14, row_of(tty, "2 thinking", history=True)))
-            tty.wait("Quick switch  1/2")
+            tty.wait("Switch agents  1/2")
             tty.wait("Alpha")
             tty.wait("Beta")
             tty.send("\x1b")
@@ -76,7 +79,8 @@ class Activity(Tree):
             tty.send(" intact")
             tty.wait("Second line intact")
             tty.send("\x03")
-            tty.wait("Live work")
+            tty.wait_frame(named)
+            self.assertEqual(row_of(tty, "⡯⢽ Alpha"), row_of(tty, "⡯⢽ Beta"))
             self.assertEqual(len(self.children), 2)
             self.release.set()
 
@@ -152,12 +156,12 @@ class Activity(Tree):
             tty.wait("BROWSE")
             tty.wait("a agents")
             tty.send("a")
-            tty.wait("Quick switch  1/2")
+            tty.wait("Switch agents  1/2")
             tty.wait("Enter chat")
             tty.send("j")
-            tty.wait("Quick switch  2/2")
+            tty.wait("Switch agents  2/2")
             tty.resize(38, 24)
-            tty.wait("Quick switch  2/2")
+            tty.wait("Switch agents  2/2")
             tty.wait("Esc browse")
             tty.wait("› ⡯⢽ Beta")
             tty.wait("waiting for reply")
@@ -165,15 +169,15 @@ class Activity(Tree):
             tty.wait("Enter chat")
             tty.wait("1 Agents")
             # The final desktop paint can straddle the resize event.
-            narrow = terminal.CONTROL.sub(b"", tty.log[tty.start:]).rsplit(b"Quick switch  2/2", 1)[-1]
-            self.assertNotIn(b"events/s", narrow)
+            narrow = terminal.CONTROL.sub(b"", tty.log[tty.start:]).rsplit(b"Switch agents  2/2", 1)[-1]
+            self.assertNotIn("Events · 8s".encode(), narrow)
             tty.resize(104, 28)
-            tty.wait("Quick switch  2/2")
-            tty.wait("events/s")
+            tty.wait("Switch agents  2/2")
+            tty.wait("Events · 8s")
             tty.send("\r")
             tty.wait("Beta › ")
             tty.wait("Enter reply")
-            tty.send(click(6, 2))
+            tty.send(click(102, 1))  # Esc switcher
             tty.wait("main draft")
             tty.send("i")
             # A finishing parent turn can repaint the disclosure while
@@ -185,11 +189,11 @@ class Activity(Tree):
             ready = re.compile(rb"Alpha  waiting for reply +" + re.escape(SWITCH.encode()))
             tty.until(lambda: ready.search(terminal.CONTROL.sub(b"", tty.log[tty.start:])), "inline switcher")
             tty.send(click(102, row_of(tty, SWITCH, history=True)))
-            header = row_of(tty, "Quick switch  1/2")
+            header = row_of(tty, "Switch agents  1/2")
             tty.send(click(6, header + 1))
             tty.wait("Alpha › ")
-            tty.send(click(6, 2))
-            tty.wait("Quick switch  1/2")
+            tty.send(click(102, 1))
+            tty.wait("Switch agents  1/2")
             tty.wait("main draft")
             tty.send("\x1b")
             tty.wait(SWITCH)
@@ -208,7 +212,7 @@ class Activity(Tree):
             tty.wait("Continue alpha?")
             tty.wait("Continue beta?")
             tty.send("main 12\x1bj")
-            tty.wait("Quick switch")
+            tty.wait("Switch agents")
             tty.wait("Esc draft")
             tty.wait("j/k move")
             tty.wait("1 Agents")
@@ -265,7 +269,7 @@ class Activity(Tree):
             tty.wait("Continue alpha?")
             tty.wait("Continue beta?")
             tty.send("main draft\x1bj")
-            tty.wait("Quick switch  1/2")
+            tty.wait("Switch agents  1/2")
             tty.send("j\r")
             tty.wait("Race review")
             tty.wait("Esc switcher")
@@ -278,13 +282,13 @@ class Activity(Tree):
             tty.wait("› ⡯⢽ Race review")
             tty.wait_frame("Esc switcher")
             self.assertEqual(row_of(tty, "› ⡯⢽ Race review", history=True), 3)
-            self.assertNotIn("← Quick switch".encode(), terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            self.assertNotIn("← Switch agents".encode(), terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\t")
             tty.wait("Tab list 2/2")
             tty.send("a")
             tty.wait("draft")
             tty.send("\x1b")
-            tty.wait_frame("Quick switch  2/2")
+            tty.wait_frame("Switch agents  2/2")
             tty.send("\x1b")
             # The switcher also paints the parent's draft behind it.
             # Wait for the collapsed control before expecting editor input.
@@ -294,6 +298,28 @@ class Activity(Tree):
             tty.send("\x15")
             self.assertEqual(len(self.children), 2)
             self.assertFalse(any("Parent reply:" in content(child) for child in self.children))
+
+    def test_switcher_parked_draft_tap_restores_editing_at_the_original_caret(self):
+        self.scripts = [start(launch(name="Scout"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which file?"})]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("start\r")
+            tty.wait("Which file?")
+            tty.wait(SWITCH)
+            tty.send("\x1b[200~First line\nlast!\x1b[201~\x1b[D")
+            tty.wait("last!")
+            for columns, chord, back, insert in [(38, "\x1bj", "draft", "1"), (104, "\x1bna", "browse", "2")]:
+                if columns == 104:
+                    tty.resize(columns, 28)
+                    tty.wait_frame("last1!")
+                tty.send(chord)
+                tty.wait_frame("Esc " + back)
+                row = row_of(tty, "Draft  First line…", history=True)
+                tty.send(click(5, row) + insert)
+                tty.wait_frame("last" + "12"[:int(insert)] + "!")
+            self.assertEqual(len(self.children), 1)
+            self.assertFalse(any("Parent reply:" in content(child) for child in self.children))
+            tty.send("\x03")
 
     def test_switch_from_palette_returns_to_draft_without_replying(self):
         self.scripts = [start(launch(name="Scout"))]
@@ -312,7 +338,7 @@ class Activity(Tree):
             tty.send("q")
             tty.wait(SWITCH)
             tty.send("\x1bj")
-            tty.wait("Quick switch")
+            tty.wait("Switch agents")
             tty.wait("Esc draft")
             tty.send("i draft")
             tty.wait("held draft")
@@ -323,13 +349,13 @@ class Activity(Tree):
             tty.send("switch agents")
             tty.wait("Switch agents")
             tty.send("\r")
-            tty.wait("Quick switch")
+            tty.wait("Switch agents")
             tty.wait("Esc browse")
             tty.send("\x1b")
             tty.wait("BROWSE")
             # From the same origin, i bypasses Normal and edits the draft.
             tty.send("a")
-            tty.wait("Quick switch")
+            tty.wait("Switch agents")
             tty.wait("Esc browse")
             tty.send("i!")
             tty.wait("held draft!")
@@ -355,7 +381,7 @@ class Activity(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("start\r")
             tty.wait("Which file?")
-            shortcut = "Option+H Agents" if sys.platform == "darwin" else "Alt+H Agents"
+            shortcut = "Option+H switch" if sys.platform == "darwin" else "Alt+H switch"
             tty.wait(shortcut)
             tty.send("hold\x1bh")
             tty.wait("1 Agents")
@@ -396,7 +422,7 @@ class Activity(Tree):
             tty.send("main draft")
             tty.wait("main draft")
             tty.send(click(8, row_of(tty, "Live work", history=True)))
-            tty.send(click(8, row_of(tty, "Quick switch") + 1))
+            tty.send(click(8, row_of(tty, "Switch agents") + 1))
             tty.wait("Esc switcher")
             actions = row_of(tty, "Ctrl+R actions")
             tty.send("drft\x1b[D\x1b[D")
@@ -418,13 +444,13 @@ class Activity(Tree):
             tty.send("\x1b")
             tty.wait("Ctrl+R actions")
             tty.send(click(15, 1))
-            tty.send(click(95, row_of(tty, "Tab show list")))
+            tty.send(click(98, row_of(tty, "Tab list")))
             tty.wait("Tab hide list")
             tty.send("a")
             tty.wait("Scout › draft")
             self.assertEqual(len(self.children), 1)
             tty.send(click(100, 1))
-            tty.wait("Quick switch")
+            tty.wait("Switch agents")
             tty.send("i!")
             tty.wait("main draft!")
             tty.send("\x15")
@@ -443,7 +469,7 @@ class Activity(Tree):
             tty.wait("BROWSE")
             tty.wait("a agents")
             tty.send("a")
-            tty.wait("Quick switch")
+            tty.wait("Switch agents")
             tty.wait("Esc browse")
             tty.wait("Enter chat")
             tty.wait("1 Agents")
@@ -466,12 +492,12 @@ class Activity(Tree):
             tty.send("main draft")
             tty.wait("main draft")
             tty.send(click(3, row_of(tty, SWITCH, history=True)))
-            tty.wait("Quick switch  1/1")
+            tty.wait("Switch agents  1/1")
             tty.wait("▾ Agents")
             tty.send("\x1b")
             tty.wait(SWITCH)
             tty.send(click(3, row_of(tty, SWITCH, history=True)))
-            tty.wait("Quick switch  1/1")
+            tty.wait("Switch agents  1/1")
             self.release.set()
             tty.wait("BROWSE")
             tty.wait("Done ✓")
@@ -495,7 +521,7 @@ class Activity(Tree):
             tty.wait("completed")
             # There is no live switcher once this assignment finishes.
             tty.wait("Esc chat")
-            tty.wait("← Back to chat")
+            self.assertNotIn("← Back to chat".encode(), terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")
             tty.wait("BROWSE")
             tty.wait("main 12")
@@ -529,7 +555,7 @@ class Activity(Tree):
             tty.send("note.txt\r")
             tty.wait("completed")
             self.assertIn("Parent reply: note.txt", content(self.children[-1]))
-            tty.send(click(5, 2))
+            tty.send(click(106, 1))  # Esc chat
             tty.wait("main draft")
             tty.send("\x15")  # Leave an empty prompt so Ctrl+D can exit.
 
@@ -605,7 +631,7 @@ class Activity(Tree):
             tty.wait("first draft")
             # The motion hint stays put while the help rows close.
             tty.wait_frame("Esc draft   ? more")
-            tty.wait("v select lines")
+            self.assertIn("v select", tty.painted_rows())
             tty.send("\x1b[1;3B")
             tty.wait("Beta › ")
             tty.wait("second draft")
@@ -646,7 +672,7 @@ class Activity(Tree):
             tty.resize(48, 19)
             tty.wait("Scout")
             tty.wait("Esc Agents")
-            tty.wait("Tab show list")
+            tty.wait("Tab list")
             tty.wait("trunk")
             tty.send("\t")
             tty.wait("← Back to chat")
@@ -656,7 +682,7 @@ class Activity(Tree):
             tty.send("!")
             tty.wait("tru!nk")
             tty.send("\x7f\t")
-            tty.wait("Tab show list")
+            tty.wait("Tab list")
             tty.wait("trunk")
             self.assertEqual(len(self.children), 1)
             tty.resize(100, 32)
@@ -1158,11 +1184,11 @@ class Activity(Tree):
             tty.wait("⡯⢽ Token audit  Responding")
             self.assertRegex(terminal.CONTROL.sub(b"", tty.log[tty.start:]), rb"Token audit +Responding")
             tty.send("\x1bj")
-            tty.wait("Quick switch")
+            tty.wait("Switch agents")
             tty.wait("Esc draft")
             tty.wait("Enter chat")
             tty.wait("1 Agents")
-            tty.wait("Quick switch  1/1")
+            tty.wait("Switch agents  1/1")
             self.assertNotIn(b"j/k move", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.wait("› ⡯⢽ Token audit           Responding")
             tty.resize(41, 24)
@@ -1225,7 +1251,8 @@ class Activity(Tree):
                     self.assertIn("edit/write off · Shell/MCP may write".encode(), painted)
                     self.assertEqual(row_of(tty, "edit/write off"), row_of(tty, "Shell/MCP may write"))
                 else:
-                    self.assertIn(b"Agent chat", painted)
+                    self.assertIn("Token audit   ● Responding".encode(), painted)
+                    self.assertNotIn(b"Agent chat", painted)
                     self.assertIn(b"Ctrl+R actions", painted)
                     self.assertNotIn("Agents › Token audit".encode(), painted)
                     self.assertIn("Edit/write tools off · Shell or MCP may still change files if enabled.".encode(), painted)

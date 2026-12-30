@@ -30,12 +30,11 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     let top = size.rows - pane.rows
     let prefix = if width > 0 || !m.workspace() || m.single { "" } else { "› ${m.scope()}  │  " }
     let name = if view.card.name.is_empty() { "Agent" } else { pi.tui.line(view.card.name) }
-    // A fully visible top-level selection already names the recipient
-    // in the sidebar and editor. Keep ownership for nested agents.
+    // Keep the same recipient heading as the phone when the list is
+    // beside it. Preserve the full path for nested agents.
     let path = if view.quick { view.quick_title() }
         else if !m.single && m.tree.index.get_view(view.card.id) is .Some(i) {
-            if width > 0 && m.selection.id == view.card.id && m.tree.items[i].parent.is_empty() &&
-                pi.tui.width(name) + 8 <= width && size.rows >= 6 { "Agent chat" }
+            if width > 0 && m.selection.id == view.card.id && m.tree.items[i].parent.is_empty() { name.clone() }
             else { trail(m, i, prefix.is_empty()) }
         } else { name.clone() }
     let actions = view.actions.is_some()
@@ -74,19 +73,19 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
             menu.local_actions && menu.title.ends_with(" · $name") && pi.tui.width(menu.title) + 11 <= pane.columns {
         heading = "Agent chat"
     }
-    let list_position = ""
-    if compact && switchable && position > 0 && top == 0 {
-        if pi.tui.width("$position/$total $heading") <= limit { heading = "$position/$total $heading" }
-        else if !nested { list_position = "$position/$total" }
-    }
     let list = if !m.workspace() || width > 0 || top > 0 { "" }
-        else if size.columns < 20 || size.rows < 14 && m.single { m.scope() } else { "show list" }
+        else if size.columns < 20 || size.rows < 14 && m.single { m.scope() } else { "list" }
+    // The count belongs to the list button, even for short names. The
+    // recipient stays put as agents join, finish or change selection.
+    let list_position = if list == "list" && compact && switchable && position > 0 && !nested {
+        "$position/$total"
+    } else { "" }
     if size.rows > 3 && spare >= pi.tui.width(heading) + pi.tui.width(prefix) + 1 && !back.is_empty() {
         m.pointer.back_at = .Some(width + spare + 1)
     }
     // A direct chat already has a tappable return to the draft or switcher.
     // A chat opened through Agents still needs its separate route to chat.
-    let shared_return = top > 0 && m.quick_entry && m.header_return()
+    let shared_return = m.quick_entry && m.header_return()
     if shared_return && top == m.tree.rows.len() + 2 {
         top -= 1
         pane.rows += 1
@@ -116,7 +115,8 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     if width > 0 { m.pointer.toggle = .Some((0, width)) }
     else if top > 0 { m.pointer.toggle = .Some((0, size.columns)) }
     else if !prefix.is_empty() { m.pointer.toggle = .Some((0, pi.tui.width(prefix))) }
-    let frame = if top > 0 { move body } else { m.with_sidebar(theme, width, size, move body, keys, "", actions, now) }
+    let frame = if top > 0 { move body }
+        else { m.with_sidebar(theme, width, size, move body, keys, "", actions, now, shared_return) }
     if top > 0 {
         // All viewer coordinates remain local, including editor pointer
         // handling and jump labels over a scrolled transcript.
@@ -282,7 +282,8 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
     let label = if row.source is .Some(n) {
         let item = m.tree.items[n]
         let mark = item.state.glyph()
-        let role = item.state.role()
+        let review = item.needs_review(m.selection.seen)
+        let role = item.lane_role(selected || review)
         let branch = guide(row.trail, width / 2, if row.folded { "▸" } else { "" })
         let badge = ""
         if item.unread > 0 {
@@ -293,8 +294,8 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         }
         if item.has_issue(m.selection.seen) { badge.push(" !") }
         if item.stalled { badge.push(" ⚠") }
-        if item.needs_review(m.selection.seen) { badge.push(if width >= 33 { " review" } else { " •" }) }
-        // Match Quick switch when the full name and action fit together.
+        if review { badge.push(if width >= 33 { " review" } else { " •" }) }
+        // Match the switcher when the full name and action fit together.
         // A role belongs with the recipient or preview, never in the status column.
         if width >= 32 && width < 52 && item.kind == .Agent && (item.state is .Running | .Parent) &&
                 branch.is_empty() && badge.is_empty() && pi.tui.width(pi.tui.line(item.title)) +
@@ -302,7 +303,7 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
             if selected { m.pointer.named_status = true }
             pictures.push(pi.tui.avatar_placement(item.profile, 2, y))
             let cursor = if selected { theme.paint("accent", "› ") } else { "  " }
-            let line = "$cursor${pi.tui.avatar(theme, item.profile)} ${item.phone_lane(theme, width, false, now)}"
+            let line = "$cursor${pi.tui.avatar(theme, item.profile)} ${item.phone_lane(theme, width, selected, now)}"
             return if selected { theme.focused(line) } else { line }
         }
         let tint = if item.has_issue(m.selection.seen) { "error" } else if item.stalled { "warning" } else { "accent" }
@@ -347,7 +348,7 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         }
         text
     } else if row.section == .Session { theme.paint("accent", "Sessions") }
-    else if m.dashboard { theme.paint("accent", if m.switcher.is_some() { "← Quick switch" } else { "← Back to chat" }) }
+    else if m.dashboard { theme.paint("accent", if m.switcher.is_some() { "← Switch agents" } else { "← Back to chat" }) }
     else {
         let arrow = if row.folded { "▸" } else { "▾" }
         let label = "$arrow ${row.section.heading()}"
@@ -459,7 +460,7 @@ priv fn dashboard_actions(m: Manager, keys: pi.tui.Bindings, cells: u64, list: b
             if labels.len() < 3 { labels.push("r refresh") }
         } else if !list {
             if m.pointer.toggle.is_none() && (m.selection.sidebar_hidden || m.details && m.single) {
-                labels.push(keys.hint("tui.input.tab", "show list"))
+                labels.push(keys.hint("tui.input.tab", "list"))
             }
             if m.details && item.can_follow() { labels.push(if m.following { "f pause" } else { "f follow" }) }
             if cells >= 80 && item.actions.any({ a => a.key == "i" }) { labels.push("i interrupt") }
@@ -632,7 +633,7 @@ priv fn Manager.workspace_title(mut m: Manager, theme: pi.tui.Theme, keys: pi.tu
         suffix = theme.shortcuts(back, end)
         if m.current == 0 && m.header_return() { suffix = theme.focused(suffix) }
     }
-    let toggle = keys.hint("tui.input.tab", if width == 0 { "show list" } else { "hide list" })
+    let toggle = keys.hint("tui.input.tab", if width == 0 { "list" } else { "hide list" })
     if (split || width == 0) && !toggle.is_empty() && pi.tui.width(toggle) + 37 <= room {
         let right = remaining(room, if suffix.is_empty() { 0 } else { 3 })
         room = right - pi.tui.width(toggle)

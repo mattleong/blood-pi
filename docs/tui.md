@@ -58,7 +58,7 @@ Type `/` to browse commands. Use Tab to complete the selection. Type `@` followe
 | Ctrl+L | Select a model |
 | Ctrl+P, Ctrl+Shift+P | Cycle enabled models in either direction |
 
-Use `/model` or Ctrl+L to pick a model. Enter selects it for this session. Ctrl+S sets the default and, if needed, adds it to your current cycle list. Read the selected model’s context size, image support and reasoning capability below the list. Search by provider, ID, display name, or label. Type `default` to find the saved default. Tab switches between all configured models and your cycle list without losing the search. An exact, unambiguous `/model provider/id` switches directly when the model is in scope.
+Use `/model` or Ctrl+L to pick a model. **Enter use now** switches this session to the selected model. **Ctrl+S set default** also saves it as your global default and, if needed, adds it to your current cycle list. Read the selected model’s context size, image support and reasoning capability below the list. Search by provider, ID, display name, or label. Type `default` to find the saved default. Tab switches between all configured models and your cycle list without losing the search. An exact, unambiguous `/model provider/id` switches directly when the model is in scope.
 
 Use `/scoped-models` to choose the models for Ctrl+P. Enter toggles a row. Ctrl+A and Ctrl+X enable or clear every visible match. Ctrl+P toggles the entire provider of the selected row. Alt+Up and Alt+Down reorder the enabled models. Ctrl+C clears a search. Esc closes the list and keeps your changes for this session. Ctrl+S saves them in `settings.json`. Unavailable models stay visible so you can keep or remove them. With no available selections, cycling uses all configured models.
 
@@ -148,7 +148,9 @@ In a searchable picker, the footer names the highlighted action. When space perm
 
 Click or tap **? more** or **? less** to toggle the guide. Tap a return shortcut such as **Esc back**, **Esc close** or **Esc restore** to follow it. **Tab section** and **Tab scope** work in their displayed positions. These targets follow your remapped keys. Shortcuts for changing, saving, discarding or deleting data are keyboard-only.
 
-Press Ctrl+R (`app.palette`) or type `/palette`. With an empty filter, Tab jumps to the next section and Shift+Tab to the previous one. When there are actions for the current conversation, **In this chat** comes first. **Recent** remembers the last five commands, settings and models you chose. It never keeps file paths or chat actions. **Quick access** keeps context, model and settings together. In a conversation, look for Resume in **Sessions** and Activity in **Agents & tools**. Typing searches every group. The right column shows available shortcuts. If the label and shortcut would collide on a narrow screen, look in the selected action’s description. Move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`.
+Press Ctrl+R (`app.palette`) or type `/palette`. With an empty filter, Tab jumps to the next section and Shift+Tab to the previous one. When there are actions for the current conversation, **In this chat** comes first. **Recent** remembers the last five commands, settings and models you chose. It never keeps file paths or chat actions. **Quick access** keeps context, model and settings together. In a conversation, look for Resume in **Sessions** and Activity in **Agents & tools**. Typing searches every group. Move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`.
+
+On a narrow screen, highlight an action to see its shortcut. Open **? more** to compare shortcuts across the visible choices in the palette or an agent’s chat actions. A long shortcut moves into the highlighted action’s description. Wider screens show the shortcut column by default.
 
 On narrow screens, look just below the search field for a description of the highlighted item. The vertical line marks this description, which follows the selection as you scroll. With one palette match, the description appears below it. You can click that description to focus the match. Other short lists can also show the selected description below the choices.
 
@@ -169,7 +171,8 @@ The palette and inspector can open while a response streams. Commands and settin
 Type `/settings` to browse, or include a search such as `/settings max depth`. The list includes individual settings from enabled plugins, subagent roles and saved profile sets. Tab opens the section picker. Choose **All** to browse settings grouped by section. Start typing a search with `/` to see a single ranked list. Each section remembers its filter and selection until you close settings. Switches show **On** or **Off**. **Configure ›** opens a group of options.
 
 - Press `/` to start a new search or `i` to edit the current filter. Spaces work inside a query. Underlines show where your query matches a visible label. You can also find items by their section or internal setting name. Use the arrow keys to pick a match and Enter to edit it. Returning from an editor keeps your filter and selection.
-- While browsing, use `j` and `k` to move. Where the shortcut bar or `?` guide shows **h/l change**, use `h` and `l` or ← and → to cycle values. Core settings save immediately. Enter or Space toggles a switch or opens the available choices.
+- While browsing, use `j` and `k` to move. **Global · Saves now** means a toggle changes your global setting immediately. An active project override stays in effect. Enter or Space toggles a switch or opens the available choices. In core settings, `h` and `l` or ← and → cycle and save values immediately where the guide shows **h/l change**.
+- **Thinking per model** opens a model picker. Choose a model to see the available effort levels. A checkmark identifies its saved global preference, if any. Saving a level for the active model also updates this session. A project preference for that model stays in place.
 - Check the save destination in a scoped editor. Tab changes the destination where offered. For [subagent profiles](cosmic.md#edit-subagent-profiles), save the primary and fallbacks together with Ctrl+S.
 - Press `?` while browsing to see more shortcuts. Esc closes help first. While editing a filter, **Esc restore** takes you to your previous search and selection. **Esc show all** returns to the full list. Press Ctrl+U or click **clear** when shown to clear the input and keep searching. Press `q` while browsing to go back.
 
@@ -186,9 +189,9 @@ With the default keys in the main chat, you can also start from an ordinary text
 
 Browsing leaves the draft unsent. Attachment and agent controls keep their own shortcuts. Disabling or moving `app.navigation` off Alt+N disables the Esc shortcut from a draft. When the first follow-up has room above the composer, click **Esc browse** or the actions shortcut there. Each hint disappears when used. Submitting the draft clears both.
 
-The badge above the draft shows your mode and the main action. Press or tap **? more** to show the guide. In Browse mode, look under **Chat** for actions and **Move** for navigation. On a narrow screen **h/l prompts** goes to the previous or next prompt. **J** and **K** move between tools. In Select and Read, the guide includes half-page and full-page movement. On short screens the keyboard shortcuts below work even if their labels don’t fit.
+The badge above your draft shows the current task. On a narrow screen, the first row holds actions such as **Enter quote line** and **y copy**. The second row holds the ways out and **? more**. Press or tap **? more** for additional commands. In Browse, look under **Chat** for actions and **Move** for navigation. Use **h/l** for the previous or next prompt and **J/K** for the next or previous tool. In Select and Read, **Ctrl+U/D** moves half a page up or down and **Ctrl+B/F** moves a full page. You can tap either key in a pair. The keyboard shortcuts below still work when the labels don’t fit.
 
-Look beside **? more** at the bottom right to see where Esc goes. On two-line guides, **i edit** sits directly above help. **Esc close help** dismisses the guide and keeps your place. **Esc browse** returns to Browse mode. **Esc draft** returns to the composer. Press **i** to go straight to the composer from any of these views.
+Esc takes one step back. **Esc close help** keeps your place, then the label beside **? more** shows your next destination. For example, selecting lines from the command palette while editing gives you **Esc draft**. Starting with `v` in Browse gives you **Esc browse**. Press or tap **i edit** to resume typing from either route.
 
 In a read-only file, Esc or `q` returns to the draft or Browse mode in one step. If you opened the file through Jump, use `s` to choose another label. **? more** shows **s labels** while the original targets are still available.
 
@@ -283,6 +286,8 @@ A colored vertical mark identifies each prompt. On narrow screens the prompt dro
 On narrow screens, expanded source previews put the line number beside the code. A subtle tint marks each new line in color themes with plain tool backgrounds. A `↳` in place of a number continues the same source line. The original indentation stays visible.
 
 In fullscreen, tap **View** beside an expanded read or press Ctrl+R and search for the filename. **Captured** identifies the result saved in the conversation. You can scroll and unwrap it even if the file has changed or disappeared. The reader filters common credentials. The action appears when a complete source read fits the preview limits and the heading has room. Esc returns you to the draft or Browse mode.
+
+For a short capture, the reader can keep the next assistant reply above the code when the whole reply is visible and fits in the spare space. This text is for context. Return to the conversation to follow a link.
 
 `bpi --tui-mode fullscreen` uses the alternate screen. With `--tui-mode regular` the terminal keeps the normal scrollback. The defaults below apply to fullscreen.
 

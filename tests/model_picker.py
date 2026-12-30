@@ -36,6 +36,8 @@ class ModelPicker(Harness):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("/model\r")
             tty.wait("Models · /login")
+            tty.wait("Enter use now")
+            tty.wait("Ctrl+S set default")
             tty.wait("demo-alpha via lab")
             tty.send("alpha")
             tty.wait("Alpha Display · preview")
@@ -43,7 +45,36 @@ class ModelPicker(Harness):
             tty.wait("demo-alpha via lab")
             tty.wait("Alpha Display · preview")
             tty.send("\r")
-            tty.wait("Model: demo-alpha")
+            tty.wait("Model: demo-alpha via lab")
+
+    def test_per_model_thinking_marks_the_saved_global_level_without_changing_it(self):
+        self.settings({"modelThinkingLevels": {"lab/demo": "high"}})
+        local = self.cwd / ".blood-pi/settings.json"
+        local.parent.mkdir(exist_ok=True)
+        local.write_text(json.dumps({"modelThinkingLevels": {"lab/demo": "low"}}))
+        project = local.read_bytes()
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            # The first launch records its changelog marker. Measure only
+            # the effect of inspecting and dismissing the role-independent setting.
+            original = self.config.read_bytes()
+            self.assertEqual(json.loads(original)["modelThinkingLevels"], {"lab/demo": "high"})
+            tty.send("/settings thinking per model\r")
+            tty.wait("Thinking per model")
+            tty.send("\r")
+            tty.wait("Models · /login")
+            tty.wait("Enter choose")
+            self.assertNotIn(b"set default", tty.log[tty.start:])
+            tty.send("lab/demo\r")
+            tty.wait("demo via lab · Global")
+            tty.wait("✓ high")
+            tty.wait("Also sets this session.")
+            tty.wait("default stays low.")
+            tty.send("\x1b")
+            tty.wait("Settings · All")
+            tty.send("q")
+            tty.wait_editor(24)
+        self.assertEqual(self.config.read_bytes(), original)
+        self.assertEqual(local.read_bytes(), project)
 
     def test_direct_reference_requires_exact_available_id(self):
         with self.ui() as tty:
@@ -77,7 +108,7 @@ class ModelPicker(Harness):
             tty.wait("shared via lab")
             tty.send("\x1b[27u")
             tty.send(pasted("/model mirror/shared"))
-            tty.wait("Model: shared")
+            tty.wait("Model: shared via mirror")
             tty.send("/model\r")
             tty.wait("› ✓ shared via mirror")
             tty.wait("Mirror Model")

@@ -75,7 +75,7 @@ class TreeTests(Harness):
             tty.wait("Summarize branch?")
             tty.send("\x1b[B\r")
             tty.wait("Summarizing branch")
-            self.assertTrue(self.request_started.wait(1))
+            tty.until(self.request_started.is_set, "summary request", timeout=1)
             tty.send("\x1b")
             tty.wait("Session tree")
             tty.send("\x1b")
@@ -150,7 +150,7 @@ class TreeTests(Harness):
         self.pause = True
         with self.terminal(*self.sessions, ready="Reference image", rows=55) as tty:
             tty.send("background answer\r")
-            self.assertTrue(self.request_started.wait(2))
+            tty.until(self.request_started.is_set, "background request", timeout=2)
             self.tree(tty)
             tty.send("\x1b[B\x1b[B\r")
             tty.wait("Custom summarization instructions")
@@ -499,7 +499,7 @@ class NormalNavigation(Harness):
             tty.send("?")
             tty.wait("? less")
             tty.wait("Esc close help")
-            for hint in ("/ find text", "s jump to item", "J next tool", "K prev tool",
+            for hint in ("/ find text", "s jump to item", "J/K tools",
                          "Ctrl+O all tools", "Ctrl+R actions", "h/l prompts", "gg first", "G last"):
                 tty.wait(hint)
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))

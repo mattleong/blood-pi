@@ -925,7 +925,7 @@ class Interaction(Harness):
     def test_docked_settings_detail_tracks_focus_without_becoming_a_choice(self):
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             tty.send("/settings\r")
-            detail = row_of(tty, "│ Saves globally now")
+            detail = row_of(tty, "│ Global · Saves now.")
             quick = row_of(tty, "Quick access")
             first = row_of(tty, "› Auto-compact")
             self.assertEqual(detail + 3, quick)
@@ -933,11 +933,11 @@ class Interaction(Harness):
             tty.send(click(6, detail) * 2 + "j")
             self.assertEqual(row_of(tty, "› Subagent profiles"), first + 1)
             tty.send("k")
-            self.assertEqual(row_of(tty, "│ Saves globally now"), detail)
+            self.assertEqual(row_of(tty, "│ Global · Saves now."), detail)
             tty.send("/image")
             tty.wait("/ image")
             selected = row_of(tty, "› Image protocol")
-            description = row_of(tty, "│ Global · Override terminal")
+            description = row_of(tty, "│ Global · Choose how to show")
             self.assertEqual(description + 3, selected)
             tty.send(hover(6, selected + 1))
             self.assertEqual(row_of(tty, "│ Global · Maximum width"), description)
@@ -968,6 +968,28 @@ class Interaction(Harness):
                 tty.wait("› Auto-compact")
                 tty.send("q")
                 tty.wait_editor(rows)
+        self.assertFalse(self.requests)
+
+    def test_picker_hit_areas_follow_the_workspace_gutter_after_resizing(self):
+        self.settings({"quietStartup": True})
+        with self.terminal("--no-session", columns=128, rows=28, ready="Ctrl+R actions") as tty:
+            tty.send("/settings\r")
+            for columns, rows in ((128, 28), (38, 24), (104, 28)):
+                if columns != 128:
+                    tty.resize(columns, rows)
+                tty.wait_frame("› Auto-compact")
+                x, y = label_cell(tty, "Subagent profiles")
+                if columns > 38:
+                    self.assertGreater(x, 6)
+                    tty.send(click(2, y) * 2 + "j")
+                else:
+                    self.assertLessEqual(x, 6)
+                    tty.send(hover(x, y))
+                tty.wait_frame("› Subagent profiles")
+                tty.send("k")
+                tty.wait_frame("› Auto-compact")
+            tty.send(click(*label_cell(tty, "Esc close", history=True)))
+            tty.wait_editor()
         self.assertFalse(self.requests)
 
     def test_empty_palette_centers_once_and_browse_search_restores_the_previous_choice(self):
