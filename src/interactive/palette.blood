@@ -56,9 +56,55 @@ priv fn palette_shortcut(keys: tui.Bindings, id: str) -> str {
     if binding.is_empty() { "" } else { "${key_text(binding)}  ·  " }
 }
 
+priv fn local_action(binding: str, move item: tui.Choice) -> tui.Choice {
+    item.key = "chat ${item.key}"
+    item.tags = "action chat ${item.tags}"
+    item.section = "Action"
+    item.verb = "open"
+    item.role = "uiValue"
+    if !binding.is_empty() { item.detail = "$binding  ·  ${item.detail}" }
+    move item
+}
+
+priv fn Panel.normal_hint(p: Panel, key: str) -> str {
+    let prefix = p.keys.hint("app.navigation")
+    if prefix.is_empty() || p.keys.matches("app.navigation", key) { "" }
+    else if p.browse.active { key.clone() }
+    else { "$prefix then $key" }
+}
+
+/// Offer the same local actions as the keyboard, only when they have
+/// something to operate on. Never interpret a query as an action.
+priv fn Panel.chat_actions(p: Panel, mut entries: Vec<tui.Choice>) {
+    if p.chat.recovery.pending() {
+        entries.push(local_action(p.keys.hint("app.recovery.focus"), .{
+            key: "error", title: "Review latest error", detail: "Inspect recovery options", tags: "retry fix failed" }))
+    }
+    if !p.chat.gallery.drafts.is_empty() {
+        entries.push(local_action(p.keys.hint("app.attachments"), .{
+            key: "images", title: "Manage attachments", detail: "Select an attached image", tags: "images pictures draft remove" }))
+    }
+    if !p.full { return }
+    if p.can_expand() {
+        let key = p.keys.hint("app.agent.switcher")
+        entries.push(local_action(if key.is_empty() { p.normal_hint("a") } else { key }, .{
+            key: "agents", title: "Switch agents", detail: "Choose a live conversation", tags: "subagents conversations switcher" }))
+    }
+    if p.chat.rows.is_empty() { return }
+    entries.push(local_action(p.keys.hint("tui.altScreen.search"), .{
+        key: "find", title: "Find in chat", detail: "Search this conversation", tags: "search transcript messages history" }))
+    entries.push(local_action(p.normal_hint("v"), .{
+        key: "lines", title: "Copy or quote lines", detail: "Select text from the chat", tags: "select text visual selection reply clipboard" }))
+    if !tui.JumpTargets.chat(p.viewport, p.chat).is_empty() {
+        entries.push(local_action(p.normal_hint("s"), .{
+            key: "jump", title: "Jump to a visible item", detail: "Label tools, files and links", tags: "navigate tool file path link reference label" }))
+    }
+}
+
 pub fn Panel.palette(mut p: Panel, move entries: Vec<tui.Choice>, query: str) {
     let choices: Vec<tui.Choice> = []
     let sessions: Vec<str> = ["new", "tree", "fork", "name", "session", "clone", "compact", "export", "import", "share"]
+    p.chat_actions(mut entries)
     for item in move entries {
         let binding = palette_shortcut(p.keys, item.key)
         item.detail = "$binding${item.detail}"
@@ -68,7 +114,7 @@ pub fn Panel.palette(mut p: Panel, move entries: Vec<tui.Choice>, query: str) {
     // Each destination appears once. Search still ranks every kind of result
     // together, independently of the section the user was browsing.
     let order = p.recent.clone()
-    let groups = ["Quick access", "Sessions", "Agents & tools", "Commands", "Insert", "Profiles", "Settings", "Models"]
+    let groups = ["Quick access", "In this chat", "Sessions", "Agents & tools", "Commands", "Insert", "Profiles", "Settings", "Models"]
     choices.sort_by_key { item =>
         if item.group == "Recent" { order.find_index { id => id == item.key } ?? order.len() }
         else {
@@ -89,6 +135,7 @@ pub fn Panel.palette(mut p: Panel, move entries: Vec<tui.Choice>, query: str) {
 
 priv fn palette_group(item: tui.Choice, sessions: Vec<str>) -> str {
     match item.section {
+        "Action" => "In this chat",
         "Setting" => "Settings",
         "Profile" => "Profiles",
         "Model" => "Models",
@@ -99,6 +146,30 @@ priv fn palette_group(item: tui.Choice, sessions: Vec<str>) -> str {
             "subagents" | "mcp" | "codemode" | "intercom" | "compare" | "background" => "Agents & tools",
             _ => "Commands",
         },
+    }
+}
+
+// These are view transitions, including while streaming. No operation
+// submits a prompt, takes a recovery action, or opens an external link.
+priv fn Panel.chat_action(mut p: Panel, id: str) {
+    p.last_clear = 0
+    p.last_escape = 0
+    p.image_focus = .None
+    p.completion.close()
+    match id {
+        "error" => { let _ = focus_error(mut p) },
+        "images" if !p.chat.gallery.drafts.is_empty() => {
+            p.browse = tui.Browse {}
+            p.image_focus = .Some(p.chat.gallery.drafts.len() - 1)
+        },
+        "agents" if p.full => p.open_lanes(),
+        "find" if p.full => p.viewport.start_search(),
+        "lines" if p.full => p.viewport.begin_visual(mut p.browse, p.chat),
+        "jump" if p.full => {
+            p.browse = tui.Browse { active: true }
+            p.browse.labels.active = true
+        },
+        _ => {},
     }
 }
 
@@ -114,6 +185,10 @@ pub fn Panel.palette_key(mut p: Panel, move menu: tui.Menu, input: tui.Input, bu
             p.recent.retain { id => id != key }
             p.recent.insert(0, key.clone()) ?? return .None
             p.recent.truncate(5)
+            if kind == "chat" {
+                p.chat_action(value)
+                return .None
+            }
             if kind == "insert" {
                 p.browse = tui.Browse {}
                 p.editor.insert("/$value ")

@@ -133,6 +133,28 @@ class Drafts(Harness):
             tty.wait_editor(24)
         self.assertFalse(self.requests)
 
+    def test_narrow_resume_identifies_the_current_session_and_restored_draft(self):
+        path = self.add("Review retry logic", 120)
+        self.add("Fix token refresh", 600)
+        with self.terminal(*self.scope, "--session", str(path), ready="question Review retry logic",
+                           columns=38, rows=24) as tty:
+            tty.send("Add a test for a timeout.")
+            self.resume(tty, "Fix token refresh")
+            tty.send("/resume\r")
+            tty.wait("✎ Review retry logic")
+            tty.wait("● Fix token refresh")
+            tty.wait("● Current   ✎ Draft")
+            tty.wait("Draft · project")
+            tty.send("\x1b[B")
+            tty.wait("Current · project")
+            tty.send("\x1b[A\r")
+            tty.wait("Add a test for a timeout.")
+            listing = terminal.CONTROL.sub(b"", tty.log[tty.start:])
+            self.assertIn(" project ─── Review retry logic ─╮".encode(), listing)
+            tty.send("\x15")
+            tty.wait_editor(24)
+        self.assertFalse(self.requests)
+
     def test_duplicate_ids_in_different_files_do_not_share_drafts(self):
         first = self.add("Alpha", 20)
         second = self.add("Beta", 40)

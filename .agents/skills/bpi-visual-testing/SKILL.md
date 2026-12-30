@@ -23,7 +23,7 @@ python3 "$visual/capture.py" --scenario gallery
 | Scenario | What to inspect |
 | --- | --- |
 | `overview` | Two real file reads, syntax colors, assistant reply, draft and footer |
-| `chat` (default) | Streaming and completed text, tool hover, Ctrl+R palette, restart notice, preserved draft and Normal mode help |
+| `chat` (default) | Streaming and completed text, tool hover, Ctrl+R palette, contextual quote search, restart notice, preserved draft and Normal mode help |
 | `agents` | Two live subagents, selected conversation, Tab toggling the sidebar or narrow list |
 | `lanes`, `bubbles` | Activity traces from simultaneous streams, selection, direct entry, a finding and a deferred-input prompt |
 | `navigation` | Jump labels, file preview, read-only source view, Visual selection and quoted draft |

@@ -1,6 +1,17 @@
 namespace pi.tui
 
 pub fn Menu.compact_list(menu: Menu, cells: u64) -> bool {
+    // The consequences of a trust decision must fit in full. On a
+    // medium-width screen the column boundary can hide the scope.
+    if menu.fresh_confirm && cells >= 57 {
+        let label: u64 = 0
+        let detail: u64 = 0
+        for choice in menu.choices {
+            label = std.num.max(label, width(choice.title))
+            detail = std.num.max(detail, width(choice.detail))
+        }
+        return label + detail + 4 > cells
+    }
     cells < 57 && (!menu.searchable || menu.palette || menu.suggestions != .None || menu.model_picker || menu.session_order.is_some())
 }
 
@@ -62,7 +73,14 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<
             total >= title_width + 6 && (!menu.model_picker || pi.tui.width(title) <= title_width)
         let name = clip(title, total - 2)
         let suffix = ""
-        if show_detail {
+        if compact && menu.session_order.is_some() && menu.visible[i] < menu.sessions.len() {
+            let age = menu.sessions[menu.visible[i]].age
+            let used = pi.tui.width(name) + pi.tui.width(age) + 2
+            // Keep complete names when there isn't space for both.
+            if used + 2 <= total && !age.is_empty() {
+                suffix = "${std.text.repeat(" ", total - used)}${theme.paint("muted", age)}"
+            }
+        } else if show_detail {
             let kind = !choice.section.is_empty() && total >= 58 &&
                 (menu.palette && menu.groups == .None && (mixed || choice.section != "Command") ||
                  (menu.settings || menu.palette) && !menu.query.text.is_empty())
@@ -119,21 +137,48 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<
     lines
 }
 
+/// Keep the session legend outside the editable query. Trade a longer
+/// placeholder for the legend only if both still fit on one row.
+priv fn Menu.search_line(menu: Menu, theme: Theme, width: u64) -> str {
+    if menu.session_legend.is_empty() || !menu.query.text.is_empty() { return menu.query_prompt(theme, width) }
+    let cells = menu.list_width(width)
+    let legend = pi.tui.width(menu.session_legend)
+    let limit = if !menu.browsing() && cells >= legend + 17 { cells - legend - 3 } else { width }
+    let row = menu.query_prompt(theme, limit)
+    let used = pi.tui.width(plain(row)) + legend
+    if used + 3 <= cells {
+        row.push("${std.text.repeat(" ", cells - used)}${theme.paint("muted", menu.session_legend)}")
+    }
+    row
+}
+
 /// Scroll the search field around the insertion point. Treat double-width
 /// glyphs and combining sequences as a single caret cell.
-priv fn Menu.search_line(menu: Menu, theme: Theme, width: u64) -> str {
+priv fn Menu.query_prompt(menu: Menu, theme: Theme, width: u64) -> str {
     if !menu.browsing() {
         let row = query_line(menu.query, width)
         if menu.query.text.is_empty() && width >= 14 {
             let prompt = if menu.palette && width >= 36 { "Search commands, settings, models" }
                 else if menu.palette && width >= 30 { "Commands, settings, models" }
-                else if menu.palette { "Search" } else { "Filter" }
+                else if menu.model_picker && width >= 17 { "Search models" }
+                else if menu.session_order.is_some() && width >= 19 { "Search sessions" }
+                else if menu.quick_count.is_some() && width >= 19 { "Search settings" }
+                else { "Search" }
             row.push(theme.paint("dim", " $prompt"))
         }
         return row
     }
-    let hint = if menu.query.text.is_empty() { "/ search" } else { "/ ${line(menu.query.text)}" }
-    theme.paint("muted", clip(hint, width))
+    if menu.query.text.is_empty() {
+        if width < 8 { return theme.paint("accent", clip("/", width)) }
+        return theme.shortcuts(if menu.visible.len() > 1 { "/ search · j/k move" } else { "/ search" }, width)
+    }
+    let hint = "/ ${line(menu.query.text)}"
+    let edit = "i edit"
+    let row = theme.paint("muted", clip(hint, width))
+    if pi.tui.width(hint) + 3 + edit.len() <= menu.list_width(width) {
+        row.push("${theme.paint("dim", " · ")}${theme.shortcuts(edit, width)}")
+    }
+    row
 }
 
 priv fn query_line(editor: Editor, cells: u64) -> str {
@@ -164,10 +209,11 @@ priv fn scope_rows(menu: Menu, size: Size, theme: Theme) -> Vec<str> {
     let text = line(choice.scope)
     let path = text.starts_with("/")
     let spans = wrap_ranges(text, size.columns, false, if path { .Path } else { .Words })
-    let room = std.num.max(1, std.num.max(14, size.rows) - 13)
+    let reserved = if menu.fresh_confirm { 10u64 } else { 13u64 }
+    let room = std.num.max(reserved + 1, size.rows) - reserved
     let rows: Vec<str> = []
     let start = spans.len() - std.num.min(spans.len(), room)
-    let name = if path { (text.rfind("/") ?? 0) + 1 } else { 0 }
+    let name = if path && text != "/" { (text.rfind("/") ?? 0) + 1 } else { 0 }
     for i in start..spans.len() {
         let span = spans[i]
         let row = Rich.new()
@@ -201,7 +247,9 @@ priv fn detail_lines(theme: Theme, detail: str, cells: u64, max: u64, mut rows: 
 priv fn Menu.heading(menu: Menu, theme: Theme, cells: u64, short: bool) -> Vec<str> {
     if cells == 0 { return [] }
     let text = Rich {}
-    let title = line(menu.title)
+    let title = if !menu.searchable && menu.current() is .Some(choice) && !choice.scope_title.is_empty() {
+        line(choice.scope_title)
+    } else { line(menu.title) }
     if title.is_empty() { return [] }
     if (try std.text.split_once(title, " · ")) is .Ok(pair) {
         text.add("◆ ${pair.before}", "accent", BOLD)
@@ -272,7 +320,7 @@ priv fn Menu.guide(menu: Menu, theme: Theme, cells: u64) -> Vec<str> {
     }
     let rows: Vec<str> = []
     for group in menu.hint.split("\n") {
-        rows.append_move(theme.shortcut_rows(group, cells, true))
+        rows.append_move(theme.shortcut_rows(group, cells, !menu.more || !menu.browsing()))
     }
     rows
 }
@@ -289,18 +337,24 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let rule = theme.paint("borderMuted", std.text.repeat("─", width))
     if framed { rows.push(rule.clone()) }
     if height >= 4 { rows.append_move(menu.heading(theme, cells, height < 12)) }
+    let grouped = (menu.quick_count.is_some() || menu.groups == .Headings) && cells >= 12
     if !menu.searchable && height >= 6 {
         rows.append_move(scope_rows(menu, .{ columns: cells, rows: height }, theme))
         if height >= 12 && !menu.status.is_empty() { detail_lines(theme, menu.status, cells, 2, mut rows, menu.status_role) }
         if framed && height >= 10 { rows.push("") }
     } else if height >= 2 && menu.searchable {
-        if !menu.vi || menu.search_active || !menu.query.text.is_empty() {
-            rows.push(menu.search_line(theme, cells))
-        } else if framed { rows.push("") }
+        rows.push(menu.search_line(theme, cells))
     }
     if menu.model_picker && !menu.status.is_empty() && height >= 7 {
         detail_lines(theme, menu.status, cells, if height < 14 { 1 } else { 2 }, mut rows, menu.status_role)
-    } else if height >= 13 && menu.searchable && !menu.vi { rows.push("") }
+    }
+    // A full-height palette has space to separate its input from the
+    // choices. Reserve it with or without an active query.
+    if menu.palette && height >= 21 { rows.push("") }
+    // The first section heading doubles as the field's lower margin.
+    // When filtering removes it, keep the same space above the first hit.
+    let spacer = height >= 13 && menu.searchable && (!grouped || !menu.query.text.is_empty())
+    if spacer { rows.push("") }
     let help = menu.guide(theme, room)
     let ending: u64 = if framed { 1 } else { 0 }
     let beside = menu.quick_count.is_some() && cells >= 88 && height >= 12
@@ -312,11 +366,10 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
         else if height >= 13 && cells < 68 { 2 } else { 1 }
     let facts = std.num.min(space - hints, detail_limit)
     let gap: u64 = if height >= 10 && space > hints + facts { 1 } else { 0 }
+    let after: u64 = if (menu.searchable || menu.fresh_confirm) && height >= 13 && facts > 0 && space > hints + facts + gap + 1 { 1 } else { 0 }
     // Always reserve the same sample area, including when no choice
     // matches. Preview changes must never move the filter or the list.
-    let sample_rows: u64 = if menu.sample.is_some() && cells >= 18 && height >= 15 && space >= hints + facts + gap + 6 { 4 } else { 0 }
-    let reserved = rows.len() + ending + hints + facts + gap + sample_rows
-    let maximum = height - std.num.min(height - 1, reserved)
+    let sample_rows: u64 = if menu.sample.is_some() && cells >= 18 && height >= 15 && space >= hints + facts + gap + after + 6 { 4 } else { 0 }
     let extra: u64 = 0
     if menu.groups == .Space {
         for i in 1..menu.choices.len() {
@@ -324,13 +377,19 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
         }
     }
     let desired = if menu.quick_count.is_some() { std.num.min(menu.max_rows, 17) }
-        else if menu.palette && height < 26 { std.num.min(menu.max_rows, 9) }
+        else if menu.palette && height < 26 { std.num.min(menu.max_rows, 10) }
         else if menu.groups == .Headings { menu.max_rows }
         else { std.num.min(menu.max_rows, std.num.max(1, menu.choices.len() + extra)) }
-    let budget = std.num.min(maximum, desired)
-    let start = rows.len()
+    // The sheet grows from the bottom of the terminal. Size it from the
+    // collection, not the number of matches or the expanded key guide.
+    let bar: u64 = if !menu.searchable || menu.instructions.is_empty() { hints }
+        else if cells < 68 { 2 } else { 1 }
+    let base = rows.len() + ending + gap + facts + after + sample_rows
+    let heading: u64 = if grouped && spacer { 1 } else { 0 }
+    let sheet = std.num.min(height, base - heading + bar + desired)
+    let budget = std.num.min(std.num.max(sheet, base + hints + 1) - base - hints, desired)
+    let aside_top = rows.len() - heading
     menu.list(theme, cells, budget, mut rows, false)
-    let end = start + budget
     if beside {
         menu.list_end = inset + menu.list_width(cells)
         let edge = menu.list_width(cells) + 4
@@ -349,22 +408,22 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
             info.add(line(detail), role)
             aside.append_move(info.rows(theme, room))
         }
-        let count = std.num.min(budget, aside.len())
+        let count = std.num.min(budget + heading, aside.len())
         for i in 0..count {
-            if start + i == rows.len() { rows.push("") }
-            let row = rows[start + i]
+            if aside_top + i == rows.len() { rows.push("") }
+            let row = rows[aside_top + i]
             let used = pi.tui.width(plain(row))
-            rows[start + i] = "$row${std.text.repeat(" ", edge - std.num.min(used, edge))}${aside[i]}"
+            rows[aside_top + i] = "$row${std.text.repeat(" ", edge - std.num.min(used, edge))}${aside[i]}"
         }
     }
-    if sample_rows > 0 {
-        for _ in rows.len()..end { rows.push("") }
+    if sample_rows > 0 && menu.current().is_some() {
+        let end = rows.len() + sample_rows
         rows.push("")
         if menu.sample is .Some(sample) && menu.current() is .Some(choice) {
             let sample_lines = sample.view().rows(choice.key, theme, room)
             for i in 0..std.num.min(sample_rows - 1, sample_lines.len()) { rows.push("  ${sample_lines[i]}") }
         }
-        for _ in rows.len()..end + sample_rows { rows.push("") }
+        for _ in rows.len()..end { rows.push("") }
     }
     if gap > 0 { rows.push("") }
     if facts > 0 && !detail.is_empty() && menu.continuations.is_empty() {
@@ -374,12 +433,11 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
             detail_lines(theme, choice.help, cells, 1, mut rows)
         } else { detail_lines(theme, detail, cells, facts, mut rows, role) }
     }
-    // The field and first match stay at the top of the sheet. Keep
-    // shortcuts next to the bottom rule even as the filter changes.
-    let controls = end + gap + facts + sample_rows
-    for _ in rows.len()..controls { rows.push("") }
-    if facts > 0 && menu.searchable && !menu.palette && height > controls + hints + ending { rows.push("") }
+    // Keep the explanation and controls together after short searches.
+    // Spare lines go below the controls, outside the clickable list.
+    if after > 0 && !detail.is_empty() && menu.continuations.is_empty() { rows.push("") }
     for i in 0..hints { rows.push("  ${help[i]}") }
+    for _ in rows.len() + ending..sheet { rows.push("") }
     if inset > 0 {
         for i in ending..rows.len() {
             if !rows[i].is_empty() { rows[i] = " ${rows[i]}" }
@@ -449,7 +507,9 @@ test "shorter search results keep the query and first result steady" {
             menu.restore(term, "")
             let rows = menu.rows(theme, size)
             assert before.len() == rows.len() && top == menu.list_top
-            assert plain(rows[rows.len() - 2]).contains("Esc close")
+            let controls = rows.find_index { row => plain(row).contains("Esc close") } ?? fail pi.problem("missing controls")
+            assert controls == top + if menu.compact_list(columns - 2) && !menu.visible.is_empty() { 3 } else { 2 }
+            assert menu.hit(controls).is_none()
             assert rows.any { row => plain(row).contains(term) }
             if menu.compact_list(columns - 2) && !menu.visible.is_empty() {
                 assert menu.hit(top + 1) == .Some(0)
@@ -457,6 +517,44 @@ test "shorter search results keep the query and first result steady" {
             } else { assert menu.hit(top + 1).is_none() }
             assert menu.hit(bottom).is_none()
         }
+    }
+}
+
+test "settings keep help, results and the search field anchored as the guide opens" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    for columns in [38u64, 66, 89, 104] {
+        let size = Size { columns, rows: if columns < 80 { 23 } else { 27 } }
+        let menu = Menu.new([Choice { key: "$i", title: "Option $i", section: "Other",
+            detail: "On", help: "Explain this option" } for i in 0..30], "Settings · All")
+        menu.vi = true
+        menu.settings = true
+        menu.quick_count = .Some(6)
+        menu.max_rows = 24
+        menu.instructions = [("tui.select.confirm", "edit")]
+        menu.hint = "Enter edit · h/l change · Tab section · Esc back · ? more"
+        let rows = menu.rows(theme, size)
+        let query = rows.find_index { row => plain(row).contains("/ search") } ?? fail pi.problem("missing search")
+        let first = menu.list_top + 1
+        assert plain(rows[query]).contains("j/k move") && !rows[query].contains(REVERSE)
+        assert menu.hit(first) == .Some(0) && plain(rows[first]).contains("› Option 0")
+        menu.more = true
+        menu.hint = "Enter edit · h/l change · Tab section\ngg/G first/last · Ctrl+U/D half page\ni edit filter · Esc back · ? less"
+        let guide = menu.rows(theme, size)
+        assert guide.len() == rows.len() && rows[query] == guide[query] && rows[first] == guide[first]
+        assert menu.hit(first) == .Some(0)
+        assert guide.any { row => plain(row).contains("gg/G first/last") }
+        menu.more = false
+        menu.search_active = true
+        menu.restore("Option 27", "")
+        menu.hint = "Enter edit · Esc clear · ? more"
+        let found = menu.rows(theme, size)
+        assert found.len() == rows.len() && found[query].contains(REVERSE)
+        assert plain(found[query]).contains("/ Option 27") && plain(found[first]).contains("› Option 27")
+        assert menu.hit(first) == .Some(0) && menu.hit(first + 1).is_none()
+        let text = found.find_index { row => plain(row).contains("Explain this option") } ?? fail pi.problem("missing help")
+        assert found[text + 1].is_empty() && plain(found[text + 2]).contains("Enter edit")
+        if columns >= 90 { assert text == first && plain(rows[text]).contains("Explain this option") }
+        for y in first + 1..found.len() { assert menu.hit(y).is_none() }
     }
 }
 

@@ -114,7 +114,7 @@ pub fn Viewer.update(mut view: Viewer, move page: Page) needs { std.sys.Fs } {
 }
 
 pub fn Viewer.quick_title(view: Viewer) -> str {
-    let action = if view.card.resumable { "Resume" } else if view.card.question.is_empty() { "Message" } else { "Reply to" }
+    let action = if view.card.resumable { "Resume" } else if view.card.question.is_empty() { "Quick note to" } else { "Reply to" }
     "$action ${pi.tui.line(view.card.name)}"
 }
 
@@ -142,6 +142,19 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, w
     theme.shortcuts(std.text.join([s.clone() for s in hints if !s.is_empty()], " · "), width)
 }
 
+/// Keep the actual tool policy next to Send, including quick notes and
+/// the detached reader. Never imply that disabling two tools is isolation.
+priv fn access_rows(footer: pi.chrome.Footer, size: pi.tui.Size) -> Vec<str> {
+    if size.rows < 9 || size.columns < 20 { return [] }
+    let access = footer.agent_access()
+    let detail = if footer.read_only { "Shell or MCP may modify files." } else { "This agent can modify files." }
+    if pi.tui.width(access) + pi.tui.width(detail) + 4 > size.columns {
+        detail = if footer.read_only { "Shell/MCP may write" } else { "Can change files" }
+    }
+    if pi.tui.width(access) + pi.tui.width(detail) + 4 > size.columns { return [access, detail] }
+    ["$access · $detail"]
+}
+
 pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, hardware: bool,
                     keys: pi.tui.Bindings, header: ViewHeader = ViewHeader {}) -> pi.tui.Frame {
     let width = size.columns
@@ -163,10 +176,11 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let state = "${status.glyph()} $owner"
     let access = card.footer.agent_access()
     let role = if card.profile.is_empty() { "" } else { " · ${pi.tui.line(card.profile)}" }
-    let details = "$role · $access"
+    let notice = access_rows(card.footer, size)
+    let details = if notice.is_empty() { "$role · $access" } else { role.clone() }
     let full = dashboard && !compact && size.rows > 3 && pi.tui.width(state) + pi.tui.width(details) <= room
     let inline = full || compact && size.rows > 3 && room >= 8
-    let show_access = view.quick && !full && size.rows > 3 && width >= 24
+    let show_access = notice.is_empty() && view.quick && !full && size.rows > 3 && width >= 24
     if show_access {
         let suffix = " · $access"
         let spare = width - std.num.min(width, pi.tui.width(suffix))
@@ -174,14 +188,15 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         title = "${pi.tui.clip(title, spare)}$suffix"
     }
     let focus: pi.tui.EditorFocus = if view.browse.active { .Navigation } else { .Recipient }
-    let composer = if compact || (full || show_access) && card.footer.read_only {
+    let access_visible = !notice.is_empty() || full || show_access
+    let composer = if compact || access_visible && card.footer.read_only {
         let footer = card.footer.clone()
         if compact {
             // Let the composer include effort when it fits alongside the
             // model, provider and measured context.
             footer.tokens = pi.Tokens {}
         }
-        if full || show_access { footer.read_only = false }
+        if access_visible { footer.read_only = false }
         // Moving the access label must not reveal writer-only repository
         // actions. A writer still needs their branch and workspace.
         let repository = if card.footer.read_only { pi.chrome.Repository {} } else { view.repository.clone() }
@@ -195,7 +210,8 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let hints: Vec<str> = if view.viewport.visual() { view.viewport.visual_hints(theme, size) }
         else if view.browse.active { view.browse.hints(theme, size, view.chat, keys, false) }
         else if width > 1 { [" ${view.hints(theme, keys, width - 1, header)}"] } else { [""] }
-    let height = std.num.max(hints.len() + 3, size.rows) - hints.len() - 2
+    let fixed = hints.len() + notice.len() + 2
+    let height = std.num.max(fixed + 1, size.rows) - fixed
     let field = view.editor.prompt(area.cells, height, hide_cursor)
     let prompt = composer.draw(theme, area, field, height, false, view.pulse)
     let rows: Vec<str> = []
@@ -221,9 +237,11 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let reserved = rows.len() + prompt.rows.len() + hints.len() + if show_status { 1 } else { 0 }
     // A long workspace can occupy the entire rail. Keep access visible
     // even when a confirmation or message receipt owns the status line.
-    let policy = dashboard && !full && !show_access && reserved < size.rows &&
+    let fallback = dashboard && !access_visible && reserved < size.rows &&
         !composer.content.targets.any({ t => t.key == "access" })
-    if policy { reserved += 1 }
+    if fallback { notice.push(move access) }
+    notice.truncate(size.rows - std.num.min(size.rows, reserved))
+    reserved += notice.len()
     let room = std.num.max(size.rows, reserved) - reserved
     view.chat.layout(theme, width, room)
     let start = rows.len()
@@ -257,7 +275,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
             rows.push(theme.paint(status.role(), pi.tui.clip(label, width)))
         }
     }
-    if policy { rows.push(theme.paint("muted", pi.tui.clip(" $access", width))) }
+    for line in notice { rows.push(theme.paint("muted", pi.tui.clip(" $line", width))) }
     view.editor_top = rows.len() + prompt.top
     view.editor_height = field.frame.rows.len()
     let cursor = field.frame.cursor

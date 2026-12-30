@@ -55,6 +55,23 @@ class Interaction(Harness):
     def content(self, index=0):
         return self.requests[index][2]["messages"][-1]["content"]
 
+    def test_palette_manages_images_without_sending_or_removing_them(self):
+        with self.terminal("--no-session", model="lab/demo-alpha", columns=38) as tty:
+            tty.send("inspect\x16")
+            tty.wait("Image 1")
+            tty.send("\x12")
+            tty.wait("Command palette")
+            tty.send("manage attachments")
+            tty.wait("Manage attachments")
+            tty.send("\r")
+            tty.wait("x remove")
+            self.assertFalse(self.requests)
+            tty.send("i more\r")
+            tty.wait("Done ✓")
+        text, image = self.content()
+        self.assertIn("inspect more", text["text"])
+        self.assertIn("data:image/png", image["image_url"]["url"])
+
     def test_image_only_submit_and_text_only_model_fallback(self):
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             tty.send("\x16\r")
@@ -645,6 +662,52 @@ class Interaction(Harness):
             tty.wait("gg/G first/last")
             tty.send("?q")
             tty.wait_editor(rows=24)
+
+    def test_settings_filter_and_guide_keep_the_search_and_first_choice_in_place(self):
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
+                tty.send("/settings\r")
+                query = row_of(tty, "/ search · j/k move")
+                first = row_of(tty, "› Auto-compact")
+                tty.wait("? more")
+                tty.send("?")
+                tty.wait("gg/G first/last")
+                if columns == 38:
+                    tty.wait("Tab section · gg/G first/last")
+                tty.wait("Esc back")
+                self.assertEqual(row_of(tty, "› Auto-compact", history=True), first)
+                tty.send("?/")
+                self.assertEqual(row_of(tty, "Search settings"), query)
+                tty.send("image")
+                self.assertEqual(row_of(tty, "/ image"), query)
+                self.assertEqual(row_of(tty, "› Image protocol"), first)
+                tty.wait("Esc clear")
+                tty.send(hover(5, first + 1))
+                tty.wait("› Image width")
+                tty.send("\x1b[27u")
+                tty.wait("› Auto-compact")
+                tty.send("q")
+                tty.wait_editor(rows)
+        self.assertFalse(self.requests)
+
+    def test_footer_layout_explains_stacking_at_the_actual_preview_width(self):
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("/cosmic-ui settings\r")
+            tty.wait("Footer layout")
+            tty.send("jj\rj")
+            tty.wait("›   Three columns")
+            tty.wait("Below 72 columns")
+            tty.wait("compact · stacked")
+            tty.resize(104, 28)
+            tty.wait("Model, workspace and usage")
+            tty.wait("comfortable · 104 columns")
+            tty.send("j")
+            tty.wait("Model and context beside")
+            tty.resize(38, 24)
+            tty.wait("Below 72 columns")
+            tty.send("\x1b[27uq")
+            tty.wait_editor(24)
+        self.assertFalse((self.agent / "extensions/pi-cosmic-ui.json").exists())
 
     def test_suggestions_anchor_the_editor_and_disambiguate_matching_files(self):
         (self.cwd / "token.ts").write_text("root")

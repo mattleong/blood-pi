@@ -9,9 +9,13 @@ pub struct Browse {
     pub tool: Option<u64> = .None,
 }
 
+@derive(Copy, Eq)
+pub enum AgentRoute { Hidden, Live, Palette }
+
 /// Reserve room for help even if an unusually long binding crowds the line.
 /// Expand in place on request, with whole actions and space for the draft.
-pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindings, primary: bool = true, lane_key: str = "") -> Vec<str> {
+pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindings, primary: bool = true,
+                    agents: AgentRoute = .Hidden) -> Vec<str> {
     if b.labels.active { return [""] }
     let columns = size.columns
     let label = theme.paint("accent", "$BOLD${clip(" NORMAL ", columns)}\x1b[22m")
@@ -20,20 +24,21 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
     let all = if !tools && chat.tools.is_empty() { "" } else { keys.hint("app.tools.expand", if columns >= 64 { "all tools" } else { "all" }) }
     let compare = primary && chat.has_pair()
     let errors = primary && !chat.recovery.active.is_empty()
+    let live = primary && agents == .Live
     let select = !chat.rows.is_empty() && !keys.matches("app.navigation", "v")
-    let jump = (!chat.rows.is_empty() || !lane_key.is_empty()) && !keys.matches("app.navigation", "s")
+    let jump = (!chat.rows.is_empty() || live) && !keys.matches("app.navigation", "s")
     if !b.more || size.rows < 8 {
-        let contextual = errors || compare || !lane_key.is_empty() || b.tool.is_some()
+        let contextual = errors || compare || live || b.tool.is_some()
         let help = if room < 28 || contextual && room < 33 { "?" } else if b.more { "? less" } else { "? help" }
         let available = room - std.num.min(room, width(help) + 3)
         let text = if b.more { if errors { "h/l · [e ]e · gg/G" } else { "h/l prompts · gg/G ends" } }
             else if b.tool.is_some() { "Enter toggle · J/K tools · i edit" }
             else if available >= 28 { "j/k scroll · / find · i edit" }
             else if available >= 19 { "j/k scroll · i edit" } else { "i edit" }
-        if !b.more && (errors || compare || !lane_key.is_empty()) {
+        if !b.more && (errors || compare || live) {
             if available < 40 && b.tool.is_none() { text = "i edit" }
             if errors { text.push(" · [e ]e errors") }
-            if !lane_key.is_empty() { text.push(" · $lane_key agents") }
+            if live { text.push(" · a agents") }
             if compare { text.push(" · c compare") }
             if available < 40 && b.tool.is_none() { text.push(" · j/k") }
         }
@@ -54,20 +59,30 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
     let text: Vec<str> = []
     if room < 27 { text.push("/ find") }
     if select { text.push(if compare && room < 33 { "v select" } else { "v select/quote" }) }
-    if jump { text.push("s jump") }
+    if jump { text.push(if compare && room < 40 { "s jump" } else { "s jump labels" }) }
     if compare { text.push("c compare") }
     guide_group(mut rows, theme, columns, "Text", std.text.join(text, " · "))
-    let related: Vec<str> = []
-    if errors { related.push("[e ]e errors") }
-    if !lane_key.is_empty() { related.push("$lane_key agents") }
-    guide_group(mut rows, theme, columns, "Live", std.text.join(related, " · "))
     let cards = ""
     if tools {
-        cards = if all.is_empty() || room >= width(all) + 25 { "J/K focus · Enter toggle" } else { "J/K · Enter toggle" }
+        cards = if all.is_empty() || room >= width(all) + 25 { "J/K focus · Enter toggle" } else { "J/K focus · ↵ toggle" }
     }
     if !all.is_empty() { cards.push(if tools { " · $all" } else { all }) }
     guide_group(mut rows, theme, columns, "Tools", cards)
     guide_group(mut rows, theme, columns, "Pages", "Ctrl+U/D half · Ctrl+B/F full")
+    let related: Vec<str> = []
+    if errors { related.push("[e ]e errors") }
+    if live { related.push("a agents") }
+    else if primary && agents == .Palette {
+        let route = keys.hint("app.palette", "→ /subagents")
+        let confirm = keys.hint("tui.select.confirm")
+        if !route.is_empty() {
+            let full = "$route → $confirm"
+            if !errors && !confirm.is_empty() && width(full) <= room { related.push(full) }
+            else if errors && width(route) + 14 > room { related.push(keys.hint("app.palette", "/subagents")) }
+            else { related.push(route) }
+        }
+    }
+    guide_group(mut rows, theme, columns, if errors || live { "Live" } else { "Agents" }, std.text.join(related, " · "))
     // Keep the draft and some transcript visible even after a long remap wraps.
     rows.truncate(std.num.min(if columns >= 38 { 6u64 } else { 5u64 }, size.rows / 2 - 1))
     rows
@@ -84,8 +99,10 @@ priv fn guide_group(mut rows: Vec<str>, theme: Theme, columns: u64, name: str, t
         else if labeled { " ${theme.paint("uiValue", name)}${std.text.repeat(" ", 7 - name.len())}" }
         else { std.text.repeat(" ", indent) }
     let hints = text.split(" · ")
-    let remaining = (hints.len() - 1) * 2
+    let remaining: u64 = 0
     for hint in hints { remaining += width(hint) }
+    let gap = if remaining + (hints.len() - 1) * 2 > room { 1u64 } else { 2u64 }
+    remaining += (hints.len() - 1) * gap
     if !labeled || remaining > room {
         for row in move theme.shortcut_rows(text, room) {
             rows.push("$title$row")
@@ -98,13 +115,13 @@ priv fn guide_group(mut rows: Vec<str>, theme: Theme, columns: u64, name: str, t
     for i in 0..hints.len() {
         let hint = hints[i]
         if i > 0 {
-            let column = std.num.min(room - remaining, std.num.max(used + 2, i * stride))
+            let column = std.num.min(room - remaining, std.num.max(used + gap, i * stride))
             title.push(std.text.repeat(" ", column - used))
             used = column
         }
         title.push(if hint.contains(" ") { theme.shortcuts(hint, room) } else { theme.paint("accent", hint) })
         used += width(hint)
-        remaining -= width(hint) + if i + 1 < hints.len() { 2 } else { 0 }
+        remaining -= width(hint) + if i + 1 < hints.len() { gap } else { 0 }
     }
     rows.push(move title)
 }
@@ -308,7 +325,8 @@ test "normal mode hints fit, respect remaps and never advertise unavailable cont
         if cols >= 38 {
             let text = plain(std.text.join(help, "\n"))
             assert !text.contains("errors")
-            for command in ["Move", "h/l", "gg/G ends", "Tools", "J/K", "Enter toggle", "Ctrl+Y all", "Pages", "Ctrl+B/F full"] {
+            for command in ["Move", "h/l", "gg/G ends", "Tools", "J/K focus", if cols >= 43 { "Enter toggle" } else { "↵ toggle" },
+                    "Ctrl+Y all", "Pages", "Ctrl+B/F full"] {
                 assert text.contains(command)
             }
         }
@@ -368,13 +386,13 @@ test "normal help fits a live agent, a comparison and quoted text beside remappe
     for _ in 0..2 { chat.gallery.drafts.push(DraftImage.restore(.Image { data: "", mime_type: "image/png" })) }
     for columns in 1..125 {
         let size = Size { columns, rows: 24 }
-        let hints = b.hints(theme, size, chat, keys, true, "a")
+        let hints = b.hints(theme, size, chat, keys, true, .Live)
         assert hints.len() <= 6
         for row in hints { assert width(plain(row)) <= columns }
         if columns < 38 { continue }
         let text = plain(std.text.join(hints, "\n"))
         for command in ["a agents", "c compare", "v select", "s jump", "[e ]e errors", "Esc close",
-                "j/k", "gg/G ends", "h/l", "J/K", "Ctrl+Y all", "Ctrl+B/F full"] {
+                "j/k", "gg/G ends", "h/l", "J/K focus", "Ctrl+Y all", "Ctrl+B/F full"] {
             std.test.assert_msg(text.contains(command), "Missing $command at $columns: $text")
         }
         let nested = plain(std.text.join(b.hints(theme, size, chat, keys, false), "\n"))

@@ -27,7 +27,7 @@ In fullscreen, click a row to focus it. Scroll over the list to move between ite
 
 Each profile has a stable two-cell avatar beside the agent's name in the sidebar, live activity, updates and the recipient prompt. Kitty graphics show pixel characters. Other terminals use text silhouettes. The primary conversation keeps its plain `›`.
 
-In fullscreen, click **▸ Agents** on the working row or on the first live agent. From the editor, press Alt+N then `a`. Each lane shows the current work and, when space permits, the model, elapsed time and recent activity. The trace reads from left to right. Each cell represents one second of model and tool events, up to eight seconds on a wide terminal or five on a phone. A dot means a quiet second. The bars measure activity, never an estimated percentage complete.
+In fullscreen, click **Agents** on the working row or the first live agent. From the editor, press Alt+J (Option+J on macOS), open the command palette and choose **Switch agents**, or press Alt+N then `a`. Rebind the direct shortcut with `app.agent.switcher`. Existing bindings take priority if there is a conflict. Each lane shows the current work and, when space permits, the model, elapsed time and recent activity. The trace reads from left to right. Each cell represents one second of model and tool events, up to eight seconds. At phone width, the agent’s role takes priority over the graph. A dot means a quiet second. The bars measure activity, never an estimated percentage complete.
 
 Use `j`/`k` or the wheel to move. Press Enter or click a lane to open that agent. Press `a`, Esc or `q` to collapse the lanes, or `i` to edit your draft.
 
@@ -43,6 +43,7 @@ Open `/subagents` for the Agents dashboard. Press `l` for details, or Enter to c
 |---|---|
 | ↑ ↓ or j k | Select an agent and preview its assignment, recent activity and results |
 | Enter or o | Open the selected agent’s live conversation |
+| m | Send a quick note or reply without opening the conversation |
 | t | Toggle technical details, including the workspace and write access |
 | Tab | Hide or show the 25-column sidebar |
 | a | Jump to the next item needing attention, including items in folded branches |
@@ -51,7 +52,7 @@ Open `/subagents` for the Agents dashboard. Press `l` for details, or Enter to c
 | Esc | Leave a conversation without stopping the agent |
 | q | Return to the main conversation from the inspector |
 
-In the agent sidebar, ● means running, ○ means queued or paused, ? signals a question, ✓ means complete and ! signals a failure or blockage. A number next to a session counts unread messages. Open the conversation to clear it. A • marks an agent result awaiting review. Opening the agent conversation clears the marker for that assignment. A ! flags delivery trouble and ⚠ flags a possible stall. The stall warning is advisory. It appears after two minutes without activity, five minutes in a tool, or three consecutive tool failures. The main prompt summarizes outstanding items in one line and drops the line when clear.
+In the agent sidebar, ● means running, ○ means queued or paused, ? signals a question, ✓ means complete and ! signals a failure or blockage. A number next to a session counts unread messages. Open the conversation to clear it. A review count marks agent results awaiting review. Opening the agent conversation clears the marker for that assignment. A ! flags delivery trouble and ⚠ flags a possible stall. The stall warning is advisory. It appears after two minutes without activity, five minutes in a tool, or three consecutive tool failures. The main prompt summarizes outstanding items in one line and drops the line when clear.
 
 In fullscreen, click an agent in the sidebar or in the live activity rows above the main prompt to open its conversation. Click the sidebar header to collapse it, **Agents** to reopen it, or **Main** to return to your original prompt. Below 70 columns the list and conversation use separate screens. When space permits, the list previews the highlighted agent’s assignment or latest result, access and status. Browsing the preview leaves unread results marked for review. Enter opens the conversation and Tab returns to the list. The agent’s name stays beside the prompt even when the header has to shrink.
 

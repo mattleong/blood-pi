@@ -66,9 +66,13 @@ class Keybindings(Harness):
         with self.terminal("--no-session", columns=120, rows=100) as tty:
             tty.wait("Ctrl+E shortcuts")
             tty.send("/hotkeys\r")
-            tty.wait("Keyboard Shortcuts")
             tty.wait("Ctrl+E")
             tty.wait("Open model selector")
+            # The guide can exceed one page. Check its heading at the
+            # beginning of the transcript, then return to the editor.
+            tty.send("\x1bngg")
+            tty.wait("Keyboard Shortcuts")
+            tty.send("Gi")
             tty.send("\x05")
             tty.wait("Tool output: expanded")
             self.path.write_text(json.dumps({"app.tools.expand": "ctrl+y", "app.model.select": "ctrl+q",

@@ -1,5 +1,13 @@
 namespace pi.tui
 
+/// Anchor a display row in the sanitized source. Its byte stays meaningful
+/// when reflow changes the number of continuations above or within a line.
+@derive(Copy, Eq, Ord)
+priv struct SourceRow {
+    line: u64,
+    byte: u64 = 0,
+}
+
 /// Open the exact snapshot the user previewed. No editor process, network
 /// lookup or second read, even if the source changes while the agent works.
 priv struct PreviewSource {
@@ -7,16 +15,64 @@ priv struct PreviewSource {
     lang: str,
     lines: Vec<str>,
     start: u64,
-    top: u64,
+    top: SourceRow,
     page: u64 = 1,
+    room: u64 = 1,
     column: u64 = 0,
     right: u64 = 0,
+    wrap: bool = true,
     expanded: bool = false,
     prefix: bool = false,
 }
 
 priv fn safe_source_line(file: PreviewSource, i: u64) -> str {
     pi.plugins.redact(cut_line(file.lines[i], 512))
+}
+
+priv fn PreviewSource.wrapped(file: PreviewSource) -> bool { file.wrap && file.column == 0 }
+
+priv fn PreviewSource.ranges(file: PreviewSource, text: str) -> Vec<Span> {
+    if !file.wrapped() || width(text) <= file.room { return [Span { start: 0, end: text.len() }] }
+    wrap_ranges(text, file.room)
+}
+
+priv fn source_part(ranges: Vec<Span>, byte: u64) -> u64 {
+    let part: u64 = 0
+    while part + 1 < ranges.len() && ranges[part + 1].start <= byte { part += 1 }
+    part
+}
+
+priv fn PreviewSource.end(file: PreviewSource) -> SourceRow {
+    .{ line: file.lines.len() - 1, byte: std.u64.MAX }
+}
+
+/// Walk only the rows crossed by a motion. A page or a jump to the end
+/// never needs to build a wrapping index for the whole snapshot.
+priv fn PreviewSource.shift(file: PreviewSource, origin: SourceRow, up: bool, count: u64) -> SourceRow {
+    let i = origin.line
+    let steps = count
+    while i < file.lines.len() {
+        let spans = file.ranges(safe_source_line(file, i))
+        let part = if i == origin.line { source_part(spans, origin.byte) } else if up { spans.len() - 1 } else { 0 }
+        let available = if up { part } else { spans.len() - 1 - part }
+        if steps <= available {
+            let row = if up { part - steps } else { part + steps }
+            return .{ line: i, byte: spans[row].start }
+        }
+        steps -= available + 1
+        if up {
+            if i == 0 { return .{ line: 0 } }
+            i -= 1
+        } else { i += 1 }
+    }
+    file.end()
+}
+
+/// Backfill short final pages without losing the requested anchor on resize.
+priv fn PreviewSource.visible_top(file: PreviewSource) -> SourceRow {
+    if file.top.line + file.page < file.lines.len() { return file.top }
+    let last = file.shift(file.end(), true, file.page - 1)
+    if file.top > last { last } else { file.top }
 }
 
 priv fn navigate_source(mut file: PreviewSource, input: Input) {
@@ -26,24 +82,73 @@ priv fn navigate_source(mut file: PreviewSource, input: Input) {
         if mouse.button == .Down { key = "down" }
     }
     let half = std.num.max(1, file.page / 2)
+    // Overlap panned slices even on a tiny screen, where a wide glyph
+    // can straddle the last visible cell before an ellipsis.
+    let stride = if file.room > 2 { std.num.min(8, file.room - 2) } else { 1 }
     let prefix = std.mem.take(mut file.prefix)
-    let last = file.lines.len() - std.num.min(file.page, file.lines.len())
     match key {
         "enter" if !input.repeated() => file.expanded = !file.expanded,
         "g" if !prefix => file.prefix = true,
-        "g" | "home" => file.top = 0,
-        "G" | "end" => file.top = last,
-        "j" | "down" => file.top = std.num.min(last, file.top + 1),
-        "k" | "up" => file.top -= std.num.min(1, file.top),
-        "ctrl+d" => file.top = std.num.min(last, file.top + half),
-        "ctrl+u" => file.top -= std.num.min(half, file.top),
-        "ctrl+f" | "pagedown" => file.top = std.num.min(last, file.top + file.page),
-        "ctrl+b" | "pageup" => file.top -= std.num.min(file.page, file.top),
-        "h" | "left" => file.column -= std.num.min(file.column, 8),
-        "l" | "right" => file.column = std.num.min(file.right, file.column + 8),
+        "g" | "home" => file.top = .{ line: 0 },
+        "G" | "end" => file.top = file.end(),
+        "j" | "down" => file.top = file.shift(file.visible_top(), false, 1),
+        "k" | "up" => file.top = file.shift(file.visible_top(), true, 1),
+        "ctrl+d" => file.top = file.shift(file.visible_top(), false, half),
+        "ctrl+u" => file.top = file.shift(file.visible_top(), true, half),
+        "ctrl+f" | "pagedown" => file.top = file.shift(file.visible_top(), false, file.page),
+        "ctrl+b" | "pageup" => file.top = file.shift(file.visible_top(), true, file.page),
+        "h" | "left" => file.column -= std.num.min(file.column, stride),
+        "l" | "right" => file.column = std.num.min(file.right, file.column + stride),
         "0" => file.column = 0,
+        "w" if !input.repeated() => { file.wrap = !file.wrapped(); file.column = 0 },
         _ => {},
     }
+}
+
+priv fn PreviewSource.title(file: PreviewSource, theme: Theme, columns: u64, first: u64, end: u64) -> str {
+    let place = "${first + 1}–$end/${file.lines.len()}"
+    let suffix = if width(place) + 10 <= columns { "  $place " } else { "" }
+    let room = columns - width(suffix)
+    let action = if file.wrapped() { "w unwrap" } else { "w wrap" }
+    let hint = ""
+    if (file.right > 0 || !file.wrapped()) && room >= width(action) + 12 {
+        hint = "  ${theme.shortcuts(action, width(action))}"
+        room -= width(action) + 2
+    }
+    let heading = pad(" ${end_elide(file.name, room - 2)}", room)
+    theme.background("userMessageBg", "${theme.paint("accent", heading)}$hint${theme.paint("muted", suffix)}")
+}
+
+priv fn PreviewSource.rows(mut file: PreviewSource, theme: Theme, columns: u64, digits: u64, gap: str) -> Vec<str> {
+    let top = file.visible_top()
+    let painter = Highlighter.new(file.lang)
+    let widest: u64 = 0
+    let rows: Vec<str> = [""]
+    let end = top.line
+    while end < file.lines.len() && rows.len() <= file.page {
+        let selected = end == file.start
+        let marker = if selected { "›" } else { " " }
+        let n = "${end + 1}"
+        let text = painter.line(safe_source_line(file, end))
+        widest = std.num.max(widest, width(text.text))
+        let parts: Vec<str> = if file.wrapped() { text.rows(theme, file.room) }
+            else if file.column == 0 { [text.clipped(theme, file.room)] }
+            else { [styled_cells(text.clipped(theme, file.column + file.room), file.column, file.column + file.room)] }
+        let start = if end == top.line && top.byte > 0 { source_part(file.ranges(text.text), top.byte) } else { 0 }
+        for i in start..parts.len() {
+            if rows.len() > file.page { break }
+            let label = if i == 0 || rows.len() == 1 {
+                let join = if i > 0 { "↳" } else { " " }
+                "$marker$join${std.text.repeat(" ", digits - n.len())}$n$gap"
+            } else { "${std.text.repeat(" ", digits + 1)}↳$gap" }
+            let gutter = theme.paint(if selected { "accent" } else { "dim" }, label)
+            rows.push("$gutter${parts[i]}")
+        }
+        end += 1
+    }
+    file.right = widest - std.num.min(widest, file.room)
+    rows[0] = file.title(theme, columns, top.line, end)
+    rows
 }
 
 /// Replace just the visible transcript. The dashboard sidebar, draft and
@@ -51,33 +156,16 @@ priv fn navigate_source(mut file: PreviewSource, input: Input) {
 priv fn show_source(mut file: PreviewSource, theme: Theme, mut frame: Frame, size: Size, left: u64, available: u64) {
     let height = std.num.min(frame.rows.len(), available)
     if height < 2 || size.columns < left + 12 { return }
-    file.page = height - 1
-    file.top = std.num.min(file.top, file.lines.len() - std.num.min(file.page, file.lines.len()))
-    let end = std.num.min(file.top + file.page, file.lines.len())
     let columns = size.columns - left
-    let place = "${file.top + 1}–$end/${file.lines.len()}"
-    let suffix = if width(place) + 10 <= columns { "  $place " } else { "" }
-    let heading = pad(" ${end_elide(file.name, columns - width(suffix) - 2)}", columns - width(suffix))
-    let title = "${theme.paint("accent", heading)}${theme.paint("muted", suffix)}"
     let digits = "${file.lines.len()}".len()
-    let room = columns - digits - 4
-    let painter = Highlighter.new(file.lang)
-    let widest: u64 = 0
-    let rows: Vec<str> = [theme.background("userMessageBg", title)]
-    for i in file.top..end {
-        let selected = i == file.start
-        let marker = if selected { "›" } else { " " }
-        let n = "${i + 1}"
-        let label = "$marker ${std.text.repeat(" ", digits - n.len())}$n  "
-        let gutter = theme.paint(if selected { "accent" } else { "dim" }, label)
-        let text = painter.line(safe_source_line(file, i))
-        let length = width(text.text)
-        widest = std.num.max(widest, length)
-        let line = if file.column == 0 { text.clipped(theme, room) }
-            else { styled_cells(text.clipped(theme, file.column + room), file.column, file.column + room) }
-        rows.push("$gutter$line")
+    let gap = if columns < 48 { " " } else { "  " }
+    file.page = height - 1
+    file.room = columns - digits - 2 - gap.len()
+    let rows = file.rows(theme, columns, digits, gap)
+    if file.column > file.right {
+        file.column = file.right
+        rows = file.rows(theme, columns, digits, gap)
     }
-    file.right = widest - std.num.min(widest, room)
     for y in 0..height {
         let prefix = if left == 0 { "" } else { styled_cells(frame.rows[y], 0, left) }
         if y < rows.len() { prefix.push(rows[y]) }
@@ -88,7 +176,7 @@ priv fn show_source(mut file: PreviewSource, theme: Theme, mut frame: Frame, siz
 
 test "file jumps page through a snapshot, redact secrets and keep the sidebar and editor intact" {
     let file = PreviewSource { name: "app.ts", lang: "ts", lines: ["a", "doThing()", "password=hidden", "last"],
-        top: 1, start: 1, expanded: true }
+        top: .{ line: 1 }, start: 1, expanded: true }
     let theme = Theme.load("dark", .TrueColor, false)?
     let frame = Frame { rows: ["  1", "  2", "  3", "  4", "draft"] }
     for columns in 12..90 {
@@ -98,10 +186,66 @@ test "file jumps page through a snapshot, redact secrets and keep the sidebar an
     assert plain(frame.rows[1]).starts_with("  2› 2  doThing()")
     assert plain(frame.rows[2]).contains("[REDACTED]") && frame.rows[4] == "draft"
     navigate_source(mut file, .Key("ctrl+u"))
-    assert file.top == 0
+    assert file.visible_top().line == 0
     navigate_source(mut file, .Text("G"))
-    assert file.top == 1
+    assert file.visible_top().line == 1
     navigate_source(mut file, .Text("g"))
     navigate_source(mut file, .Text("g"))
-    assert file.top == 0
+    assert file.visible_top().line == 0
+}
+
+test "file reader fits narrow code and wraps longer lines without splitting graphemes or numbering continuations" {
+    let header = "export async function refresh() {"
+    let code = "${std.text.repeat("x", 32)}猫é()"
+    let file = PreviewSource { name: "session.ts", lang: "ts", lines: [
+        header.clone(), code.clone(), "password=hidden", "next()", "", "", "", "", "", "end()"
+    ], top: .{ line: 0 }, start: 1 }
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let size = Size { columns: 38, rows: 7 }
+    let frame = Frame { rows: ["", "", "", "", "", "", "draft"] }
+    show_source(mut file, theme, mut frame, size, 0, 6)
+    let rows = [plain(row) for row in frame.rows]
+    assert rows[0].contains("w unwrap") && rows[0].contains("1–4/10")
+    assert rows[1] == "   1 $header"
+    assert rows[2].starts_with("›  2 ") && rows[3] == "   ↳ 猫é()"
+    assert "${rows[2]["›  2 ".len()..]}${rows[3]["   ↳ ".len()..]}" == code
+    assert rows[4] == "   3 [REDACTED]" && rows[5] == "   4 next()" && rows[6] == "draft"
+    for row in rows { assert width(row) <= size.columns }
+    navigate_source(mut file, .Text("w"))
+    navigate_source(mut file, .RepeatText("w"))
+    show_source(mut file, theme, mut frame, size, 0, 6)
+    assert plain(frame.rows[0]).contains("w wrap") && plain(frame.rows[2]).ends_with("…")
+    navigate_source(mut file, .Text("l"))
+    show_source(mut file, theme, mut frame, size, 0, 6)
+    assert plain(frame.rows[2]).ends_with("猫é()")
+    navigate_source(mut file, .Text("0"))
+    assert !file.wrapped() && file.column == 0
+    navigate_source(mut file, .Text("w"))
+    assert file.wrapped() && file.start == 1
+}
+
+test "file reader walks display rows of one very long line and preserves the byte on reflow" {
+    let file = PreviewSource { name: "long.ts", lang: "ts",
+        lines: ["abcdefghABCDEFGH${std.text.repeat("x", 240000)}"], top: .{ line: 0 }, start: 0 }
+    let theme = Theme.load("system", .None, false)?
+    let small = Size { columns: 12, rows: 5 }
+    let frame = Frame { rows: ["", "", "", "", "draft"] }
+    show_source(mut file, theme, mut frame, small, 0, 4)
+    assert plain(frame.rows[1]) == "› 1 abcdefgh"
+    navigate_source(mut file, .Text("j"))
+    show_source(mut file, theme, mut frame, small, 0, 4)
+    assert plain(frame.rows[1]) == "›↳1 ABCDEFGH"
+    show_source(mut file, theme, mut frame, .{ columns: 90, rows: 5 }, 0, 4)
+    assert plain(frame.rows[1]).contains("abcdefghABCDEFGH")
+    show_source(mut file, theme, mut frame, small, 0, 4)
+    assert plain(frame.rows[1]) == "›↳1 ABCDEFGH"
+    navigate_source(mut file, .Key("pagedown"))
+    assert file.top.byte == 32
+    navigate_source(mut file, .Key("pageup"))
+    navigate_source(mut file, .Text("k"))
+    assert file.top.byte == 0
+    navigate_source(mut file, .Text("G"))
+    show_source(mut file, theme, mut frame, small, 0, 4)
+    assert file.visible_top().byte == 496 && plain(frame.rows[3]).ends_with("…")
+    assert frame.rows[4] == "draft"
 }

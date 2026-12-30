@@ -292,6 +292,8 @@ class AgentSettings(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("/subagents profiles explorer\r")
             tty.wait("OpenAI tier")
+            tty.wait("/ search · j/k move")
+            tty.wait("Choose or inherit a model.")
             tty.wait("Ctrl+S save")
             tty.wait("Esc cancel")
             tty.send("\x1b")

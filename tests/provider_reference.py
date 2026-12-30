@@ -154,6 +154,24 @@ def check_anthropic_snapshots(first, deltas, final, *, upstream):
             raise AssertionError("Unexpected Anthropic usage transition")
 
 
+def check_openai_snapshots(first, deltas, final, *, upstream):
+    # The SSE fixtures send usage after the last text/tool delta. Chat
+    # Completions closes blocks after that packet. Responses closes them
+    # before it. Pi's queued events reference one mutable provider message,
+    # so an upstream suffix may already contain the final usage. Require
+    # the exact endpoints (including costs) and never rewrite bpi's trace.
+    start, end = first["usage"], final["usage"]
+    settled = False
+    for delta in deltas:
+        closes = delta["assistantMessageEvent"]["type"].endswith("_end")
+        expected = end if closes and first["api"] == "openai-completions" else start
+        if upstream and delta["usage"] == end:
+            settled = True
+            delta["usage"] = expected
+        elif settled or delta["usage"] != expected:
+            raise AssertionError("Unexpected OpenAI usage transition")
+
+
 def normalize_pending(events, *, upstream=False):
     # Pi's agent-loop.ts shallow-copies the pending message. An SSE read
     # can populate its block list before the event reaches the JSON writer.
@@ -178,6 +196,8 @@ def normalize_pending(events, *, upstream=False):
                 first["content"] = []
             if first.get("api") == "anthropic-messages" and deltas:
                 check_anthropic_snapshots(first, deltas, message, upstream=upstream)
+            if first.get("api") in ("openai-completions", "openai-responses") and deltas:
+                check_openai_snapshots(first, deltas, message, upstream=upstream)
             # A WebSocket burst can publish final usage before the queued
             # deltas drain. Both snapshots still have to match the endpoints.
             if first.get("api") == "openai-codex-responses":
@@ -271,6 +291,35 @@ class PendingSnapshots(unittest.TestCase):
         events[1]["usage"] = events[-1]["message"]["usage"]
         with self.assertRaises(AssertionError):
             normalize_pending(events, upstream=True)
+
+    def test_openai_accepts_only_an_exact_settled_suffix_from_pi(self):
+        start = dict(input=0, output=0, totalTokens=0, cost={"total": 0})
+        end = dict(input=100, output=9, totalTokens=109, reasoning=0, cost={"total": 0.01})
+
+        def events(api, snapshots):
+            types = ["text_start", "text_delta", "text_end"]
+            self.assertEqual(len(types), len(snapshots))
+            return [
+                dict(type="message_start", message=dict(stopReason="pending", content=[], api=api, usage=start)),
+                *(dict(type="message_update", assistantMessageEvent=dict(type=kind), usage=value)
+                  for kind, value in zip(types, snapshots)),
+                dict(type="message_end", message=dict(stopReason="stop", content=[], usage=end)),
+            ]
+
+        for api in ("openai-completions", "openai-responses"):
+            normal = [start, start, end if api == "openai-completions" else start]
+            normalize_pending(events(api, normal))
+            for i in range(3):
+                actual = events(api, normal[:i] + [end] * (3 - i))
+                normalize_pending(actual, upstream=True)
+                self.assertEqual(actual, events(api, normal))
+            with self.assertRaises(AssertionError):
+                normalize_pending(events(api, [start, end, end]))
+            for bad in (start, dict(end, reasoning=1), dict(end, cost={"total": 0.02}), dict(end, totalTokens=108)):
+                with self.assertRaises(AssertionError):
+                    normalize_pending(events(api, [end, bad, end]), upstream=True)
+        with self.assertRaises(AssertionError):
+            normalize_pending(events("openai-completions", [start] * 3), upstream=True)
 
     def test_pending_tool_identity_and_output_are_checked(self):
         tool = dict(type="toolCall", id="c", name="read", arguments={"path": "a"})

@@ -50,7 +50,8 @@ Type `/` to browse commands. Use Tab to complete the selection. Type `@` followe
 | Alt+E | Focus the latest error’s actions and keep your draft |
 | Alt+O / Alt+X | Open or dismiss an [agent update](cosmic.md#live-agent-updates), or answer a question now or later |
 | Ctrl+X | Copy the latest assistant message |
-| Ctrl+R | Search commands, settings and models |
+| Ctrl+R | Search chat actions, commands, settings and models |
+| Alt+J | Switch between live agents in fullscreen |
 | Ctrl+O | Expand or collapse tool results |
 | Ctrl+T | Toggle thinking block visibility |
 | Shift+Tab | Cycle thinking level |
@@ -126,9 +127,11 @@ Press `?` in a picker to see its controls, including while filtering. Alt+K (`ap
 
 In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
-Press Ctrl+R (`app.palette`) or type `/palette`. Tab jumps to the next section when the search is empty. Recent choices come first, followed by quick access and groups for sessions, agents, tools, settings and models. Typing searches every group. Move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`. On narrow screens a short list shows descriptions under individual matches. Tap or click a description to focus its result. Longer lists show the selected description below the results. The model picker uses `model via provider` when it fits, with `provider/model` as the shorter reference. In `/resume`, check the project, message count and age below the selected session. Ctrl+P switches that line to the session filename. Selecting a core setting focuses its row in Settings. Search for a subagent role, saved set or plugin setting to open its editor directly. Exact command names come first. For example, `context` selects `/context` and `footer context` finds the footer setting. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The palette remembers up to five selections until you quit. Use `/resume` to search saved sessions.
+Press Ctrl+R (`app.palette`) or type `/palette`. With an empty filter, Tab jumps to the next section and Shift+Tab to the previous one. Recent choices come first, followed by quick access, available chat actions, sessions, agents, tools, settings and models. Typing searches every group. Move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`. On narrow screens a short list shows descriptions under individual matches. Tap or click a description to focus its result. Longer lists show the selected description below the results. The model picker uses `model via provider` when it fits, with `provider/model` as the shorter reference. In `/resume`, check the project, message count and age below the selected session. Ctrl+P switches that line to the session filename. Selecting a core setting focuses its row in Settings. Search for a subagent role, saved set or plugin setting to open its editor directly. Exact command names come first. For example, `context` selects `/context` and `footer context` finds the footer setting. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The palette remembers up to five selections until you quit. Use `/resume` to search saved sessions.
 
-The palette and inspector can open while a response streams. Commands and setting or model changes selected through the palette wait for the turn to finish. The inspector opens immediately.
+Look under **In this chat** for actions you can use right now. Search for `quote lines` to select text, `find in chat` to search, or `jump file` to label visible targets. These actions use the fullscreen transcript. A live agent, draft image or unresolved error adds a shortcut to the relevant controls. Nothing is sent when choosing these actions.
+
+The palette and inspector can open while a response streams. Commands and setting or model changes selected through the palette wait for the turn to finish. Chat actions and the inspector open immediately.
 
 ## Change a setting
 
@@ -141,7 +144,7 @@ Type `/settings` to browse, or include a search such as `/settings max depth`. T
 
 ## Use Vim keys
 
-In normal mode or while navigating a recovery card, press `?` to switch between shortcut hints. This leaves the draft and selected action in place.
+In Normal mode or while navigating a recovery card, press `?` to switch between shortcut hints. This leaves the draft and selected action in place. On narrow screens, **↵ toggle** means Enter expands or collapses the focused tool. When no live agent switcher is available, open the command palette with Ctrl+R, type `/subagents` and press Enter to view agents without replacing your draft.
 
 In fullscreen chat or a subagent conversation, press Alt+N (`app.navigation`) to enter Normal mode. The mode line replaces a border or hint. Your draft stays in place. While you edit, letters such as `j` and `k` still type normally.
 
@@ -155,7 +158,7 @@ In fullscreen chat or a subagent conversation, press Alt+N (`app.navigation`) to
 | `J` / `K` | Focus the next / previous tool or group |
 | `s` | Label visible tools, paths, links and agents |
 | `v` | Start a Visual selection for copying or quoting |
-| `a` | Show live agent lanes in the primary conversation |
+| `a` | Open the live agent switcher in the primary conversation |
 | `c` | [Compare screenshot pairs](#compare-screenshots) in the primary conversation |
 | Enter | Expand or collapse the focused tool or group |
 | `?` | Show or hide shortcuts |
@@ -165,7 +168,7 @@ In fullscreen chat or a subagent conversation, press Alt+N (`app.navigation`) to
 
 **Jump to an item.** Press `s` and type the one or two letters shown. A tool toggles in place. An agent opens its conversation. A path or link shows its destination. Press `y` to copy the reference, Backspace to reset a partial label or Esc to go back. Labels stay tied to their original targets through streaming updates. Press Esc then `s` for a fresh set.
 
-For a source preview, Enter opens a read-only snapshot at the referenced line. Use `j`/`k`, page keys, `gg`/`G` or the mouse wheel to scroll. Use `h`/`l` to pan and `0` to return to the left edge. The reader shares the [hover preview](#inspect-a-hover-preview) file restrictions and limits each line to 512 bytes. Links open in the browser only when you press Enter with **Enter open** visible. The destination must fit in the preview and pass the URL checks.
+For a source preview, Enter opens a read-only snapshot at the referenced line. Long lines wrap by default. A `↳` in the gutter marks a continuation. Press `w` to toggle wrapping. Scroll by display row with `j`/`k` or the mouse wheel, use the page keys or jump with `gg`/`G`. Pan with `h`/`l`. Press `0` to return to the left edge and restore your wrap setting. The reader shares the [hover preview](#inspect-a-hover-preview) file restrictions and limits each line to 512 bytes. Links open in the browser only when you press Enter with **Enter open** visible. The destination must fit in the preview and pass the URL checks.
 
 **Select and ask.** Press `v` on a focused tool or on the current page. Extend the selection with `j`/`k`, half-page or page keys, or `gg`/`G`. Press `y` to copy, or Enter to insert a Markdown quote at the draft cursor for review. The quote is one undoable edit and works in a subagent reply too. Esc cancels the selection. If the selected text changes during streaming or reflow, press `v` to reselect it.
 
@@ -177,7 +180,9 @@ A live failure adds controls next to the affected request. Amber marks a recover
 
 Press Alt+E (`app.recovery.focus`) to focus the latest live error without running an action. In fullscreen, clicking the **Alt+E actions** hint also moves focus. Clicking a specific action runs it. If Alt+E already has a custom binding, assign another key to `app.recovery.focus`. In Normal mode use `[e` and `]e` to move between errors. In regular mode Alt+N also focuses the latest error.
 
-Use `h` and `l` for actions in a row or `j` and `k` for stacked actions. Enter runs the highlighted action. Ctrl+U and Ctrl+D scroll half a page in either layout. With actions in a row, `j` and `k` scroll one line. Use `d` to toggle details, `y` to copy diagnostics and Esc to return to your draft. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
+Use `j` or `l` for the next action and `k` or `h` for the previous one. Left and Right also move between actions. In fullscreen, Up and Down move between stacked actions or scroll one line when the actions sit side by side. Ctrl+U and Ctrl+D scroll half a page. Enter runs the highlighted action. If you scroll away, the first Enter brings the action back into view for review.
+
+Press `?` to see more controls beside the actions. Esc closes this guide first, then returns to your draft. Use `d` to toggle details and `y` to copy diagnostics. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
 
 - **Provider requests** show the automatic retry countdown in the working row. Cancel the wait, switch models, or retry once automatic attempts stop. Signing in leaves retry under your control. A request that never passed the credential check stays in the editor.
 - **Tools** let you inspect failures and expand the recorded output. Blood pi offers **Rerun** only for recognized test commands such as `pnpm test` and `cargo test`. Confirm before running the command in the current workspace. Actions that need an idle agent wait for the turn to finish.

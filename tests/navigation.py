@@ -284,6 +284,20 @@ class NormalNavigation(Harness):
                     tty.send("\x15")
         self.assertEqual(len(self.requests), 2)
 
+    def test_normal_guide_opens_agents_through_the_remapped_palette_without_sending_a_draft(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w"}))
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("unsent draft\x1bn?")
+            tty.wait("Ctrl+W → /subagents → Enter")
+            tty.send("\x17")
+            tty.wait("Command palette")
+            tty.send("/subagents\r")
+            tty.wait("No subagents")
+            tty.send("q")
+            tty.wait("unsent draft")
+            tty.send("i\x15")
+        self.assertFalse(self.requests)
+
     def test_normal_mode_disabled_global_toggle_leaves_individual_disclosure(self):
         from preview_cosmic_reference import fixture
 
@@ -325,7 +339,8 @@ class NormalNavigation(Harness):
         with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="End of items") as tty:
             tty.send("draft\x1bn?")
             for hint in ("Move   j/k line", "h/l turn", "gg/G ends", "Text   v select/quote", "s jump",
-                         "Tools  J/K", "Enter toggle", "Ctrl+O all", "Pages  Ctrl+U/D half", "Ctrl+B/F full"):
+                         "Tools  J/K focus ↵ toggle  Ctrl+O all", "Pages  Ctrl+U/D half", "Ctrl+B/F full",
+                         "Agents Ctrl+R → /subagents → Enter"):
                 tty.wait(hint)
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")

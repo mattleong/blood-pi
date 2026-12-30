@@ -131,11 +131,56 @@ class Trust(Harness):
     def test_parent_selection_shows_the_selected_folder_at_narrow_widths(self):
         with self.terminal("--no-session", model="", columns=57, rows=46, ready=self.prompt) as tty:
             tty.wait("project")
+            tty.wait("› Trust project folder")
+            tty.wait("Enter save trust")
             tty.send("\x1b[B")
+            tty.wait("Trust parent folder?")
             tty.wait("› Trust parent folder")
+            tty.wait(self.dir.name)
+            tty.wait("Trust all projects under this folder by default")
             tty.send("\x1b[B")
+            tty.wait(self.prompt)
             tty.wait("› Trust (this session only)")
+            tty.wait("Enter trust once")
             tty.send("\r")
             tty.wait(self.editor)
             self.check_turn(tty, True)
+        self.assertFalse(self.store.exists())
+
+    def test_trust_needs_a_fresh_confirmation_even_with_remapped_keys(self):
+        for key, label in (("\r", "Enter"), ("\x19", "Ctrl+Y")):
+            with self.subTest(key=label):
+                (self.agent / "keybindings.json").write_text(json.dumps({
+                    "tui.select.confirm": "ctrl+y" if label == "Ctrl+Y" else "enter",
+                }))
+                with self.terminal("--no-session", model="", columns=38, rows=24, ready=self.prompt) as tty:
+                    tty.wait(label + " save trust")
+                    tty.send("\x1b")
+                    tty.wait(self.editor)
+                    tty.send("/trust\r" + key + "j")
+                    tty.wait("Trust parent folder?")
+                    tty.wait("› Trust parent folder")
+                    tty.wait(label + " save trust")
+                    self.assertFalse(self.store.exists())
+                    repeat = "\x1b[13;1:2u" if label == "Enter" else "\x1b[121;5:2u"
+                    tty.send(repeat + "k")
+                    tty.wait("› Trust project folder")
+                    self.assertFalse(self.store.exists())
+                    tty.send("\x1b")
+                    tty.wait_editor(24)
+                self.assertFalse(self.store.exists())
+
+    def test_medium_width_trust_never_elides_what_will_load_or_where(self):
+        for columns in (59, 80, 104):
+            with self.subTest(columns=columns), self.terminal(
+                    "--no-session", model="", columns=columns, rows=24, ready=self.prompt) as tty:
+                tty.wait("Load project settings, resources and MCP servers")
+                tty.wait("Do not trust (this session only)")
+                tty.send("j")
+                tty.wait("Trust parent folder?")
+                tty.wait("› Trust parent folder")
+                tty.until(lambda: b"Trust all projects under this folder by default"
+                          in terminal.CONTROL.sub(b"", tty.log), "complete parent trust scope")
+                tty.send("\x1b")
+                tty.wait(self.editor)
         self.assertFalse(self.store.exists())

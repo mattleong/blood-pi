@@ -26,6 +26,7 @@ pub fn Panel.menu_input(p: Panel, mut menu: tui.Menu, input: tui.Input) -> tui.D
 }
 
 pub fn Panel.choose(mut p: Panel, move menu: tui.Menu) -> tui.Decision needs { tui.Console } fails { Problem } {
+    if menu.fresh_confirm { prepare_consent(mut p)? }
     loop {
         let decision = p.step_menu(mut menu)?
         if !(decision is .Pending) { return decision }
@@ -37,31 +38,37 @@ pub fn Panel.choose(mut p: Panel, move menu: tui.Menu) -> tui.Decision needs { t
 priv fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
     if menu.instructions.is_empty() {
         if !menu.hint.is_empty() { return }
-        if menu.vi && menu.searchable { menu.instructions.push(("", "/ search")) }
         menu.instructions.push(("tui.select.confirm", "select"))
         menu.instructions.push(("tui.select.cancel", "back"))
     }
-    if !menu.searchable {
-        if menu.hint.is_empty() {
-            let actions = menu.instructions.clone()
-            if menu.choices.len() > 1 { actions.push(("", "j/k move")) }
-            menu.hint = binding_hints(keys, actions)
-        }
-        return
-    }
-    let browse = menu.browsing()
-    let empty = menu.visible.is_empty()
     let bar = menu.instructions.clone()
     if menu.current() is .Some(choice) && !choice.verb.is_empty() &&
         bar.find_index({ item => item.0 == "tui.select.confirm" }) is .Some(i) {
         bar[i] = ("tui.select.confirm", choice.verb.clone())
     }
+    if !menu.searchable {
+        if menu.choices.len() > 1 { bar.push(("", "j/k move")) }
+        menu.hint = binding_hints(keys, bar)
+        return
+    }
+    let browse = menu.browsing()
+    let empty = menu.visible.is_empty()
+    // The query row owns search and movement in browse mode. Only the
+    // actions available for the highlighted row belong in the lower bar.
+    bar.retain { item => !item.0.is_empty() || !item.1.starts_with("/ ") }
+    let help_key = keys.label("app.menu.help")
+    let help = if keys.action("tui.select", "?").is_empty() && (help_key == "alt+k" || help_key.is_empty()) {
+        ("", if menu.more { "? less" } else { "? more" })
+    } else { ("app.menu.help", if menu.more { "less" } else { "more" }) }
     let field = if menu.current() is .Some(row) { menu.adjustable.contains(row.key) } else { false }
     if browse && field { let _ = bar.insert(1, ("", "h/l change")) ?? () }
+    if menu.palette && menu.query.text.is_empty() && menu.groups == .Headings {
+        let _ = bar.insert(1, ("tui.input.tab", "section")) ?? ()
+    }
     if menu.vi && menu.search_active {
         let confirm = bar.find_index { item => item.0 == "tui.select.confirm" }
         let verb = if confirm is .Some(index) { bar[index].1.clone() } else { "select" }
-        if !menu.more { bar = [("tui.select.confirm", verb), ("tui.select.cancel", "clear")] }
+        if !menu.more { bar = [("tui.select.confirm", verb), ("tui.select.cancel", if menu.query.text.is_empty() { "back" } else { "clear" })] }
     }
     if menu.more {
         // Esc hides the guide first. In Normal mode Ctrl+D scrolls, even
@@ -77,33 +84,29 @@ priv fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
         // action line recognizable when switching in and out of help.
         let groups: Vec<str> = [binding_hints(keys, bar)]
         if browse {
-            if !empty { groups.push("j/k move · gg/G first/last · Ctrl+U/D half page") }
-            groups.push("i edit filter · q back · ? less")
+            if !empty { groups.push("gg/G first/last · Ctrl+U/D half page") }
+            groups.push(binding_hints(keys, [("", "i edit filter"), ("tui.select.cancel", "back"), help]))
         } else {
             if !empty {
                 groups.push(binding_hints(keys, [("tui.select.up", "up"), ("tui.select.down", "down")]))
             }
-            groups.push(binding_hints(keys, [("app.navigation", "normal"), ("tui.select.cancel", "back")]))
+            groups.push(binding_hints(keys, [("app.navigation", "normal"), ("tui.select.cancel", "back"), help]))
         }
-        menu.hint = std.text.join(groups, "\n")
+        // When a group no longer fits, let its last action share a row
+        // with the next group instead of giving a single key its own line.
+        menu.hint = std.text.join(groups, if browse && columns < 40 { " · " } else { "\n" })
         return
     } else if menu.normal {
-        bar = if empty { [("", "/ search"), ("", "q back"), ("", "? more")] }
-            else { [("", "j/k move"), ("", "/ search"), ("", "l select"), ("", "q back"), ("", "? more")] }
+        let verb = if menu.current() is .Some(choice) && !choice.verb.is_empty() { choice.verb.clone() } else { "select" }
+        bar = if empty { [("", "q back")] } else { [("", "l $verb"), ("", "q back")] }
     } else if browse {
         // On a phone retain both save and cancel. Secondary switches
         // remain available in the guide.
         if columns < 42 && bar.len() > 4 && menu.quick_count.is_none() {
             bar.retain { item => item.0 != "tui.input.tab" }
         }
-        if columns >= 85 { bar.push(("", "j/k move")) }
-        bar.push(("", "? more"))
     } else {
         if menu.palette {
-            bar = [("tui.select.confirm", "select"), ("tui.select.cancel", "close")]
-            if menu.query.text.is_empty() && menu.groups == .Headings {
-                let _ = bar.insert(1, ("tui.input.tab", "section")) ?? ()
-            }
             if columns >= 56 || !menu.query.text.is_empty() { bar.push(("app.navigation", "normal")) }
         } else if menu.session_order.is_some() {
             bar = [("tui.select.confirm", "open"), ("tui.input.tab", "scope")]
@@ -114,12 +117,36 @@ priv fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
         } else if menu.model_picker && menu.clear_query {
             bar = [("tui.select.confirm", "toggle"), ("app.models.save", "save"), ("tui.select.cancel", "close")]
         }
-        if keys.action("tui.select", "?").is_empty() && keys.label("app.menu.help") == "alt+k" {
-            bar.push(("", "? more"))
-        } else { bar.push(("app.menu.help", "more")) }
-        if empty { bar.retain { item => item.0 != "tui.select.confirm" } }
     }
+    bar.push(help)
+    if empty { bar.retain { item => item.0 != "tui.select.confirm" } }
     menu.hint = binding_hints(keys, bar)
+}
+
+test "menu guides follow the focused action and remapped keys in every mode" {
+    let keys = tui.Bindings.load(std.json.Value.parse(r#"{"app.menu.help":"ctrl+y","tui.select.confirm":"ctrl+g","tui.select.cancel":"ctrl+t"}"#)?)
+    let menu = tui.Menu.new([tui.Choice.item("back", "Back"), tui.Choice { key: "review", title: "Review", verb: "inspect" }])
+    menu.instructions = [("tui.select.confirm", "choose"), ("tui.select.cancel", "back")]
+    menu.searchable = false
+    menu_controls(mut menu, keys, 38)
+    assert menu.hint.contains("Ctrl+G choose")
+    menu.step(1)
+    menu_controls(mut menu, keys, 38)
+    assert menu.hint.contains("Ctrl+G inspect") && !menu.hint.contains("Ctrl+G choose")
+    menu.searchable = true
+    menu.palette = true
+    menu.groups = .Headings
+    for normal in [false, true] {
+        menu.normal = normal
+        for more in [false, true] {
+            menu.more = more
+            menu_controls(mut menu, keys, 38)
+            let verb = if normal && !more { "l inspect" } else { "Ctrl+G inspect" }
+            assert menu.hint.contains(verb)
+            assert menu.hint.contains(if more { "Ctrl+Y less" } else { "Ctrl+Y more" })
+            if more { assert menu.hint.contains("Ctrl+T back") && menu.hint.contains("Tab section") }
+        }
+    }
 }
 
 pub fn Panel.step_menu(mut p: Panel, mut menu: tui.Menu, wait: u64 = 100) -> tui.Decision needs { tui.Console } fails { Problem } {

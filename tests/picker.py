@@ -108,6 +108,20 @@ class Selector(Harness):
             tty.send("\x1b")
             tty.wait("No session selected")
 
+    def test_compact_session_rows_keep_ages_aligned_without_cutting_titles(self):
+        title = "A very specific review request"
+        self.add("First", 120)
+        self.add("Second", 3700)
+        self.add(title, 8000)
+        with self.terminal("--resume", *self.scope, columns=38, rows=24) as tty:
+            tty.wait("› First")
+            tty.wait("Esc close")
+            listing = terminal.CONTROL.sub(b"", tty.log)
+            for name, age in (("First", "2m"), ("Second", "1h"), (title, "2h")):
+                self.assertIn((name.ljust(32) + age).encode(), listing)
+            tty.send("\x1b")
+            tty.wait("No session selected")
+
     def test_normal_sort_and_paths_preserve_the_filter_cursor_and_protect_delete(self):
         paths = [self.add(f"Token{i:02}", i * 120) for i in range(14)]
         with self.terminal("--resume", *self.scope, columns=104, rows=28) as tty:
@@ -280,6 +294,7 @@ class Selector(Harness):
             target = interaction.row_of(tty, "Move to Trash")
             tty.send(interaction.click(7, target) * 2)
             tty.wait("› Move to Trash")
+            tty.wait("Enter move to Trash")
             tty.send("\x1b")
             tty.wait("› Review retry logic")
             self.assertEqual(path.read_bytes(), original)
@@ -325,6 +340,7 @@ class Selector(Harness):
             self.assertEqual(path.read_bytes(), original)
             tty.send("\x04j")
             tty.wait("› Delete permanently")
+            tty.wait("Enter delete permanently")
             tty.send("\x1b")
             tty.wait("› Retry policy")
             self.assertEqual(path.read_bytes(), original)

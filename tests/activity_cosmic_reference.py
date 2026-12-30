@@ -5,10 +5,54 @@ from pathlib import Path
 import unittest
 from footer_cosmic_reference import COSMIC, VERIFY, lines
 
-ADAPTER = r"""
+IMPORTS = r"""
 import { readFileSync } from "node:fs";
 import { createJiti } from "jiti";
+"""
+
+LOADER = r"""
 const loader = createJiti(import.meta.url, {fsCache:false});
+"""
+
+# bpi uses readable labels and falls back to provider/model when space is
+# tight. Offer just those labels to Cosmic before layout, never rewrite its
+# rendered rows. Its own code still decides what fits, clips live progress,
+# places timers and tree guides, and selects or omits each row. This loader
+# transforms the module in memory only. The unmodified loader below pins
+# the upstream output separately.
+WIDGET_LOADER = r"""
+const identities = (row, original) => {
+    if (!row.model) return original;
+    const {profile, model, modelDetail} = row.entry.row;
+    const legacy = route => profile ? profile + " → " + route : route;
+    const expected = [legacy(model)];
+    if (modelDetail) expected.unshift(legacy(model + ":" + modelDetail));
+    if (profile) expected.push(model);
+    if (JSON.stringify(original) !== JSON.stringify(expected)) {
+        throw new Error("Cosmic identity alternatives changed: " + JSON.stringify({expected, original}));
+    }
+    const role = profile ? profile + " · " : "";
+    const effort = modelDetail ? " · " + modelDetail : "";
+    const choices = [role + model];
+    if (profile) choices.push(model);
+    if (effort) choices.unshift(role + model + effort);
+    const slash = model.indexOf("/");
+    if (slash > 0 && slash < model.length-1)
+        choices.unshift(role + model.slice(slash+1) + " via " + model.slice(0, slash) + effort);
+    return choices;
+};
+const transform = createJiti(import.meta.url, {fsCache:false}).options.transform;
+const loader = createJiti(import.meta.url, {fsCache:false, transform(options) {
+    if (options.filename?.endsWith("/src/activity/row-render.ts")) {
+        const call = "const suffixes = rowSuffixes(row);";
+        if (options.source.split(call).length !== 2) throw new Error("Cosmic identity selection changed");
+        options.source = options.source.replace(call, `const suffixes = (${identities})(row, rowSuffixes(row));`);
+    }
+    return transform(options);
+}});
+"""
+
+ADAPTER = r"""
 const { renderActivityWidget } = await loader.import("./src/activity/widget.ts");
 const { activityWidgetHeight, activityInspectionKey } = await loader.import("./src/activity/widget-projection.ts");
 const { activityKey } = await loader.import("./src/activity/protocol.ts");
@@ -24,7 +68,7 @@ const adapt = items => items.map(item => ({
     }));
 """
 
-REFERENCE = ADAPTER + r"""
+WIDGET = r"""
 for (const {items, width, height, now, dock, inspected=[]} of JSON.parse(readFileSync(0, "utf8"))) {
     const snapshot = adapt(items);
     const budget = activityWidgetHeight(snapshot, height);
@@ -34,7 +78,9 @@ for (const {items, width, height, now, dock, inspected=[]} of JSON.parse(readFil
 }
 """
 
-MANAGER = ADAPTER + r"""
+REFERENCE = IMPORTS + LOADER + ADAPTER + WIDGET
+NATIVE_LABELS = IMPORTS + WIDGET_LOADER + ADAPTER + WIDGET
+MANAGER = IMPORTS + LOADER + ADAPTER + r"""
 const { mountActivity } = await loader.import("./tests/support/activity.ts");
 for (const {items, width, height, focus, keys} of JSON.parse(readFileSync(0,"utf8"))) {
     const snapshot = adapt(items);
@@ -63,6 +109,50 @@ def agent(name, state="running", **overrides):
     row = dict(id=name, title=name, kind="agent", owner="session", revision=1, state=state)
     row.update(overrides)
     return row
+
+
+# Literal cells from an awaited agent, independent of the label adapter.
+# Exercise the first width of each fallback, live work displacing effort,
+# the ellipsis, and the first complete summary with the longer timer.
+IDENTITY_ROWS = {
+    39: ("◎ ⠋ Inspector · explorer → lab/demo  1m",
+         "◎ ● Inspector · explorer · lab/demo  1m"),
+    44: ("◎ ⠋ Inspector · explorer → lab/demo:high  1m",
+         "◎ ● Inspector · explorer · lab/demo       1m"),
+    46: ("◎ ⠋ Inspector · explorer → lab/demo:high    1m",
+         "◎ ● Inspector · explorer · lab/demo · high  1m"),
+    50: ("◎ ⠋ Inspector · explorer → lab/demo:high        1m",
+         "◎ ● Inspector · explorer · demo via lab · high  1m"),
+    51: ("◎ ⠋ Inspector · explorer → lab/demo · Checkin…   1m",
+         "◎ ● Inspector · explorer · lab/demo · Checkin…   1m"),
+    57: ("◎ ⠋ Inspector · explorer → lab/demo:high · Checking…   1m",
+         "◎ ● Inspector · explorer · lab/demo · Checking modu…   1m"),
+    58: ("◎ ⠋ Inspector · explorer → lab/demo:high · Checking…    1m",
+         "◎ ● Inspector · explorer · lab/demo · high · Checkin…   1m"),
+    66: ("◎ ⠋ Inspector · explorer → lab/demo:high · Checking modu…   1m 32s",
+         "◎ ● Inspector · explorer · demo via lab · high · Checkin…   1m 32s"),
+    74: ("◎ ⠋ Inspector · explorer → lab/demo:high · Checking modules         1m 32s",
+         "◎ ● Inspector · explorer · demo via lab · high · Checking modules   1m 32s"),
+}
+
+
+def identity_cases():
+    probe = agent("Inspector", profile="explorer", model="lab/demo", extra="high", summary="Checking modules",
+                  started=NOW-92000, awaited=True)
+    return json.dumps([dict(items=[probe], now=NOW, width=width, height=28, dock=False) for width in IDENTITY_ROWS])
+
+
+class WidgetIdentity(unittest.TestCase):
+    @unittest.skipUnless(COSMIC, "set PI_COSMIC_REFERENCE_DIR")
+    def test_cosmic_widget_identity(self):
+        rows = lines(["node", "--input-type=module", "-e", REFERENCE], identity_cases(),
+                     Path(COSMIC) / "packages" / "pi-cosmic-ui")
+        self.assertEqual([[legacy] for legacy, _ in IDENTITY_ROWS.values()], rows)
+
+    @unittest.skipUnless(VERIFY, "set BPI_CONTRACT_CHECK")
+    def test_native_widget_identity(self):
+        rows = lines([VERIFY, "--activity"], identity_cases())
+        self.assertEqual([[native] for _, native in IDENTITY_ROWS.values()], rows)
 
 
 def samples():
@@ -142,7 +232,7 @@ class CosmicActivity(unittest.TestCase):
     def test_cosmic_widget(self):
         scenarios = list(samples())
         payload = json.dumps([params for _, params in scenarios])
-        want = lines(["node", "--input-type=module", "-e", REFERENCE], payload,
+        want = lines(["node", "--input-type=module", "-e", NATIVE_LABELS], payload,
                      Path(COSMIC) / "packages" / "pi-cosmic-ui")
         have = lines([VERIFY, "--activity"], payload)
         self.assertEqual(len(scenarios), len(want))
