@@ -663,11 +663,76 @@ class Interaction(Harness):
             tty.send("?q")
             tty.wait_editor(rows=24)
 
+    def test_clicking_the_shared_filter_preserves_modes_draft_and_caret(self):
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
+                tty.send("/settings\r")
+                query = row_of(tty, "/ search")
+                tty.send("j")
+                tty.wait("› Subagent profiles")
+                tty.send(click(5, query))
+                tty.wait("Search settings")
+                tty.send("ijk/l")
+                tty.wait("/ ijk/l")
+                tty.wait("Esc clear")
+                tty.send("\x1b[27u")
+                tty.wait("› Subagent profiles")
+                tty.send("k")
+                tty.wait("› Auto-compact")
+                tty.send("q")
+                tty.wait_editor(rows)
+                tty.send("kept draft\x12")
+                tty.wait("Command palette")
+                tty.send("/thme")
+                field = row_of(tty, "/ thme")
+                tty.send(click(6, field) + "e")
+                tty.wait("/ theme")
+                tty.wait("› Theme")
+                tty.send("\x1b[27u")
+                tty.wait("kept draft")
+                tty.send("\x03")
+                tty.wait_editor(rows)
+        self.assertFalse(self.requests)
+
+    def test_footer_filter_click_returns_to_the_original_group(self):
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("/cosmic-ui settings\r")
+            query = row_of(tty, "/ search")
+            tty.send("j")
+            tty.wait("› Footer density")
+            tty.send(click(6, query) + "visible:git")
+            tty.wait("/ visible:git")
+            tty.wait("Enter reveal")
+            tty.send("\r")
+            tty.wait("Workspace")
+            tty.wait("› Git changes")
+            tty.send("\x1b[27u")
+            tty.wait("/ visible:git")
+            tty.send("\x1b[27u")
+            tty.wait("› Footer density")
+            tty.wait("Esc close")
+            tty.send("q")
+            tty.wait_editor(24)
+        self.assertFalse((self.agent / "extensions/pi-cosmic-ui.json").exists())
+
+    def test_shortcut_reference_keeps_key_and_verb_on_one_line(self):
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
+                tty.send("/hotkeys quote\r")
+                tty.wait("Select rows")
+                extend = row_of(tty, "j/k extend")
+                self.assertEqual(row_of(tty, "y copy · Enter quote"), extend + 1)
+                tty.wait("Esc back · ? more")
+                tty.send("\x1b[27u")
+                tty.wait_editor(rows)
+        self.assertFalse(self.requests)
+
     def test_settings_filter_and_guide_keep_the_search_and_first_choice_in_place(self):
         for columns, rows in ((38, 24), (104, 28)):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
                 tty.send("/settings\r")
-                query = row_of(tty, "/ search · j/k move")
+                query = row_of(tty, "/ search")
+                self.assertEqual(row_of(tty, "j/k move"), query)
                 first = row_of(tty, "› Auto-compact")
                 tty.wait("? more")
                 tty.send("?")

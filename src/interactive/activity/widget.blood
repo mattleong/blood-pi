@@ -199,11 +199,12 @@ priv fn Allocation.summary(plan: Allocation, w: Widget) -> Counts {
 
 pub fn Widget.rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64) -> Vec<str> {
     let pictures: Vec<pi.tui.Placement> = []
-    widget_rows(w, theme, size, now, false, mut pictures)
+    let question: Option<(str, u64)> = .None
+    widget_rows(w, theme, size, now, false, mut pictures, mut question)
 }
 
 priv fn widget_rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64, avatars: bool,
-                    mut pictures: Vec<pi.tui.Placement>, header: str = "") -> Vec<str> {
+                    mut pictures: Vec<pi.tui.Placement>, mut question: Option<(str, u64)>, header: str = "") -> Vec<str> {
     let rows: Vec<str> = []
     let width = size.columns
     if width == 0 || size.rows == 0 { return rows }
@@ -224,6 +225,9 @@ priv fn widget_rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64,
                     pictures.push(pi.tui.avatar_placement(item.profile, 2, rows.len()))
                     rows.push(item.lane(theme, width, now, false))
                     continue
+                }
+                if item.kind == .Question && item.state == .User && !item.in_pane {
+                    question = .Some((item.id.clone(), rows.len()))
                 }
                 let (line, portrait) = item.widget_line(theme, member.trail, width, now, avatars)
                 if portrait is .Some(x) { pictures.push(pi.tui.avatar_placement(item.profile, x, rows.len())) }
@@ -279,12 +283,20 @@ pub struct WidgetRows {
     priv at: u64 = 0,
     priv lines: Vec<str> = [],
     priv pictures: Vec<pi.tui.Placement> = [],
+    priv question: Option<(str, u64)> = .None,
     pub due: u64 = std.u64.MAX,
 }
 
 pub fn WidgetRows.new() -> WidgetRows { WidgetRows {} }
 
 pub fn WidgetRows.avatars(painted: WidgetRows) -> Vec<pi.tui.Placement> { painted.pictures.clone() }
+
+/// Only an individually painted question has a pointer target. A heading
+/// may mention an unseen request, but also represents its siblings.
+pub fn WidgetRows.question_row(painted: WidgetRows, id: str) -> Option<u64> {
+    if painted.question is .Some((target, row)) && id == target { return .Some(row) }
+    .None
+}
 
 /// Hit-test the allocation that produced these lines. Summary rows and
 /// failure notices do not represent a single live agent.
@@ -317,7 +329,8 @@ pub fn WidgetRows.render(mut painted: WidgetRows, widget: Widget, theme: pi.tui.
         painted.at = now
         painted.due = widget.redraw_at(size, now)
         painted.pictures.clear()
-        painted.lines = widget_rows(widget, theme, size, now, true, mut painted.pictures, header)
+        painted.question = .None
+        painted.lines = widget_rows(widget, theme, size, now, true, mut painted.pictures, mut painted.question, header)
     }
     painted.lines.clone()
 }
@@ -339,10 +352,16 @@ test "redraw at the first changing tick, on resize and after clock adjustment" {
     assert rendered.render(widget, colors, wide, 900) == initial
 }
 
-pub fn Widget.attention(w: Widget, theme: pi.tui.Theme, width: u64, unread: u64, errors: u64, preview_review: bool = false) -> str {
-    let questions = w.counts.input + w.counts.waiting
+/// The prompt can already account for one review or input request.
+@derive(Copy, Eq)
+pub enum VisibleNotice { None, Review, Question }
+
+pub fn Widget.attention(w: Widget, theme: pi.tui.Theme, width: u64, unread: u64, errors: u64,
+                        shown: VisibleNotice = .None) -> str {
+    let input = if shown == .Question && w.counts.input > 0 { w.counts.input - 1 } else { w.counts.input }
+    let questions = input + w.counts.waiting
     let issues = w.issues + errors
-    let review = if preview_review && w.review > 0 { w.review - 1 } else { w.review }
+    let review = if shown == .Review && w.review > 0 { w.review - 1 } else { w.review }
     if questions + issues + unread + w.stalled + review == 0 { return "" }
     let parts: Vec<(str, str)> = []
     let small = width < 60
@@ -363,7 +382,7 @@ pub fn Widget.attention(w: Widget, theme: pi.tui.Theme, width: u64, unread: u64,
         line.add(label, role)
     }
     // Root questionnaires are deliberately absent from the agent tree.
-    let command = if w.counts.input > 0 && w.live.any({ row => row.kind == .Question && row.state == .User && row.parent.is_empty() }) {
+    let command = if input > 0 && w.live.any({ row => row.kind == .Question && row.state == .User && row.parent.is_empty() }) {
         "/ask-user"
     } else { "/subagents" }
     if pi.tui.width(line.text) + pi.tui.width(command) + 2 <= width { line.add("  $command", "muted") }
@@ -376,10 +395,12 @@ test "attention counts use visible cells with and without terminal color" {
         let theme = pi.tui.Theme.load("dark", depth, false)?
         let row = pi.tui.plain(w.attention(theme, 80, 1, 0))
         assert row == " 2 questions · 1 unread · 2 to review  /subagents"
-        assert pi.tui.plain(w.attention(theme, 80, 1, 0, true)) == " 2 questions · 1 unread · 1 to review  /subagents"
-        assert Widget { review: 1 }.attention(theme, 38, 0, 0, true).is_empty()
-        assert pi.tui.plain(Widget { review: 2 }.attention(theme, 38, 0, 0, true)) == " 1 to review  /subagents"
-        assert !Widget { review: 1 }.attention(theme, 38, 0, 1, true).is_empty()
+        assert pi.tui.plain(w.attention(theme, 80, 1, 0, .Review)) == " 2 questions · 1 unread · 1 to review  /subagents"
+        assert Widget { review: 1 }.attention(theme, 38, 0, 0, .Review).is_empty()
+        let extra = Widget { counts: Counts { input: 1, waiting: 1 }, review: 1 }
+        assert pi.tui.plain(extra.attention(theme, 80, 1, 0, .Question)) == " 1 question · 1 unread · 1 to review  /subagents"
+        assert pi.tui.plain(Widget { review: 2 }.attention(theme, 38, 0, 0, .Review)) == " 1 to review  /subagents"
+        assert !Widget { review: 1 }.attention(theme, 38, 0, 1, .Review).is_empty()
         assert pi.tui.width(pi.tui.plain(w.attention(theme, 24, 12, 3))) <= 24
         assert Widget {}.attention(theme, 80, 0, 0).is_empty()
     }

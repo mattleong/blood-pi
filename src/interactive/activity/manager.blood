@@ -7,7 +7,8 @@ pub struct PaneMap {
     // A phone list sits above its live chat instead of beside it.
     chat_top: u64 = 0,
     named_status: bool = false,
-    work_at: Option<u64> = .None,
+    selector: Option<(u64, u64)> = .None,
+    toggle: Option<(u64, u64)> = .None,
     back_at: Option<u64> = .None,
     x: u64 = 0,
     y: u64 = 1,
@@ -22,6 +23,8 @@ pub struct Manager {
     pub dashboard: bool = false,
     pub all_work: bool = false,
     pub from_agents: bool = false,
+    pub switcher: Option<Assignment> = .None,
+    pub quick_entry: bool = false,
     pub chat_list: bool = false,
     /// A recovery action opens just the recipient and returns to the draft.
     pub direct: bool = false,
@@ -73,14 +76,27 @@ pub fn Manager.has_chat(m: Manager) -> bool {
 pub fn Manager.back_hint(m: Manager, keys: pi.tui.Bindings) -> str {
     if m.pending.is_some() || m.filtering || m.help || !m.sessions.composing.is_empty() { return "" }
     let destination = if m.details { "back" } else if !m.filter.text.is_empty() { "clear" }
-        else if m.from_agents { "Agents" } else if m.dashboard { "Main" } else { "back" }
+        else if m.from_agents { "Agents" } else if m.switcher.is_some() { "switcher" }
+        else if m.workspace() { "Main" } else { "back" }
     keys.hint("tui.select.cancel", destination)
 }
 
-/// Keep the link local to the roster. Existing selection or tab remaps win.
-pub fn Manager.links_work(m: Manager, keys: pi.tui.Bindings) -> bool {
-    m.dashboard && m.all_work && !m.details && !m.filtering && m.pending.is_none() && m.sessions.composing.is_empty() &&
-        keys.action("tui.select", "A").is_empty() && !keys.matches("tui.input.tab", "A")
+/// /subagents and /activity share a workspace when both are enabled.
+/// Standalone /tasks and question inspectors keep their native controls.
+pub fn Manager.workspace(m: Manager) -> bool { m.dashboard || m.all_work }
+
+pub fn Manager.scope(m: Manager) -> str {
+    if m.dashboard { "Agents" } else if m.all_work { "All work" } else { "Activity" }
+}
+
+/// Existing selection, switcher, Normal-mode and Tab bindings win.
+pub fn workspace_key(keys: pi.tui.Bindings, key: str) -> bool {
+    keys.action("tui.select", key).is_empty() && !keys.matches("tui.input.tab", key) &&
+        !keys.matches("app.agent.switcher", key) && !keys.matches("app.navigation", key)
+}
+
+pub fn Manager.can_switch(m: Manager) -> bool {
+    m.all_work && !m.help && !m.filtering && m.pending.is_none() && m.sessions.composing.is_empty()
 }
 
 pub fn Manager.select(mut m: Manager, to: u64) {
@@ -115,13 +131,16 @@ pub fn Manager.update(mut m: Manager, move items: Vec<Item>, focus: Option<Kind>
         let owners: Set<str> = Set.new()
         for item in items { if item.kind == .Agent { let _ = owners.insert(item.id.clone()) } }
         items.retain { item => item.kind is .Agent | .Session || item.kind == .Question && owners.contains(item.parent) }
-        // A transient filter must never put the selection marker on a
-        // different recipient when the open agent changes state.
-        if m.conversation.is_some() && !m.filter.text.is_empty() &&
-            !items.any({ item => item.id == m.selection.id && item.matches(m.filter.text) }) {
-            m.reset_filter()
-        }
     }
+    // A transient filter must never put the selection marker on a
+    // different recipient when the open agent changes state.
+    if m.conversation.is_some() && !m.filter.text.is_empty() &&
+        !items.any({ item => item.id == m.selection.id && item.matches(m.filter.text) }) {
+        m.reset_filter()
+    }
+    // The main editor retires its switcher when this assignment ends.
+    // Changing recipients or filters does not change the return address.
+    if m.switcher is .Some(origin) && !items.any({ item => origin.matches(item) }) { m.switcher = .None }
     m.tree = Tree.build(move items, m.filter.text)
     let target = m.selection.id.clone()
     if initial {
@@ -183,7 +202,7 @@ pub fn Manager.install(mut m: Manager, id: str, revision: u64, move detail: Deta
 
 priv fn Manager.awaits_reply(m: Manager, i: u64) -> bool {
     let state = m.tree.items[i].state
-    state == .User || m.dashboard && state == .Parent
+    state == .User || m.workspace() && state == .Parent
 }
 
 priv fn Manager.next_input(mut m: Manager, all: bool = false) {
@@ -203,6 +222,31 @@ priv fn Manager.next_input(mut m: Manager, all: bool = false) {
         m.details = false
         return
     }
+}
+
+pub fn Manager.open_row(mut m: Manager, index: u64, browsing: bool = false) -> Decision {
+    if index >= m.tree.rows.len() { return .Continue }
+    if m.tree.rows[index].source.is_none() {
+        if !m.dashboard {
+            m.select(index)
+            m.details = false
+            m.collapse(false, true)
+            return .Continue
+        }
+        if m.tree.rows[index].section != .Session { return .Close }
+        m.select(index)
+        m.details = m.single
+        return .Continue
+    }
+    m.select(index)
+    m.details = false
+    let row = m.tree.rows[index]
+    if m.tree.target(row, "o") is .Some(target) {
+        target.browsing = browsing
+        return .Invoke(move target)
+    }
+    m.details = true
+    .Continue
 }
 
 priv fn Manager.collapse(mut m: Manager, left: bool, inspect: bool) {
@@ -323,7 +367,7 @@ pub fn Manager.key(mut m: Manager, input: pi.tui.Input, keys: pi.tui.Bindings, c
         if input.repeated() { return .Continue }
         if m.tree.target(m.tree.rows[m.current], "o") is .Some(target) { return .Invoke(move target) }
     }
-    if m.dashboard {
+    if m.workspace() {
         if key == "a" { m.next_input(true); return .Continue }
         if key == "s" && m.sessions.ticket != 0 {
             m.sessions.next_list = 0
@@ -338,9 +382,17 @@ pub fn Manager.key(mut m: Manager, input: pi.tui.Input, keys: pi.tui.Bindings, c
             if !input.repeated() { m.toggle_sidebar() }
             return .Continue
         }
-        if m.links_work(keys) && !input.repeated() && (key == "A" ||
-                input is .Mouse(e) && e.button == .Left && e.y == 0 && m.pointer.work_at is .Some(x) && e.x >= x && e.x < x + 10) {
-            return .SwitchView
+        if m.can_switch() && !input.repeated() {
+            let other = if m.dashboard { "2" } else { "1" }
+            let clicked = input is .Mouse(e) && e.button == .Left && e.y == 0 &&
+                m.pointer.selector is .Some(range) && e.x >= range.0 && e.x < range.1
+            let legacy = m.dashboard && !m.details && key == "A" && workspace_key(keys, raw)
+            if clicked || legacy || key == other && workspace_key(keys, raw) {
+                // The old A excursion keeps its one-step undo. Choosing
+                // a filter never builds an extra Esc stack.
+                m.from_agents = legacy
+                return .SwitchView
+            }
         }
         if key == "enter" && !m.details && !m.tree.rows.is_empty() { return m.open_row(m.current) }
         if input is .Mouse(event) && event.button == .Left {
@@ -385,7 +437,7 @@ pub fn Manager.key(mut m: Manager, input: pi.tui.Input, keys: pi.tui.Bindings, c
         "t" => {
             if m.inspect().is_some() {
                 m.technical = !m.technical
-                if m.dashboard {
+                if m.workspace() {
                     if m.single { m.details = true }
                     m.offset = 0
                     m.following = false

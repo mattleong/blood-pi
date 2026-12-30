@@ -5,6 +5,11 @@ priv const UPDATE_TIME: u64 = 5_000_000_000
 @derive(Copy, Eq)
 priv enum UpdateHit { Outside, Open, Dismiss }
 
+@derive(Copy, Eq)
+pub enum QuestionAction { Answer, Later, Resume }
+
+priv struct Reminder { id: str, row: u64, right: u64 }
+
 /// A modal or a question can interrupt an update. Only visible, unhovered
 /// time counts towards its five seconds. The queue never owns a draft.
 pub struct Bubbles {
@@ -12,6 +17,7 @@ pub struct Bubbles {
     question: Option<agents.Update> = .None,
     question_call: str = "",
     question_review: bool = false,
+    reminder: Option<Reminder> = .None,
     remaining: u64 = UPDATE_TIME,
     deadline: u64 = 0,
     hover: UpdateHit = .Outside,
@@ -43,6 +49,7 @@ priv fn Bubbles.tick(mut b: Bubbles, now: u64) {
 
 pub fn Bubbles.suspend(mut b: Bubbles, now: u64) {
     b.pause(now)
+    b.reminder = .None
     b.end = 0
     b.hover = .Outside
 }
@@ -50,7 +57,9 @@ pub fn Bubbles.suspend(mut b: Bubbles, now: u64) {
 priv fn Bubbles.activate(mut b: Bubbles, later: bool) -> UserAction {
     b.end = 0
     b.hover = .Outside
-    if std.mem.take(mut b.question) is .Some(question) { return .AgentQuestion { id: question.id, later } }
+    if std.mem.take(mut b.question) is .Some(question) {
+        return .AgentQuestion { id: question.id, action: if later { .Later } else { .Answer } }
+    }
     b.deadline = 0
     b.remaining = UPDATE_TIME
     let update = b.pending.remove(0) ?? return .None
@@ -77,7 +86,22 @@ pub fn Bubbles.point(mut b: Bubbles, hit: UpdateHit, now: u64) -> bool {
 }
 
 priv fn bubble_key(mut p: Panel, input: tui.Input, now: u64) -> Option<UserAction> {
-    if p.bubbles.end == 0 || !has_prompt(p) { return .None }
+    if !has_prompt(p) { return .None }
+    // The visible update always owns its advertised keys. A separate
+    // reminder remains clickable by its painted ID, even during a burst.
+    if p.bubbles.reminder is .Some(target) {
+        let open = if input is .Mouse(event) {
+            event.button == .Left && event.x < target.right && p.local_row(event.y) == .Some(target.row)
+        } else { p.bubbles.end == 0 && p.keys.matches("app.agent.openUpdate", input.name()) }
+        if open {
+            if input.repeated() { return .Some(.None) }
+            let id = target.id.clone()
+            p.bubbles.reminder = .None
+            p.dirty = true
+            return .Some(.AgentQuestion { id, action: .Resume })
+        }
+    }
+    if p.bubbles.end == 0 { return .None }
     let later = false
     if input is .Mouse(event) {
         let hit = p.bubbles.hit(p.local_row(event.y), event.x)
@@ -141,7 +165,8 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let name = tui.end_elide(update.name, width - 8 - tui.width(suffix))
     let head = "${tui.avatar(theme, update.profile)} ${theme.paint(tone, name)}${theme.paint("muted", suffix)}"
     let free = width - 8 - tui.width(name) - tui.width(suffix)
-    let route = if question && free >= 19 { " Reopen /ask-user " } else if question && free >= 13 { " /ask-user " } else { "" }
+    let fallback = question && keys.hint("app.agent.openUpdate").is_empty()
+    let route = if fallback && free >= 19 { " Reopen /ask-user " } else if fallback && free >= 13 { " /ask-user " } else { "" }
     let border = if question { "warning" } else { "borderMuted" }
     if narrow {
         let space = if route.is_empty() { "" } else { std.text.repeat(" ", free + 4 - tui.width(route)) }
@@ -193,38 +218,65 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     b.tick(now)
 }
 
-/// After Later, a completed caller stays in the activity tree solely
-/// because its question is still open. Keep the two existing hit rows,
-/// folding the review count and any sole waiting indicator into them.
-/// A live caller, another request or an unrelated alert keeps its own UI.
-priv fn deferred_question(p: Panel, width: u64, mut rows: Vec<str>) -> bool {
-    if width < 32 || width >= 60 || !p.full || rows.len() != 2 || p.bubbles.question.is_some() { return false }
+/// A single local request can be resumed from the editor. Other live
+/// updates own the open key while painted, so keep the palette fallback.
+priv fn question_resume_hint(p: Panel, room: u64) -> str {
+    let direct = if p.bubbles.pending.is_empty() { tui.line(p.keys.hint("app.agent.openUpdate", "Resume")) } else { "" }
+    if tui.width(direct) > room { direct = direct.replace("Option+", "⌥") }
+    if !direct.is_empty() && tui.width(direct) <= room { return direct }
+    let palette = tui.line(p.keys.hint("app.palette"))
+    if !p.editor.text.is_empty() && !palette.is_empty() {
+        let route = "$palette → /ask-user"
+        if tui.width(route) <= room { return route }
+    }
+    if room >= 19 { "/ask-user to resume" } else { "/ask-user" }
+}
+
+/// A completed caller stays in the activity tree solely because its
+/// question is open. Keep both hit rows and fold the review count and
+/// waiting indicator into them. Live work and unrelated alerts stay put.
+priv fn deferred_question(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool {
+    p.bubbles.reminder = .None
+    if width < 28 || !p.full || p.lanes.expanded() || rows.is_empty() || p.bubbles.question.is_some() { return false }
     let w = p.activity
-    if w.live.len() != 2 || !w.failures.is_empty() || w.issues + w.stalled + p.unread_messages + p.delivery_alerts != 0 { return false }
-    let i = w.live.find_index { item => item.kind == .Question } ?? return false
+    let i = w.live.find_index { item => item.kind == .Question && item.state == .User && !item.in_pane &&
+        item.actions.any({ a => a.key == "u" }) } ?? return false
     let q = w.live[i]
-    let sender = w.live[1 - i]
-    if q.state != .User || q.in_pane || !q.actions.any({ a => a.key == "u" }) ||
-            sender.kind != .Agent || sender.state != .Done || sender.id != q.parent || sender.unread != 0 ||
-            p.activity_rows.agent_at(w, 0) != .Some(sender.id.clone()) { return false }
+    let row = p.activity_rows.question_row(q.id) ?? return false
+    if row >= rows.len() || p.lanes.control(row, width - 1) { return false }
     let busy = !p.busy.is_empty()
-    if busy && (p.busy != "Working…" || !p.working.only_question(p.bubbles.question_call, q.id)) { return false }
-    let interrupt = if busy { p.keys.hint("app.interrupt", "interrupt") } else { "" }
-    let palette = p.keys.hint("app.palette")
-    let route = if p.editor.text.is_empty() || palette.is_empty() { "/ask-user to resume" } else { "$palette → /ask-user" }
-    if tui.width(route) + tui.width(interrupt) + 6 > width { return false }
-    let review = if w.review == 0 { "" } else { "${w.review} to review" }
-    if width < tui.width(review) + 12 { return false }
-    let room = width - tui.width(review) - 8
-    let name = sender.caption(room)
+    let solo = w.failures.is_empty() && w.issues + w.stalled + p.unread_messages + p.delivery_alerts == 0 &&
+        (!busy || p.busy == "Working…" && p.working.only_question(p.bubbles.question_call, q.id))
+    let folded = solo && w.live.len() == 2 && rows.len() == 2 && row == 1 && !q.parent.is_empty()
+    if folded {
+        let sender = w.live[1 - i]
+        folded = sender.kind == .Agent && sender.state == .Done && sender.id == q.parent && sender.unread == 0 &&
+            p.activity_rows.agent_at(w, 0) == .Some(sender.id.clone())
+    }
+    let root = solo && w.live.len() == 1 && w.review == 0 && q.parent.is_empty()
+    let interrupt = if busy && (folded || root) { tui.line(p.keys.hint("app.interrupt", "interrupt")) } else { "" }
+    if tui.width(interrupt) + 14 > width { return false }
+    let right = width - tui.width(interrupt) - 1
+    let route = question_resume_hint(p, right - 3)
     let detail = tui.line(q.title)
-    let title = if tui.width(name) + tui.width(detail) + 3 <= room { "$name · $detail" } else { name }
-    let icon = tui.avatar(p.theme, sender.profile)
-    let text = tui.pad(title, room + 2)
-    rows[0] = "$icon ${p.theme.paint("success", "✓")} ${p.theme.paint("text", text)}${p.theme.paint("uiValue", review)}"
-    let hint = tui.pad(route, width - tui.width(interrupt) - 4)
-    rows[1] = " ${p.theme.paint("warning", "?")} ${p.theme.paint("muted", hint)}${p.theme.paint("dim", interrupt)}"
-    true
+    if folded {
+        let review = if w.review == 0 { "" } else { "${w.review} to review" }
+        if width < tui.width(review) + 12 { return false }
+        let sender = w.live[1 - i]
+        let room = width - tui.width(review) - 8
+        let name = sender.caption(room)
+        let title = if tui.width(name) + tui.width(detail) + 3 <= room { "$name · $detail" } else { name }
+        let icon = tui.avatar(p.theme, sender.profile)
+        let text = tui.pad(title, room + 2)
+        rows[0] = "$icon ${p.theme.paint("success", "✓")} ${p.theme.paint("text", text)}${p.theme.paint("uiValue", review)}"
+    }
+    let label = if !folded && tui.width(route) + 10 <= right {
+        "${tui.end_elide(detail, right - tui.width(route) - 5)}  "
+    } else { "" }
+    let hint = tui.pad(route, right - tui.width(label) - 3)
+    rows[row] = " ${p.theme.paint("warning", "?")} ${p.theme.paint("text", label)}${p.theme.paint("accent", hint)}${p.theme.paint("dim", interrupt)}"
+    p.bubbles.reminder = .Some(Reminder { id: q.id.clone(), row, right })
+    folded || root
 }
 
 test "an update counts only painted time and a hover or modal pauses it" {
@@ -276,7 +328,7 @@ test "the agent update bubble wraps at terminal cells and never times out a ques
             for row in rows { assert tui.width(tui.plain(row)) <= columns }
             if question {
                 assert !b.expire(UPDATE_TIME * 100)
-                assert b.activate(true) is .AgentQuestion { id: "request", later: true }
+                assert b.activate(true) is .AgentQuestion { id: "request", action: .Later }
             }
         }
     }
@@ -299,7 +351,7 @@ test "a narrow update aligns wrapped words, avatar and remapped action targets" 
     rows.clear()
     b.question = .Some(move update)
     b.render(theme, keys, .{ columns: 38, rows: 24 }, 1, mut rows)
-    assert tui.plain(rows[0]).contains("Reopen /ask-user")
+    assert !tui.plain(rows[0]).contains("/ask-user")
     assert tui.plain(rows[3]).contains("Ctrl+Q Answer") && tui.plain(rows[3]).contains("Ctrl+Z Later")
     assert b.hit(.Some(3), 4) == .Open && b.hit(.Some(3), 35) == .Dismiss
     assert b.hit(.Some(4), 35) == .Outside

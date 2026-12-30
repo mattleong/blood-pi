@@ -40,7 +40,7 @@ priv fn preferences() -> Vec<Preference> {
         pref("markdown.showLinkUrls", "Show link URLs", "Print link targets after link text"),
         pref("collapseChangelog", "Collapse changelog", "Show condensed changelog after updates"),
         pref("quietStartup", "Quiet startup", "Limit startup messages", ["true", "header", "false"]),
-        pref("defaultProjectTrust", "Default project trust", "Fallback when this project has no saved decision", ["ask", "always", "never"]),
+        pref("defaultProjectTrust", "Default project trust", "Applies to projects without a saved decision", ["ask", "always", "never"]),
         pref("doubleEscapeAction", "Double-escape action", "Action for two Escapes with an empty editor", ["tree", "fork", "none"]),
         pref("treeFilterMode", "Tree filter mode", "Visible entries when opening /tree", ["default", "no-tools", "user-only", "labeled-only", "all"]),
         pref("warnings", "Warnings", "Choose which warnings to show", []),
@@ -70,16 +70,48 @@ priv fn setting_value(settings: std.json.Value, key: str) -> std.json.Value need
     wire.field(settings, key)
 }
 
+/// A project may explicitly match today's global default. Inspect the
+/// loaded override, not just equality, before offering to edit the default.
+priv fn project_overrides(local: std.json.Value, item: Preference) -> bool {
+    if item.path is "defaultProjectTrust" | "cacheWarming" || item.values.is_empty() && item.path != "theme" { return false }
+    if (try std.text.split_once(item.path, ".")) is .Ok(pair) {
+        return wire.field(local, pair.before).get_view(pair.after).is_some()
+    }
+    local.get_view(item.path).is_some()
+}
+
+priv fn preference_verb(item: Preference, value: std.json.Value) -> str {
+    if item.values.len() == 2 {
+        if value is .Bool(enabled) { return if enabled { "turn off" } else { "turn on" } }
+        let next = cycle_setting(item.values, value.as_str() ?? value.encode(), 1)
+        return "save ${tui.setting_label(next, item.path)}"
+    }
+    if item.values.is_empty() && item.path != "theme" { "open" } else { "choose" }
+}
+
+priv fn global_options(move choices: Vec<tui.Choice>, title: str, current: str) -> tui.Menu {
+    let menu = tui.Menu.options(move choices, "$title · Global", current)
+    menu.instructions = [("tui.select.confirm", "save"), ("tui.select.cancel", "back")]
+    menu
+}
+
 priv fn notice_choices(mut a: Agent, section: str) needs { App } fails { Problem } {
     let choices: Vec<tui.Choice> = []
-    let keys: Vec<str> = if section == "warnings" { ["anthropicExtraUsage"] }
-        else { ["cacheMisses", "cacheWarming", "compactionCosts", "reasoningDrops"] }
-    let values = wire.field(wire.value(a.config.effective), section)
-    for key in keys {
+    let keys: Vec<(str, str)> = if section == "warnings" { [("anthropicExtraUsage", "Anthropic extra usage")] }
+        else { [("cacheMisses", "Cache misses"), ("cacheWarming", "Cache warming"),
+            ("compactionCosts", "Compaction costs"), ("reasoningDrops", "Reasoning drops")] }
+    let values = wire.field(wire.value(a.config.global), section)
+    let local = wire.field(std.json.Value.parse(a.config.files.local) ?? std.json.Value.Null, section)
+    for (key, title) in keys {
         let current = wire.flag(values, key, section == "warnings")
-        choices.push(tui.Choice { key: key.clone(), title: key.clone(), checked: .Some(current) })
+        let help = if wire.field(local, key) is .Bool(on) {
+            if on { "Project override stays on." } else { "Project override stays off." }
+        } else { "Change the default across projects." }
+        choices.push(tui.Choice { key: key.clone(), title: title.clone(), checked: .Some(current), help,
+            verb: if current { "turn off" } else { "turn on" } })
     }
-    let menu = tui.Menu.new(move choices, section)
+    let title = if section == "warnings" { "Warnings" } else { "Notices" }
+    let menu = tui.Menu.new(move choices, "$title · Global")
     if Display.choose(move menu)? is .Accept { key, .. } {
         let current = wire.flag(values, key, section == "warnings")
         save_setting(mut a, "$section.$key", .Bool(!current))?
@@ -97,7 +129,7 @@ priv fn change_preference(mut a: Agent, item: Preference, current: str, directio
         let names = tui.theme_names()
         for name in move a.library.names(.Theme) { if !names.contains(name) { names.push(move name) } }
         let choices = [tui.Choice.item(n, n, tui.theme_description(n)) for n in names]
-        let menu = tui.Menu.options(move choices, "Theme", current)
+        let menu = global_options(move choices, "Theme", current)
         let .Accept { key, .. } = Display.choose(move menu)? else { return }
         let choice = theme_choice(a.library, key)
         if !choice.error.is_empty() { fail problem(choice.error) }
@@ -111,9 +143,7 @@ priv fn change_preference(mut a: Agent, item: Preference, current: str, directio
         let selection = a.registry.select(key)?
         let levels = a.registry.models[selection.index].levels()
         let choices = [tui.Choice.item(l.name(), l.name()) for l in levels]
-        let menu = tui.Menu.new(move choices, key)
-        menu.vi = true
-        menu.settings = true
+        let menu = global_options(move choices, key, "")
         let .Accept { key: level, .. } = Display.choose(move menu)? else { return }
         save_setting(mut a, "modelThinkingLevels.$key", .Str(level.clone()))?
         if a.selected == .Some(selection.index) { choose_thinking(mut a, level)? }
@@ -123,7 +153,19 @@ priv fn change_preference(mut a: Agent, item: Preference, current: str, directio
     if item.values.is_empty() { return }
     let next = if direction == 0 && item.values.len() > 2 {
         let options = [tui.Choice.item(v, tui.setting_label(v, item.path)) for v in item.values]
-        let .Accept { key, .. } = Display.choose(tui.Menu.options(move options, item.title, current))? else { return }
+        if item.path == "defaultProjectTrust" {
+            for choice in mut options {
+                choice.help = match choice.key {
+                    "always" => "Trust new projects without asking. MCP can run commands.",
+                    "never" => "Skip local resources unless the project is trusted.",
+                    _ => "Ask before loading an unfamiliar project's local resources.",
+                }
+                if choice.key == "always" { choice.role = "warning" }
+            }
+        }
+        let menu = global_options(move options, item.title, current)
+        if item.path == "defaultProjectTrust" { menu.fresh_confirm = true }
+        let .Accept { key, .. } = Display.choose(move menu)? else { return }
         key
     } else { cycle_setting(item.values, current, direction) }
     let value = std.json.Value.parse(next) ?? wire.string(next)
@@ -162,6 +204,8 @@ priv fn settings_menu(mut a: Agent, initial: str = "", filter: str = "") needs {
     let previous_link: Option<str> = .None
     loop {
         let values = wire.value(a.config.effective)
+        let local = std.json.Value.parse(a.config.files.local) ?? std.json.Value.Null
+        let defaults = wire.value(a.config.global)
         let rows: Vec<tui.Choice> = []
         let adjustable: Vec<str> = []
         for item in items {
@@ -169,11 +213,22 @@ priv fn settings_menu(mut a: Agent, initial: str = "", filter: str = "") needs {
             let text = if v.is_object() { "…" } else { v.as_str() ?? v.encode() }
             let label = if item.path == "theme" { tui.theme_label(text) } else { tui.setting_label(text, item.path) }
             let row = preference_row(tui.Choice.item(item.path, item.title, label), preference_section(item.path), item.help)
+            let editable = setting_value(defaults, item.path)
+            row.verb = preference_verb(item, editable)
+            if project_overrides(local, item) {
+                let raw = editable.as_str() ?? editable.encode()
+                let global = tui.setting_label(raw, item.path)
+                row.detail = "$label · project"
+                row.help = "Edit the global default ($global). This project stays $label."
+            } else { row.help = "Global · ${item.help}" }
             row.tags.push(" $text $label")
             rows.push(move row)
             if !item.values.is_empty() && item.path != "defaultProjectTrust" { adjustable.push(item.path.clone()) }
         }
         let links = preference_links(a, true)
+        for link in mut links {
+            if link.verb.is_empty() { link.verb = if link.key.starts_with("@cosmic-ui ") { "preview" } else { "open" } }
+        }
         // A native editor can return without saving. Compare the committed
         // value on re-entry before acknowledging an edit from a linked page.
         if std.mem.take(mut previous_link) is .Some(before) &&
@@ -232,15 +287,20 @@ priv fn settings_menu(mut a: Agent, initial: str = "", filter: str = "") needs {
             continue
         }
         let i = items.find_index { item => item.path == selected } ?? continue
-        let value = setting_value(values, selected)
+        let value = setting_value(defaults, selected)
         let current = value.as_str() ?? value.encode()
         change_preference(mut a, items[i], current, direction) catch { e => { message = e.message; continue } }
-        if setting_value(wire.value(a.config.effective), selected).encode() != value.encode() {
-            let saved = setting_value(wire.value(a.config.effective), selected)
+        let saved = setting_value(wire.value(a.config.global), selected)
+        if saved.encode() != value.encode() {
             let text = if saved.is_bool() { if saved.as_bool() ?? false { "enabled" } else { "disabled" } }
                 else { "saved" }
-            notice("${items[i].title} $text", "success")?
-            saved_key = selected.clone()
+            if project_overrides(local, items[i]) {
+                let label = tui.setting_label(saved.as_str() ?? saved.encode(), selected)
+                notice("Global $label · project unchanged", "success")?
+            } else {
+                notice("${items[i].title} $text · Global", "success")?
+                saved_key = selected.clone()
+            }
         }
         if selected == "notices" { Display.refresh(a, .Rebuild)? } else { Display.configure(a)? }
     }

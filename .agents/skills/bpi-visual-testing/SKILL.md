@@ -24,9 +24,9 @@ python3 "$visual/capture.py" --scenario gallery
 | --- | --- |
 | `overview` | Two real file reads, syntax colors, assistant reply, draft and footer |
 | `chat` (default) | Streaming and completed text, tool hover, Ctrl+R palette, contextual quote search, restart notice, preserved draft and Normal mode help |
-| `agents` | Two live subagents, direct Alt+J switcher, roster, conversation and Tab toggling the sidebar or narrow list |
+| `agents` | Two live subagents, direct Alt+J switcher, roster, All work, conversation, filtering chat actions over a draft and toggling the list with Tab |
 | `keys` | A shortcut lookup from the palette, action search, return to the same filter and draft |
-| `handoff` | A specific agent report, a three-line draft, Later and reopening the same question from the palette |
+| `handoff` | A specific agent report, a three-line draft, Later and reopening the same question with Alt+O |
 | `lanes`, `bubbles` | Activity traces from simultaneous streams, selection, direct entry, a finding and a deferred-input prompt |
 | `navigation` | Jump labels, file preview, read-only source view, Visual selection and quoted draft |
 | `compare` | Two captures from this run, the pinned after view, a Space-down peek and changed-region outlines |
@@ -37,7 +37,7 @@ python3 "$visual/capture.py" --scenario gallery
 | `attachments` | A screenshot from this run dropped into the editor, thumbnail, hover, dismissal and keyboard inspection |
 | `home`, `empty` | Startup, expanded shortcuts, quiet editor and slash menu |
 | `long`, `suggest` | Multi-turn replies, inline code, fences, command, model and file completion |
-| `inspect`, `activity` | Context estimates, concurrent streaming and Activity inspector |
+| `inspect`, `activity` | Context estimates, concurrent agents and a session-owned test process across All work and Agents |
 | `settings`, `profiles` | Search, shortcuts, inline changes, receipt, palette and profile model |
 | `pickers`, `decisions` | Model, Resume, folder scope, rename and delete confirmation. All prompts are cancelled. |
 | `drafts` | Leave a draft in a saved session, open a second session, find the pencil in Resume and restore the original draft |

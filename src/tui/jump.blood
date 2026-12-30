@@ -120,6 +120,7 @@ priv struct Peek {
 pub struct Jump {
     pub active: bool = false,
     pub hint_row: u64 = 0,
+    priv more: bool = false,
     priv painted: bool = false,
     priv prefix: str = "",
     priv tags: Vec<Tag> = [],
@@ -127,6 +128,35 @@ pub struct Jump {
 }
 
 pub enum JumpAction { None, Copy { text: str }, Agent { owner: str, id: str, assignment: u64 } }
+
+/// Explain the available targets using their actual, stable labels. The
+/// hint row is reserved by Browse, never stamped over the editor.
+priv fn jump_help(j: Jump, theme: Theme, size: Size) -> str {
+    let columns = size.columns
+    let indent = if columns >= 38 { 8u64 } else { 1u64 }
+    let room = columns - std.num.min(columns, indent)
+    let hints: Vec<str> = []
+    if j.detail is .Some(d) {
+        if d.file is .Some(file) && file.expanded {
+            hints.push("h/l pan")
+            hints.push("gg/G ends")
+        }
+        hints.push(if d.web { "y copy link" } else { "y copy path" })
+    } else {
+        let kinds: Vec<str> = []
+        for tag in j.tags {
+            if !tag.label.starts_with(j.prefix) { continue }
+            let action = match tag.target {
+                .Tool { .. } => "toggle tool", .Reference(_) => "preview", .Agent { .. } => "agent",
+            }
+            if kinds.contains(action) { continue }
+            hints.push("${tag.label} $action")
+            kinds.push(action)
+        }
+        if !j.prefix.is_empty() { hints.insert(0, "Backspace reset") ?? return "" }
+    }
+    "${std.text.repeat(" ", indent)}${theme.shortcuts(std.text.join(hints, " · "), room)}"
+}
 
 priv fn Jump.hint(j: Jump, theme: Theme, cells: u64, legend: Vec<str>) -> str {
     let badge = if j.detail is .Some(d) { if d.web { " LINK " } else if d.file.is_some() { " FILE " } else { " PATH " } }
@@ -149,6 +179,12 @@ priv fn Jump.hint(j: Jump, theme: Theme, cells: u64, legend: Vec<str>) -> str {
         if j.tags.any({ t => t.target is .Agent { .. } }) { targets.push("open agent") }
         "i edit · Esc back"
     }
+    if cells >= 38 && cells < 65 && legend.is_empty() && (prompt.is_empty() || prompt == "Type label") {
+        let first = if !prompt.is_empty() { prompt } else { controls.split(" · ")[0].clone() }
+        let rows: Vec<str> = []
+        guide_group(mut rows, theme, cells, badge.trim(), "$first · i edit · Esc back", true)
+        return rows[0].clone()
+    }
     let label = theme.paint("accent", "$BOLD${clip(badge, cells)}\x1b[22m")
     // In a completely packed grid the cue row is the last free space.
     // Show the keys for the underlined references in reading order.
@@ -170,7 +206,7 @@ priv fn Jump.hint(j: Jump, theme: Theme, cells: u64, legend: Vec<str>) -> str {
     // Descriptions are prose. Only the keys that can be pressed here use
     // the shortcut accent. Keep the route out visible before adding detail.
     if !prompt.is_empty() && width(prompt) + 3 <= room {
-        let choices = std.text.join(targets, ", ")
+        let choices = if j.more { "" } else { std.text.join(targets, ", ") }
         if !choices.is_empty() && width(prompt) + width(choices) + width(controls) + 6 <= room {
             prompt.push(" → $choices")
         }
@@ -178,6 +214,7 @@ priv fn Jump.hint(j: Jump, theme: Theme, cells: u64, legend: Vec<str>) -> str {
         label.push(theme.paint("dim", " · "))
         room -= width(prompt) + 3
     }
+    if !j.more && width(controls) + 9 <= room { controls.push(" · ? help") }
     "$label${theme.shortcuts(controls, room)}"
 }
 
@@ -341,6 +378,26 @@ pub fn Browse.jump_key(mut b: Browse, mut v: Viewport, mut chat: Chat, input: In
         if !input.repeated() { b = Browse {} }
         return .None
     }
+    if key == "?" || b.labels.more && key == "escape" {
+        if !input.repeated() { b.labels.more = !b.labels.more }
+        return .None
+    }
+    // Esc walks one level at a time. q still jumps straight to the labels.
+    if key == "escape" && b.labels.detail is .Some(d) && d.file is .Some(source) && source.expanded {
+        if !input.repeated() {
+            let detail = std.mem.take(mut b.labels.detail) ?? return .None
+            let file = std.mem.take(mut detail.file) ?? return .None
+            file.expanded = false
+            detail.file = .Some(move file)
+            b.labels.detail = .Some(move detail)
+        }
+        return .None
+    }
+    if key == "escape" && b.labels.detail.is_none() && !b.labels.prefix.is_empty() {
+        b.labels.prefix = ""
+        return .None
+    }
+    if key is "enter" | "q" | "backspace" || JUMP_KEYS.contains(key) { b.labels.more = false }
     if b.labels.detail is .Some(peek) && peek.file is .Some(file) && (key == "enter" ||
         file.expanded && !(key is "y" | "escape" | "q" | "backspace" | "ctrl+c")) {
         let detail = std.mem.take(mut b.labels.detail) ?? return .None

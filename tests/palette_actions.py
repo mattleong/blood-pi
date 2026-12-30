@@ -2,14 +2,36 @@
 import json
 import sys
 
+import subagents
 import terminal
 import visual_select
 from cli import Harness
+from interaction import click, hover, row_of
 
 
 class PaletteActions(Harness):
     terminal = terminal.TerminalTests.terminal
     serve_model = visual_select.Visual.serve_model
+
+    def test_chevron_opens_actions_without_moving_the_caret(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+q"}))
+        for width in (38, 104):
+            with self.subTest(width=width), self.terminal("--no-session", columns=width, rows=24) as tty:
+                tty.send("drft\x1b[D\x1b[D")
+                line = row_of(tty, "drft")
+                tty.send(hover(4, line))
+                tty.wait("Command palette")
+                tty.wait("Ctrl+Q")
+                tty.send(click(4, line))
+                tty.wait("Quick access")
+                tty.send("\x1b[27ua")
+                tty.wait("draft")
+                # The space beside the arrow is still an editing target.
+                tty.send(click(5, line) + "my ")
+                tty.wait("my draft")
+                tty.send("\x03")
+                tty.wait_editor(24)
+        self.assertFalse(self.requests)
 
     def test_visible_actions_preserve_draft_and_respect_remaps(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.navigation": "alt+u"}))
@@ -105,3 +127,76 @@ class PaletteActions(Harness):
                 tty.send("/quit\r")
                 tty.shutdown()
         self.assertEqual(len(self.requests), 1)
+
+
+class AgentActions(subagents.Tree):
+    terminal = terminal.TerminalTests.terminal
+
+    def chat(self, tty):
+        self.scripts = [subagents.start(subagents.launch(name="Scout", task="Review the refresh path."))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which branch?"})]
+        tty.send("investigate\r")
+        tty.wait("Which branch?")
+        tty.send("/subagents\r")
+        tty.wait("Enter chat")
+        tty.send("\r")
+        tty.wait("Scout › ")
+        tty.wait("Enter reply")
+
+    def test_agent_actions_keep_the_draft_and_cannot_run_session_commands(self):
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            self.chat(tty)
+            tty.send("drft\x1b[D\x1b[D")
+            line = row_of(tty, "drft")
+            tty.send(click(13, line))
+            tty.wait("Actions · Scout")
+            tty.wait("Copy or quote lines")
+            tty.send("/quit")
+            tty.wait("No matches")
+            tty.send("\x1b[27ua")
+            tty.wait("draft")
+            tty.send("\x12quote lines\r")
+            tty.wait("VISUAL")
+            tty.send("\r")
+            # The selected line is inserted at the original caret, not at
+            # the end of the draft. Both halves must survive the quote.
+            tty.wait("> Waiting for reply")
+            tty.wait("ft")
+            tty.send("\x12find in chat\r")
+            tty.wait("Find in transcript")
+            tty.send("branch")
+            tty.wait("1/1")
+            tty.send("\x1b[27u!")
+            tty.wait("!ft")
+            self.assertEqual(len(self.children), 1)
+            self.assertNotIn(b"Parent reply:", tty.log)
+            tty.send("\x1b[27u")
+            tty.wait("Enter chat")
+            tty.send("q")
+            tty.wait("Which branch?")
+
+    def test_agent_pointer_and_shortcut_use_only_the_active_pane(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+q"}))
+        with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
+            self.chat(tty)
+            tty.send("held\x11")
+            tty.wait("Actions · Scout")
+            row = row_of(tty, "Copy or quote lines")
+            tty.send(click(3, 2))
+            tty.send(click(32, row))
+            tty.wait("Copy or quote lines")
+            tty.send(click(32, row))
+            tty.wait("VISUAL")
+            tty.send("i!")
+            tty.wait("held!")
+            tty.send("\x11")
+            tty.wait("Actions · Scout")
+            tty.resize(38, 24)
+            tty.wait("Actions · Scout")
+            tty.send("\x11?")
+            tty.wait("held!?")
+            self.assertEqual(len(self.children), 1)
+            tty.send("\x1b[27u")
+            tty.wait("Enter chat")
+            tty.send("q")
+            tty.wait("Which branch?")

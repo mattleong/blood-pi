@@ -273,7 +273,7 @@ class NormalNavigation(Harness):
                     tty.send("running\r")
                     tty.until(self.request_started.is_set, "model request")
                     tty.send("pending draft\x1bn?")
-                    tty.wait("Esc close")
+                    tty.wait("Esc back")
                     tty.send("\x1b")
                     tty.wait("? help")
                     tty.send(key)
@@ -288,7 +288,7 @@ class NormalNavigation(Harness):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w"}))
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             tty.send("unsent draft\x1bn?")
-            tty.wait("Ctrl+W → /subagents, /hotkeys")
+            tty.wait("Ctrl+W actions")
             tty.send("\x17")
             tty.wait("Command palette")
             tty.send("/subagents\r")
@@ -341,9 +341,8 @@ class NormalNavigation(Harness):
             tty.wait("NORMAL j/k scroll  i edit   ? help")
             tty.wait("v select    s jump   J/K tools")
             tty.send("?")
-            for hint in ("Read   j/k line", "h/l turn", "gg/G ends", "Text   v select/quote", "s jump",
-                         "Tools  J/K focus  ↵ toggle Ctrl+O all", "Agents a switch when live",
-                         "More   Ctrl+R → /subagents, /hotkeys"):
+            for hint in ("Move   / find", "h/l turn", "gg/G ends", "Text   v select/quote", "s jump",
+                         "Tools  J/K focus", "Enter toggle", "More   Ctrl+R actions", "a live agents"):
                 tty.wait(hint)
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")

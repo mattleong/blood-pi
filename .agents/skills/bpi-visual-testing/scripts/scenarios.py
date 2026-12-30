@@ -49,7 +49,11 @@ def serve(h, scenario, peer, req):
             else:
                 peer.chunk({"content": "Checking the refresh path.\n\nThe token cache is shared across requests."})
             h.release.wait(60)
-        elif step == 1:
+        elif scenario == "activity" and step == 1:
+            # Distinguish the two tabs with a real session-owned task.
+            action = "background_task", dict(action="start", name="Retry tests",
+                command="echo 'Running retry cases'; exec sleep 20")
+        elif step == (2 if scenario == "activity" else 1):
             action = start(launch(name="Token audit", task="Review the token cache."),
                            launch(name="Race review", profile="reviewer", task="Check for races."))
         else:
@@ -179,8 +183,25 @@ def agents(t):
     t.send("/subagents")
     t.key("enter")
     t.snap("dashboard", "◆ Main", pictures=None)
+    t.send("2")
+    t.snap("work", "▾ Agents", pictures=None)
+    t.send("1")
+    t.wait("◆ Main")
+    t.wait("▾ Agents", absent=True)
     t.key("enter")
     t.snap("conversation", "Checking the refresh", pictures=None)
+    t.send("Keep the retry guard.")
+    t.wait("guard.")
+    t.send("\x12")
+    sidebar = None if t.cols >= 70 else 0
+    t.snap("actions", "Actions · Token audit", pictures=sidebar)
+    t.send("quote")
+    t.wait("/ quote")
+    t.snap("filter", "Copy or quote lines", pictures=sidebar)
+    t.key("escape")
+    t.snap("restore", "guard.", pictures=None)
+    t.send("\x03")
+    t.wait("guard.", absent=True)
     t.key("tab")
     if t.cols < 60:
         t.snap("sidebar", "◆ Main", pictures=None)
@@ -443,12 +464,11 @@ def run_scenario(t, h):
         t.wait("Scout asks", absent=True)
         # The question closes before the activity tree receives its status.
         # Capture a settled, actionable reminder on either target grid.
-        t.wait("Ctrl+R → /ask-user" if t.cols == 38 else "/ask-user to resume")
+        t.wait("Option+O Resume")
         t.snap("later", "timeout.", pictures=None)
-        t.send("\x12")
-        t.wait("Command palette")
-        send_line(t, "/ask-user")
-        t.snap("return", "One shared request.", pictures=None)
+        t.send("\x1bo")
+        t.wait("Draft held")
+        t.snap("return", "One shared request.")
         return
     if t.scenario == "bubbles":
         t.snap("finding", "Scout · Finding", pictures=None)
@@ -481,9 +501,13 @@ def run_scenario(t, h):
         t.wait("underway")
         t.snap("busy", "Token audit", pictures=None)
         send_line(t, "/activity")
-        # The shared Activity tree uses branch glyphs. Only the live
-        # roster and the dedicated agent dashboard place portraits.
-        t.snap("inspect", "Checking the refresh")
+        t.wait("Retry tests")
+        t.snap("inspect", "Checking the refresh", pictures=None)
+        t.send("1")
+        t.wait("Retry tests", absent=True)
+        t.snap("agents", "◆ Main", pictures=None)
+        t.send("2")
+        t.wait("Retry tests")
         return
     if t.scenario == "navigation":
         t.wait("backoff.")

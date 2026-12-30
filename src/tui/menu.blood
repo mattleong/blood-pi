@@ -59,11 +59,14 @@ pub struct Menu {
     priv list_top: u64 = 0,
     priv list_end: u64 = 0,
     priv list_first: u64 = 0,
+    /// The last painted field, excluding the movement hint and any legend.
+    priv query_field: Option<(u64, u64, u64)> = .None,
     priv headers: Vec<u64> = [],
     /// Descriptions in a short mobile search belong to the preceding result.
     priv continuations: Vec<u64> = [],
     /// The All page keeps the frequent fields first, then groups by section.
     pub quick_count: Option<u64> = .None,
+    pub show_aside: bool = false,
     pub groups: MenuGroups = .None,
     priv page: u64 = 0,
     pub normal: bool = false,
@@ -86,7 +89,9 @@ pub struct Menu {
     pub search_active: bool = false,
     pub settings: bool = false,
     pub palette: bool = false,
+    pub local_actions: bool = false,
     pub key_guide: bool = false,
+    pub movement: str = "↑↓",
     priv suggestions: SuggestionKind = .None,
     pub more: bool = false,
     pub feedback: str = "",
@@ -182,6 +187,17 @@ pub fn Menu.step(mut menu: Menu, delta: i64) {
     else { menu.selected = std.num.clamp(menu.selected.to_i64() + delta, 0, n.to_i64() - 1).to_u64() }
 }
 
+/// Return to the original choice when leaving a temporary settings search.
+/// Pointer focus and i edit the current query. A new / search can replace it.
+priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
+    if menu.vi && menu.origin.is_none() { menu.origin = .Some(menu.visible.get(menu.selected) ?? 0) }
+    if fresh && menu.settings && !menu.query.text.is_empty() { menu.query.reset(""); menu.filter("") }
+    menu.prefix = false
+    menu.normal = false
+    menu.more = false
+    menu.search_active = true
+}
+
 pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -> Decision needs { pi.tui.Dictionary } {
     let name = input.name()
     let action = keys.action("tui.select", name)
@@ -245,11 +261,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
             "G" => { menu.selected = std.num.max(1, menu.visible.len()) - 1; return .Pending },
             "q" | "h" => return .Cancel,
             "/" | "i" if menu.searchable => {
-                menu.normal = false
-                menu.more = false
-                if menu.settings && menu.origin.is_none() { menu.origin = .Some(menu.visible.get(menu.selected) ?? 0) }
-                if menu.settings && name == "/" { menu.query.reset(""); menu.filter("") }
-                menu.search_active = true
+                menu.edit_query(name == "/")
                 return .Pending
             },
             _ => {},
@@ -311,11 +323,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         _ => {
             if menu.normal && !(input is .Paste(_)) { return .Pending }
             menu.normal = false
-            if menu.vi && menu.searchable {
-                if menu.settings && !menu.search_active { menu.origin = .Some(menu.visible.get(menu.selected) ?? 0) }
-                menu.more = false
-                menu.search_active = true
-            }
+            if menu.vi && menu.searchable { menu.edit_query() }
             let before = menu.query.text.clone()
             if escaped && menu.searchable { menu.query.replace(menu.query.at - 1, menu.query.at, "?") }
             if menu.searchable && (escaped || menu.query.handle(input, keys, columns)) {
@@ -350,6 +358,7 @@ pub fn Menu.start(menu: Menu, max: u64) -> u64 {
 /// The hit region and page size come from the same layout pass that drew
 /// the rows. Headers, previews, blank lines and the count are never targets.
 pub fn Menu.list(mut menu: Menu, theme: Theme, width: u64, count: u64, mut rows: Vec<str>, counter: bool = true) {
+    menu.query_field = .None
     menu.list_top = rows.len()
     menu.list_end = width + 2
     menu.headers.clear()
@@ -479,9 +488,33 @@ pub fn Menu.hit(menu: Menu, y: u64) -> Option<u64> {
     if index < menu.visible.len() { .Some(index) } else { .None }
 }
 
+pub fn Menu.query_at(menu: Menu, y: u64, x: u64) -> bool {
+    let .Some((row, left, length)) = menu.query_field else { return false }
+    menu.searchable && row == y && x >= left && x < left + length
+}
+
 pub fn Menu.point(mut menu: Menu, y: u64, now: u64, x: u64 = 0) -> Decision {
     if x >= menu.list_end { menu.click = 0; return .Pending }
     let previous = std.mem.take(mut menu.click)
+    if menu.query_at(y, x) && menu.query_field is .Some((_, left, length)) {
+        let start = if menu.browsing() { 0 } else { query_window(menu.query, length).0 }
+        let prompt: u64 = if length > 3 || menu.browsing() { 2 } else { 0 }
+        let column = x - left - std.num.min(x - left, prompt)
+        menu.edit_query()
+        // The field scrolls horizontally. Convert its column back to
+        // an editor line so its paste markers remain indivisible.
+        let text = menu.query.text
+        let offset = std.num.min(width(line(text)), width(line(text[..start])) + column)
+        let row: u64 = 0
+        for part in text.split("\n") {
+            let n = width(line(part))
+            if offset <= n { break }
+            offset -= n + 1
+            row += 1
+        }
+        menu.query.point(width(text) + 2, row, offset)
+        return .Pending
+    }
     let i = menu.hit(y) ?? return .Pending
     if menu.searchable && i == menu.selected && previous > 0 && now - previous <= 450_000_000 {
         let choice = menu.current() ?? return .Pending

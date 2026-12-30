@@ -71,6 +71,33 @@ class JumpTests(Harness):
         self.assertFalse(self.opened.exists())
         self.assertFalse(self.copied.exists())
 
+    def test_escape_steps_back_through_reader_preview_labels_and_normal(self):
+        (self.cwd / "review.ts").write_text("export async function refresh() {\n  return 1\n}\n")
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("review.ts:1\r")
+            tty.wait("Done ✓")
+            tty.send("keep!\x1b[D\x1bns")
+            tty.wait("Type label")
+            tty.send("?")
+            tty.wait("a preview")
+            # An explicit Escape cannot merge with the label into Alt+A.
+            tty.send("\x1b[27ua")
+            tty.wait("Enter view")
+            tty.wait("↳ refresh() {")
+            tty.send("\r")
+            tty.wait("j/k scroll")
+            tty.send("?")
+            tty.wait("h/l pan")
+            tty.send("\x1b[27u")
+            for marker in ("Enter view", "Type label", "NORMAL"):
+                tty.send("\x1b[27u")
+                tty.wait(marker)
+            tty.send("i me")
+            tty.wait("keep me!")
+            tty.send("\x15\x0b")
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.opened.exists())
+
     def test_tool_group_jump_toggles_without_consuming_draft(self):
         self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
         log = fixture(self, [("read", {"path": f"file-{i}.txt"}, f"hidden body {i}") for i in range(3)])
@@ -152,6 +179,8 @@ class JumpTests(Harness):
             tty.wait(condition)
             tty.resize(38, 24)
             tty.wait("↳ { break; }")
+            tty.send("\x1b")
+            tty.wait("Enter view")
             tty.send("\x1b")
             tty.wait("Type label")
             tty.send("qi still\r")

@@ -149,7 +149,7 @@ class Trust(Harness):
             tty.wait("› Trust parent folder")
             tty.wait(self.dir.name)
             tty.wait("Enter save parent trust")
-            self.wait_explanation(tty, "Subfolders inherit trust. MCP servers can run commands.")
+            self.wait_explanation(tty, "Trust sibling projects by default. MCP can run commands.")
             tty.send("\x1b[B")
             tty.wait(self.prompt)
             tty.wait("› Trust (this session only)")
@@ -182,6 +182,25 @@ class Trust(Harness):
                     tty.wait_editor(24)
                 self.assertFalse(self.store.exists())
 
+    def test_default_trust_picker_ignores_confirmation_carried_from_settings(self):
+        settings = self.agent / "settings.json"
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            # Opening bpi may record the last displayed changelog version.
+            before = settings.read_bytes()
+            tty.send("/settings default project trust\r")
+            tty.wait("Enter choose")
+            tty.send("\r\rj")
+            tty.wait("Default project trust · Global")
+            tty.wait("✓ Ask")
+            tty.wait("MCP can run commands.")
+            tty.wait("Enter save")
+            tty.send("\x1b")
+            tty.wait("Settings · All")
+            tty.send("q")
+            tty.wait_editor(24)
+        self.assertEqual(settings.read_bytes(), before)
+        self.assertFalse(self.store.exists())
+
     def test_medium_width_trust_never_elides_what_will_load_or_where(self):
         for columns in (38, 59, 80, 104):
             with self.subTest(columns=columns), self.terminal(
@@ -193,10 +212,10 @@ class Trust(Harness):
                 tty.wait("Trust parent folder?")
                 tty.wait("› Trust parent folder")
                 tty.wait("Enter save parent trust")
-                self.wait_explanation(tty, "Subfolders inherit trust. MCP servers can run commands.")
+                self.wait_explanation(tty, "Trust sibling projects by default. MCP can run commands.")
                 tty.send("jj")
                 tty.wait("Skip project resources?")
-                tty.wait("Enter save choice")
+                tty.wait("Enter save as untrusted")
                 self.wait_explanation(tty, "Skip project settings, resources and MCP servers.")
                 tty.send("\x1b")
                 tty.wait(self.editor)

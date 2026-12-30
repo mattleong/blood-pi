@@ -62,6 +62,12 @@ class Visual(Harness):
             tty.send("v")
             for hint in ("VISUAL", "y copy", "Enter quote", "j/k extend", "Esc back", "i edit"):
                 tty.wait(hint)
+            tty.send("k")
+            tty.wait("Enter quote 2 rows")
+            tty.send("?")
+            tty.wait("gg/G ends")
+            tty.send("\x1b")
+            tty.wait("Enter quote 2 rows")
             tty.send("\x1b[A\x1b[B\x17\x1b[200~replace\x1b[201~\x1b")
             tty.wait("NORMAL")
             self.assertEqual(len(self.requests), 1)

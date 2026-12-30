@@ -20,6 +20,8 @@ pub struct Viewer {
     pub editor: pi.tui.Editor = pi.tui.Editor.new(),
     pub chat: pi.tui.Chat = pi.tui.Chat.new(false, 1),
     pub browse: pi.tui.Browse = pi.tui.Browse {},
+    pub actions: Option<pi.tui.Menu> = .None,
+    pub actions_top: u64 = 0,
     pub viewport: pi.tui.Viewport = pi.tui.Viewport.new(false),
     pub card: ViewCard,
     pub home: str,
@@ -129,7 +131,11 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, w
         hints.push(keys.hint("tui.select.cancel", back))
         if !view.editor.text.is_empty() { hints.push("Ctrl+C clear") }
     } else if !header.title.is_empty() {
-        if !header.list.is_empty() { hints.push(keys.hint("tui.input.tab", header.list)) }
+        let terse = width < 44 && !view.chat.rows.is_empty()
+        if !header.list.is_empty() {
+            hints.push(keys.hint("tui.input.tab", if terse && header.list == "show list" { "list" } else { header.list }))
+        }
+        if !view.chat.rows.is_empty() { hints.push(keys.hint("app.palette", if terse { "menu" } else { "actions" })) }
         if header.switchable { hints.push("${switch_chord()} switch") }
         if !header.switchable || !header.compact { hints.push(keys.hint("app.navigation", "normal")) }
     } else {
@@ -171,7 +177,9 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let gap = if compact { "  " } else { "   " }
     let room = header.room - std.num.min(header.room, pi.tui.width(title) + gap.len())
     if compact && pi.tui.width(owner) + 2 > room {
-        owner = if status == .Parent { "needs reply" } else { pi.activity.brief_work(owner, room - std.num.min(room, 2)) }
+        owner = if status == .Parent && room < 13 { "reply" }
+            else if status == .Parent { "needs reply" }
+            else { pi.activity.brief_work(owner, room - std.num.min(room, 2)) }
     }
     let state = "${status.glyph()} $owner"
     let access = card.footer.agent_access()
@@ -298,14 +306,61 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         let map = pi.tui.JumpTargets.chat(view.viewport, view.chat, 0, start)
         view.browse.labels.paint(move map, theme, mut frame, size, start + view.viewport.height)
     }
+    if std.mem.take(mut view.actions) is .Some(menu) {
+        pi.menu_controls(mut menu, keys, width)
+        let height = size.rows - std.num.min(size.rows, start)
+        let rows = menu.rows(theme, .{ columns: width, rows: height })
+        view.actions_top = frame.cover_bottom(move rows)
+        view.actions = .Some(move menu)
+    }
     frame
 }
 
+/// A conversation menu can manipulate only the local transcript. It has
+/// no send, interrupt or agent mutation and never consumes a draft.
+priv fn Viewer.open_actions(mut view: Viewer, keys: pi.tui.Bindings) {
+    let choices: Vec<pi.tui.Choice> = []
+    pi.transcript_actions(keys, view.browse, view.viewport, view.chat, mut choices, true)
+    if choices.is_empty() { return }
+    let menu = pi.tui.Menu.new(move choices, "Actions · ${pi.tui.line(view.card.name)}")
+    menu.palette = true
+    menu.local_actions = true
+    menu.clear_query = true
+    menu.instructions = [("tui.select.confirm", "open"), ("tui.select.cancel", "back")]
+    view.actions = .Some(move menu)
+}
+
+priv fn Viewer.action_input(mut view: Viewer, move menu: pi.tui.Menu, input: pi.tui.Input, keys: pi.tui.Bindings)
+    needs { pi.tui.Dictionary, std.sys.Clock } {
+    if keys.matches("app.palette", input.name()) && !input.repeated() { return }
+    let decision: pi.tui.Decision = if input is .Mouse(event) && event.button is .Left | .Hover {
+        if event.y < view.actions_top { .Pending }
+        else if event.button == .Hover {
+            let _ = menu.hover(event.y - view.actions_top, event.x)
+            .Pending
+        } else { menu.point(event.y - view.actions_top, std.sys.Clock.now(), event.x) }
+    } else { menu.handle(input, keys, view.size.columns) }
+    match decision {
+        .Pending => view.actions = .Some(move menu),
+        .Accept { key, .. } => {
+            if (try std.text.split_once(key, " ")) is .Ok(pair) && pair.before == "chat" {
+                pi.transcript_action(pair.after, mut view.browse, mut view.viewport, mut view.chat)
+            }
+        },
+        _ => {},
+    }
+}
+
 /// The dashboard passes local coordinates, excluding the sidebar.
-pub fn Viewer.point(mut view: Viewer, x: u64, y: u64) {
+pub fn Viewer.point(mut view: Viewer, x: u64, y: u64, keys: pi.tui.Bindings) {
     view.viewport.clear_selection()
     if y >= view.editor_top && y < view.editor_top + view.editor_height && view.size.columns >= 6 && view.size.rows >= 6 {
         if x >= view.editor_right { return }
+        if !view.quick && y == view.editor_top && x + 2 == view.editor_left {
+            view.open_actions(keys)
+            view.dirty = true
+            return
+        }
         view.browse = pi.tui.Browse {}
         view.editor.point(view.editor_width, y - view.editor_top, std.num.max(x, view.editor_left) - view.editor_left)
     } else if y > 0 && !view.viewport.jump_at(x, y - 1) && y <= view.viewport.height {
@@ -320,7 +375,8 @@ pub fn Viewer.jump(mut view: Viewer, input: pi.tui.Input) -> pi.tui.JumpAction n
     view.browse.jump_key(mut view.viewport, mut view.chat, input, paths)
 }
 
-pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Bindings) -> ViewAction needs { pi.tui.Dictionary, std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Bindings) -> ViewAction
+    needs { pi.tui.Dictionary, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     if view.editor.text.is_empty() { view.destination = .None }
     let key = input.name()
     if input.repeated() && keys.matches("tui.input.submit", key) { return .Continue }
@@ -328,6 +384,11 @@ pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Binding
     view.info = ""
     view.resumed = false
     view.dirty = true
+    if key == "eof" { return .Close }
+    if std.mem.take(mut view.actions) is .Some(menu) {
+        view.action_input(move menu, input, keys)
+        return .Continue
+    }
     if view.browse.labels.active && key != "eof" {
         if view.jump(input) is .Copy(text) { return .Copy(move text) }
         return .Continue
@@ -339,7 +400,6 @@ pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Binding
         if event.button == .Down { view.viewport.scroll(false, 3) }
         return .Continue
     }
-    if key == "eof" { return .Close }
     match view.viewport.visual_key(mut view.browse, view.chat, input, keys) {
         .Pass => {},
         .Handled => return .Continue,
@@ -351,6 +411,10 @@ pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Binding
         },
     }
     if view.viewport.handle(input, keys) || view.browse.handle(mut view.viewport, mut view.chat, input, keys) { return .Continue }
+    if !view.quick && keys.matches("app.palette", key) {
+        if !input.repeated() { view.open_actions(keys) }
+        return .Continue
+    }
     if key != "ctrl+c" && keys.matches("tui.select.cancel", key) {
         return if view.external { .Hide } else { .Close }
     }

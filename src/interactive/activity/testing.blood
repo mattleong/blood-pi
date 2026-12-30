@@ -417,36 +417,46 @@ test "Activity and the dashboard distinguish opening a conversation from inspect
     }
 }
 
-test "the dashboard all work link yields to remaps and stays out of confirmations and filters" {
+test "workspace filters share a selector, respect remaps and stay out of confirmations and text" {
     provide { pi.tui.SystemDictionary } {
         let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
         let keys = pi.tui.Bindings.load()
         let tab = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.input.tab":"shift+a"}"#)?)
-        let confirm = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":"shift+a"}"#)?)
+        let confirm = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":["1","2","shift+a"]}"#)?)
         let row = example("Scout", .Agent, .Running)
         row.actions.push(.{ key: "o", label: "Open" })
         row.actions.push(.{ key: "x", label: "Stop", confirm: "Stop Scout?" })
-        let m = Manager { dashboard: true, selection: Selection {}, all_work: true }
-        m.update([row], .Some(.Agent), true)
-        for columns in [38u64, 104] {
-            let view = m.frame(theme, .{ columns, rows: 24 }, 0, keys)
-            assert pi.tui.plain(view.rows[0]).contains("A all work")
-            let x = m.pointer.work_at ?? 0
-            assert x > 0 && m.key(.Mouse(.{ button: .Left, x, y: 0 }), keys, columns) is .SwitchView
-            assert m.key(.Text("A"), keys, columns) is .SwitchView
-            assert m.key(.RepeatText("A"), keys, columns) is .Continue
-            let remapped = m.frame(theme, .{ columns, rows: 24 }, 0, confirm)
-            assert !pi.tui.plain(remapped.rows[0]).contains("A all work") && m.pointer.work_at.is_none()
-            assert m.key(.Text("A"), confirm, columns) is .Invoke(target) && target.id == "Scout"
-            assert !m.links_work(tab)
-            let _ = m.key(.Text("x"), keys, columns)
-            assert m.pending.is_some() && !m.links_work(keys)
-            assert m.key(.Text("A"), keys, columns) is .Continue && m.pending.is_some()
-            let _ = m.key(.Key("escape"), keys, columns)
-            let _ = m.key(.Text("/"), keys, columns)
-            assert m.filtering && !m.links_work(keys)
-            assert m.key(.Text("A"), keys, columns) is .Continue && m.filter.text == "A"
-            let _ = m.key(.Key("escape"), keys, columns)
+        for dashboard in [false, true] {
+            let m = Manager { dashboard, selection: Selection {}, all_work: true }
+            m.update([row.clone(), example("build", .Task, .Running)], .Some(.Agent), true)
+            let other = if dashboard { "2" } else { "1" }
+            let here = if dashboard { "1" } else { "2" }
+            for columns in [38u64, 104] {
+                let view = m.frame(theme, .{ columns, rows: 24 }, 0, keys)
+                let first = pi.tui.plain(view.rows[0])
+                assert first.starts_with(" 1 Agents   2 All work ") && first.contains("Esc Main")
+                let range = m.pointer.selector ?? (0u64, 0u64)
+                assert range.1 > range.0 && m.key(.Mouse(.{ button: .Left, x: range.0 + 1, y: 0 }), keys, columns) is .SwitchView
+                assert m.key(.Text(here.clone()), keys, columns) is .Continue
+                assert m.key(.RepeatText(other.clone()), keys, columns) is .Continue
+                if dashboard {
+                    assert m.key(.Text("A"), keys, columns) is .SwitchView && m.from_agents
+                    assert m.key(.RepeatText("A"), keys, columns) is .Continue
+                    assert !workspace_key(tab, "A")
+                }
+                assert m.key(.Text(other.clone()), keys, columns) is .SwitchView && !m.from_agents
+                let remapped = m.frame(theme, .{ columns, rows: 24 }, 0, confirm)
+                assert !pi.tui.plain(remapped.rows[0]).contains("2 All work") && m.pointer.selector.is_some()
+                assert m.key(.Text(other.clone()), confirm, columns) is .Invoke(target) && target.id == "Scout"
+                let _ = m.key(.Text("x"), keys, columns)
+                assert m.pending.is_some() && !m.can_switch()
+                assert m.key(.Text(other.clone()), keys, columns) is .Continue && m.pending.is_some()
+                let _ = m.key(.Key("escape"), keys, columns)
+                let _ = m.key(.Text("/"), keys, columns)
+                assert m.filtering && !m.can_switch()
+                assert m.key(.Text(other.clone()), keys, columns) is .Continue && m.filter.text == other
+                let _ = m.key(.Key("escape"), keys, columns)
+            }
         }
     }
 }
@@ -541,4 +551,56 @@ test "reader pane visibility follows the same agent across resume, never another
     assert !target.valid(item)
     target.action = item.actions[0].clone()
     assert !target.valid(item)
+}
+
+test "workspace shows mixed queue controls and the same filter tabs at every usable size" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let keys = pi.tui.Bindings.load()
+        let worker = example("顾问", .Agent, .Running)
+        let form = example("Which branch", .Question, .User)
+        form.actions.push(.{ key: "u", label: "Resume" })
+        let task = example("Verify", .Task, .Pending)
+        let work: Vec<Item> = [worker, form, task]
+        let view = Manager { selection: Selection {}, all_work: true }
+        view.update(work.clone(), .None, true)
+        assert view.selection.id == "Which branch"
+        for columns in [1u64, 11, 12, 20, 24, 32, 38, 57, 69, 70, 80, 104] {
+            for rows in [1u64, 5, 6, 8, 13, 18, 24] {
+                let frame = view.frame(theme, .{ columns, rows }, 1000, keys)
+                assert frame.rows.len() <= rows
+                for line in frame.rows { assert pi.tui.width(pi.tui.plain(line)) <= columns }
+                if columns >= 38 && rows >= 18 {
+                    let text = pi.tui.plain(std.text.join(frame.rows, "\n"))
+                    assert text.contains("1 Agents") && text.contains("2 All work")
+                    assert text.contains("u resume") && text.contains("Verify") && text.contains("queued")
+                }
+            }
+        }
+        assert view.key(.Text("u"), keys, 104) is .Invoke(target) && target.id == "Which branch"
+        view.press(work, "g")
+        let section = view.selection.id.clone()
+        view.press(work, "enter")
+        assert view.selection.id == section && view.tree.rows[view.current].folded
+        view.press(work, "enter")
+        assert view.selection.id == section && !view.tree.rows[view.current].folded
+    }
+}
+
+test "workspace retires a finished or replaced switcher assignment independently of selection" {
+    provide { pi.tui.SystemDictionary } {
+        let keys = pi.tui.Bindings.load()
+        let worker = example("Scout", .Agent, .Running)
+        let other = example("Sibling", .Agent, .Running)
+        let m = Manager { selection: Selection {}, dashboard: true, all_work: true, switcher: .Some(worker.lane_assignment()) }
+        m.update([other.clone(), worker.clone()], .Some(.Agent), true)
+        assert m.selection.id == "Sibling" && m.back_hint(keys) == "Esc switcher"
+        worker.assignment += 1
+        m.update([other.clone(), worker.clone()])
+        assert m.selection.id == "Sibling" && m.back_hint(keys) == "Esc Main"
+        m.switcher = .Some(worker.lane_assignment())
+        worker.state = .Done
+        m.update([other, worker])
+        assert m.back_hint(keys) == "Esc Main"
+    }
 }

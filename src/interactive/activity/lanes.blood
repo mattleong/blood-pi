@@ -30,17 +30,17 @@ priv fn Pulse.trace(p: Pulse, now: u64, cells: u64) -> str {
     result
 }
 
-priv struct Assignment {
+pub struct Assignment {
     id: str,
     owner: str,
     epoch: u64,
 }
 
-priv fn Item.key(item: Item) -> Assignment {
+pub fn Item.lane_assignment(item: Item) -> Assignment {
     Assignment { id: item.id.clone(), owner: item.owner.clone(), epoch: item.assignment }
 }
 
-priv fn Assignment.matches(address: Assignment, item: Item) -> bool {
+pub fn Assignment.matches(address: Assignment, item: Item) -> bool {
     item.kind == .Agent && item.state.live() && address.id == item.id &&
         address.epoch == item.assignment && address.owner == item.owner
 }
@@ -51,6 +51,7 @@ pub struct Lanes {
     priv focus: Option<Assignment> = .None,
     priv toggle: Option<(u64, u64)> = .None,
     priv first: u64 = 0,
+    priv agents_at: Option<u64> = .None,
     priv targets: Vec<Assignment> = [],
     priv icons: Vec<(str, u64, u64)> = [],
     pub from_editor: bool = false,
@@ -82,7 +83,7 @@ pub fn Lanes.selected(lanes: Lanes, w: Widget) -> Option<str> {
 
 pub fn Lanes.open(mut lanes: Lanes, w: Widget, from_editor: bool) -> bool {
     let first = w.agents_in_order().get(0) ?? return false
-    lanes = Lanes { focus: .Some(w.live[first].key()), from_editor }
+    lanes = Lanes { focus: .Some(w.live[first].lane_assignment()), from_editor }
     true
 }
 
@@ -97,7 +98,7 @@ pub fn Lanes.step(mut lanes: Lanes, w: Widget, direction: LaneMove) {
         .First => 0, .Last => order.len() - 1,
         .Previous => remaining(old, 1), .Next => std.num.min(order.len() - 1, old + 1),
     }
-    lanes.focus = .Some(w.live[order[next]].key())
+    lanes.focus = .Some(w.live[order[next]].lane_assignment())
 }
 
 pub fn Lanes.mark(mut lanes: Lanes, row: u64, x: u64 = 0) { lanes.toggle = .Some((row, x)) }
@@ -115,27 +116,42 @@ pub fn Lanes.agent_at(lanes: Lanes, w: Widget, row: u64) -> Option<str> {
     if w.live.any({ item => target.matches(item) }) { .Some(target.id.clone()) } else { .None }
 }
 
-priv fn lane_header(theme: pi.tui.Theme, keys: pi.tui.Bindings, columns: u64, index: u64, total: u64) -> str {
+/// Resolve the painted address before entering a chat. Returning to
+/// the switcher keeps the row selected with its original assignment.
+pub fn Lanes.focus_row(mut lanes: Lanes, row: u64) {
+    if row > lanes.first && lanes.targets.get_view(row - lanes.first - 1) is .Some(target) {
+        lanes.focus = .Some(Assignment { id: target.id.clone(), owner: target.owner.clone(), epoch: target.epoch })
+    }
+}
+
+pub fn Lanes.agents_hit(lanes: Lanes, row: u64, x: u64) -> bool {
+    row == lanes.first && lanes.agents_at is .Some(left) && x >= left && x < left + 8
+}
+
+priv fn Lanes.header(mut lanes: Lanes, theme: pi.tui.Theme, keys: pi.tui.Bindings, columns: u64, index: u64, total: u64) -> str {
     let number = "${index + 1}/$total"
     let open = keys.hint("tui.select.confirm", "chat")
-    let close = keys.hint("tui.select.cancel", "back")
-    let primary = pi.tui.width(open) + pi.tui.width(close) + 3
-    let label = if columns >= 52 { " Agents · Switch  $number" }
-        else if pi.tui.width("Agents · Switch") + primary + 2 <= columns && total <= 8 { "Agents · Switch" }
-        else if pi.tui.width("Agents  $number") + primary + 2 <= columns { "Agents  $number" }
-        else if columns >= 18 { "Agents" } else { "▾ $number" }
-    let room = remaining(columns, pi.tui.width(label) + 2)
-    let move_hint = if columns < 70 { "j/k" } else { "j/k move" }
+    let close = keys.hint("tui.select.cancel", if columns >= 52 { "back" } else { "" })
+    let agents = if workspace_key(keys, "1") { "1 Agents" } else { "" }
+    let label = if columns >= 60 { " Quick switch  $number  " }
+        else if columns >= 44 || total > 8 { "$number  " } else { "" }
+    let room = remaining(columns, pi.tui.width(label))
+    let controls = "$open · $agents · $close"
+    let full = "j/k move · $controls"
+    let hints = if pi.tui.width(full) <= room { full }
+        else if pi.tui.width(controls) + 6 <= room { "j/k · $controls" }
+        else { "$open · $close · $agents · j/k" }
+    let header = theme.paint("accent", pi.tui.clip(label, columns))
+    header.push(theme.shortcuts(hints, room))
+    let plain = pi.tui.plain(header)
+    lanes.agents_at = if (try plain.find("1 Agents")) is .Ok(start) { .Some(pi.tui.width(plain[..start])) } else { .None }
     // The trace counts model and tool events in one-second buckets. Align
     // the unit with its column so the bars never read as percent complete.
-    let legend = if columns >= 52 && room >= primary + 20 { "events/s   elapsed" }
-        else if columns >= 52 && room >= primary + 10 { "events/s" } else { "" }
-    let reserved = if legend.is_empty() { 0 } else { pi.tui.width(legend) + 2 }
-    let hints = theme.shortcuts("$open · $close · $move_hint", remaining(room, reserved))
-    let header = theme.paint("accent", pi.tui.clip(label, columns))
-    if !hints.is_empty() { header.push("  $hints") }
+    let free = remaining(columns, pi.tui.width(plain))
+    let legend = if columns >= 52 && free >= 20 { "events/s   elapsed" }
+        else if columns >= 52 && free >= 10 { "events/s" } else { "" }
     if !legend.is_empty() {
-        let gap = remaining(columns, pi.tui.width(pi.tui.plain(header)) + pi.tui.width(legend))
+        let gap = free - pi.tui.width(legend)
         header.push("${std.text.repeat(" ", gap)}${theme.paint("muted", legend)}")
     }
     header
@@ -221,10 +237,10 @@ pub fn Lanes.render(mut lanes: Lanes, w: Widget, theme: pi.tui.Theme, size: pi.t
     let limit = std.num.max(1, remaining(std.num.min(9, size.rows / 2), rows.len() + 1))
     let offset = std.num.min(remaining(order.len(), limit), remaining(current, limit / 2))
     let width = std.num.min(size.columns, 100)
-    rows.push(lane_header(theme, keys, width, current, order.len()))
+    rows.push(lanes.header(theme, keys, width, current, order.len()))
     for i in offset..std.num.min(order.len(), offset + limit) {
         let item = w.live[order[i]]
-        lanes.targets.push(item.key())
+        lanes.targets.push(item.lane_assignment())
         if width >= 18 { lanes.icons.push((item.profile.clone(), 2, rows.len())) }
         rows.push(item.lane(theme, width, now, current == i))
         // No animation loop. Refresh only when a visible sample will age
@@ -306,7 +322,10 @@ test "agent lanes fit desktop and phone, retain questions and failures and wake 
                 let line = pi.tui.plain(rows[1])
                 assert line.contains("Scout") && line.contains("codemode")
                 assert line.contains("····▁") == (columns == 104)
-                if columns == 38 { assert line.ends_with("explorer ") && pi.tui.plain(rows[0]).contains("Agents · Switch") }
+                let controls = pi.tui.plain(rows[0])
+                assert controls.contains("j/k move · Enter chat · 1 Agents · Esc")
+                if columns == 38 { assert line.ends_with("explorer ") && lanes.agents_hit(0, 25) }
+                else { assert controls.contains("Quick switch  1/1") && controls.contains("events/s") }
             }
             if columns < 52 { assert due == std.u64.MAX } else { assert due == 3000 }
         }

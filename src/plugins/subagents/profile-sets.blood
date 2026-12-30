@@ -1,9 +1,14 @@
 namespace pi
 
 priv fn profile_scope(a: Agent, title: str) -> Option<str> needs { Display } fails { Problem } {
-    let choices: Vec<str> = ["global"]
-    if a.config.trusted { choices.push("project") }
-    pick_text(title, choices)?
+    let choices: Vec<tui.Choice> = [tui.Choice { key: "global", title: "Global", help: "Save all five roles for use across projects." }]
+    if a.config.trusted {
+        choices.push(tui.Choice { key: "project", title: "Project", help: "Save all five roles in this project's configuration." })
+    }
+    let menu = tui.Menu.options(move choices, title)
+    menu.instructions = [("tui.select.confirm", "name set"), ("tui.select.cancel", "back")]
+    let .Accept { key, .. } = Display.choose(move menu)? else { return .None }
+    .Some(key)
 }
 
 priv fn save_agent_set(a: Agent) needs { App } fails { Problem } {
@@ -18,10 +23,19 @@ priv fn save_agent_set(a: Agent) needs { App } fails { Problem } {
     verify_agent_scope(a, scope)?
     if before != agents.latest(a.session) { fail problem("The current session changed. Review the profiles before saving.") }
     let saved = original.apply(name, .Create(move profiles))?
-    let next = pick_text("Saved $name", ["Done", "Use by default"])? ?? return
-    if next == "Use by default" {
+    let menu = tui.Menu.options([
+        tui.Choice { key: "done", title: "Done", verb: "finish", help: "Keep the existing default and this session's roles." },
+        tui.Choice { key: "default", title: "Use by default", verb: "set default", help: "Set the $scope default. This session stays unchanged." },
+    ], "Saved $name · $scope")
+    if Display.choose(move menu)? is .Accept { key: "default", .. } {
         verify_agent_scope(a, scope)?
         let _ = saved.apply(name, .Default)?
+    }
+}
+
+priv fn profile_source(resolved: agents.Resolved) -> str {
+    match resolved.source {
+        "global" => "Global", "project" => "Project", "session" => "Session", _ => "Built-in",
     }
 }
 
@@ -52,9 +66,9 @@ priv fn profile_row(profile: agents.Profile, resolved: agents.Resolved, changed:
     }
     if resolved.route is .Candidates(route) && !route.is_empty() {
         if route.len() > 1 { help.push(" Uses the first eligible model at launch.") }
-        else if route[0].model == "parent" { help.push(" Uses the parent's model.") }
+        else if route[0].model == "parent" { help.push(" Follows the parent.") }
     }
-    tui.Choice { key: name, title, detail: summary, help, tags: profile.description() }
+    tui.Choice { key: name, title, detail: summary, help, section: profile_source(resolved), tags: profile.description() }
 }
 
 priv fn profile_declaration(data: std.json.Value, name: str, profile: agents.Profile) -> Option<std.json.Value> {
@@ -68,13 +82,14 @@ priv fn profile_declaration(data: std.json.Value, name: str, profile: agents.Pro
 priv fn edit_saved_routes(mut a: Agent, scope: str, name: str, opening: agents.Document)
     needs { App } fails { Problem } {
     let cursor = ""
-    let status = "Edits update the saved set only."
+    let status = ""
     let doc = opening.clone()
     let target = "$scope · $name"
     loop {
         let p = agents.Policy.preview(a.config, scope, doc, name)?
         let rows = [profile_row(profile, p.resolve(profile), false) for profile in agents.profiles()]
         let menu = profile_menu("Edit $target", move rows, cursor, status)
+        menu.instructions[0] = ("tui.select.confirm", "edit set")
         menu.note = PROFILE_ACCESS_NOTE.clone()
         if p.issues.is_empty() {
             menu.tabs = true
@@ -110,8 +125,10 @@ priv fn preview_set(p: agents.Policy, label: str) needs { Display } fails { Prob
             for c in list { rows.push(tui.Choice.item(profile.name(), profile.name(), candidate_label(c))) }
         } else { rows.push(profile_row(profile, route, false)) }
     }
-    let menu = tui.Menu.new(move rows, label)
+    let menu = tui.Menu.new(move rows, "Preview · $label")
     menu.vi = true
+    menu.settings = true
+    menu.instructions = [("tui.select.confirm", "close"), ("tui.select.cancel", "back")]
     menu.note = PROFILE_ACCESS_NOTE.clone()
     let _ = Display.choose(move menu)?
 }
@@ -121,7 +138,13 @@ priv fn select_saved_set(mut a: Agent, scope: str, name: str, doc: agents.Docume
     let profiles = p.export_set()?
     let current = agents.latest(a.session)
     let label = "$scope · $name"
-    if (pick_text("Use $label in this session?", ["Cancel", "Use"])? ?? return false) != "Use" { return false }
+    let menu = tui.Menu.options([
+        tui.Choice { key: "cancel", title: "Cancel", verb: "cancel" },
+        tui.Choice { key: "use", title: "Use", verb: "replace roles", role: "warning" },
+    ], "Use $label in this session?")
+    menu.status = "Replaces all five session roles and clears their overrides."
+    menu.status_role = "muted"
+    if !(Display.choose(move menu)? is .Accept { key: "use", .. }) { return false }
     verify_agent_scope(a, scope)?
     doc.check()?
     if current != agents.latest(a.session) { fail problem("The current session changed. Review it before replacing profiles.") }
@@ -159,6 +182,7 @@ priv fn profile_menu(title: str, move rows: Vec<tui.Choice>, selected: str, stat
     let menu = tui.Menu.new(move rows, title, selected)
     menu.vi = true
     menu.settings = true
+    menu.show_aside = true
     menu.max_rows = 18
     menu.status = status.clone()
     menu.instructions = [("tui.select.confirm", "edit"), ("", "/ search"), ("tui.select.cancel", "back")]
@@ -202,7 +226,14 @@ priv fn manage_saved_sets(mut a: Agent, initial: str = "") needs { App } fails {
     let query = initial.clone()
     loop {
         let items = saved_set_rows(a)
-        if items.is_empty() { notice("No saved profiles. Choose Save as a set to create one.")?; return }
+        if items.is_empty() {
+            let menu = profile_menu("Saved profiles", [
+                tui.Choice { key: "new", title: "Save as a set", verb: "choose scope",
+                    help: "Save this session's five roles as your first named set." },
+            ], "", "")
+            if Display.choose(move menu)? is .Accept { .. } { save_agent_set(a)?; continue }
+            return
+        }
         let active = agents.latest(a.session)
         let pinned = "${wire.text(active, "setScope")} ${wire.text(active, "set")}"
         for i in 0..items.len() {
@@ -241,7 +272,11 @@ priv fn manage_saved_sets(mut a: Agent, initial: str = "") needs { App } fails {
             if chosen != key { options.push("Make default") }
         }
         if chosen == key { options.push("Clear default") } else { options.push("Delete") }
-        match pick_text("$scope · $key", options)? ?? continue {
+        let actions = [saved_action(action, scope) for action in options]
+        let menu = tui.Menu.options(move actions, "$scope · $key")
+        menu.show_aside = true
+        let .Accept { key: action, .. } = Display.choose(move menu)? else { continue }
+        match action {
             "Edit" => edit_saved_routes(mut a, scope, key, doc)?,
             "Preview" => preview_set(p, "$scope · $key")?,
             "Use in this session" => {
@@ -250,6 +285,21 @@ priv fn manage_saved_sets(mut a: Agent, initial: str = "") needs { App } fails {
             action => change_saved_set(a, scope, doc, key, action)?,
         }
     }
+}
+
+priv fn saved_action(action: str, scope: str) -> tui.Choice {
+    let (verb, help) = match action {
+        "Use in this session" => ("review", "Confirm before replacing all five roles for this session."),
+        "Edit" => ("edit set", "Update the saved set. This session keeps its roles."),
+        "Preview" => ("preview", "Inspect roles and fallbacks without applying them."),
+        "Copy" => ("name copy", "Create a separate $scope set with the same roles."),
+        "Rename" => ("rename", "Enter a new name for this $scope set."),
+        "Make default" => ("set default", "Set the $scope default. This session stays unchanged."),
+        "Clear default" => ("clear default", "Stop using this set by default. Keep the saved set."),
+        _ => ("review", "Confirm before removing the saved $scope set."),
+    }
+    tui.Choice { key: action.clone(), title: action.clone(), verb, help,
+        role: if action == "Delete" { "warning" } else { "text" } }
 }
 
 priv fn agent_profiles_menu(mut a: Agent, args: str) needs { App } fails { Problem } {
@@ -269,7 +319,7 @@ priv fn agent_profiles_menu(mut a: Agent, args: str) needs { App } fails { Probl
             items.push(profile_row(profile, p.resolve(profile), p.changed.contains(profile.name())))
         }
         items.push(tui.Choice { key: "saved", title: "Saved profiles", group: "sets", verb: "open", help: "Use or edit a saved set." })
-        items.push(tui.Choice { key: "save", title: "Save as a set", group: "sets", verb: "save", help: "Keep the current profiles for other sessions." })
+        items.push(tui.Choice { key: "save", title: "Save as a set", group: "sets", verb: "choose scope", help: "Keep all five roles for other sessions." })
         if !p.changed.is_empty() {
             items.push(tui.Choice { key: "clear", title: "Clear session route edits", role: "warning", group: "manage", verb: "clear",
                 help: "Remove changes to individual profiles in this session." })
@@ -279,6 +329,7 @@ priv fn agent_profiles_menu(mut a: Agent, args: str) needs { App } fails { Probl
                 help: "Reset this session's profile set and all route edits." })
         }
         let menu = profile_menu("Subagent profiles · ${p.badge()}", move items, selected, hint)
+        menu.instructions[0] = ("tui.select.confirm", "edit session")
         menu.note = PROFILE_ACCESS_NOTE.clone()
         menu.groups = .Space
         menu.tabs = true
