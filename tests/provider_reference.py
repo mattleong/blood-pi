@@ -120,6 +120,40 @@ def check_prefix(early, final):
                 raise AssertionError(f"Pending block differs from final {key}")
 
 
+def check_anthropic_snapshots(first, deltas, final, *, upstream):
+    # All three Anthropic cases replay Providers.anthropic. Pi queues the
+    # mutable output before reading the header. If the header wins the race,
+    # the initial snapshot already includes both its ID and token counts.
+    empty = dict(input=0, output=0, cacheRead=0, cacheWrite=0, totalTokens=0,
+                 cost=dict(input=0, output=0, cacheRead=0, cacheWrite=0, total=0))
+    early = upstream and "responseId" in first
+    header = first["usage"] if early else deltas[0]["usage"]
+    # Keep the full cost object on the updates for cross-client comparison.
+    # The compatibility fixture has custom prices.
+    counts = {k: v for k, v in header.items() if k != "cost"}
+    if counts != dict(input=60, output=1, cacheRead=40, cacheWrite=10, cacheWrite1h=0, totalTokens=111):
+        raise AssertionError("Unexpected Anthropic header token counts")
+    if not isinstance(header.get("cost"), dict):
+        raise AssertionError("Missing Anthropic header cost")
+    if early:
+        if not first["responseId"] or first["responseId"] != final.get("responseId"):
+            raise AssertionError("Anthropic response ID changed")
+        del first["responseId"]
+        first["usage"] = empty
+    elif "responseId" in first or first["usage"] != empty:
+        raise AssertionError("Unexpected Anthropic metadata before the header")
+
+    # Pi can also read the final counts before queued updates drain. Only
+    # a suffix can carry them. Never rewrite bpi or the completed message.
+    settled = False
+    for delta in deltas:
+        if upstream and delta["usage"] == final["usage"]:
+            settled = True
+            delta["usage"] = header
+        elif settled or delta["usage"] != header:
+            raise AssertionError("Unexpected Anthropic usage transition")
+
+
 def normalize_pending(events, *, upstream=False):
     # Pi's agent-loop.ts shallow-copies the pending message. An SSE read
     # can populate its block list before the event reaches the JSON writer.
@@ -142,6 +176,8 @@ def normalize_pending(events, *, upstream=False):
             if upstream:
                 check_prefix(first["content"], message["content"])
                 first["content"] = []
+            if first.get("api") == "anthropic-messages" and deltas:
+                check_anthropic_snapshots(first, deltas, message, upstream=upstream)
             # A WebSocket burst can publish final usage before the queued
             # deltas drain. Both snapshots still have to match the endpoints.
             if first.get("api") == "openai-codex-responses":
@@ -190,6 +226,51 @@ class PendingSnapshots(unittest.TestCase):
                     [dict(type="text", text="", extra=True)], [dict(type="text", text="")] * 2):
             with self.assertRaises(AssertionError):
                 normalize_pending(self.events(bad), upstream=True)
+
+    def anthropic(self):
+        first = dict(input=0, output=0, cacheRead=0, cacheWrite=0, totalTokens=0,
+                     cost=dict(input=0, output=0, cacheRead=0, cacheWrite=0, total=0))
+        header = dict(input=60, output=1, cacheRead=40, cacheWrite=10, cacheWrite1h=0,
+                      totalTokens=111, cost={"total": 0.5})
+        end = dict(header, output=9, totalTokens=119, cost={"total": 0.6})
+        start, update, finish = self.events([])
+        start["message"].update(api="anthropic-messages", usage=first)
+        finish["message"].update(api="anthropic-messages", usage=end, responseId="msg_4")
+        return [start, dict(update, usage=header), dict(update, usage=header), finish]
+
+    def test_only_pi_may_publish_the_matching_anthropic_header_early(self):
+        events = self.anthropic()
+        events[0]["message"].update(responseId="msg_4", usage=events[1]["usage"])
+        with self.assertRaises(AssertionError):
+            normalize_pending(events)
+        normalize_pending(events, upstream=True)
+        self.assertEqual(events, self.anthropic())
+
+        header = events[1]["usage"]
+        for bad in [dict(responseId="msg_5", usage=header), dict(responseId="msg_4"), dict(usage=header)]:
+            events = self.anthropic()
+            events[0]["message"].update(bad)
+            with self.assertRaises(AssertionError):
+                normalize_pending(events, upstream=True)
+
+    def test_only_a_suffix_of_pi_updates_can_carry_final_anthropic_usage(self):
+        events = self.anthropic()
+        events[2]["usage"] = events[-1]["message"]["usage"]
+        with self.assertRaises(AssertionError):
+            normalize_pending(events)
+        normalize_pending(events, upstream=True)
+        self.assertEqual(events, self.anthropic())
+        for change in (dict(output=2), dict(cost={"total": 0.7})):
+            events = self.anthropic()
+            events[2]["usage"] = dict(events[2]["usage"], **change)
+            with self.assertRaises(AssertionError):
+                normalize_pending(events, upstream=True)
+
+        events = self.anthropic()
+        events[0]["message"].update(responseId="msg_4", usage=events[1]["usage"])
+        events[1]["usage"] = events[-1]["message"]["usage"]
+        with self.assertRaises(AssertionError):
+            normalize_pending(events, upstream=True)
 
     def test_pending_tool_identity_and_output_are_checked(self):
         tool = dict(type="toolCall", id="c", name="read", arguments={"path": "a"})
