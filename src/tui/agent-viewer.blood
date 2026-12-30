@@ -3,7 +3,7 @@ namespace pi.agents
 pub enum ViewAction { Close, Hide, Continue, Send { text: str }, Copy { text: str }, Interrupt }
 
 @derive(Copy, Eq)
-pub enum RosterFocus { Chat, Choosing, Unavailable }
+pub enum RosterFocus { Chat, Current, Switching, Unavailable }
 
 /// The parent owns the breadcrumb and the routes that are really
 /// available here. A standalone reader has no manager or sidebar.
@@ -159,6 +159,22 @@ pub fn Viewer.control_at(view: Viewer, x: u64, y: u64, choosing: bool = false) -
     .None
 }
 
+/// A switch is only pending until confirmation. Keep the entire destination
+/// or leave its name to the highlighted row. Never shorten a remapped key.
+priv fn ViewHeader.roster_hint(header: ViewHeader, keys: pi.tui.Bindings, cells: u64) -> str {
+    let key = keys.hint("tui.select.confirm")
+    if key.is_empty() { return "" }
+    let switching = header.roster == .Switching
+    if !header.candidate.is_empty() && !header.candidate.contains(" · ") {
+        let verb = if switching { "switch to" } else { "open" }
+        let label = "$verb ${header.candidate}"
+        let needed = pi.tui.width(label) + 1
+        if pi.tui.width(key) + needed <= cells { return "$key $label" }
+        if key == "Enter" && needed + 1 <= cells { return "↵ $label" }
+    }
+    if switching { "$key switch" } else if cells >= 48 { "$key open chat" } else { "$key open" }
+}
+
 priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, cells: u64,
                      header: ViewHeader, mut targets: Vec<ChatTarget>, show_insert: bool) -> str {
     let card = view.card
@@ -179,16 +195,7 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, c
         .Chat if !view.quick && !header.title.is_empty() && sender == "send" &&
             view.confirming.is_none() && keys.hint("tui.input.submit") == "Enter" => "",
         .Chat => keys.hint("tui.input.submit", sender),
-        .Choosing => {
-            // Never split a name into apparent shortcuts or suggest
-            // an abbreviated recipient when the full name won't fit.
-            let open = keys.hint("tui.select.confirm", "open")
-            if !open.is_empty() && !header.candidate.is_empty() && !header.candidate.contains(" · ") &&
-                    pi.tui.width(open) + pi.tui.width(header.candidate) + 1 <= width {
-                open.push(" ${header.candidate}")
-            } else if width >= 48 && !open.is_empty() { open.push(" chat") }
-            open
-        },
+        .Current | .Switching => header.roster_hint(keys, width),
         .Unavailable => "",
     }
     let submit_width = pi.tui.width(submit)
@@ -572,7 +579,11 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     rows.append_move(move prompt.rows)
     view.browse.labels.hint_row = rows.len()
     if rows.len() < size.rows {
-        if editing && width > 1 { hints[0] = " ${view.hints(theme, keys, width - 1, header, mut targets, show_insert)}" }
+        if view.whichkey.shown() && header.roster != .Unavailable && (choosing || view.normal_root()) {
+            theme.mode_only(width, mut hints, if view.browse.active { "Normal" } else { "Insert" })
+        } else if editing && width > 1 {
+            hints[0] = " ${view.hints(theme, keys, width - 1, header, mut targets, show_insert)}"
+        }
         hints.truncate(std.num.min(hints.len(), size.rows - rows.len()))
         view.browse.labels.hint_rows = hints.len()
         if !editing { view.viewport.reader_bar(rows.len(), hints) }
@@ -799,6 +810,23 @@ pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Binding
         if view.destination.is_none() && !view.editor.text.is_empty() { view.destination = .Some(view.card.address) }
     }
     .Continue
+}
+
+test "switch hints preserve whole names and the actual confirmation binding" {
+    let header = ViewHeader { roster: .Switching, candidate: "Race review" }
+    let keys = pi.tui.Bindings.load()
+    assert header.roster_hint(keys, 27) == "Enter switch to Race review"
+    assert header.roster_hint(keys, 23) == "↵ switch to Race review"
+    assert header.roster_hint(keys, 22) == "Enter switch"
+    let remap = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":"ctrl+g"}"#)?)
+    assert header.roster_hint(remap, 28) == "Ctrl+G switch to Race review"
+    assert header.roster_hint(remap, 25) == "Ctrl+G switch"
+    let unbound = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":[]}"#)?)
+    assert header.roster_hint(unbound, 80).is_empty()
+    header.candidate = "依存関係"
+    assert header.roster_hint(keys, 20) == "↵ switch to 依存関係"
+    header.candidate = "First · second"
+    assert header.roster_hint(keys, 80) == "Enter switch"
 }
 
 test "an agent line tap accounts for the conversation heading without sending a reply" {

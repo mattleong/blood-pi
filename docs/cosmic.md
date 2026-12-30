@@ -63,7 +63,7 @@ In either list, **Enter open** opens the selected agent’s conversation. The la
 
 In an agent chat, **Tab list 2/3** means you’re in the second of three visible agent conversations. Press Tab or tap **Tab list** to focus the list, even when it’s already visible. The shortcut sits beside the recipient or above the list. On a small screen it can move to the top border of the draft or the row below it.
 
-The ✓ beside an avatar marks the open conversation. Move the highlight and › together with ↑/↓ or j/k. The highlighted name is the one Enter will open. If the composer says **To Token audit** and the footer says **Enter open Race review**, Enter opens Race review while Token audit keeps its draft. You can also tap a name. Neither action sends a message.
+The ✓ beside an avatar marks the open conversation. Move the highlight and › together with ↑/↓ or j/k. If the composer says **To Token audit** and the footer says **Enter switch to Race review**, pressing Enter switches to Race review and preserves the Token audit draft. On narrow screens, **↵** means Enter. You can also tap a name. Neither action sends a message.
 
 Esc returns to the original draft and restores the previous list layout. A second Tab folds the list. Typing prose or pasting text resumes the original draft at its saved caret. In the editor, j and k type ordinary letters.
 

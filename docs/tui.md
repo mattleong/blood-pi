@@ -212,7 +212,7 @@ In the main chat, the rounded composer folds into two lines while you read. The 
 
 In Normal, press **Space**. Pause for about 200 ms to see the available keys, or type the full sequence without waiting. Once the guide appears, submenus open immediately. Esc or Backspace goes up one level and closes the guide at the root. You can click a key, a label or the return control. If a list exceeds the available height, use the arrows or wheel to scroll.
 
-Sequences in the primary conversation depend on the current session, visible content and enabled plugins.
+While the guide is open, the mode indicator stays in place and the conversation shortcuts disappear. Close the guide to bring them back. Sequences in the primary conversation depend on the current session, visible content and enabled plugins.
 
 | Keys in Normal | Destination |
 | --- | --- |

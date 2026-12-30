@@ -66,20 +66,30 @@ class Leader(Harness):
             with self.subTest(width=width), self.chat(width, height) as tty:
                 tty.send("kept drft\x1b[D\x1b[D" + ESC)
                 tty.wait_frame("Space actions")
+                before = tty.painted_rows().splitlines()
+                # The PTY only reports painted rows. Count from the parked
+                # draft while the menu fills otherwise blank transcript space.
+                row = next(i for i, line in enumerate(before) if "Space actions" in line) - len(before)
+                position = label_cell(tty, "Normal", history=True)
                 tty.send(" ")
                 tty.wait_frame("Esc close")
                 root = tty.painted_rows()
+                self.assertEqual(root.splitlines()[row].strip(), "Normal")
+                self.assertEqual(label_cell(tty, "Normal", history=True), position)
+                self.assertEqual(root.splitlines()[row + 1:], before[row + 1:])
                 self.assertIn("Conversation", root)
                 self.assertIn("kept drft", root)
                 self.assertEqual(any("Agents" in s and "Sessions" in s for s in root.splitlines()), width == 104)
                 tty.send(click(*label_cell(tty, "Agents", history=True)))
                 tty.wait_frame("Esc back")
                 self.assertIn("Dashboard", tty.painted_rows())
+                self.assertEqual(tty.painted_rows().splitlines()[row].strip(), "Normal")
                 tty.send(ESC)
                 tty.wait_frame("Esc close")
                 self.assertEqual(tty.painted_rows(), root)
                 tty.send(click(*label_cell(tty, "Esc close", history=True)))
                 wait_closed(tty)
+                self.assertEqual(tty.painted_rows().splitlines()[row:], before[row:])
                 self.restore(tty, height)
 
     def test_no_stale_timer_or_input_after_early_cancel(self):

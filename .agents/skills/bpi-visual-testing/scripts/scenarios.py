@@ -226,7 +226,7 @@ def agents(t):
     if t.cols in (38, 104):
         t.snap("roster", "Enter open Token audit", pictures=None)
         t.send("j")
-        t.wait("Enter open Race review")
+        t.wait("↵ switch to Race review" if t.cols == 38 else "Enter switch to Race review")
         t.snap("candidate", "To Token audit", pictures=None)
         t.key("enter")
         t.snap("recipient", "Check for races.", pictures=None)

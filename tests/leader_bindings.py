@@ -46,19 +46,21 @@ class LeaderBindings(Harness):
                 tty.wait_frame(NORMAL)
                 tty.send(trigger)
                 tty.wait_frame("Esc close")
+                self.assertNotIn(label, tty.painted_rows())
                 for action in ("Agents", "Conversation", "Settings", "Shortcuts"):
                     self.assertIn(action, tty.painted_rows())
                 # The Normal help key becomes a direct group selector.
                 tty.send("?")
                 tty.wait_frame("Esc back")
+                self.assertNotIn(label, tty.painted_rows())
                 for action in ("Dashboard", "Profiles", "All work"):
                     self.assertIn(action, tty.painted_rows())
                 tty.send("\x7f")
                 tty.wait_frame("Esc close")
                 tty.send(ESC)
-                # The reader strip can be unchanged throughout the overlay.
                 tty.until(lambda: "Esc close" not in tty.painted_rows(), "leader dismissed")
                 self.assertIn(NORMAL, tty.painted_rows())
+                self.assertIn(label, tty.painted_rows())
                 tty.send("ia")
                 tty.wait_frame("› kept, draft")
                 tty.send("\x03")
