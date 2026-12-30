@@ -33,7 +33,7 @@ The switcher selects an agent waiting for your reply first, then one with a bloc
 
 In the agent editor, press Esc to enter Normal. **Esc switcher** then returns to the live list while the original assignment is still live. From there, **Esc draft** returns to editing and **Esc Normal** returns to the transcript. Press `i` or tap the **Draft** preview in the rounded composer to resume typing at the saved cursor position. `a` and `q` close the switcher, even with shortcuts visible.
 
-Two agents in the same phase can share a heading such as **2 responding**. Their names appear side by side when both fit. A background task can show its latest output underneath them. A long draft or an update leaves just the portraits and count. Tap a name or portrait to chat, or the count to open the switcher. When all live agents fit and share a routine phase, the switcher shows their phase once above the names. Distinct roles stay beside the names when space allows. Questions, tool calls and mixed activities keep their own status labels. A fraction such as **2/5** means the second of five live agents is selected.
+Two agents in the same phase can share a heading such as **2 responding**. Their names appear side by side when both fit. On a narrow screen with room above the composer, the shared status and switch key move above the names so you can read each name in full. A longer conversation or a wrapped draft uses a compact line. If a name is shortened, the first words must still distinguish the agents. A background task can show its latest output underneath them. Tap a name or portrait to chat, or the count to open the switcher. When all live agents fit and share a routine phase, the switcher shows their phase once above the names. Distinct roles stay beside the names when space allows. Questions, tool calls and mixed activities keep their own status labels. A fraction such as **2/5** means the second of five live agents is selected.
 
 A clock (◷) marks a background task, with its latest output beside the task name. When several tasks are running on a phone, tap **more tasks** or use `/activity` for the full list.
 
@@ -63,7 +63,7 @@ In either list, **Enter open** opens the selected agent’s conversation. The la
 
 In an agent chat, **Tab list 2/3** means you’re in the second of three visible agent conversations. Press Tab or tap **Tab list** to focus the list, even when it’s already visible. The shortcut sits beside the recipient or above the list. On a small screen it can move to the top border of the draft or the row below it.
 
-The ✓ to the left of an avatar marks the open conversation. Move › with ↑/↓ or j/k to choose another agent. If the composer says **To Token audit** and the footer says **Enter open Race review**, Enter opens Race review while Token audit keeps its draft. You can also tap a name. Neither action sends a message.
+The ✓ beside an avatar marks the open conversation. Move the highlight and › together with ↑/↓ or j/k. The highlighted name is the one Enter will open. If the composer says **To Token audit** and the footer says **Enter open Race review**, Enter opens Race review while Token audit keeps its draft. You can also tap a name. Neither action sends a message.
 
 Esc returns to the original draft and restores the previous list layout. A second Tab folds the list. Typing prose or pasting text resumes the original draft at its saved caret. In the editor, j and k type ordinary letters.
 
@@ -171,7 +171,7 @@ A finished child can remain available for another message. Its saved status can 
 
 In Activity press Enter or `o` on a live agent to open its conversation. Use `l` to inspect it, `m` to send a message, `e` to rename, `i` to interrupt a run, `u` to resume it or `x` to stop the agent and its descendants. Interrupting one agent leaves its children running. A saved transcript can preserve results, while live workers belong to the running parent.
 
-Esc returns to the view that opened the conversation. Clicking a live row takes you back to your draft with one Esc. Opening from the switcher, Agents or Activity returns to that view. Esc hides a Rex reader pane. The worker keeps running. Ctrl+C clears a nonempty reply. With an empty reply it interrupts an active worker.
+From the agent composer, Esc enters Normal. The next Esc returns to the view that opened the conversation. After tapping a live row, that view is the primary chat. After opening a conversation from the switcher, Agents or Activity, it’s the list you came from. The label beside Esc names the destination. Esc hides a Rex reader pane. The worker keeps running. Ctrl+C clears a nonempty reply. With an empty reply it interrupts an active worker.
 
 ### Edit subagent profiles
 

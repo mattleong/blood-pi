@@ -185,7 +185,7 @@ export async function refresh() {
 
 def agents(t):
     t.wait("underway")
-    t.snap("live", "⌥J" if t.cols == 38 else "Token audit", pictures=None)
+    t.snap("live", "responding" if t.cols == 38 else "Token audit", pictures=None)
     t.send("\x1bj")
     t.snap("switch", "Enter chat" if t.cols == 38 else "Enter open", pictures=None)
     t.key("escape")
@@ -604,7 +604,7 @@ def run_scenario(t, h):
         return
     if t.scenario == "activity":
         t.wait("underway")
-        t.snap("busy", "⌥J" if t.cols == 38 else "Token audit", pictures=None)
+        t.snap("busy", "responding" if t.cols == 38 else "Token audit", pictures=None)
         t.send("\x1b[27u w")
         t.snap("attention", "Background tasks")
         t.send("\x1b[27ui")
@@ -690,6 +690,11 @@ def run_scenario(t, h):
         t.snap("streaming", "errors.")
         h.release.set()
     t.wait("immediately")
+    if t.scenario == "chat":
+        # The final stream delta may still belong to a busy turn. Capture
+        # the idle reply and the first typed draft as separate states.
+        t.wait("Esc interrupt", absent=True)
+        t.snap("answered", "immediately.")
     if t.scenario == "suggest":
         return suggestions(t, h)
     if t.scenario == "inspect":
@@ -710,7 +715,7 @@ def run_scenario(t, h):
     t.send("\x7f")
     t.wait("timeout.!", absent=True)
     t.key("escape")
-    t.snap("tool-focus", "Space actions" if t.cols < 80 else "Enter expand")
+    t.snap("tool-focus", "Space" if t.cols < 80 else "Enter expand")
     if t.cols >= 38 and t.rows >= 20:
         t.send(" ")
         t.snap("leader", "Esc close")

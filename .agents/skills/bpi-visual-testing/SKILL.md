@@ -23,7 +23,7 @@ python3 "$visual/capture.py" --scenario gallery
 | Scenario | What to inspect |
 | --- | --- |
 | `overview` | Two real file reads, syntax colors, assistant reply, draft and footer |
-| `chat` (default) | Streaming, unmatched Tab, idle Esc to inspect tools, selection, tool hover, Ctrl+R palette, quote search, restart, draft restoration, Normal help, the Space root and Agents submenu and quoting a completed reply |
+| `chat` (default) | Streaming, finished reply with an empty composer, first typed draft, unmatched Tab, idle Esc to inspect tools, selection, tool hover, Ctrl+R palette, quote search, restart, draft restoration, Normal help, the Space root and Agents submenu and quoting a completed reply |
 | `agents` | Two live subagents, direct Alt+J switcher, roster, All work, conversation, filtering chat actions over a draft and using Tab, j and Enter to switch recipients |
 | `keys` | A shortcut lookup, return to the same filter and draft, then selecting lines from the draft and from Normal |
 | `handoff` | A specific agent report, a three-line draft, Later, the Resume question action and reopening the same question with Alt+O |

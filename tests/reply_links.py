@@ -1,4 +1,6 @@
 """Direct actions belong only to the visible, completed answer."""
+import json
+
 from cli import Harness
 from interaction import click, hover, label_cell
 import terminal
@@ -14,6 +16,49 @@ class ReplyLinks(Harness):
         self.assertNotIn("Quote reply", tty.painted_rows())
         tty.send(hover(*label_cell(tty, answer, history=True)))
         tty.wait_frame("Quote reply")
+
+    def test_completed_reply_and_first_shortcuts_are_tappable_without_hover(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w"}))
+        self.wrapped_reply = "An answer"
+        for width in (38, 104):
+            with self.subTest(width=width), self.terminal("--no-session", columns=width, rows=24) as tty:
+                base = len(self.requests)
+                tty.send("question\r")
+                tty.wait_frame("Ctrl+W actions")
+                self.assertIn("Quote reply · Copy · Select lines", tty.painted_rows())
+                self.assertNotIn("Ctrl+R actions", tty.painted_rows())
+                hint = "Esc Normal" if width == 38 else "Ctrl+W actions"
+                tty.send(click(*label_cell(tty, hint, history=True)))
+                tty.wait_frame("Space actions" if width == 38 else "Command palette")
+                tty.send("i" if width == 38 else "\x1b[27u")
+                tty.wait_frame("Quote reply")
+                self.assertNotIn("Esc Normal", tty.painted_rows())
+                tty.send(click(*label_cell(tty, "Select lines", history=True)))
+                tty.wait_frame(" Select   ")
+                self.assertIn("Esc draft", tty.painted_rows())
+                self.assertNotIn("Quote reply", tty.painted_rows())
+                tty.send("\x1b[27u")
+                tty.wait_frame("Quote reply")
+                self.assertEqual(len(self.requests), base + 1)
+
+    def test_edit_retires_first_hint_and_ignores_stale_taps_in_same_packet(self):
+        self.wrapped_reply = "First reply"
+        for label in ("Esc Normal", "Quote reply"):
+            with self.subTest(label=label), self.terminal("--no-session", columns=38, rows=24) as tty:
+                base = len(self.requests)
+                tty.send("question\r")
+                tty.wait_frame("Esc Normal")
+                x, y = label_cell(tty, label, history=True)
+                tty.send("a" + click(x, y) + "bc")
+                tty.wait_draft("abc")
+                self.assertNotIn("Esc Normal", tty.painted_rows())
+                self.assertNotIn("Quote reply", tty.painted_rows())
+                self.assertNotIn("> First reply", tty.painted_rows())
+                tty.send("\r")
+                tty.wait_frame("Quote reply")
+                self.assertNotIn("Esc Normal", tty.painted_rows())
+                self.assertEqual(len(self.requests), base + 2)
+                self.assertEqual(self.requests[-1][-1]["messages"][-1]["content"][0]["text"], "abc")
 
     def test_select_lines_then_tap_a_wrapped_endpoint_without_entering_browse(self):
         self.wrapped_reply = "Check the operation can be repeated before a retry.\nBeta\nOmega"
@@ -56,7 +101,7 @@ class ReplyLinks(Harness):
                 base = len(self.requests)
                 tty.send("question\r")
                 tty.wait_frame("Two")
-                self.reveal(tty, "Two")
+                tty.wait_frame("Quote reply")
                 quote = label_cell(tty, "Quote reply", history=True)
                 copy = label_cell(tty, "Copy", history=True)
                 self.assertEqual(quote[1], copy[1])
@@ -86,7 +131,7 @@ class ReplyLinks(Harness):
         with self.terminal("--no-session", columns=38, rows=32) as tty:
             tty.send("question\r")
             tty.wait_frame("row 12")
-            self.reveal(tty, "row 12")
+            tty.wait_frame("Quote reply")
             tty.send("still editing")
             tty.wait_frame("still editing")
             tty.resize(38, 14)
@@ -110,7 +155,7 @@ class ReplyLinks(Harness):
             self.assertNotIn("Select lines", tty.painted_rows())
             self.release.set()
             tty.wait_frame("Partial answer")
-            self.reveal(tty, "Partial answer")
+            tty.wait_frame("Quote reply")
             target = label_cell(tty, "Quote reply", history=True)
             tty.send("!echo")
             tty.wait_frame("!echo")

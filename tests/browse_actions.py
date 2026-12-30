@@ -268,12 +268,13 @@ class BrowseActions(Harness):
             with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("drft\x1b[D\x1b[D\x1b[27u")
-                tty.wait_frame("Space actions")
+                leader = "Space ▾" if columns == 38 else "Space actions"
+                tty.wait_frame(leader)
                 tap_select(tty, columns)
                 tty.wait_frame(" Select   ")
                 tap(tty, "i edit", history=True)
                 tty.send("a\x1b[27u")
-                tty.wait_frame("Space actions")
+                tty.wait_frame(leader)
                 tty.send("\r")
                 tty.wait("read body 0")
                 if columns == 38:
@@ -288,6 +289,30 @@ class BrowseActions(Harness):
                 tty.wait("> End of items")
                 tty.send("here ")
                 tty.wait("here ft")
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
+    def test_narrow_highlight_keeps_menu_and_tool_distinct_without_opening_help(self):
+        log = fixture(self, [("read", {"path": f"a-{i}"}, f"body {i}") for i in range(2)])
+        for key, label in (("space", "Space ▾"), (",", ", ▾")):
+            (self.agent / "keybindings.json").write_text(json.dumps({"app.leader": key}))
+            with self.subTest(key=key), self.terminal("--session", str(log), "--approve",
+                    columns=38, rows=24, ready="End of items") as tty:
+                tty.send("drft\x1b[D\x1b[D\x1b[27u")
+                tty.wait_frame("↵ expand")
+                self.assertIn(label, tty.painted_rows())
+                tap(tty, label, offset=len(label) - 1, history=True)
+                tty.wait_frame("Esc close")
+                tty.send("\x1b[27u")
+                tty.until(lambda: "Esc close" not in tty.painted_rows(), "menu dismissed")
+                tap(tty, "↵ expand", offset=7, history=True)
+                tty.wait_frame("↵ collapse")
+                self.assertIn("body 0", tty.painted_rows())
+                tap(tty, "↵ collapse", offset=0, history=True)
+                tty.wait_frame("↵ expand")
+                self.assertNotIn("body 0", tty.painted_rows())
+                tty.send("ia")
+                tty.wait_draft("draft")
                 tty.send("\x03")
         self.assertFalse(self.requests)
 

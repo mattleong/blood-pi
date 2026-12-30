@@ -339,11 +339,16 @@ class Interaction(Harness):
             tty.wait("Done ✓")
             tokens = row_of(tty, "Tokens 100 in · 9 out")
             tty.send(hover(*label_cell(tty, "100 in", history=True)))
-            tty.wait("Session usage")
-            tty.wait("Last turn")
+            tty.wait_frame("Last turn")
+            title = row_of(tty, "Session usage", history=True)
+            # Protect the actions in the spare row directly above the composer.
+            self.assertLess(title, row_of(tty, "Esc Normal", history=True))
+            self.assertIn("Esc Normal", tty.painted_rows())
             tty.send("\x1b")
-            # The usage tooltip covers the transcript above the top edge.
-            tty.wait(f"\x1b[{tokens - 1};1H\x1b[2K")
+            tty.wait(f"\x1b[{title};1H\x1b[2K")
+            tty.until(lambda: "Session usage" not in tty.painted_rows(), "tooltip dismissed")
+            self.assertNotIn("Last turn", tty.painted_rows())
+            self.assertEqual(row_of(tty, "Tokens 100 in · 9 out", history=True), tokens)
             self.assertNotIn(b"Session usage", tty.log[tty.start:])
         self.assertEqual(self.content()[0]["text"], "hello")
 

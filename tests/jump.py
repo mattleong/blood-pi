@@ -82,6 +82,47 @@ class JumpTests(Harness):
                 tty.send("\x03")
         self.assertEqual(len(self.requests), 2)
 
+    def test_file_help_offers_only_applicable_search_and_selection_taps(self):
+        path = self.cwd / "guide.py"
+        lines = [f"row_{i} = {i}" for i in range(64)]
+        lines[0], lines[39], lines[55] = "first = 'Aim'", "second = 'Aim'", "third = 'aim'"
+        path.write_text("\n".join(lines))
+        self.linked_reply("Read guide.py:1.")
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
+                tty.send("inspect\r")
+                tty.wait("\x1b]8;;" + path.resolve().as_uri())
+                tty.send("drft\x1b[D\x1b[D\x1bnsa")
+                tty.wait_frame("On disk")
+                self.assertNotIn("/ find text", tty.painted_rows())
+                tty.send("?")
+                tty.wait_frame("/ find text")
+                self.assertNotIn("n/N matches", tty.painted_rows())
+                tty.send(click(*label_cell(tty, "/ find text", history=True)))
+                tty.wait_frame("Preview only · case-sensitive")
+                tty.send("Aim")
+                tty.wait_frame("1/2")
+                tty.send("\r?")
+                tty.wait_frame("n/N matches")
+                tty.send(click(*label_cell(tty, "n/N matches", history=True)))
+                tty.wait_frame(lines[39])
+                tty.send("?")
+                tty.wait_frame("n/N matches")
+                x, y = label_cell(tty, "n/N matches", history=True)
+                tty.send(click(x + 2, y))
+                tty.wait_frame(lines[0])
+                tty.send("?")
+                tty.wait_frame("v select")
+                tty.send(click(*label_cell(tty, "v select", history=True)))
+                tty.wait_frame("Esc file")
+                tty.send("y")
+                tty.until(lambda: self.copied.exists() and self.copied.read_text() == lines[0], "selected line")
+                tty.wait_frame("Esc Normal")
+                tty.send("ia")
+                tty.wait_draft("draft")
+                tty.send("\x03")
+        self.assertEqual(len(self.requests), 2)
+
     def test_snapshot_search_and_select_unwind_to_the_recorded_file_before_the_draft(self):
         for columns in (38, 104):
             line = f"const retry = {columns};"
@@ -96,7 +137,7 @@ class JumpTests(Harness):
                 tty.send(click(*label_cell(tty, "read b.ts", history=True)))
                 tty.wait_frame("Snapshot · b.ts")
                 tty.send(" /")
-                tty.wait_frame("Type to search")
+                tty.wait_frame("Preview only · case-sensitive")
                 tty.send("retry\r")
                 tty.wait_frame("Esc draft")
                 tty.send("v")

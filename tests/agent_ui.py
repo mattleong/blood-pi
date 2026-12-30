@@ -36,22 +36,27 @@ class Activity(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("review both\r")
             tty.wait("Done ✓")
-            pair = "⡯⢽ Token…  ⡯⢽ Race…"
+            pair = "⡯⢽ Token audit       ⡯⢽ Race review"
             tty.wait_frame(pair)
             tty.wait_frame("Retry tests  Running retry cases")
             row = row_of(tty, pair, history=True)
-            self.assertEqual(row, row_of(tty, "thinking", history=True))
-            self.assertEqual(row, row_of(tty, "⌥J" if sys.platform == "darwin" else "Alt+J", history=True))
+            self.assertEqual(row - 1, row_of(tty, "2 thinking", history=True))
+            self.assertEqual(row - 1, row_of(tty, SWITCH, history=True))
             self.assertEqual(row + 1, row_of(tty, "Retry tests  Running retry cases", history=True))
-            tty.send(click(*label_cell(tty, "Race…", history=True)))
-            tty.wait("Race review")
+            tty.send(click(*label_cell(tty, "⡯⢽ Race review", history=True)))
             tty.wait_frame("Esc Normal")
+            self.assertIn("Race review", tty.painted_rows().splitlines()[0])
+            self.assertIn("Tab list 2/2", tty.painted_rows())
             self.assertNotIn("Enter send", tty.painted_rows())
             leave_agent(tty, "chat")
             tty.wait_frame(pair)
             tty.send("\x1b[200~First line\nSecond line\x1b[201~")
-            tty.wait_frame(pair)
+            compact = "⡯⢽ Token…  ⡯⢽ Race…"
+            tty.wait_frame(compact)
             tty.wait("Second line")
+            self.assertNotIn(pair, tty.painted_rows())
+            key = "⌥J" if sys.platform == "darwin" else "Alt+J"
+            self.assertEqual(row_of(tty, compact, history=True), row_of(tty, key, history=True))
             tty.send("\x03")
             tty.wait_frame(pair)
             self.release.set()
