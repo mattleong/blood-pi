@@ -26,13 +26,12 @@ priv fn candidate_label(c: agents.Candidate) -> str {
 
 /// Enter only changes the working draft. The existing Save binding also
 /// accepts the highlighted option, using the same whole-role commit below.
-priv fn profile_option(move menu: tui.Menu, target: str) -> Option<(str, bool)> needs { Display } fails { Problem } {
-    let scope = if target.is_empty() { "Session" } else { target.clone() }
+priv fn profile_option(move menu: tui.Menu, scope: str) -> Option<(str, bool)> needs { Display } fails { Problem } {
     menu.title.push(" · $scope")
     menu.note = PROFILE_ACCESS_NOTE.clone()
     menu.show_aside = true
     menu.shortcuts = [("app.models.save", .Save)]
-    menu.instructions = [("tui.select.confirm", "update draft"), ("app.models.save", "save"), ("tui.select.cancel", "back")]
+    menu.instructions = [("tui.select.confirm", "set draft"), ("app.models.save", "save role"), ("tui.select.cancel", "back")]
     match Display.choose(move menu)? {
         .Accept { key, .. } => .Some((key.clone(), false)),
         .Run { op: .Save, key, .. } if !key.is_empty() => .Some((key.clone(), true)),
@@ -40,8 +39,8 @@ priv fn profile_option(move menu: tui.Menu, target: str) -> Option<(str, bool)> 
     }
 }
 
-priv fn select_candidate_model(a: Agent, initial: str, title: str, target: str) -> Option<(str, bool)> needs { Display } fails { Problem } {
-    let parent = if agents.capabilities(a, "parent") is .Some(model) { "Currently ${model.key}. Uses the caller's model at launch." }
+priv fn select_candidate_model(a: Agent, initial: str, title: str, scope: str) -> Option<(str, bool)> needs { Display } fails { Problem } {
+    let parent = if agents.capabilities(a, "parent") is .Some(model) { "Follow the parent at launch. Currently ${model.key}." }
         else { "No parent model is available right now." }
     let choices: Vec<tui.Choice> = [tui.Choice { key: "parent", title: "Parent model", help: parent }]
     for model in a.registry.models {
@@ -51,7 +50,7 @@ priv fn select_candidate_model(a: Agent, initial: str, title: str, target: str) 
     choices.push(tui.Choice { key: "custom", title: "Other provider/model…", verb: "type ID", help: "Enter the provider and model ID as provider/model." })
     let menu = tui.Menu.options(move choices, title, initial)
     menu.model_picker = true
-    let (selected, save) = profile_option(move menu, target)? ?? return .None
+    let (selected, save) = profile_option(move menu, scope)? ?? return .None
     if selected != "custom" { return .Some((selected, save)) }
     let key = Display.ask("Provider/model", "", false)? ?? return .None
     if !agents.valid_selector(key) { fail problem("Expected provider/model.") }
@@ -92,7 +91,7 @@ priv fn context_mode(value: str) -> agents.History {
     match value { "fresh" => .Fresh, "fork" => .Fork, _ => .Auto }
 }
 
-priv fn change_route_field(mut c: agents.Candidate, a: Agent, profile: agents.Profile, key: str, direction: i64, target: str)
+priv fn change_route_field(mut c: agents.Candidate, a: Agent, profile: agents.Profile, key: str, direction: i64, scope: str)
     -> bool needs { Display } fails { Problem } {
     let caps = agents.capabilities(a, c.model)
     let (title, choices, value): (str, Vec<str>, str) = match key {
@@ -113,6 +112,7 @@ priv fn change_route_field(mut c: agents.Candidate, a: Agent, profile: agents.Pr
                 if item.key == "On" { item.title = "Allowed"; item.tags = "On" }
                 item.help = profile_access_help(a, item.key == "On")
             } else if key == "effort" && item.key == "default" {
+                item.title = "Role default"
                 item.detail = profile_effort(a, profile, c.model)
                 item.help = "Use this role's default within the model's limits."
             } else if key == "context" {
@@ -121,7 +121,7 @@ priv fn change_route_field(mut c: agents.Candidate, a: Agent, profile: agents.Pr
             }
         }
         let menu = tui.Menu.options(move items, title, value)
-        profile_option(move menu, target)? ?? return false
+        profile_option(move menu, scope)? ?? return false
     } else { (cycle_setting(choices, value, direction), false) }
     match key {
         "effort" => c.effort = ai.Thinking.parse(next),
@@ -145,28 +145,24 @@ priv fn route_context(profile: agents.Profile, mode: agents.History) -> (str, st
 }
 
 priv fn route_choices(a: Agent, profile: agents.Profile, route: agents.Resolved, target: str, undo: bool,
-    draft: Vec<agents.Candidate>, index: u64) -> (str, Vec<tui.Choice>, bool) {
+    draft: Vec<agents.Candidate>, index: u64) -> (Vec<tui.Choice>, bool) {
     let session = target.is_empty()
-    let label = if session { "Session only" } else { target.clone() }
     let items: Vec<tui.Choice> = []
-    let current = if draft.is_empty() { "Disabled" } else if index == 0 { "Primary" } else { "Fallback $index" }
-    if draft.is_empty() && route.route is .Invalid { current = "Invalid" }
-    if draft.len() > 1 { current.push("  ${index + 1}/${draft.len()}") }
     let changed = if route.route is .Candidates(list) { list != draft } else { !draft.is_empty() }
-    let mark = if changed { " *" } else { "" }
-    let title = "${profile.name()}$mark · $current · $label"
     if !draft.is_empty() {
         let c = draft[index]
         let caps = agents.capabilities(a, c.model)
+        let current = if index > 0 { "Fallback $index" } else if draft.len() > 1 { "Primary" } else { "Primary model" }
+        if draft.len() > 1 { current.push("  ${index + 1}/${draft.len()}") }
         let model = if c.model == "parent" && caps is .Some(parent) { "Parent · ${parent.key}" } else { c.model.clone() }
         let effort = if c.effort is .Some(level) { level.name() }
-            else if caps.is_some() { "default · ${profile_effort(a, profile, c.model)}" } else { "default" }
+            else if caps.is_some() { "Role default · ${profile_effort(a, profile, c.model)}" } else { "Role default" }
         let (context, context_help) = route_context(profile, c.context)
         let tier = match c.speed { .Normal => "normal", .Priority => "fast", .Ultrafast => "ultrafast" }
         let hint = if caps.is_none() { "Unavailable now. Choose another model or keep this route." }
-            else if c.model == "parent" { "Uses the parent model at launch." }
+            else if c.model == "parent" { "Inherits parent model at launch." }
             else { "Uses this model even if the parent changes." }
-        items.push(tui.Choice { key: "model", title: "Model", detail: model, help: hint, verb: "choose" })
+        items.push(tui.Choice { key: "model", title: current, detail: model, help: hint, tags: "Model", verb: "pick model" })
         items.push(tui.Choice { key: "effort", title: "Effort", detail: effort, help: "Default uses the role's effort within the model's limits." })
         items.push(tui.Choice { key: "context", title: "Context", detail: context, help: context_help })
         items.push(tui.Choice {
@@ -213,7 +209,7 @@ priv fn route_choices(a: Agent, profile: agents.Profile, route: agents.Resolved,
     for item in mut items {
         if !item.detail.is_empty() { item.section = if changed { "Draft" } else { profile_source(route) } }
     }
-    (title, items, changed)
+    (items, changed)
 }
 
 /// One draft for the whole route. Switching candidates never commits a partial
@@ -221,12 +217,16 @@ priv fn route_choices(a: Agent, profile: agents.Profile, route: agents.Resolved,
 priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, target: str, undo: bool)
     -> Option<RouteEdit> needs { Display } fails { Problem } {
     let draft: Vec<agents.Candidate> = if route.route is .Candidates(choices) { choices.clone() } else { [] }
+    let label = if target.is_empty() { "Session" } else { target.clone() }
+    let pending = "Unsaved · $label"
     let index: u64 = 0
     let selected = "model"
     let message = ""
     loop {
-        let (title, items, changed) = route_choices(a, profile, route, target, undo, draft, index)
-        let menu = tui.Menu.new(move items, title, selected)
+        let (items, changed) = route_choices(a, profile, route, target, undo, draft, index)
+        let state = if draft.is_empty() { if route.route is .Invalid { "Invalid" } else { "Disabled" } }
+            else if changed { "Unsaved" } else { "Draft" }
+        let menu = tui.Menu.new(move items, "${profile.name()} · $state · $label", selected)
         menu.vi = true
         menu.settings = true
         menu.show_aside = true
@@ -236,10 +236,10 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
         menu.status = std.mem.take(mut message)
         menu.status_role = "warning"
         menu.adjustable = ["effort", "context", "access", "speed"]
-        menu.instructions = [("tui.select.confirm", "choose")]
+        menu.instructions = [("tui.select.confirm", "edit draft")]
         if !draft.is_empty() {
             menu.shortcuts.push(("app.models.save", .Save))
-            menu.instructions.push(("app.models.save", if changed { "save draft" } else { "save" }))
+            menu.instructions.push(("app.models.save", "save"))
         }
         if draft.len() > 1 {
             menu.tabs = true
@@ -259,6 +259,7 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
             _ => return .None,
         }
         selected = key.clone()
+        let scope = if changed { pending } else { label }
         match key {
             "save" => return .Some(.Apply(.Candidates(move draft))),
             "disable" => return .Some(.Apply(.Disabled)),
@@ -267,8 +268,8 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
             "add" | "model" => {
                 let adding = key == "add"
                 let initial = if adding { "parent" } else { draft[index].model.clone() }
-                let kind = if adding && !draft.is_empty() { "Add fallback" } else { "Model" }
-                let (selector, save) = select_candidate_model(a, initial, "$kind · ${profile.name()}", target) catch {
+                let kind = if adding && !draft.is_empty() { "Add fallback · ${profile.name()}" } else { "${profile.name()} model" }
+                let (selector, save) = select_candidate_model(a, initial, kind, scope) catch {
                     err => { message = err.message; continue },
                 } ?? continue
                 if adding { index = draft.len(); draft.push(agents.Candidate.builtin(profile)) }
@@ -293,7 +294,7 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
                 selected = "model"
             },
             _ => {
-                if change_route_field(mut draft[index], a, profile, key, direction, target)? {
+                if change_route_field(mut draft[index], a, profile, key, direction, scope)? {
                     return .Some(.Apply(.Candidates(move draft)))
                 }
             },

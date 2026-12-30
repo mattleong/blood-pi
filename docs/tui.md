@@ -159,6 +159,13 @@ Type `/settings` to browse, or include a search such as `/settings max depth`. T
 
 In fullscreen chat or a subagent conversation, press Alt+N (`app.navigation`) to enter Normal mode. Press **`i` to resume typing** at the same cursor position from Normal, Visual, Jump, a preview or the read-only file viewer. While you edit or search, letters such as `i`, `j` and `k` type normally.
 
+With the default keys in the main chat, you can also start from an ordinary text draft while the model is idle.
+
+- Press **Esc** at the end of the conversation to browse. Press `v` to select reply lines and Enter to quote them at the caret. Esc still dismisses suggestions, returns to the latest message when scrolled up, clears a shell command or interrupts a live turn first. Double Esc on an empty draft retains its configured action.
+- Press **Tab** to complete a word. If plain text has no match, Tab focuses the last visible tool group. Enter toggles the group. Commands, explicit file paths and `@` references retain their completion behavior.
+
+These shortcuts leave the draft unsent. They stay out of attachment and subagent controls. Disabling or moving `app.navigation` off Alt+N disables both fallbacks.
+
 Press `?` to see more controls. Esc closes the guide first, then steps back one level at a time. From the reader it returns to the preview, then the labels, then the draft or Normal mode. Use `q` in the reader to go directly to the labels. Esc in Normal mode always returns to the draft, even during streaming. To stop a running turn from the reader, press `i` then Esc. A separately bound interrupt key such as Ctrl+G still works in Normal mode.
 
 From the primary chat, press Ctrl+R and search for `/hotkeys` to look up shortcuts or `/subagents` to view agents. Press Enter to open the result without replacing your draft. With live agents in Cosmic, `a` opens the switcher directly from Normal mode.

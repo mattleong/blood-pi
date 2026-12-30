@@ -609,10 +609,24 @@ def run_scenario(t, h):
     t.snap("tools", "timeout.")
     if t.scenario == "overview":
         return
+    # Complete text has arrived but the provider may still be active.
+    # The plain-draft shortcuts are intentionally idle-only.
+    t.wait("Esc interrupt", absent=True)
+    t.send("\t")
+    t.snap("tool-focus", "Enter expand")
+    t.send("i")
+    t.wait("NORMAL", absent=True)
     # Once the reply arrives a successful pair folds. Target the real
     # read heading after expansion, even on a phone-width terminal.
     t.send("\x0f")
     t.snap("expanded", "read session.ts")
+    t.key("escape")
+    t.snap("browse", "NORMAL")
+    t.send("v")
+    t.snap("selection", "Enter quote")
+    t.send("i")
+    t.wait("Enter quote", absent=True)
+    t.wait("timeout.")
     t.send(hover(4, t.row("read session.ts")))
     t.snap("hover", "Toggle output")
     t.send(hover(1, 1))

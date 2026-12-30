@@ -24,7 +24,7 @@ DRAFTS = {
     "drafts": (DRAFT, {"restored"}),
     "long": ("Add tests for both cases.", {"turns"}),
     "suggest": ("Check 界 @se", {"paths"}),
-    "chat": (DRAFT, {"tools", "expanded", "hover", "notification", "navigation", "more"}),
+    "chat": (DRAFT, {"tools", "tool-focus", "expanded", "browse", "selection", "hover", "notification", "navigation", "more"}),
     "recovery": (DRAFT, {"error", "alternative", "more", "recovered"}),
     "attachments": ("Review this screenshot.", {"thumbnail", "preview", "dismissed", "keyboard"}),
 }

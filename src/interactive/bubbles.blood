@@ -11,6 +11,7 @@ pub enum QuestionAction { Answer, Later, Resume }
 priv struct Reminder {
     id: str, row: u64, right: u64, review: bool,
     subject: Option<(u64, u64)> = .None,
+    interrupt: Option<u64> = .None,
 }
 
 priv fn Reminder.hit(r: Reminder, row: Option<u64>, x: u64) -> bool {
@@ -18,6 +19,14 @@ priv fn Reminder.hit(r: Reminder, row: Option<u64>, x: u64) -> bool {
     if y == r.row { return x < r.right }
     let (start, end) = r.subject ?? return false
     y + 1 == r.row && x >= start && x < end
+}
+
+/// The interrupt hint is keyboard-only, even when it shares a row with
+/// the sender's clickable report.
+priv fn Reminder.on_interrupt(r: Reminder, row: Option<u64>, x: u64) -> bool {
+    let left = r.interrupt ?? return false
+    let y = row ?? return false
+    y + 1 == r.row && x >= left
 }
 
 priv struct UpdateStatus { label: str = "", live: bool = false, review: bool = false, switcher: str = "" }
@@ -103,7 +112,9 @@ priv fn bubble_key(mut p: Panel, input: tui.Input, now: u64) -> Option<UserActio
     // reminder remains clickable by its painted ID, even during a burst.
     if p.bubbles.reminder is .Some(target) {
         let open = if input is .Mouse(event) {
-            event.button == .Left && target.hit(p.local_row(event.y), event.x)
+            let row = p.local_row(event.y)
+            if event.button == .Left && target.on_interrupt(row, event.x) { return .Some(.None) }
+            event.button == .Left && target.hit(row, event.x)
         } else { p.bubbles.end == 0 && p.keys.matches("app.agent.openUpdate", input.name()) }
         if open {
             if input.repeated() { return .Some(.None) }
@@ -346,12 +357,22 @@ priv fn deferred_question(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool 
     let route = question_resume_hint(p, right - 3, detail)
     let review = folded && w.review == 1 && w.sole_review == q.parent
     let target = Reminder { id: q.id.clone(), row, right, review }
-    let reserved = tui.width(route) + (if interrupt.is_empty() { 5 } else { 6 })
-    let above = folded && reserved + std.num.min(12, tui.width(detail)) > right
+    let report = if !review { "Open chat ›" } else if right < 26 { "1 report ›" }
+        else if width < 48 { "1 new report ›" } else { "1 report to review ›" }
+    // Keep the question and its shortcut together next to the draft.
+    // Leave room above for the avatar, sender and two gaps around the report.
+    let topic_cells = std.num.min(12, tui.width(detail))
+    let grouped = folded && !interrupt.is_empty() && right >= tui.width(report) + 12 &&
+        tui.width(route) + topic_cells + 6 <= width
+    if grouped {
+        target.interrupt = .Some(right)
+        target.right = width - 1
+    }
+    let reserved = tui.width(route) + (if interrupt.is_empty() || grouped { 5 } else { 6 })
+    let above = folded && reserved + topic_cells > target.right
     if folded {
         let sender = w.live[1 - i]
-        let report = if !review { "Open chat ›" } else if above || width < 48 { "1 new report ›" } else { "1 report to review ›" }
-        let room = width - tui.width(report) - 6
+        let room = if grouped { right - tui.width(report) - 7 } else { width - tui.width(report) - 6 }
         let reserve = if above { 3 + std.num.min(tui.width(detail), (room - 3) / 2) } else { 0 }
         let name = tui.end_elide(tui.line(plugins.redact(sender.title)), room - reserve)
         let icon = tui.avatar(p.theme, sender.profile)
@@ -365,15 +386,21 @@ priv fn deferred_question(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool 
             target.subject = .Some((start, start + 2 + tui.width(topic)))
             text.push(question_action_hint(p.theme, topic, ""))
         }
-        let gap = width - 1 - tui.width(report) - tui.width(tui.plain(text))
-        rows[0] = "$text${std.text.repeat(" ", gap)}${p.theme.paint("dim", report)}"
+        let gap = if grouped { 2u64 } else { width - 1 - tui.width(report) - tui.width(tui.plain(text)) }
+        text.push("${std.text.repeat(" ", gap)}${p.theme.paint("dim", report)}")
+        if grouped {
+            let space = std.text.repeat(" ", right - tui.width(tui.plain(text)))
+            text.push("$space${p.theme.paint("dim", interrupt)}")
+        }
+        rows[0] = move text
     }
-    let label = if !above && reserved + 3 <= right {
-        "${tui.end_elide(detail, right - reserved)}  "
+    let label = if !above && reserved + 3 <= target.right {
+        "${tui.end_elide(detail, target.right - reserved)}  "
     } else { "" }
-    let hint = tui.pad(route, right - tui.width(label) - 3)
+    let hint = tui.pad(route, target.right - tui.width(label) - 3)
     let lead = if above { "   " } else { " " }
-    rows[row] = "$lead${question_action_hint(p.theme, label, hint, !above)}${p.theme.paint("dim", interrupt)}"
+    let stop = if grouped { "" } else { p.theme.paint("dim", interrupt) }
+    rows[row] = "$lead${question_action_hint(p.theme, label, hint, !above)}$stop"
     p.bubbles.reminder = .Some(move target)
     folded || root
 }
@@ -387,6 +414,16 @@ test "a deferred subject is safe to shorten and keeps the adjacent report clicka
     assert !r.hit(.Some(0), 8) && !r.hit(.Some(0), 18)
     assert r.hit(.Some(1), 8) && !r.hit(.Some(1), 24)
     assert !r.hit(.Some(2), 13) && !r.hit(.None, 13)
+    assert !r.on_interrupt(.Some(0), 30)
+}
+
+test "a folded interrupt hint never opens the sender or consumes a question tap" {
+    let r = Reminder { id: "request", row: 1, right: 37, review: true, interrupt: .Some(24) }
+    assert !r.hit(.Some(0), 12) && !r.on_interrupt(.Some(0), 12)
+    assert !r.on_interrupt(.Some(0), 23) && r.on_interrupt(.Some(0), 24)
+    assert !r.hit(.Some(0), 30) && r.on_interrupt(.Some(0), 30)
+    assert r.hit(.Some(1), 1) && r.hit(.Some(1), 30) && !r.on_interrupt(.Some(1), 30)
+    assert !r.on_interrupt(.None, 30) && !r.on_interrupt(.Some(2), 30)
 }
 
 test "an update counts only painted time and a hover or modal pauses it" {

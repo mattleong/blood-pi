@@ -228,6 +228,58 @@ class TreeTests(Harness):
 class NormalNavigation(Harness):
     terminal = terminal.TerminalTests.terminal
 
+    def test_idle_escape_to_quote_keeps_middle_caret_and_ignores_repeat(self):
+        from preview_cosmic_reference import fixture
+
+        # A visible response can still be streaming. Start with a settled
+        # transcript so Esc cannot legitimately interrupt a live request.
+        log = fixture(self, [])
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("Add tail\x1b[D\x1b[D\x1b[D\x1b[D\x1b[27u\x1b[27;1:2u")
+                tty.wait("NORMAL")
+                tty.send("v")
+                tty.wait("Enter quote")
+                tty.send("\r")
+                tty.wait("> End of items")
+                tty.send("more ")
+                tty.wait("more tail")
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
+    def test_draft_tab_completes_first_then_inspects_one_visible_group(self):
+        from preview_cosmic_reference import fixture
+
+        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
+        log = fixture(self, [("read", {"path": f"a-{i}.txt"}, f"hidden body {i}") for i in range(2)])
+        (self.cwd / "unique-file.txt").write_text("file")
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("Use unique-f\t")
+                tty.wait("unique-file.txt")
+                tty.send(" and review.\t")
+                tty.wait("Enter expand")
+                tty.wait("J/K tools")
+                tty.send("\r")
+                tty.wait("hidden body 1")
+                tty.wait("Enter collapse")
+                tty.send("iNow")
+                tty.wait("review.Now")
+                tty.send("\x15")
+        self.assertFalse(self.requests)
+
+    def test_editor_navigation_fallbacks_respect_disabled_navigation(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.navigation": []}))
+        with self.terminal("--no-session") as tty:
+            tty.send("first\r")
+            tty.wait("Done ✓")
+            tty.send("part\x1b[27u two")
+            tty.wait("part two")
+            tty.send("\x15")
+        self.assertEqual(len(self.requests), 1)
+
     def test_normal_mode_protects_the_draft_and_cursor(self):
         with self.terminal("--no-session") as tty:
             tty.send("one two\x1b[D\x1b[D\x1b[D\x1bn")
