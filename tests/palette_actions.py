@@ -28,7 +28,7 @@ class PaletteActions(Harness):
                     tty.send("question" + key)
                     tty.wait("Still a draft")
                     tty.send("Reply")
-                    tty.wait("Esc browse")
+                    tty.wait_draft("Reply")
                     tty.send("\x12")
                     tty.wait_frame("› Quote last reply")
                     tty.send(repeat + "quote")
@@ -55,10 +55,9 @@ class PaletteActions(Harness):
                 base = len(self.requests)
                 tty.send("question\r")
                 tty.wait("Beta")
-                # The last text delta precedes the committed reply. The
-                # idle-only draft controls signal that quoting is safe.
+                # Wait for the committed reply, not the last text delta.
                 tty.send("drft\x1b[D\x1b[D")
-                tty.wait("Esc browse")
+                tty.wait_draft("drft")
                 tty.send("\x12")
                 tty.wait("Quote last reply")
                 tty.send(click(*label_cell(tty, "Draft  drft")))
@@ -79,7 +78,7 @@ class PaletteActions(Harness):
             tty.send("question\r")
             tty.wait("Two")
             tty.send("left-right\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D")
-            tty.wait("Esc browse")
+            tty.wait_draft("left-right")
             tty.send("\x12")
             tty.wait("Quote last reply")
             tty.send(click(*label_cell(tty, "Quote last reply")) * 2)
@@ -118,7 +117,7 @@ class PaletteActions(Harness):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w"}))
         for width in (38, 104):
             with self.subTest(width=width), self.terminal("--no-session", columns=width, rows=24) as tty:
-                tty.wait("Ctrl+W    Find actions")
+                tty.wait("Ctrl+W Actions" if width == 38 else "Ctrl+W    Find actions")
                 for query in ("k", "ke", "keys", "shortcuts", "/hotkeys"):
                     tty.send("my drft\x1b[D\x1b[D\x17")
                     tty.wait("Command palette")
@@ -275,7 +274,7 @@ class PaletteActions(Harness):
             tty.send("question\r")
             tty.wait("Omega")
             tty.send("draft")
-            tty.wait("Esc browse")
+            tty.wait_draft("draft")
             tty.send("\x12")
             target = row_of(tty, "Copy or quote lines")
             tty.send(hover(5, target))
@@ -319,6 +318,7 @@ class PaletteActions(Harness):
                     self.assertEqual(row_of(tty, "Command palette"), row_of(tty, "immediately.", history=True) + 1)
                 else:
                     self.assertIn("Select text as shown", frame)
+                    self.assertIn("Find in chat", frame)
                     self.assertEqual(frame.count("Insert full Markdown at cursor"), 1)
                 tty.send("\x1b[B" * 4)
                 tty.wait_frame("› Collapse 2 reads")
@@ -344,7 +344,7 @@ class PaletteActions(Harness):
             tty.send(click(*label_cell(tty, "Ctrl+T draft")))
             # The caret is two cells into the draft. wait_editor looks
             # only for the first column of an empty composer.
-            tty.wait_frame("Esc browse")
+            tty.wait_draft("drft")
             self.assertNotIn("Command palette", tty.painted_rows())
             tty.send("\x1bn\x12")
             tty.wait_frame("Ctrl+T browse")
@@ -377,7 +377,7 @@ class PaletteActions(Harness):
                 self.assertIn("Esc back" if 37 <= columns < 80 else "Esc close help", tty.painted_rows())
                 self.assertIn("i edit", tty.painted_rows())
                 tty.send("\x1b[27u")
-                tty.wait("? more")
+                tty.wait("Esc draft ?" if columns == 38 else "? more")
                 tty.wait("Esc draft")
                 tty.send("\x1b[27ua")
                 tty.wait("draft")
@@ -510,7 +510,8 @@ class AgentActions(subagents.Tree):
             tty.send(click(*label_cell(tty, "Ctrl+Y browse")))
             tty.wait("Enter expand")
             tty.send("i")
-            tty.wait("Enter send")
+            tty.wait_frame("Esc Agents")
+            self.assertIn("Ctrl+Y browse", tty.painted_rows())
             tty.send("drft\x1b[D\x1b[D\x12")
             tty.wait("Actions · Scout")
             tty.wait("Expand read")

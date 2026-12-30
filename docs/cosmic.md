@@ -33,7 +33,7 @@ The switcher selects an agent waiting for your reply first, then one with a bloc
 
 **Esc switcher** returns to the live list while the original assignment is still live. From there, **Esc draft** returns to editing and **Esc browse** returns to browsing the transcript. Press `i` or tap the **Draft** preview in the rounded composer to resume typing at the saved cursor position. `a` and `q` close the switcher, even with shortcuts visible.
 
-On a phone, two agents in the same phase can share a heading such as **2 responding**. Their names appear side by side when both fit. A background task can show its latest output underneath them. A long draft or an update leaves just the portraits and count. Tap a name or portrait to chat, or the count to open the switcher. When all live agents fit and share a routine phase, the switcher shows their phase once above the names. Distinct roles stay beside the names when space allows. Questions, tool calls and mixed activities keep their own status labels. A fraction such as **2/5** means the second of five live agents is selected.
+Two agents in the same phase can share a heading such as **2 responding**. Their names appear side by side when both fit. A background task can show its latest output underneath them. A long draft or an update leaves just the portraits and count. Tap a name or portrait to chat, or the count to open the switcher. When all live agents fit and share a routine phase, the switcher shows their phase once above the names. Distinct roles stay beside the names when space allows. Questions, tool calls and mixed activities keep their own status labels. A fraction such as **2/5** means the second of five live agents is selected.
 
 A clock (◷) marks a background task, with its latest output beside the task name. When several tasks are running on a phone, tap **more tasks** or use `/activity` for the full list.
 
@@ -82,7 +82,7 @@ A number next to a session counts unread messages. Open the conversation to clea
 
 In fullscreen, click a live row or a name in the agent list to open its conversation. Check the recipient and role at the top. On a phone, routine activity can appear beside the workspace above the draft. Waiting and error states stay beside the recipient. When the sidebar and draft already name the agent, the header shows the role and activity. On phones, the avatar marks the draft. The draft keeps its name label if the header shortens the name.
 
-Check the action at the lower left before pressing Enter to send, reply or resume. The lower right shows where Esc takes you. Tap **Esc Agents** to return to the dashboard or **Esc switcher** to return to the switcher. When the dashboard is one step back, **← Back to chat** at the top of the list takes you straight to the original prompt. Leaving a conversation keeps the draft and lets the agent continue working.
+Enter sends to the current agent. A reply, resume or remapped key gets an explicit hint at the lower left. The lower right shows where Esc takes you. Tap **Esc Agents** to return to the dashboard or **Esc switcher** to return to the switcher. When the dashboard is one step back, **← Back to chat** at the top of the list takes you straight to the original prompt. Leaving a conversation keeps the draft and lets the agent continue working.
 
 On wide terminals, the 25-column list starts docked beside the chat with the editor active. Below 70 columns, the list opens above the chat and folds away when you choose a recipient. Option+↑/↓ (Alt+↑/↓ outside macOS) switches conversations immediately. Below 20 columns or 14 rows on a narrow terminal, Tab returns to the full Agents view. Press Enter on an agent to resume. Highlighting another agent leaves its unread results marked for review.
 
@@ -116,6 +116,8 @@ Choose **Footer layout** and press Enter. Use `j` and `k` or the arrow keys to p
 | Single line | One row with the model, provider, thinking level, folder, branch and context percentage | `/cosmic-ui settings layout single` |
 
 The primary prompt is `›`. When you enter a subagent conversation, the prompt includes the recipient, for example `Reviewer ›`. The footer follows that agent’s model. The context percentage reflects the latest reported context size. A question mark means no current measurement is available.
+
+With the default **Auto** density, the rounded frame keeps the context percentage visible and groups detailed token counts under it. Hover over the percentage for the session and last turn. Use `/context` for a breakdown. Choose **Comfortable** density to show input and output above the draft when space and subscription limits permit. Hiding the context field also restores the separate counts. Costs, subscription limits and context warnings retain priority.
 
 Single line leaves out diff counts and subscription windows. In fullscreen, hover over the workspace for Git details or the context percentage for available subscription limits. Narrow windows drop the workspace first to keep the current route visible.
 

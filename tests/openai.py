@@ -214,7 +214,7 @@ class OpenAI(Native):
             tty.send("/openai usage\r")
             tty.wait("status 401")
             tty.resize(107, 35)
-            tty.wait("/ commands")
+            tty.wait_frame("status 401")
             self.assertNotIn(b"68% left", tty.log[tty.start:].split(b"status 401")[-1])
             self.assertNotIn(b"not-for-display", tty.log)
             self.assertEqual(len(self.received), 4)

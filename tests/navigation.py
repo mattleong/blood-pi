@@ -239,15 +239,19 @@ class NormalNavigation(Harness):
             with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("drft\x1b[D\x1b[D")
+                tty.wait_draft("drft")
+                self.assertNotIn("Esc browse", tty.painted_rows())
+                editor = row_of(tty, "drft", history=True)
+                tty.send(hover(4, editor))
                 hint = row_of(tty, "Esc browse")
                 tty.wait("Ctrl+W actions")
-                editor = row_of(tty, "drft")
                 self.assertLess(hint, editor)
                 tty.send(click(21, hint))
                 tty.wait("Command palette")
                 tty.send("\x1b[27u")
-                tty.wait("Esc browse")
+                tty.wait_draft("drft")
                 tty.send(hover(5, hint))
+                tty.wait("Esc browse")
                 tty.wait("Browse chat")
                 tty.wait("Return to the draft")
                 tty.send(click(5, hint))
@@ -259,7 +263,7 @@ class NormalNavigation(Harness):
         self.assertFalse(self.requests)
 
     def test_opening_a_tool_keeps_the_unused_actions_path_until_it_is_used(self):
-        from interaction import click, label_cell, row_of
+        from interaction import click, hover, label_cell, row_of
         from preview_cosmic_reference import fixture
 
         self.settings({"quietStartup": True})
@@ -270,12 +274,16 @@ class NormalNavigation(Harness):
             with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("drft\x1b[D\x1b[D")
+                tty.wait_draft("drft")
+                tty.send(hover(4, row_of(tty, "drft", history=True)))
                 original = row_of(tty, "Ctrl+W actions")
                 tty.send("\x1b[27u")
                 tty.wait_frame(" Browse   ")
                 tty.send("i\x0f")
                 tty.wait_frame("Tool output: expanded")
                 tty.wait("file contents 0")
+                tty.send(hover(4, original))
+                tty.wait_frame("Ctrl+W actions")
                 x, y = label_cell(tty, "Ctrl+W actions", history=True)
                 self.assertEqual(y, original)
                 tty.send(click(x, y))
@@ -316,7 +324,7 @@ class NormalNavigation(Harness):
                 tty.send("Add tail\x1b[D\x1b[D\x1b[D\x1b[D\x1b[27u\x1b[27;1:2u")
                 tty.wait_frame(" Browse   ")
                 tty.send("v")
-                tty.wait("Enter quote")
+                tty.wait("↵ quote" if columns == 38 else "Enter quote")
                 tty.send("\r")
                 tty.wait("> End of items")
                 tty.send("more ")
@@ -340,7 +348,10 @@ class NormalNavigation(Harness):
                 self.assertNotIn(b" Browse   ", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\x1b[27u")
                 tty.wait("Enter expand")
-                tty.wait("v select")
+                if columns >= 80:
+                    tty.wait("v select")
+                else:
+                    tty.wait("Esc draft ?")
                 self.assertNotIn(b"J/K tools", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\r")
                 tty.wait("hidden body 1")
@@ -492,21 +503,19 @@ class NormalNavigation(Harness):
             tty.send("draft\x1bn")
             tty.wait_frame(" Browse   ")
             tty.wait("j/k scroll")
-            tty.wait("Esc draft")
-            tty.wait("? more")
-            tty.wait("v select lines")
+            tty.wait("Esc draft ?")
+            self.assertNotIn("v select lines", tty.painted_rows())
             self.assertNotIn(b"Ctrl+R actions", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("?")
             tty.wait("? less")
             tty.wait("Esc back")
-            for hint in ("/ find text", "s jump to item", "J/K tools",
+            for hint in ("v select lines", "/ find text", "s jump to item", "J/K tools",
                          "Ctrl+O all tools", "Ctrl+R actions", "h/l prompts", "gg first", "G last"):
                 tty.wait(hint)
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertNotIn(b"a live agents", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")
-            # Help closes without moving the primary action or return key.
-            tty.wait_frame("Esc draft   ? more")
+            tty.wait_frame("Esc draft ?")
             tty.send("J\r")
             tty.wait("hidden body 2")
             self.assertNotIn(b"hidden working directory", terminal.CONTROL.sub(b"", tty.log))

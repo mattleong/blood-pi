@@ -29,6 +29,7 @@ priv struct ReaderPath {
     extra: str = "",
     note: str = "",
     prompt: bool = false,
+    one_row: bool = false,
     edit_in_draft: bool = false,
     more: bool = false,
 }
@@ -78,10 +79,33 @@ priv fn reader_detail(theme: Theme, path: ReaderPath, cells: u64) -> str {
     "$note${std.text.repeat(" ", gap)}$keys"
 }
 
+/// Budget the mode, complete count and real destination before choosing
+/// the action label. Never clip a selection count or a keyboard chord.
+priv fn reader_line(theme: Theme, columns: u64, path: ReaderPath) -> Option<str> {
+    let toggle = if columns >= 48 { "   ${theme.shortcuts("? more", 6)}" }
+        else if columns >= 40 { "  ${theme.control_key("?", true)}" } else { " ${theme.control_key("?", true)}" }
+    let exits = "${theme.shortcuts(path.exit, 14)}$toggle"
+    let end = columns - width(plain(exits)) - 1
+    let note = if path.note.is_empty() { "" } else if path.prompt { "   ${theme.paint("muted", path.note)}" }
+        else { "${theme.paint("muted", path.note)} " }
+    let context = width(plain(note))
+    let reserved = context + width(path.action) + 3
+    let primary = if reserved + width(path.controls) > end { path.shorter.clone() } else { path.controls.clone() }
+    let cells = width(primary)
+    if cells == 0 || reserved + cells > end { return .None }
+    let stop = std.num.min(10, end - context - cells - 1)
+    let badge = reader_task(theme, path.action, stop)
+    let task = if path.prompt { "${theme.paint("text", primary)}$note" } else { "$note${theme.shortcuts(primary, cells, true)}" }
+    let gap = std.text.repeat(" ", end - stop - context - cells)
+    .Some("$badge$task$gap$exits")
+}
+
 /// Keep one route to the draft visible. When Escape already goes there,
 /// the direct edit shortcut belongs in help. The action and the way back
 /// stay on the last line, directly above the saved draft.
 priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath, folded: bool = false) -> (str, str) {
+    if path.one_row && !path.more && columns >= 37 && columns < 80 &&
+        reader_line(theme, columns, path) is .Some(row) { return (move row, "") }
     let split = columns < 80 && !folded
     let toggle = theme.shortcuts(if path.more { "? less" } else { "? more" }, 6)
     let back = if !path.more { path.exit.clone() } else if split { "Esc back" } else { "Esc close help" }
@@ -229,8 +253,8 @@ priv fn normal_strip(theme: Theme, size: Size, first: str, choices: Vec<str>, mo
     let toggle = if more { "? less" } else { "? more" }
     let exit = if more { "Esc close" } else if cells >= 17 { "Esc draft" } else { "i edit" }
     let body = std.text.join(choices, if cells >= 37 { "  " } else { " · " })
-    if cells >= 37 && size.rows >= 9 && !more {
-        return reader_rows(theme, cells, .{ action: "Browse", exit, controls: first.clone(), extra: body })
+    if cells >= 37 && size.rows >= 8 && !more {
+        return reader_rows(theme, cells, .{ action: "Browse", exit, controls: first.clone(), extra: body, one_row: true })
     }
     let primary = if cells < 37 && !more { "? more" } else { first.clone() }
     let middle = if primary == toggle { "" } else { toggle.clone() }
@@ -267,8 +291,9 @@ priv fn reader_command(keys: Bindings, name: str, verb: str, live: bool, errors:
 pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindings,
                     surface: ReaderSurface = .Chat, edit_in_draft: bool = false) -> Vec<str> {
     if b.labels.active {
-        // Source navigation can use a full guide. The label chooser
-        // keeps its original height so a target never moves under a tap.
+        // The normal label prompt needs one row. Preserve extra space
+        // for the guide, partial keys and destination previews.
+        if b.labels.detail.is_none() && !b.labels.more && b.labels.prefix.is_empty() && size.columns >= 37 { return [""] }
         if folded_source(b.labels, size) { return [""] }
         if b.labels.more && reading_file(b.labels) && size.columns >= 37 && size.rows >= 10 {
             let count = file_guide(b.labels, theme, size).len()
@@ -297,13 +322,16 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
     } else { scroll.clone() }
     let choices: Vec<str> = []
     if !b.more {
+        if columns >= 37 {
+            if columns >= 80 {
+                if live { choices.push("a agents") }
+                else if select { choices.push("v select lines") }
+            }
+            return normal_strip(theme, size, action, choices, false)
+        }
         if live { choices.push("a agents") }
         if select { choices.push("v select lines") }
-        if columns >= 37 && !live {
-            if jump && (target.is_some() || !chat.tools.is_empty()) { choices.push("s jump") }
-            else if find && !chat.rows.is_empty() { choices.push("/ find text") }
-        }
-        if main && (columns >= 80 || choices.is_empty()) {
+        if main && choices.is_empty() {
             let menu = reader_command(keys, "app.palette", "actions", live, errors)
             if !menu.is_empty() { choices.push(move menu) }
         }
@@ -730,7 +758,8 @@ test "normal mode hints fit, respect remaps and never advertise unavailable cont
         let inline = b.hints(theme, size, chat, keys)
         assert inline.len() <= 2
         for row in inline { assert width(plain(row)) <= cols }
-        if cols >= 12 { assert plain(std.text.join(inline, "\n")).contains("? more") }
+        if cols >= 37 && cols < 48 { assert plain(inline[0]).ends_with(" ?") }
+        else if cols >= 12 { assert plain(std.text.join(inline, "\n")).contains("? more") }
         if cols >= 17 {
             let text = plain(std.text.join(inline, "\n"))
             assert text.contains("Esc draft")
@@ -762,12 +791,13 @@ test "normal mode hints fit, respect remaps and never advertise unavailable cont
     b.more = false
     let inline = b.hints(theme, size, chat, keys)
     let head = plain(inline[0])
-    assert head.starts_with(" Browse   v select lines") && head.ends_with("s jump")
-    let tail = plain(inline[1])
-    assert tail.starts_with(" j/k scroll ") && tail.ends_with("Esc draft   ? more") && !tail.contains("actions")
-    let live = plain(std.text.join(b.hints(theme, size, chat, keys, .ChatWithAgents), "\n"))
-    for action in ["a agents", "Esc draft"] { assert live.contains(action) }
+    assert inline.len() == 1 && head.starts_with(" Browse   j/k scroll ") && head.ends_with("Esc draft ?")
+    for extra in ["v select", "s jump", "actions"] { assert !head.contains(extra) }
+    let wide = plain(b.hints(theme, .{ columns: 104, rows: 24 }, chat, keys)[0])
+    assert wide.contains("v select lines") && !wide.contains("s jump") && !wide.contains("actions")
     b.more = true
+    let live = plain(std.text.join(b.hints(theme, size, chat, keys, .ChatWithAgents), "\n"))
+    for action in ["a agents", "v select lines", "s jump to item", "Esc back"] { assert live.contains(action) }
     let guide = b.hints(theme, size, chat, keys)
     assert plain(guide[0]).contains("Chat") && guide.len() <= 7
     assert plain(guide[guide.len() - 2]).ends_with("i edit")

@@ -48,7 +48,9 @@ class PasteTests(Harness):
             tty.wait("Done ✓")
             self.native.write_text(json.dumps(["/tmp/ignore-me"]))
             self.plain.write_text("right click")
-            tty.send("X\x1b[<2;5;3M\x1b[<2;5;3mY\r")
+            # A blank transcript row pastes plain text. A message row
+            # opens the copy/quote menu, and the editor accepts files.
+            tty.send("X\x1b[<2;5;12M\x1b[<2;5;12mY\r")
             tty.wait("Done ✓")
         self.assertEqual(self.message(), "A日本語 · café\nsecondB")
         self.assertEqual(self.message(1), "Xright clickY")

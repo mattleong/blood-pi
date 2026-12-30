@@ -185,7 +185,7 @@ export async function refresh() {
 
 def agents(t):
     t.wait("underway")
-    t.snap("live", "Token audit", pictures=None)
+    t.snap("live", "2 responding" if t.cols == 38 else "Token audit", pictures=None)
     t.send("\x1bj")
     t.snap("switch", "Enter open", pictures=None)
     t.key("escape")
@@ -200,7 +200,7 @@ def agents(t):
     t.wait("▾ Agents", absent=True)
     t.key("enter")
     if t.cols in (38, 104):
-        t.wait("Ctrl+R menu" if t.cols == 38 else "Ctrl+R actions")
+        t.wait("Ctrl+R actions")
     t.snap("conversation", "Checking the refresh", pictures=None)
     t.send("Keep the retry guard.")
     t.wait("guard.")
@@ -396,6 +396,7 @@ def suggestions(t, h):
 
 
 def run_scenario(t, h):
+    quote = "↵ quote" if t.cols == 38 else "Enter quote"
     if t.scenario == "home":
         t.snap("welcome", "0.0.1")
         t.send("\x0f")
@@ -495,9 +496,9 @@ def run_scenario(t, h):
         t.send("\x12")
         t.wait("Command palette")
         send_line(t, "quote lines")
-        t.snap("select", "Enter quote")
+        t.snap("select", quote)
         t.key("escape")
-        t.wait("Enter quote", absent=True)
+        t.wait(quote, absent=True)
         t.wait(" Browse   ", absent=True)
         t.send("\x1bn")
         t.wait(" Browse   ")
@@ -505,7 +506,7 @@ def run_scenario(t, h):
         t.wait("In this chat")
         t.snap("reading", "Copy or quote lines")
         send_line(t, "quote lines")
-        t.snap("reader", "Enter quote")
+        t.snap("reader", quote)
         t.key("escape")
         t.wait(" Browse   ")
         t.send("i")
@@ -531,7 +532,7 @@ def run_scenario(t, h):
         t.send("t")
         t.snap("events", "t tasks", pictures=None)
         t.send("t")
-        t.wait("t times")
+        t.wait("t tasks", absent=True)
         t.send("j")
         # The narrow switcher keeps room for the open and back keys.
         # Verify the actual cursor beside the second agent in that layout.
@@ -619,12 +620,13 @@ def run_scenario(t, h):
         if t.cols >= 38 and t.rows >= 20:
             t.wait("Esc interrupt", absent=True)
             if t.cols in (38, 104):
+                t.send(hover(7, t.row("401 ends")))
                 tap_hint(t, "Select lines")
-                t.wait("Enter quote")
+                t.wait(quote)
                 tap_hint(t, "401 ends")
                 t.snap("range", "4 lines")
                 t.key("escape")
-                t.wait("Enter quote", absent=True)
+                t.wait(quote, absent=True)
                 t.wait("timeout.")
             t.send("\x12")
             t.wait("Command palette")
@@ -646,7 +648,7 @@ def run_scenario(t, h):
         t.send("s")
         t.wait(" Jump   ")
         t.send("qvkkk")
-        t.snap("visual", "Enter quote")
+        t.snap("visual", quote)
         t.key("enter")
         t.snap("quote", "> - 500")
         return
@@ -703,16 +705,16 @@ def run_scenario(t, h):
     t.snap("expanded", "read session.ts")
     t.key("escape")
     t.snap("browse", " Browse   ")
-    if t.cols >= 38 and t.rows >= 20:
+    if "v select" in t.screen():
         tap_hint(t, "v select")
     else:
         t.send("v")
-    t.snap("selection", "Enter quote")
+    t.snap("selection", quote)
     if t.cols >= 38 and t.rows >= 20:
         tap_hint(t, "i edit" if "i edit" in t.screen() else "Draft")
     else:
         t.send("i")
-    t.wait("Enter quote", absent=True)
+    t.wait(quote, absent=True)
     t.wait("timeout.")
     t.send(hover(4, t.row("read session.ts")))
     t.snap("hover", "View saved tool result")

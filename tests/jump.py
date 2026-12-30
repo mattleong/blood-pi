@@ -47,7 +47,7 @@ class JumpTests(Harness):
                 tty.send("inspect\r")
                 tty.wait("\x1b]8;;" + first.resolve().as_uri())
                 tty.send("draft!\x1b[D")
-                tty.wait("Esc browse")
+                tty.wait("draft!")
                 tty.send("\x12")
                 tty.wait_frame("› Quote last reply")
                 frame = tty.painted_rows()
@@ -167,7 +167,7 @@ class JumpTests(Harness):
             ):
                 tty.send("\x1bns" + steps)
                 tty.wait(cue)
-                tty.wait("? more")
+                tty.wait("Esc browse ?" if not steps else "? more")
                 tty.wait(f"Esc {destination}")
                 tty.wait("i edit")
                 tty.send("?")
@@ -261,8 +261,8 @@ class JumpTests(Harness):
         reply = "Refresh retries twice on server errors. A 401 ends the session immediately."
         log.write_text(log.read_text().replace("Preview probes", prompt).replace("End of items", reply))
         draft = "Add a test for a timeout."
-        # Match the two gallery layouts first, then retain the startup
-        # guidance that leaves no three-row gap at phone width.
+        # Once a conversation is open neither startup setting should
+        # displace a reply or an inspection tooltip.
         for quiet, columns, rows in ((True, 38, 24), (True, 104, 28), (False, 38, 24), (False, 104, 28)):
             self.settings({"quietStartup": quiet, "retry": {"enabled": False}})
             with self.subTest(columns=columns, quiet=quiet), self.terminal("--session", str(log), "--approve",
@@ -272,19 +272,16 @@ class JumpTests(Harness):
                 first = label_cell(tty, "read session.ts")
                 second = label_cell(tty, "read retry.ts")
                 before = tty.painted_rows()
-                self.assertEqual("Find actions" in before, not quiet)
+                self.assertNotIn("Find actions", before)
                 tty.send(hover(*first))
                 tty.wait_frame("View session.ts")
                 frame = tty.painted_rows()
                 for text in (prompt, "2 reads", "read session.ts", "read retry.ts",
                              "Refresh retries", "401", "immediately.", draft, "View saved tool result"):
                     self.assertIn(text, frame)
-                if "Quote reply" in before:
-                    self.assertIn("Quote reply", frame)
-                if quiet and columns == 38:
+                self.assertNotIn("Quote reply", frame)
+                if columns == 38:
                     self.assertLess(frame.index("immediately."), frame.index("View saved tool result"))
-                if not quiet and columns == 38:
-                    self.assertLess(frame.index("View saved tool result"), frame.index(prompt))
 
                 # Only the last dwell may survive a burst of pointer motion.
                 tty.send(hover(*second) + hover(*first) + hover(*second))
@@ -403,7 +400,7 @@ class JumpTests(Harness):
         (self.cwd / "retry.ts").write_text("current_retry\n")
         with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="retry.ts:1") as tty:
             tty.send("draft!\x1b[D\x1bns")
-            tty.wait_frame("Read from disk")
+            tty.wait_frame("Tap or type key")
             for cue in ("[a] Expand", "[s] Read", "[d] Read", "[f] Read", "[j] Read", "Tap or type key"):
                 self.assertIn(cue, tty.painted_rows())
             self.assertNotIn("current_retry", tty.painted_rows())

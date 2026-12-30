@@ -130,6 +130,12 @@ class Driver:
 
         self.until(complete, f"complete frame containing {text!r}", timeout, poll=False)
 
+    def wait_draft(self, text):
+        """A rendered draft can precede the last tool or provider event."""
+        self.wait_frame(text)
+        self.until(lambda: text in self.painted_rows() and "Esc interrupt" not in self.painted_rows(),
+                   f"idle editor containing {text!r}")
+
     def painted_rows(self):
         """Latest complete paints on a fixed-size screen, including retained rows."""
         end = self.log.rindex(b"\x1b[?2026l")
@@ -274,7 +280,9 @@ class TerminalTests(Harness):
             with self.subTest(program=program):
                 self.env["TERM_PROGRAM"] = program
                 with self.terminal("--no-session") as tty:
-                    tty.send("look at pixel\r")
+                    # Keep enough conversation above the image to scroll
+                    # it off screen once the welcome panel has gone.
+                    tty.send("\x1b[200~" + "- notes\n" * 28 + "look at pixel\x1b[201~\r")
                     tty.wait("Done ✓")
                     tty.wait("demo does not support images")
                     if program == "Rex":
@@ -283,7 +291,7 @@ class TerminalTests(Harness):
                         self.assertIn(png.encode(), tty.log)
                         # "Done" streams before the second usage event. That
                         # repaint can also delete and replace the image.
-                        tty.wait("↑200")
+                        tty.wait_frame("↑200")
                         tty.send("\x1b[1;5H")
                         tty.wait("Jump to latest message")
                         tty.wait("\x1b_Ga=d")
@@ -400,7 +408,7 @@ class TerminalTests(Harness):
             tty.wait("v0.0.1")
             self.assertNotIn("▀▀█  blood pi".encode(), tty.log)
             tty.resize(38, 28)
-            tty.wait("█▀▄ █ █▀█ █▀█ ▄▀█   █▀▄ █")
+            tty.wait(large[1])
             tty.resize(26, 28)
             tty.wait("blood pi v0.0.1")
             tty.resize(112, 36)
@@ -411,7 +419,7 @@ class TerminalTests(Harness):
             tty.wait("browse chat")
             tty.wait("hide this guide")
             tty.wait("queue follow-up")
-            self.assertIn(large[1].encode(), tty.log)
+            self.assertIn(large[1].encode(), CONTROL.sub(b"", tty.log))
         self.settings({"quietStartup": True})
         with self.terminal("--no-session", ready="demo") as tty:
             self.assertNotIn(large[0].encode(), tty.log)
@@ -419,6 +427,8 @@ class TerminalTests(Harness):
             self.assertNotIn(b"Ctrl+R actions", CONTROL.sub(b"", tty.log))
 
     def test_drag_select_and_scrollbar(self):
+        from interaction import label_cell
+
         path = self.dir / "pbcopy"
         path.write_text('#!/bin/sh\ncat > "$HOME/copied.txt"\n')
         path.chmod(0o700)
@@ -427,17 +437,19 @@ class TerminalTests(Harness):
         self.env["PATH"] = f"{self.dir}:/usr/bin:/bin"
         with self.terminal("--no-session") as tty:
             self.assertIn(b"\x1b[?1002h", tty.log)
-            tty.send("\x1b[<0;34;3M\x1b[<32;39;3M\x1b[<0;39;3m")
+            x, y = label_cell(tty, "v0.0.1", history=True)
+            tty.send(f"\x1b[<0;{x};{y}M\x1b[<32;{x+5};{y}M\x1b[<0;{x+5};{y}m")
             tty.wait("\x1b[7m")
-            tty.send("first\r")
-            tty.wait("Done ✓")
+            for prompt in ("first message", "second message", "third message", "fourth message"):
+                tty.send(prompt + "\r")
+                tty.wait("Done ✓")
             tty.resize(52, 10)
             tty.wait("Done ✓")
             tty.send("\x1b[<64;6;3M")
             tty.wait("Jump to latest message")
             tty.wait("┃")
             tty.send("\x1b[<0;52;1M\x1b[<32;52;1M\x1b[<0;52;1m")
-            tty.wait("v0.0.1")
+            tty.wait("first message")
             tty.send("\x1b[1;5F")
             tty.wait("Done ✓")
         self.assertIn(b"\x1b[?1002l", tty.log)
@@ -517,7 +529,9 @@ class TerminalTests(Harness):
         with subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, cwd=self.cwd, env=self.env) as proc:
             driver = Driver(proc, master)
             try:
-                driver.wait(ready or ("Resume session" if "--resume" in args else "/ commands"))
+                # Restored conversations have no welcome card. The first
+                # synchronized frame is independent of local hint settings.
+                driver.wait(ready or ("Resume session" if "--resume" in args else "\x1b[?2026l"))
                 self.assertFalse(termios.tcgetattr(master)[3] & termios.ICANON)
                 yield driver
                 if proc.poll() is None:

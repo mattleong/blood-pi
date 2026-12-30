@@ -3,9 +3,59 @@ namespace pi.ask
 @derive(Copy, Eq)
 pub enum ClosingRule { Plain, HeldDraft }
 
+@derive(Copy)
+priv struct ChoiceLayout {
+    width: u64,
+    controls: u64,
+    detail_column: u64 = 0,
+    simple: bool = false,
+}
+
+/// Measure the full set once so focus, help and the arrival of another
+/// question don't change the reading width. Retain the full pane for long
+/// Markdown, draft summaries, reviews and unusual key bindings.
+priv fn Form.choice_layout(f: Form, size: pi.tui.Size, keys: pi.tui.Bindings, screen: pi.Screen) -> ChoiceLayout {
+    let width = std.num.max(1, size.columns)
+    let full = ChoiceLayout { width, controls: width }
+    if screen != .Fullscreen || width < 38 || size.rows < 12 || f.edit != .None || f.current != 0 ||
+            f.request.questions.len() != 1 || !f.error.is_empty() { return full }
+    let q = f.request.questions[0]
+    let d = f.drafts[0]
+    if q.mode != .Single || q.choices.is_empty() || d.buffer.is_some() || d.answer.is_some() ||
+            d.note_buffer.is_some() || !d.note.is_empty() { return full }
+    let confirm = question_key(keys, "tui.select.confirm", "Enter")
+    let cancel = question_key(keys, "tui.select.cancel", "Esc")
+    let controls = std.num.max(38, pi.tui.width(" $confirm sends #1   $cancel cancel   ? more"))
+    if controls > width || controls > 50 { return full }
+    let label: u64 = 0
+    let description: u64 = 0
+    let preview: u64 = 0
+    for item in q.choices {
+        if item.label.contains("\n") || item.description.contains("\n") || item.preview.contains("\n") { return full }
+        label = std.num.max(label, pi.tui.width(pi.tui.plain(item.label)))
+        description = std.num.max(description, pi.tui.width(pi.tui.plain(item.description)))
+        preview = std.num.max(preview, pi.tui.width(pi.tui.plain(item.preview)))
+    }
+    if preview + 16 > width { return full }
+    if width < 52 { return ChoiceLayout { width, controls, simple: true } }
+    // The left gutter, numerical marker and inter-column gap use eight cells.
+    let column = label + 8
+    let natural = std.num.max(controls, std.num.max(column + description, preview + 19))
+    natural = std.num.max(natural, pi.tui.width(pi.tui.plain(q.prompt)) + 3)
+    let title = pi.tui.line(q.title)
+    natural = std.num.max(natural, pi.tui.width(title) + 16)
+    if !f.request.asked_by.is_empty() {
+        natural = std.num.max(natural, pi.tui.width(" ? $title · ${pi.tui.line(f.request.asked_by)} asks  15 queued "))
+    }
+    if natural > width || q.prompt.contains("\n") { return full }
+    ChoiceLayout { width: natural, controls, detail_column: column, simple: true }
+}
+
 priv struct Lines {
     rows: Vec<str> = [],
     width: u64,
+    detail_column: u64 = 0,
+    controls: u64 = 0,
     focus: u64 = 0,
     focus_end: u64 = 0,
     x: u64 = 0,
@@ -18,7 +68,8 @@ priv struct Lines {
     preview_end: u64 = 0,
 }
 
-priv fn Lines.add(mut lines: Lines, theme: pi.tui.Theme, role: str, text: str, indent: u64 = 0, hanging: u64 = 0, marker: str = "") {
+priv fn Lines.add(mut lines: Lines, theme: pi.tui.Theme, role: str, text: str, indent: u64 = 0, hanging: u64 = 0,
+                  marker: str = "", balance: bool = false) {
     let gutter = pi.tui.width(pi.tui.plain(marker))
     let marked = gutter > 0 && gutter < lines.width
     let first = if marked { gutter } else { std.num.min(indent, lines.width - 1) }
@@ -26,7 +77,16 @@ priv fn Lines.add(mut lines: Lines, theme: pi.tui.Theme, role: str, text: str, i
     let hang = std.num.min(hanging, room - std.num.min(8, room))
     let prefix = if marked { marker.clone() } else { std.text.repeat(" ", first) }
     let body = pi.tui.plain(text)
-    for span in move pi.tui.wrap_ranges(body, room - hang) {
+    let spans = pi.tui.wrap_ranges(body, room - hang)
+    // A short description can leave one word stranded. Move the break to
+    // a space near the middle only if neither line needs another row.
+    if balance && spans.len() == 2 && !body.contains("\n") &&
+            pi.tui.width(body[spans[1].start..]) * 3 < room {
+        let middle = (pi.tui.width(body) + 1) / 2 + room / 8
+        let pair = pi.tui.wrap_ranges(body, middle)
+        if pair.len() == 2 && pair[0].end > 0 && body.byte(pair[0].end - 1) == ' ' { spans = move pair }
+    }
+    for span in move spans {
         let content = pi.tui.clip(body[span.start..span.end].trim_end(), room - hang, "")
         lines.rows.push("$prefix${theme.paint(role, content)}")
         if span.start == 0 && (hang != 0 || marked) { prefix = std.text.repeat(" ", first + hang) }
@@ -57,22 +117,21 @@ priv fn Lines.tabs(mut l: Lines, theme: pi.tui.Theme, f: Form) -> bool {
 /// Fit the title and any queue count into the divider. Arriving questions
 /// must never push the prompt, its click targets or the editor down a row.
 priv fn Lines.divider(mut l: Lines, theme: pi.tui.Theme, title: str, queued: u64, asker: str = "",
-                      help: bool = false, focus: str = "") {
+                      help: bool = false, simple: bool = false) {
     let tail = if queued > 0 && l.width >= 22 { " $queued queued " } else { "" }
     let cells = l.width - pi.tui.width(tail)
     let row = pi.tui.Rich.new()
     if !title.is_empty() {
         let label = pi.tui.end_elide(title, cells - 4)
-        row.add(" ? $label ", "warning", pi.tui.BOLD)
+        if simple {
+            row.add(" ? ", "warning", pi.tui.BOLD)
+            row.add("$label ", "muted")
+        } else { row.add(" ? $label ", "warning", pi.tui.BOLD) }
         if !asker.is_empty() { row.add("· $asker ", "muted") }
     }
     let space = cells - pi.tui.width(row.text)
-    let context = if queued > 0 { "" }
-        else if help && space >= 13 { " Shortcuts" }
-        else if !focus.is_empty() && pi.tui.width(focus) + 2 <= space { " $focus" }
-        else if !focus.is_empty() && space >= 14 { " tap to focus" }
-        else { "" }
-    row.add(std.text.repeat("─", space - pi.tui.width(context)), "borderMuted")
+    let context = if help && queued == 0 && space >= 13 { " Shortcuts" } else { "" }
+    if !simple || queued > 0 || help { row.add(std.text.repeat("─", space - pi.tui.width(context)), "borderMuted") }
     row.add(context, "muted")
     row.add(tail, "muted")
     l.rows.push(row.clipped(theme, l.width))
@@ -80,7 +139,7 @@ priv fn Lines.divider(mut l: Lines, theme: pi.tui.Theme, title: str, queued: u64
 
 /// Keep the current title and progress visible when the choices scroll.
 /// On small screens a single line replaces wrapping tabs.
-priv fn Lines.heading(mut l: Lines, theme: pi.tui.Theme, f: Form, height: u64, rule: str, focus: str = "") {
+priv fn Lines.heading(mut l: Lines, theme: pi.tui.Theme, f: Form, height: u64, rule: str, simple: bool = false) {
     if height < 4 || l.width < 4 { return }
     let count = f.drafts.len()
     let compact = count == 1 && l.width >= 14
@@ -92,7 +151,7 @@ priv fn Lines.heading(mut l: Lines, theme: pi.tui.Theme, f: Form, height: u64, r
         // Reserve a two-digit backlog even before the next request arrives.
         let shared = !title.is_empty() && !asker.is_empty() && pi.tui.width(" ? $title · $asker  15 queued ") <= l.width
         l.divider(theme, title, f.queued, if shared { asker } else { "" },
-                  f.help && !f.request.questions[0].choices.is_empty(), focus)
+                  f.help && !f.request.questions[0].choices.is_empty(), simple)
         if shared { return }
     } else if height >= 10 {
         if f.queued > 0 { l.divider(theme, "", f.queued) }
@@ -201,6 +260,9 @@ priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, 
                       height: u64, room: u64, short: bool, focused_only: bool, split: bool = false,
                       action_room: u64 = 0) {
     l.add(theme, "text", q.prompt, if single && l.width >= 14 { 3 } else { 1 })
+    if l.controls > 0 {
+        for row in mut l.rows { row = "${pi.tui.BOLD}$row\x1b[22m" }
+    }
     if height >= 12 { l.rows.push("") }
     // The arrow is focus. A single choice takes effect on confirmation,
     // so a checkmark only appears after a choice has actually been saved.
@@ -215,12 +277,17 @@ priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, 
         l.option(theme, active, item.label, marker, if checked { "success" } else { "text" })
         if focused_only && !active { continue }
         let indent = if multiple && l.width < 42 { 6 } else { 2 + pi.tui.width(marker) }
-        l.add(theme, "muted", item.description, indent)
+        if l.detail_column > 0 && !item.description.is_empty() {
+            let row = l.targets[i].0
+            let gap = std.text.repeat(" ", l.detail_column - pi.tui.width(pi.tui.plain(l.rows[row])))
+            l.rows[row].push("$gap${theme.paint("muted", pi.tui.plain(item.description))}")
+        } else { l.add(theme, "muted", item.description, indent, 0, "", l.controls > 0) }
         l.targets[i] = (l.targets[i].0, l.rows.len())
         if active { l.focus_end = l.rows.len() }
     }
     if short && l.width >= 32 && height >= 12 && q.choices.any({ c => !c.preview.is_empty() }) &&
-            q.choices.all({ c => !c.preview.contains("\n") && pi.tui.width(c.preview) + 16 <= l.width }) {
+            q.choices.all({ c => !c.preview.contains("\n") && pi.tui.width(pi.tui.plain(c.preview)) + 16 <= l.width }) {
+        if l.detail_column > 0 && l.rows.len() + 6 <= room { l.rows.push("") }
         if d.cursor < q.choices.len() { l.preview_choice(theme, q.choices[d.cursor], d.cursor + 1) }
         else { l.rows.push(""); l.inline_preview = true }
     }
@@ -242,12 +309,13 @@ priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, 
         // then use those two lines without moving a single answer or button.
         let grouped = action_room >= l.rows.len() + 4 && (room > 0 || l.inline_preview) &&
             pi.tui.width("  ✎  $label   n Note   b later ") <= l.width
-        if split || grouped && l.inline_preview { l.rows.push("") }
+        if split || grouped && l.inline_preview && room == 0 { l.rows.push("") }
         l.option(theme, d.cursor == q.choices.len(), label, "✎  ", "muted")
         let row = l.rows.len() - 1
         let end = pi.tui.width(pi.tui.plain(l.rows[row]))
         let key = if grouped { "n" } else { "[n]" }
-        let right = l.width - pi.tui.width(if grouped { "   b later " } else { " " })
+        let edge = if grouped && l.controls > 0 { l.controls } else { l.width }
+        let right = edge - pi.tui.width(if grouped { "   b later " } else { " " })
         let note = right - pi.tui.width("$key $note_action")
         let later: Option<u64> = if grouped { .Some(right + 3) } else { .None }
         l.paired_note = .Some(AnswerActions { custom_end: end, note_left: note, note_right: right, later })
@@ -308,19 +376,21 @@ priv fn pane(theme: pi.tui.Theme, q: Question, cursor: u64, width: u64, compact:
     rows
 }
 
-priv fn Lines.question(mut lines: Lines, theme: pi.tui.Theme, f: Form, height: u64, room: u64, group: bool) {
+priv fn Lines.question(mut lines: Lines, theme: pi.tui.Theme, f: Form, height: u64, room: u64, group: bool,
+                       layout: ChoiceLayout) {
     let q = f.request.questions[f.current]
     let d = f.drafts[f.current]
     let preview = q.choices.any { c => !c.preview.is_empty() }
-    let split = preview && lines.width >= 92
-    let left = Lines { width: if split { lines.width * 48 / 100 } else { lines.width } }
-    let short = f.short_choice(.{ columns: lines.width, rows: height })
+    let split = !layout.simple && preview && lines.width >= 92
+    let left = Lines { width: if split { lines.width * 48 / 100 } else { lines.width },
+        detail_column: layout.detail_column, controls: if layout.simple { layout.controls } else { 0 } }
+    let short = layout.simple || f.short_choice(.{ columns: lines.width, rows: height })
     // Measure the complete comparison first. Keep every option and its
     // target in place while navigating whenever the descriptions fit.
-    let spacing = if preview { 0 } else { room }
+    let spacing = if preview && layout.detail_column == 0 { 0 } else { room }
     left.choices(theme, q, d, f.drafts.len() == 1, height, spacing, short, false, split,
                  if group { room } else { 0 })
-    if short && lines.width >= 32 && height >= 12 && !f.help && left.rows.len() > room {
+    if short && layout.detail_column == 0 && lines.width >= 32 && height >= 12 && !f.help && left.rows.len() > room {
         left = Lines { width: lines.width }
         left.choices(theme, q, d, true, height, spacing, short, true)
     }
@@ -432,12 +502,13 @@ priv fn Form.note_offscreen(f: Form, lines: Lines) -> bool {
 /// hints remain visible while the user inspects a long prompt or review.
 pub fn Form.frame(mut f: Form, theme: pi.tui.Theme, size: pi.tui.Size, hardware: bool, keys: pi.tui.Bindings,
                   closing_rule: ClosingRule = .Plain, screen: pi.Screen = .Fullscreen) -> pi.tui.Frame {
-    let width = std.num.max(1, size.columns)
+    let layout = f.choice_layout(size, keys, screen)
+    let width = layout.width
     let height = std.num.max(1, size.rows)
     let lines = Lines { width, target_width: width }
     let editing = f.edit != .None
     f.editor_width = std.num.max(2, width) - 1
-    let hints = help_rows(mut f, theme, width, keys, screen == .Fullscreen)
+    let hints = help_rows(mut f, theme, layout.controls, keys, screen == .Fullscreen)
     if hints.len() >= height || !f.help && hints.len() > std.num.max(1, height / 3) {
         hints = if height > 1 { help_rows(mut f, theme, width, keys, false, true) } else { f.controls.clear(); [] }
     }
@@ -445,31 +516,25 @@ pub fn Form.frame(mut f: Form, theme: pi.tui.Theme, size: pi.tui.Size, hardware:
     if !f.error.is_empty() { feedback.add(theme, "warning", pi.tui.line(f.error), 1) }
     let count = std.num.min(feedback.rows.len(), height - hints.len() - 1)
     let rule = theme.paint("borderMuted", std.text.repeat("─", width))
-    let phone = screen == .Fullscreen && f.short_choice(size) && hints.len() == 2 &&
+    let paired = screen == .Fullscreen && (layout.simple || f.short_choice(size)) && hints.len() == 2 &&
         f.controls.any({ c => c.row == 0 && c.action == .Later })
     let heading = Lines { width }
-    heading.heading(theme, f, height - hints.len() - count, rule)
+    heading.heading(theme, f, height - hints.len() - count, rule, layout.simple)
     f.header = heading.rows.len()
     let remaining = height - hints.len() - count - f.header
     if editing { lines.input_rows(theme, f, height, hardware) }
     else if f.current == f.drafts.len() { lines.review(theme, f) }
-    else { lines.question(theme, f, height, remaining, phone && count == 0) }
+    else { lines.question(theme, f, height, remaining, paired && count == 0, layout) }
     let later: Option<u64> = if lines.paired_note is .Some(actions) { actions.later } else { .None }
     if later.is_some() {
-        let numbers = choice_keys(keys, f.request.questions[0].choices.len())
-        let focus = if numbers.is_empty() { "tap to focus" } else { "$numbers or tap to focus" }
         if f.help {
+            let numbers = choice_keys(keys, f.request.questions[0].choices.len())
+            let focus = if numbers.is_empty() { "tap to focus" } else { "$numbers or tap to focus" }
             let row = lines.targets[lines.targets.len() - 1].0
-            lines.rows[row - 1] = movement_row(theme, focus, width)
+            lines.rows[row - 1] = movement_row(theme, focus, layout.controls)
             let resume = if f.queued > 0 { "Resume from the /activity queue" } else { "/ask-user resumes this question" }
             hints[0] = "  ${theme.paint("muted", resume)}"
-        } else {
-            // The divider can give up its hint to an incoming queue count.
-            // A long title, asker or prompt never has to give up its space.
-            heading.rows.clear()
-            heading.heading(theme, f, height - hints.len() - count, rule, focus)
-            hints[0] = ""
-        }
+        } else { hints[0] = "" }
     }
     let status = lines.rows.len() > remaining && remaining > (if editing { 4 } else { 1 })
     f.height = std.num.min(lines.rows.len(), remaining - (if status { 1 } else { 0 }))
@@ -502,7 +567,7 @@ pub fn Form.frame(mut f: Form, theme: pi.tui.Theme, size: pi.tui.Size, hardware:
     if later.is_none() && !expanded && remaining > lines.rows.len() + 1 {
         // Reuse the existing gap. On a short phone form the first guide
         // line belongs with Custom answer and Note, above confirmation.
-        if phone && lines.paired_note.is_some() {
+        if paired && lines.paired_note.is_some() {
             hints.insert(1, "") ?? ()
             for control in mut f.controls { if control.row == 1 { control.row += 1 } }
         } else { frame.rows.push("") }

@@ -807,7 +807,8 @@ priv fn Menu.dock_detail(menu: Menu, cells: u64, height: u64, facts: u64) -> boo
 
 /// The reference and action menus keep their initial viewport through
 /// filtering. Other pickers may return space to the transcript in steps.
-priv fn Menu.list_capacity(menu: Menu, cells: u64, height: u64, descriptions: bool, compact_frame: bool) -> u64 {
+priv fn Menu.list_capacity(menu: Menu, cells: u64, height: u64, descriptions: bool, compact_frame: bool,
+                           standalone: bool) -> u64 {
     let n = menu.visible.len()
     if descriptions {
         if compact_frame && n <= 1 { return if n == 0 { 1 } else { 3 } }
@@ -816,7 +817,7 @@ priv fn Menu.list_capacity(menu: Menu, cells: u64, height: u64, descriptions: bo
     let limit = menu.max_rows
     if compact_frame && menu.local_actions { return std.num.min(limit, std.num.max(2, menu.choices.len())) }
     if menu.local_actions { limit = std.num.min(limit, std.num.max(3, menu.choices.len())) }
-    else if menu.quick_count.is_some() { limit = std.num.min(limit, 17) }
+    else if menu.quick_count.is_some() { limit = std.num.min(limit, if standalone { 12 } else { 17 }) }
     else if compact_frame {
         // Grow by one row at a time above the common 24-line screen,
         // instead of switching the frame and list size at the same time.
@@ -838,7 +839,7 @@ priv fn Menu.list_capacity(menu: Menu, cells: u64, height: u64, descriptions: bo
         }
         limit = std.num.min(limit, std.num.max(1, total))
     }
-    if !menu.searchable || menu.query.text.is_empty() || menu.local_actions ||
+    if standalone || !menu.searchable || menu.query.text.is_empty() || menu.local_actions ||
         menu.groups == .Headings && (menu.palette || menu.key_guide) { return limit }
     let step: u64 = if cells < 57 && n <= 2 && menu.quick_count.is_some() { 2 }
         else if n <= 3 { 3 } else if n <= 7 { 7 } else if n <= 11 { 11 } else { limit }
@@ -856,13 +857,11 @@ priv fn Menu.separate_action(mut menu: Menu, mut rows: Vec<str>) {
 /// Use only existing public descriptions. Keep path views, warnings
 /// and long labels in their regular layout rather than clipping them.
 priv fn Menu.can_compare(menu: Menu, cells: u64) -> bool {
-    if cells < 76 || menu.visible.is_empty() || !menu.feedback.is_empty() ||
-        menu.show_aside || menu.settings || menu.clear_query { return false }
+    if cells < 76 || menu.show_aside || menu.settings || menu.clear_query { return false }
     if menu.scope_prompt() {
         // The full scope warning already sits under the target path.
         return menu.choices.all({ item => item.help.is_empty() && !item.detail.is_empty() && width(item.detail) + 2 <= cells })
     }
-    if !menu.status.is_empty() { return false }
     if menu.session_order.is_some() {
         return menu.choices.all({ item => !item.help.is_empty() && item.compact_detail == item.help &&
             width(item.help) + width(item.indent) + 2 <= cells })
@@ -979,11 +978,11 @@ pub fn Menu.fits_section_hint(menu: Menu, index: u64, cells: u64) -> bool {
     width(controls.text()) + 2 <= cells && width(line(menu.group_at(index))) + width("$key section") + 7 <= cells
 }
 
-/// Keep the first few direct actions visible. Grow only when there is
-/// also room above the menu for the question and a substantial reply.
+/// Leave the conversation above the actions. A full desktop still has
+/// room for Find in chat after the reply, files and current tool.
 pub fn chat_action_rows(columns: u64, height: u64) -> u64 {
-    let count = if columns < 59 || height < 22 { 4u64 } else { 6u64 }
-    if height > 24 { std.num.max(count, height - 20) } else { count }
+    let count: u64 = if columns < 59 || height < 22 { 4 } else if height < 26 { 5 } else { 6 }
+    if height >= 30 { count + 1 } else { count }
 }
 
 /// With a conversation open, one section at a time leaves room for the
@@ -1102,9 +1101,18 @@ priv fn Menu.decision_width(menu: Menu, limit: u64) -> u64 {
     std.num.min(limit, span + span % 2)
 }
 
-/// Opening another picker in a blank workspace keeps the same frame,
-/// search row and action baseline. Leave a live footer preview attached.
-/// A conversation or a short split still uses just the space it needs.
+/// Single-column pickers use the width of their content and gutters.
+/// Keep room for a second column when it carries help or a warning.
+priv fn Menu.popup_width(menu: Menu, available: u64) -> u64 {
+    let limit = std.num.min(96, available)
+    if !menu.searchable { return menu.decision_width(limit) }
+    let columns: u64 = if menu.has_aside() { 92 } else if menu.palette { 86 }
+        else if menu.settings && !menu.model_picker { 66 } else { 78 }
+    std.num.min(limit, columns)
+}
+
+/// Center the finished frame in an empty workspace. A live footer
+/// preview stays attached, and a conversation keeps its own layout.
 pub fn Menu.present(mut menu: Menu, theme: Theme, area: Size, standalone: bool, preview_rows: u64 = 0) -> Vec<str> {
     let preview = preview_rows > 0
     let size = Size { columns: area.columns, rows: area.rows - std.num.min(area.rows, preview_rows) }
@@ -1112,8 +1120,7 @@ pub fn Menu.present(mut menu: Menu, theme: Theme, area: Size, standalone: bool, 
     let fixed = size.columns >= 34 && size.rows >= 20 && !menu.title.is_empty()
     if !fixed && (!menu.searchable || preview) { return menu.rows(theme, size) }
     let centered = fixed && size.columns >= 84
-    let width = if centered { std.num.min(96, size.columns - 8) } else { size.columns }
-    if centered && !menu.searchable { width = menu.decision_width(width) }
+    let width = if centered { menu.popup_width(size.columns - 8) } else { size.columns }
     let padded = centered && size.rows >= 24
     let height = if padded { size.rows - 1 } else { size.rows }
     let goal: u64 = if fixed { std.num.min(height - if preview { 1 } else { 3 }, 26) } else { 0 }
@@ -1151,9 +1158,7 @@ pub fn Menu.present(mut menu: Menu, theme: Theme, area: Size, standalone: bool, 
     if !preview && fixed {
         // The desktop frame has its own bottom inset. On a phone leave
         // the odd row outside the sheet, above the workspace footer.
-        let floor = if centered && !menu.searchable { rows.len() }
-            else { goal + if padded { 1u64 } else { 0u64 } }
-        let spare = size.rows - std.num.min(size.rows, std.num.max(rows.len(), floor))
+        let spare = size.rows - std.num.min(size.rows, rows.len())
         let bottom = if centered { spare / 2 } else { (spare + 1) / 2 }
         for _ in 0..bottom { rows.push("") }
     } else if !preview { menu.balance(size, mut rows) }
@@ -1284,7 +1289,7 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size, padded: bool = false,
     // explanatory lines alongside it. These extra rows are never targets.
     let desired = if chat { std.num.min(menu.max_rows, chat_action_rows(width, height)) }
         else if short_catalog { std.num.min(menu.max_rows, std.num.max(3, menu.choices.len() + 1)) }
-        else { std.num.max(if beside { 3u64 } else { 1u64 }, menu.list_capacity(cells, height, descriptions, compact_frame)) }
+        else { std.num.max(if beside { 3u64 } else { 1u64 }, menu.list_capacity(cells, height, descriptions, compact_frame, goal > 0)) }
     // The search spacer replaces the section heading, including for
     // the empty state. It is never counted as a selectable result.
     if catalog && filtered && desired > 1 { desired -= 1 }
@@ -1310,7 +1315,28 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size, padded: bool = false,
         !menu.choices[menu.visible[n - 1]].verb.is_empty() && menu.choices[menu.visible[n - 2]].verb.is_empty() { 1 } else { 0 }
     // Never trade the scope or choices of a confirmation for alignment.
     let natural = std.num.min(ceiling, base + bar + desired + extra)
-    let sheet = if goal == 0 { natural } else if !menu.searchable { std.num.max(goal, natural) } else { goal }
+    let sheet = natural
+    let total = menu.choices.len()
+    let summaries = false
+    if goal > 0 && menu.searchable {
+        // Use the original catalog, including an optional final action.
+        // The same space belongs to the search and controls with zero
+        // matches or a long query. Help can borrow list rows as before.
+        let controls: u64 = if menu.palette || menu.key_guide { 1 } else { 2 }
+        let tail: u64 = if menu.model_picker && total >= 2 && total <= desired &&
+            !menu.choices[total - 1].verb.is_empty() && menu.choices[total - 2].verb.is_empty() { 1 } else { 0 }
+        sheet = std.num.min(goal, base + desired + controls + tail)
+        // A comparison replaces the shared detail block with one line
+        // per choice and a gap between pairs. Keep the allocation when
+        // a receipt temporarily replaces the comparison.
+        if menu.groups == .None && total > 1 && total <= 6 && total <= desired && menu.can_compare(cells) {
+            let paired = base - facts - after + controls + 2 * total + total - 1
+            if paired <= goal {
+                sheet = paired
+                summaries = menu.feedback.is_empty() && menu.status.is_empty() && hints <= controls
+            }
+        }
+    } else if goal > 0 { sheet = std.num.max(goal, natural) }
     // A scrolling settings sheet can spend a list row on separation.
     // Short forms need their last action, so reuse their search spacer.
     let separate = docked && spacer && menu.quick_count.is_some() && sheet >= base + hints + 2
@@ -1326,20 +1352,15 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size, padded: bool = false,
         for _ in rows.len()..start + facts { rows.push("") }
         if spacer { rows.push("") }
     }
-    // Keep short standalone forms together, distributing their spare
-    // space between the field, choices and controls. Base the rhythm on
-    // the original list, so typing a filter doesn't recenter each result.
-    let total = menu.choices.len()
-    let loose = false
-    let summaries = false
-    if goal > 0 && !menu.palette && !menu.key_guide && menu.quick_count.is_none() &&
-        menu.sample.is_none() && total <= 12 && total > 0 {
-        let controls = if menu.searchable { std.num.max(hints, 3) } else { hints }
-        let need = reserved - hints + controls + std.num.max(desired, total)
+    // Only decisions need space between individual one-line choices.
+    // Keep the scope, movement cue and consequences together.
+    let loose = summaries
+    if goal > 0 && !menu.searchable && total <= 12 && total > 0 {
+        let need = reserved + std.num.max(desired, total)
         let spare = sheet - std.num.min(sheet, need)
         loose = menu.groups == .None && total > 1 && total <= 6 && spare >= total - 1
         let gaps: u64 = if loose { total - 1 } else { 0 }
-        summaries = loose && spare >= gaps + total && menu.can_compare(cells)
+        summaries = loose && spare >= gaps + total && menu.feedback.is_empty() && menu.can_compare(cells)
         if summaries { gaps += total - facts - after }
         let scope = menu.scope_prompt()
         // For a centered decision keep one blank before movement and
@@ -2007,10 +2028,60 @@ test "short workspace lists compare existing metadata and hit the corresponding 
             assert menu.hit(y - 1) == .Some(i) && menu.hit(y) == .Some(i) && menu.hit(y + 1).is_none()
             if session { assert !plain(rows[y - 1]).contains(menu.choices[i].detail) }
         }
-        assert menu.hover(menu.continuations[2], 9) && menu.selected == 2
+        assert menu.hover(menu.continuations[2], menu.list_left + 3) && menu.selected == 2
         let compact = menu.present(theme, size, false)
         assert compact.len() < rows.len() && menu.continuations.is_empty() && menu.headers.is_empty()
         assert compact.any { row => plain(row).contains(menu.choices[2].help) }
+    }
+}
+
+test "standalone model results keep their frame, field and exit through filtering and clearing" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load()
+    let menu = Menu.new([model_choice(pi.ai.Model {
+        id: "model-$i", name: "Model $i", provider: "lab", api: "openai-completions",
+        base_url: "", input: ["text"], reasoning: true,
+    }, .Selector) for i in 0..4], "Models · /login to add providers")
+    menu.model_picker = true
+    menu.instructions = [("tui.select.confirm", "use now"), ("app.models.save", "set default"), ("tui.select.cancel", "back")]
+    menu.shortcuts = [("app.models.save", .Save)]
+    for columns in [38u64, 80, 104] {
+        let area = Size { columns, rows: if columns == 38 { 23 } else { 27 } }
+        menu.restore("", "lab/model-0")
+        pi.menu_controls(mut menu, keys, columns)
+        let initial = menu.present(theme, area, true)
+        let field = menu.query_field ?? fail pi.problem("missing model search")
+        let first = menu.list_top
+        let action = initial.find_index { row => plain(row).contains("Enter use now") } ?? fail pi.problem("missing model action")
+        let frame = action + if columns == 104 { 3u64 } else { 2u64 }
+        let above = area.rows - initial.len()
+        let below = initial.len() - frame
+        assert above >= 3 && above <= below + 1 && below <= above + 1
+        assert first == field.row + 2 && menu.hit(first) == .Some(0)
+        assert initial.any { row => plain(row).contains("Ctrl+S set default") }
+        if columns == 38 {
+            assert frame <= 14 && menu.hit(first + 3) == .Some(3) && menu.headers.is_empty()
+        } else {
+            assert frame <= 20 && menu.continuations.len() == 4
+            assert menu.hit(first + 1) == .Some(0) && menu.hit(first + 2).is_none()
+        }
+        let controls = [(t.row, t.left, t.end, t.tap) for t in menu.targets if t.tap is .Back | .More]
+        assert controls.len() == 2
+        for term in ["model 2", "zzzzzz", ""] {
+            menu.restore(term, "")
+            pi.menu_controls(mut menu, keys, columns)
+            let rows = menu.present(theme, area, true)
+            assert rows.len() == initial.len() && menu.list_top == first
+            assert menu.query_at(field.row, field.left) && !menu.query_at(field.row, field.left - 1)
+            assert controls == [(t.row, t.left, t.end, t.tap) for t in menu.targets if t.tap is .Back | .More]
+            if term == "zzzzzz" {
+                assert plain(rows[first]).contains("No matching models") && menu.hit(first).is_none()
+            } else {
+                assert plain(rows[action]).contains("Enter use now") && menu.hit(first) == .Some(0)
+                if !term.is_empty() { assert menu.visible == [2u64] && plain(rows[first]).contains("model-2 via lab") }
+                assert rows.any { row => plain(row).contains("128k context · reasoning") }
+            }
+        }
     }
 }
 
@@ -2041,12 +2112,16 @@ test "workspace sheets align actions to their own frame without hiding a confirm
             assert width(label[..at]) == if columns == 38 { 1 } else { menu.list_left + 3 }
             assert menu.hit(y).is_none() && rows.len() + preview <= area.rows
             if preview > 0 { assert y + 2 == rows.len() }
-            else if columns == 104 && !menu.searchable {
-                let frame = y + 3
-                assert menu.list_left > 4 && rows.len() == frame + (area.rows - frame) / 2
+            else {
+                let frame = y + if columns == 104 { 3u64 } else { 2u64 }
+                let spare = area.rows - frame
+                assert rows.len() == frame + if columns == 104 { spare / 2 } else { (spare + 1) / 2 }
+                if menu.searchable { assert frame <= 14 }
             }
-            else { assert rows.len() == y + 4 }
-            if columns == 104 && menu.searchable { assert menu.list_left == 4 }
+            if columns == 104 {
+                assert menu.list_left > 4
+                if menu.searchable { assert menu.list_left == (columns - if menu.model_picker { 78 } else { 66 }) / 2 }
+            }
             if !menu.searchable {
                 assert rows.any { row => plain(row).contains("/work/project") }
                 assert rows.any { row => plain(row).contains(menu.status) }

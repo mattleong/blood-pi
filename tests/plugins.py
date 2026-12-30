@@ -508,9 +508,11 @@ printf '%s\\n' '{"number":42,"url":"https://example.org/demo/42"}'
             path = self.agent / "extensions" / "pi-background-task.json"
             self.assertEqual(json.loads(path.read_text())["maxRunning"], 4)
             tty.send("\x1b")
-            tty.wait("Every project")
+            tty.wait_frame("Every project")
             tty.send("\x1b")
-            # The previous reply can remain visible behind this short menu.
+            # The short scope menu can leave both the previous reply and a
+            # caret near the editor. Wait for the menu itself to close.
+            tty.until(lambda: "Every project" not in tty.painted_rows(), "scope menu dismissed")
             tty.wait_editor()
             tty.send("/reload\r")
             tty.wait("Reloaded")

@@ -215,7 +215,7 @@ class AgentBubbles(Tree):
             self.assertNotIn(b"Waiting for input", screen)
             tty.send(click(7, row_of(tty, "+O Resume")))
             tty.wait("? Refresh · Scout asks")
-            tty.wait("Preview only · Main")
+            tty.wait("#1 Preview only  Main branch")
             tty.wait("Draft held")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
             self.assertNotIn(b"to resume", screen)

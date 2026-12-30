@@ -9,7 +9,7 @@ import terminal
 class Trust(Harness):
     terminal = terminal.TerminalTests.terminal
     prompt = "Trust project folder?"
-    editor = "/ commands"
+    editor = "/hotkeys"
 
     def wait_explanation(self, tty, explanation):
         # A wrapped line can be unchanged between two choices. Read the

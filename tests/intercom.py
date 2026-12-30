@@ -210,7 +210,8 @@ class Intercom(Native):
         import subprocess
         from cli import Rpc
 
-        source = Path(__file__).resolve().parents[2] / "cosmic-pi/packages/pi-intercom/index.ts"
+        checkout = Path(os.environ.get("PI_COSMIC_REFERENCE_DIR", Path(__file__).resolve().parents[2] / "cosmic-pi"))
+        source = checkout / "packages/pi-intercom/index.ts"
         self.assertTrue(source.is_file())
         cmd = [os.environ["PI_REFERENCE_BINARY"], *self.base_args, "--mode", "rpc", "-e", str(source)]
         with subprocess.Popen(cmd, env=self.env, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,

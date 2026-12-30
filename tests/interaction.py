@@ -324,6 +324,9 @@ class Interaction(Harness):
                     self.assertEqual(self.content(-1)[0]["text"], "A\u754cBC")
 
     def test_hover_uses_painted_footer_and_cancels_on_typing(self):
+        folder = self.agent / "extensions"
+        folder.mkdir(exist_ok=True)
+        (folder / "pi-cosmic-ui.json").write_text(json.dumps({"footer": {"density": "comfortable"}}))
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             row = row_of(tty, "demo-alpha")
             tty.send(hover(5, row))
@@ -343,6 +346,22 @@ class Interaction(Harness):
             tty.wait(f"\x1b[{tokens - 1};1H\x1b[2K")
             self.assertNotIn(b"Session usage", tty.log[tty.start:])
         self.assertEqual(self.content()[0]["text"], "hello")
+
+    def test_automatic_usage_shares_the_context_hover_without_an_extra_counter(self):
+        for columns, rows, label in ((38, 24, "ctx "), (104, 28, "Context ")):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
+                tty.send("hello\r")
+                tty.wait_frame("Done ✓")
+                tty.wait_draft("")
+                self.assertNotIn("100 in", tty.painted_rows())
+                tty.send(hover(*label_cell(tty, label, history=True)))
+                tty.wait("Context window")
+                tty.wait("100 in · 9 out")
+                tty.wait("Last turn")
+                tty.send("still typing")
+                tty.wait_draft("still typing")
+                self.assertNotIn("Context window", tty.painted_rows())
+                tty.send("\x15")
 
     def test_file_preview_redacts_and_rejects_outside_links(self):
         source = self.cwd / "sample.ts"
@@ -769,7 +788,7 @@ class Interaction(Harness):
                 self.assertNotIn("compaction", json.loads((self.agent / "settings.json").read_text()))
         self.assertFalse(self.requests)
 
-    def test_empty_workspace_shares_the_action_origin_across_settings_and_model_sheets(self):
+    def test_empty_workspace_keeps_actions_stable_within_each_content_sized_sheet(self):
         self.settings({"quietStartup": True})
         for columns, rows in ((38, 24), (104, 28)):
             with self.subTest(columns=columns), self.terminal(
@@ -779,7 +798,10 @@ class Interaction(Harness):
                 tty.wait_frame("› Auto-compact")
                 origin = label_cell(tty, "Enter turn", history=True)
                 query = label_cell(tty, "/ search", history=True)
-                self.assertEqual(origin, (2 if columns == 38 else 8, rows - 4))
+                inset = 0 if columns == 38 else 2
+                self.assertEqual(origin[0], query[0] + inset)
+                self.assertLess(query[1], origin[1])
+                self.assertLess(origin[1], rows)
                 tty.send("/image protocol")
                 tty.wait_frame("/ image protocol")
                 self.assertEqual(query, label_cell(tty, "/ image protocol", history=True))
@@ -790,11 +812,14 @@ class Interaction(Harness):
                 tty.wait_editor(rows)
                 tty.send("/model\r")
                 tty.wait_frame("Enter use now")
-                self.assertEqual(origin, label_cell(tty, "Enter use now", history=True))
-                self.assertEqual(query, label_cell(tty, "/ ▏", history=True))
+                model = label_cell(tty, "Enter use now", history=True)
+                search = label_cell(tty, "/ ▏", history=True)
+                self.assertLess(model[1] - search[1], origin[1] - query[1])
+                self.assertEqual(model[0], search[0] + inset)
                 tty.send(click(*label_cell(tty, "? more", history=True)))
                 tty.wait_frame("? less")
-                self.assertEqual(origin, label_cell(tty, "Enter use now", history=True))
+                self.assertEqual(model, label_cell(tty, "Enter use now", history=True))
+                self.assertEqual(search, label_cell(tty, "/ ▏", history=True))
                 tty.send(click(*label_cell(tty, "? less", history=True)))
                 tty.wait_frame("? more")
                 tty.send(click(*label_cell(tty, "Esc back", history=True)))
@@ -917,10 +942,11 @@ class Interaction(Harness):
     def test_welcome_routes_and_the_compact_guide_preserve_an_unsent_draft(self):
         for columns, rows in ((38, 24), (104, 28)):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
-                tty.wait_frame("Search all shortcuts")
-                actions = label_cell(tty, "Find actions", history=True)
-                shortcuts = label_cell(tty, "Search all shortcuts", history=True)
-                self.assertEqual(shortcuts, (actions[0], actions[1] + 1))
+                tty.wait_frame("/hotkeys")
+                actions = label_cell(tty, "Actions" if columns == 38 else "Find actions", history=True)
+                shortcuts = label_cell(tty, "Shortcuts" if columns == 38 else "Search all shortcuts", history=True)
+                self.assertEqual(shortcuts[1], actions[1])
+                self.assertGreater(shortcuts[0], actions[0])
                 tty.send("my drft\x1b[D\x1b[D")
                 tty.wait_frame("my drft")
                 tty.send(click(*shortcuts))
@@ -950,14 +976,14 @@ class Interaction(Harness):
 
     def test_welcome_targets_retire_after_the_first_turn(self):
         with self.terminal("--no-session", columns=38, rows=24) as tty:
-            tty.wait_frame("Search all shortcuts")
-            actions = label_cell(tty, "Find actions", history=True)
-            shortcuts = label_cell(tty, "Search all shortcuts", history=True)
+            tty.wait_frame("/hotkeys")
+            actions = label_cell(tty, "Actions", history=True)
+            shortcuts = label_cell(tty, "Shortcuts", history=True)
             tty.send("question\r")
             tty.wait("Done ✓")
             tty.send("kept")
-            tty.wait_frame("Esc browse")
-            self.assertNotIn("Search all shortcuts", tty.painted_rows())
+            tty.wait_draft("kept")
+            self.assertNotIn("/hotkeys", tty.painted_rows())
             tty.send(click(*shortcuts) + click(*actions) + " draft")
             tty.wait_frame("› kept draft")
             tty.send("\x03")
@@ -1204,7 +1230,7 @@ class Interaction(Harness):
                 tty.send("reply here\r")
                 tty.wait("Done ✓")
                 tty.send("draft")
-                tty.wait("Esc browse")
+                tty.wait_draft("draft")
                 tty.send("\x12")
                 opened = row_of(tty, "Command palette")
                 tty.wait_frame("Quick access")
@@ -1278,7 +1304,7 @@ class Interaction(Harness):
             tty.send("reply here\r")
             tty.wait("Done ✓")
             tty.send("saved draft")
-            tty.wait("Esc browse")
+            tty.wait_draft("saved draft")
             tty.send("\x12")
             x, y = label_cell(tty, "Ctrl+G → Quick access")
             tty.send(click(x + len("Ctrl+G → "), y))
