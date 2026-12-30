@@ -220,6 +220,8 @@ Pick `system`, `light`, `dark`, `blood`, `cosmic` or `minimal` in `/settings`. T
 
 Headings, tool actions and the current selection share the main accent. File paths, inline code, links, commands and measured values share a second color. Descriptions and hints use quieter text. The selection arrow and bold label work with `NO_COLOR` too.
 
+In the composer, the model uses the accent. The folder, provider, token counts, cost and context percentage use the value color. The context meter switches to the warning color at 75% and the error color at 90%.
+
 The system theme uses terminal palette and foreground/background reports. Terminals without color reports keep their own ANSI colors. For automatic switching use `bpi --use-theme light/dark` or set `"theme": "light/dark"` in `settings.json`. The first name is used on light backgrounds. Either name can be a custom theme. A reported background takes priority over a light/dark notification, then `COLORFGBG`.
 
 Save custom JSON files in `themes/` under the agent directory or in `.blood-pi/themes/` in a trusted project. Use `/reload` before selecting a new theme. A theme can override a subset of colors.
