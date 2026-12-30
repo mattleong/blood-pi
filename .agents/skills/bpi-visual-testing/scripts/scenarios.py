@@ -189,6 +189,8 @@ def agents(t):
     t.wait("◆ Main")
     t.wait("▾ Agents", absent=True)
     t.key("enter")
+    if t.cols in (38, 104):
+        t.wait("Ctrl+R menu" if t.cols == 38 else "Ctrl+R actions")
     t.snap("conversation", "Checking the refresh", pictures=None)
     t.send("Keep the retry guard.")
     t.wait("guard.")
@@ -303,9 +305,18 @@ def style(t):
 
 def decisions(t):
     send_line(t, "/trust")
-    t.snap("trust", "Trust parent folder")
+    t.wait("Trust parent folder")
+    t.snap("trust", "› Cancel")
+    t.send("j")
+    t.snap("project", "› Trust project folder")
     t.send("j")
     t.snap("parent", "› Trust parent folder")
+    t.key("enter")
+    t.wait("Trust parent and subfolders?")
+    t.snap("scope", "› Cancel")
+    t.key("escape")
+    t.wait("Trust parent folder")
+    t.wait("› Cancel")
     t.key("escape")
     t.wait("Trust parent folder", absent=True)
     send_line(t, "/resume")
@@ -448,6 +459,9 @@ def run_scenario(t, h):
         # Verify the actual cursor beside the second agent in that layout.
         t.snap("move", "›    Race review" if t.cols < 52 else "2/2", pictures=None)
         t.key("enter")
+        if t.cols == 38:
+            t.wait("Esc switcher")
+            t.wait("● Responding")
         t.snap("enter", "Reading concurrent", pictures=None)
         return
     if t.scenario == "handoff":

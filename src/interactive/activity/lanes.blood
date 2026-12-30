@@ -45,13 +45,25 @@ pub fn Assignment.matches(address: Assignment, item: Item) -> bool {
         address.epoch == item.assignment && address.owner == item.owner
 }
 
+@derive(Copy, Eq)
+pub enum LaneButton { Idle, Chat, Agents, Back, Next, Previous }
+
+@derive(Copy)
+priv struct ButtonSpan {
+    row: u64,
+    left: u64,
+    right: u64,
+    action: LaneButton,
+}
+
 /// The widget owns the snapshot. Keep only selected and painted addresses
 /// here so a new assignment can never inherit a previous click or Enter.
 pub struct Lanes {
     priv focus: Option<Assignment> = .None,
     priv toggle: Option<(u64, u64)> = .None,
     priv first: u64 = 0,
-    priv agents_at: Option<u64> = .None,
+    priv footer: Option<u64> = .None,
+    priv buttons: Vec<ButtonSpan> = [],
     priv targets: Vec<Assignment> = [],
     priv icons: Vec<(str, u64, u64)> = [],
     pub from_editor: bool = false,
@@ -105,7 +117,7 @@ pub fn Lanes.mark(mut lanes: Lanes, row: u64, x: u64 = 0) { lanes.toggle = .Some
 pub fn Lanes.clear_mark(mut lanes: Lanes) { lanes.toggle = .None }
 
 pub fn Lanes.control(lanes: Lanes, row: u64, x: u64) -> bool {
-    if lanes.expanded() && row == lanes.first { return true }
+    if lanes.expanded() && (row == lanes.first || lanes.footer == .Some(row)) { return true }
     let (line, column) = lanes.toggle ?? return false
     row == line && x >= column
 }
@@ -124,51 +136,156 @@ pub fn Lanes.focus_row(mut lanes: Lanes, row: u64) {
     }
 }
 
-pub fn Lanes.agents_hit(lanes: Lanes, row: u64, x: u64) -> bool {
-    row == lanes.first && lanes.agents_at is .Some(left) && x >= left && x < left + 8
+pub fn Lanes.button(lanes: Lanes, row: u64, x: u64) -> LaneButton {
+    if row != lanes.first && lanes.footer != .Some(row) { return .Back }
+    for button in lanes.buttons {
+        if button.row == row && x >= button.left && x < button.right { return button.action }
+    }
+    .Idle
 }
 
-priv fn Lanes.header(mut lanes: Lanes, theme: pi.tui.Theme, keys: pi.tui.Bindings, columns: u64, index: u64, total: u64) -> str {
+/// Add a whole chord and its verb, keeping its hit area in rendered cells.
+priv fn Lanes.paint_button(mut lanes: Lanes, theme: pi.tui.Theme, mut line: str, row: u64,
+                           x: u64, text: str, action: LaneButton) {
+    if text.is_empty() { return }
+    let width = pi.tui.width(text)
+    line.push(std.text.repeat(" ", remaining(x, pi.tui.width(pi.tui.plain(line)))))
+    line.push(theme.shortcuts(text, width))
+    if action != .Idle { lanes.buttons.push(.{ row, left: x, right: x + width, action }) }
+    else if text.starts_with("j/k") {
+        lanes.buttons.push(.{ row, left: x, right: x + 1, action: .Next })
+        lanes.buttons.push(.{ row, left: x + 2, right: x + 3, action: .Previous })
+    }
+}
+
+priv fn Lanes.bars(mut lanes: Lanes, theme: pi.tui.Theme, keys: pi.tui.Bindings, columns: u64,
+                   index: u64, total: u64) -> (str, str) {
+    let split = lanes.footer.is_some()
     let number = "${index + 1}/$total"
+    let title = " Quick switch  $number"
     let open = keys.hint("tui.select.confirm", "chat")
-    let close = keys.hint("tui.select.cancel", if columns >= 52 { "back" } else { "" })
+    let close = keys.hint("tui.select.cancel", "back")
     let agents = if workspace_key(keys, "1") { "1 Agents" } else { "" }
-    let label = if columns >= 60 { " Quick switch  $number  " }
-        else if columns >= 44 || total > 8 { "$number  " } else { "" }
-    let room = remaining(columns, pi.tui.width(label))
-    let controls = "$open · $agents · $close"
-    let full = "j/k move · $controls"
-    let hints = if pi.tui.width(full) <= room { full }
-        else if pi.tui.width(controls) + 6 <= room { "j/k · $controls" }
-        else { "$open · $close · $agents · j/k" }
-    let header = theme.paint("accent", pi.tui.clip(label, columns))
-    header.push(theme.shortcuts(hints, room))
-    let plain = pi.tui.plain(header)
-    lanes.agents_at = if (try plain.find("1 Agents")) is .Ok(start) { .Some(pi.tui.width(plain[..start])) } else { .None }
+    let down = keys.hint("tui.select.down")
+    let up = keys.hint("tui.select.up")
+    let motion = if keys.action("tui.select", "j").is_empty() && keys.action("tui.select", "k").is_empty() { "j/k" }
+        else if !down.is_empty() && !up.is_empty() { "$down/$up" } else { "" }
+    let movement = if motion.is_empty() { "" } else { "$motion move" }
+    let verbs = pi.tui.width(open) + pi.tui.width(agents) + pi.tui.width(close) + pi.tui.width(movement)
+    let can_name = split || pi.tui.width(title) + verbs + 8 <= columns
+    let label = if can_name { title } else if verbs + pi.tui.width(number) + 6 <= columns { " $number" } else { "" }
+    let reserved = if split { pi.tui.width(close) + 3 } else { verbs + 8 }
+    let free = remaining(columns, pi.tui.width(label) + reserved)
     // The trace counts model and tool events in one-second buckets. Align
     // the unit with its column so the bars never read as percent complete.
-    let free = remaining(columns, pi.tui.width(plain))
     let legend = if columns >= 52 && free >= 20 { "events/s   elapsed" }
         else if columns >= 52 && free >= 10 { "events/s" } else { "" }
-    if !legend.is_empty() {
-        let gap = free - pi.tui.width(legend)
-        header.push("${std.text.repeat(" ", gap)}${theme.paint("muted", legend)}")
+    let edge = remaining(columns, if legend.is_empty() { 0 } else { pi.tui.width(legend) + 2 })
+    let left = remaining(edge, if split { pi.tui.width(close) + 2 } else { 0 })
+    if pi.tui.width(label) > left { label = if left >= 13 { " Quick switch" } else { number.clone() } }
+    let heading = theme.paint("accent", pi.tui.clip(label, left))
+    let controls = ""
+    let y = lanes.footer ?? lanes.first
+    let first = if split { 0 } else { pi.tui.width(label) }
+    let right = if split { columns } else { edge }
+    let room = remaining(right, first)
+    if split {
+        let x = remaining(edge, pi.tui.width(close) + 1)
+        if x > 0 { lanes.paint_button(theme, mut heading, lanes.first, x, close, .Back) }
+    } else { controls = heading.clone() }
+    // Preserve a complete back action even when a remap needs more room.
+    // In a short terminal use just one bar and adapt the spacing first.
+    let back = if split { "" } else { close }
+    let needed = pi.tui.width(open) + pi.tui.width(back) + pi.tui.width(agents)
+    if needed + pi.tui.width(movement) + 3 > room { movement = motion }
+    if needed + pi.tui.width(movement) + 3 > room { movement = "" }
+    if needed + 2 > room { agents = "" }
+    if pi.tui.width(open) + pi.tui.width(back) + 1 > room { open = "" }
+    let labels: Vec<(str, LaneButton)> = [(movement, .Idle), (open, .Chat), (agents, .Agents), (back, .Back)]
+    labels.retain { pair => !pair.0.is_empty() && pi.tui.width(pair.0) <= room }
+    let words: u64 = 0
+    for (word, _) in labels { words += pi.tui.width(word) }
+    let air = remaining(room, words)
+    let margin: u64 = if air >= labels.len() + 1 { 1 } else { 0 }
+    let spaces = if first > 0 { labels.len() } else { remaining(labels.len(), 1) }
+    let gap = std.num.min(5, remaining(air, 2 * margin) / std.num.max(1, spaces))
+    let x = first + margin + if first > 0 { gap } else { 0 }
+    for (word, action) in labels {
+        lanes.paint_button(theme, mut controls, y, x, word, action)
+        x += pi.tui.width(word) + gap
     }
-    header
+    if !split { heading = controls; controls = "" }
+    if !legend.is_empty() {
+        heading.push(std.text.repeat(" ", remaining(columns, pi.tui.width(pi.tui.plain(heading)) + pi.tui.width(legend))))
+        heading.push(theme.paint("muted", legend))
+    }
+    (move heading, move controls)
 }
 
-pub fn Item.lane(item: Item, theme: pi.tui.Theme, columns: u64, now: u64, selected: bool) -> str {
+/// The idle phone heading may carry a single status for peers doing the
+/// same work. Never fold a question, tool name, nested or stalled run.
+pub fn Widget.lane_title(w: Widget, theme: pi.tui.Theme, width: u64, shortcut: str) -> (str, str) {
+    if shortcut.is_empty() { return ("", "") }
+    let title = theme.paint("accent", " Agents")
+    let room = remaining(width, pi.tui.width(shortcut) + 1)
+    let shared = ""
+    let count: u64 = 0
+    for item in w.live {
+        if item.kind != .Agent { continue }
+        let work = item.work()
+        if item.state != .Running || !item.parent.is_empty() || item.stalled || item.awaited ||
+                !(work is "Responding" | "Thinking") || !shared.is_empty() && shared != work {
+            shared = ""
+            break
+        }
+        shared = work
+        count += 1
+    }
+    if count < 2 || pi.tui.width(shared) + 12 > room { shared = "" }
+    if !shared.is_empty() { title.push("${theme.paint("dim", " · ")}${theme.paint("uiValue", shared)}") }
+    title.push(std.text.repeat(" ", remaining(room, pi.tui.width(pi.tui.plain(title)))))
+    title.push(theme.shortcuts(shortcut, remaining(width, room)))
+    (move title, move shared)
+}
+
+/// A role only earns a column after both primary labels fit. Anchor
+/// status at the right edge so longer names can use every spare cell.
+priv fn Item.phone_lane(item: Item, theme: pi.tui.Theme, columns: u64, shared: str) -> str {
+    let cells = columns - 6
+    let title = pi.tui.width(pi.tui.line(item.title))
+    let role = pi.tui.line(item.profile)
+    let work = item.work()
+    let limit = remaining(cells, std.num.min(title, 8) + 2)
+    let label = if !shared.is_empty() && shared == work { "" }
+        else if !work.is_empty() { brief_work(work, limit) }
+        else if item.state == .Parent && limit < 17 { "needs reply" }
+        else if item.state == .User && limit < 16 { "needs input" }
+        else { item.state.label() }
+    let state = shortened(label, limit)
+    let status = if state.is_empty() { 0 } else { pi.tui.width(state) + 2 }
+    let profile = if !role.is_empty() && title + status + pi.tui.width(role) + 2 <= cells {
+        pi.tui.width(role) + 2
+    } else { 0 }
+    let name = cells - status - profile
+    let row = theme.paint("text", pi.tui.pad(item.caption(name), name))
+    if status > 0 { row.push(theme.paint(if item.stalled { "warning" } else { item.state.role() }, "  $state")) }
+    if profile > 0 { row.push(theme.paint("muted", "  $role")) }
+    row.push(" ")
+    row
+}
+
+pub fn Item.lane(item: Item, theme: pi.tui.Theme, columns: u64, now: u64, selected: bool, shared: str = "") -> str {
     let prefix = if selected { "› " } else { "  " }
     if columns < 18 { return theme.paint("text", pi.tui.clip("$prefix${pi.tui.line(item.title)}", columns)) }
     let row = "${theme.paint("accent", prefix)}${pi.tui.avatar(theme, item.profile)} "
-    let time: u64 = if columns >= 52 { 10 } else { 0 }
-    let trace: u64 = if columns >= 52 { 8 } else { 0 }
-    // Preserve a right gutter and a readable state beside the role.
-    let role: u64 = if columns >= 38 && columns < 52 {
-        std.num.min(15, columns - if item.state is .Parent | .User { 28 } else { 27 })
-    } else { 0 }
+    if columns < 52 {
+        row.push(item.phone_lane(theme, columns, shared))
+        return if selected { theme.focused(row) } else { row }
+    }
+    let time: u64 = 10
+    let trace: u64 = 8
     let route: u64 = if columns >= 78 { std.num.min(32, columns / 3) } else { 0 }
-    let cells = columns - 5 - time - route - role - (if trace == 0 { 0 } else { trace + 2 })
+    let cells = columns - 5 - time - route - trace - 2
     let name = std.num.min(26, cells / 2)
     let room = cells - name - 1
     let work = item.work()
@@ -179,26 +296,16 @@ pub fn Item.lane(item: Item, theme: pi.tui.Theme, columns: u64, now: u64, select
     row.push(theme.paint("text", pi.tui.pad(item.caption(name), name)))
     let activity = pi.tui.pad(pi.tui.clip(label, room), room)
     row.push(theme.paint(if item.stalled { "warning" } else { item.state.role() }, " $activity"))
-    if role > 0 {
-        let padding = if role == 10 { " " } else { "  " }
-        let budget = role - padding.len() - 1
-        let profile = shortened(pi.tui.line(item.profile), budget)
-        row.push(theme.paint("muted", "$padding${pi.tui.pad(profile, budget)} "))
-    }
     if route > 0 {
         let names = item.identities(false)
         let chosen = names.find_index { name => pi.tui.width(name) <= route - 2 } ?? (names.len() - 1)
         let model = shortened(names[chosen], route - 2)
         row.push(theme.paint("muted", "  ${pi.tui.pad(model, route - 2)}"))
     }
-    if trace > 0 {
-        let pulse = item.pulse ?? Pulse {}
-        row.push(theme.paint("muted", "  ${pulse.trace(now, trace)}"))
-    }
-    if time > 0 {
-        let elapsed = pi.tui.clip(item.elapsed(now), time - 1)
-        row.push(theme.paint("muted", "${std.text.repeat(" ", time - pi.tui.width(elapsed))}$elapsed"))
-    }
+    let pulse = item.pulse ?? Pulse {}
+    row.push(theme.paint("muted", "  ${pulse.trace(now, trace)}"))
+    let elapsed = pi.tui.clip(item.elapsed(now), time - 1)
+    row.push(theme.paint("muted", "${std.text.repeat(" ", time - pi.tui.width(elapsed))}$elapsed"))
     if selected { theme.focused(row) } else { row }
 }
 
@@ -234,10 +341,15 @@ pub fn Lanes.render(mut lanes: Lanes, w: Widget, theme: pi.tui.Theme, size: pi.t
     lanes.first = rows.len()
     lanes.targets.clear()
     lanes.icons.clear()
-    let limit = std.num.max(1, remaining(std.num.min(9, size.rows / 2), rows.len() + 1))
-    let offset = std.num.min(remaining(order.len(), limit), remaining(current, limit / 2))
+    lanes.buttons.clear()
     let width = std.num.min(size.columns, 100)
-    rows.push(lanes.header(theme, keys, width, current, order.len()))
+    let room = remaining(std.num.min(9, size.rows / 2), rows.len())
+    let split = width >= 24 && width < 80 && size.rows >= 19 && room >= 3
+    let limit = std.num.max(1, remaining(room, if split { 2 } else { 1 }))
+    let offset = std.num.min(remaining(order.len(), limit), remaining(current, limit / 2))
+    lanes.footer = if split { .Some(lanes.first + 1 + std.num.min(order.len(), limit)) } else { .None }
+    let (heading, actions) = lanes.bars(theme, keys, width, current, order.len())
+    rows.push(move heading)
     for i in offset..std.num.min(order.len(), offset + limit) {
         let item = w.live[order[i]]
         lanes.targets.push(item.lane_assignment())
@@ -254,6 +366,7 @@ pub fn Lanes.render(mut lanes: Lanes, w: Widget, theme: pi.tui.Theme, size: pi.t
             due = std.num.min(due, now + unit - elapsed % unit)
         }
     }
+    if !actions.is_empty() { rows.push(move actions) }
     rows
 }
 
@@ -316,16 +429,20 @@ test "agent lanes fit desktop and phone, retain questions and failures and wake 
         let due = std.u64.MAX
         for columns in 1..110 {
             let rows = lanes.render(widget, theme, .{ columns, rows: 24 }, 2222, keys, mut due)
-            assert rows.len() == 2
+            assert rows.len() == (if columns >= 24 && columns < 80 { 3 } else { 2 })
             for row in rows { assert pi.tui.width(pi.tui.plain(row)) <= columns }
             if columns == 38 || columns == 104 {
                 let line = pi.tui.plain(rows[1])
                 assert line.contains("Scout") && line.contains("codemode")
                 assert line.contains("····▁") == (columns == 104)
-                let controls = pi.tui.plain(rows[0])
-                assert controls.contains("j/k move · Enter chat · 1 Agents · Esc")
-                if columns == 38 { assert line.ends_with("explorer ") && lanes.agents_hit(0, 25) }
-                else { assert controls.contains("Quick switch  1/1") && controls.contains("events/s") }
+                let heading = pi.tui.plain(rows[0])
+                let controls = pi.tui.plain(rows[if columns == 38 { 2 } else { 0 }])
+                assert heading.contains("Quick switch  1/1") && heading.contains("Esc back")
+                assert controls.contains("j/k move") && controls.contains("Enter chat") && controls.contains("1 Agents")
+                if columns == 38 {
+                    assert line.contains("Running codemode") && !line.contains("explorer") && lanes.button(2, 29) == .Agents
+                    assert lanes.button(2, 15) == .Chat && lanes.button(0, 34) == .Back && lanes.button(0, 18) == .Idle
+                } else { assert controls.contains("events/s") }
             }
             if columns < 52 { assert due == std.u64.MAX } else { assert due == 3000 }
         }
@@ -337,10 +454,75 @@ test "agent lanes fit desktop and phone, retain questions and failures and wake 
         let rows = lanes.render(all, theme, narrow, 2222, keys, mut due)
         let text = pi.tui.plain(std.text.join(rows, "\n"))
         assert text.contains("Approve") && text.contains("Build") && text.contains("Audit")
-        assert lanes.avatars() == [("explorer", 2, rows.len() - 1)]
-        assert lanes.agent_at(all, rows.len() - 1) == .Some("Scout") && lanes.agent_at(all, 0).is_none()
+        assert lanes.avatars() == [("explorer", 2, rows.len() - 2)]
+        assert lanes.agent_at(all, rows.len() - 2) == .Some("Scout") && lanes.agent_at(all, 0).is_none()
         let branch = Widget.collect([example("Failed owner", .Agent, .Failed),
             example("Child", .Agent, .Running, "Failed owner"), example("Other", .Agent, .Failed)], Set.new(), 2222)
         assert branch.rest().failures.len() == 2
+    }
+}
+
+test "idle phones share only repeated routine state and leave room for names before roles" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let scout = example("Token audit", .Agent, .Running)
+    scout.task = "Review token handling"
+    scout.summary = "Responding"
+    scout.profile = "explorer"
+    let reviewer = example("Race review", .Agent, .Running)
+    reviewer.task = "Find races"
+    reviewer.summary = "Responding"
+    reviewer.profile = "reviewer"
+    let widget = Widget.collect([scout.clone(), reviewer.clone()], Set.new(), 1000)
+    let narrow = pi.tui.Size { columns: 38, rows: 24 }
+    let rendered = WidgetRows.new()
+    let lines = rendered.render(widget, theme, narrow, 1000, "Option+J switch")
+    let plain = pi.tui.plain(std.text.join(lines, "\n"))
+    assert lines.len() == 3 && plain.starts_with(" Agents · Responding")
+    assert plain.split("Responding").len() == 2 && plain.contains("Option+J switch")
+    assert plain.contains("Token audit") && plain.contains("explorer") && plain.contains("Race review") && plain.contains("reviewer")
+    assert rendered.agent_at(widget, 0).is_none() && rendered.agent_at(widget, 2) == .Some("Race review")
+    for line in lines { assert pi.tui.width(pi.tui.plain(line)) <= narrow.columns }
+    for worker in [scout.clone(), reviewer.clone()] {
+        let focused = pi.tui.plain(worker.lane(theme, 38, 1000, true))
+        assert focused.contains(worker.title) && focused.contains("Responding") && !focused.contains(worker.profile)
+        let wide = pi.tui.plain(worker.lane(theme, 43, 1000, true))
+        assert wide.contains(worker.title) && wide.contains("Responding") && wide.contains(worker.profile)
+    }
+    reviewer.summary = "Thinking"
+    let different = Widget.collect([scout, reviewer], Set.new(), 1000)
+    let (_, shared) = different.lane_title(theme, 38, "Option+J switch")
+    assert shared.is_empty()
+}
+
+test "lane controls reserve back on short phones and hit test the actual remapped controls" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let keys = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":"ctrl+y","tui.select.cancel":"ctrl+t"}"#)?)
+        let widget = Widget.collect([example("Alpha", .Agent, .Running), example("Beta", .Agent, .Running)], Set.new(), 1000)
+        let lanes = Lanes.new()
+        assert lanes.open(widget, true)
+        let due = std.u64.MAX
+        for columns in [12u64, 18, 24, 31, 34, 38, 41, 51, 52, 66, 79, 80, 100] {
+            for rows in [16u64, 19, 24] {
+                let view = lanes.render(widget, theme, .{ columns, rows }, 1000, keys, mut due)
+                for y in 0..view.len() {
+                    let row = pi.tui.plain(view[y])
+                    assert pi.tui.width(row) <= columns
+                    for (label, action) in [("Ctrl+Y chat", LaneButton.Chat), ("Ctrl+T back", .Back), ("1 Agents", .Agents)] {
+                        if (try row.find(label)) is .Ok(at) {
+                            let x = pi.tui.width(row[..at])
+                            assert lanes.button(y, x) == action && lanes.button(y, x + pi.tui.width(label) - 1) == action
+                        }
+                    }
+                }
+                if columns >= 38 {
+                    let text = pi.tui.plain(std.text.join(view, "\n"))
+                    assert text.contains("Ctrl+Y chat") && text.contains("Ctrl+T back") && text.contains("1 Agents")
+                    assert !text.contains("Enter chat") && !text.contains("Esc back")
+                    if rows == 16 { assert view.len() == 3 }
+                }
+                assert lanes.agent_at(widget, 1) == .Some("Alpha") && lanes.agent_at(widget, 2) == .Some("Beta")
+            }
+        }
     }
 }

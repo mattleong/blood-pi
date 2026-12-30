@@ -46,6 +46,61 @@ class AgentBubbles(Tree):
         tty.wait("Done ✓")
         self.assertNotIn(b"Reopen /ask-user", terminal.CONTROL.sub(b"", tty.log))
 
+    def test_live_finding_shares_the_sender_line_and_keeps_the_switcher_clickable(self):
+        def hold(_peer, _req):
+            self.release.wait(8)
+
+        self.scripts = [start(launch(name="Scout"))]
+        self.child_steps = [
+            ("agent_contact_parent", {"kind": "progress", "message": "Check both callers."}), hold,
+        ]
+        with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
+            tty.send("inspect\r")
+            tty.wait("Scout · Finding")
+            tty.until(lambda: len(self.children) == 2, "sender is still working")
+            tty.wait("Done ✓")
+            for width, height in [(38, 24), (104, 28)]:
+                tty.resize(width, height)
+                tty.wait("Scout · Finding")
+                tty.wait("Thinking")
+                tty.wait("Dismiss")
+                self.assertEqual(row_of(tty, "Thinking"), row_of(tty, "Scout · Finding"))
+                screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
+                self.assertNotIn("Scout · Thinking".encode(), screen)
+                self.assertIn(b"+J ", screen)
+            tty.send(click(98, row_of(tty, "Scout · Finding")))
+            tty.wait("Quick switch")
+            tty.send("\x1b")
+            tty.wait("Scout · Finding")
+            self.release.set()
+            tty.wait("1 to review")
+            tty.send("\x1bx")
+            tty.wait("1 to review")
+
+    def test_a_question_leaves_an_unrelated_task_and_its_output_visible(self):
+        self.scripts = [
+            ("background_task", {"action": "start", "name": "Retry tests",
+                                 "command": "echo 'Running retry cases'; exec sleep 20"}),
+            start(launch(name="Scout")),
+            ("ask_user", request(askedBy="Scout")),
+        ]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("inspect\r")
+            tty.wait("task start Retry tests")
+            tty.wait("Scout asks")
+            tty.wait("Retry tests · Running retry cases")
+            tty.send("\x1bx")
+            tty.wait("+O Resume")
+            tty.resize(39, 24)
+            tty.wait("Retry tests · Running retry cases")
+            tty.wait("+O Resume")
+            tty.send("\x1bo")
+            tty.wait("Preview")
+            tty.wait("Retry tests · Running retry cases")
+            tty.send("2")
+            tty.until(lambda: "dev (Dev)" in content(self.roots[-1]), "blocking answer delivered")
+            tty.wait("Done ✓")
+
     def test_open_blocking_user_question_by_click_on_narrow_screen(self):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             self.start_agent(tty)
@@ -88,10 +143,10 @@ class AgentBubbles(Tree):
             tty.resize(39, 24)
             tty.wait("Keep this!")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
-            for label in ("ask user Branch", "Scout · Branch", "1 to review", "+O Resume",
+            for label in ("ask user Branch", "Scout", "1 report to review", "+O Resume",
                           "Esc interrupt", "First line", "Second line"):
                 self.assertIn(label, screen)
-            for label in ("Waiting for input", "? 1 ·", "Scout asks", "/ask-user"):
+            for label in ("Waiting for input", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review"):
                 self.assertNotIn(label, screen)
             tty.send("\x1bo")
             tty.wait("Preview")
@@ -105,7 +160,8 @@ class AgentBubbles(Tree):
             tty.wait("+O Resume")
             tty.wait("Keep this!")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
-            self.assertIn(b"1 to review", screen)
+            self.assertIn(b"1 report to review", screen)
+            self.assertNotIn(b"1 to review", screen)
             self.assertNotIn(b"/ask-user", screen)
             self.assertNotIn(b"Waiting for input", screen)
             tty.send(click(7, row_of(tty, "+O Resume")))
@@ -249,6 +305,7 @@ class AgentBubbles(Tree):
             tty.wait("+O Resume")
             tty.wait("2 to review")
             tty.wait("ask user Branch")
+            self.assertNotIn(b"1 report to review", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("/ask-user\r")
             tty.wait("Preview")
             tty.send("1")

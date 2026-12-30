@@ -66,7 +66,7 @@ priv fn inspect_context(a: Agent) -> ContextView needs { Runtime } fails { Probl
         } else if summary_plan(a.session, ctx, keep, false) is .Some(plan) {
             let n = ctx.messages.len() - plan.cut
             let rows = if n == 1 { "1 row" } else { "$n rows" }
-            "/compact keeps $rows + a summary"
+            "Would keep $rows and a summary"
         } else { "No older turns to summarize" }
     }
     let project: u64 = 0
@@ -80,7 +80,7 @@ priv fn inspect_context(a: Agent) -> ContextView needs { Runtime } fails { Probl
     let schemas = if tools.is_empty() { 0 } else { (ai.text_units(std.json.encode(tools)) + 3) / 4 }
     view.parts = [
         ("System prompt", (instructions + 3) / 4), ("Project & skills", (project + 3) / 4),
-        ("Tools (${tools.len()})", schemas), ("User input", user), ("Assistant", replies),
+        ("Tool schemas (${tools.len()})", schemas), ("User input", user), ("Assistant", replies),
         ("Tool results", results), ("Summaries", summaries),
     ]
     if !count.unknown {
@@ -119,15 +119,18 @@ priv fn context_meter(theme: tui.Theme, role: str, width: u64, n: u64, total: u6
     bar
 }
 
-priv fn context_pair(theme: tui.Theme, width: u64, left: str, right: str, role: str = "muted") -> str {
-    let row = tui.Rich.new()
-    row.add(" $left", if role == "muted" { "muted" } else { "uiValue" })
-    let used = tui.width(row.text) + tui.width(right)
-    if used < width {
-        row.add(std.text.repeat(" ", width - used))
-        row.add(right, role)
+/// Drop the unit before wrapping a count. Never shorten a window or
+/// compaction threshold to make it fit next to its heading.
+priv fn context_amount(mut rows: Vec<str>, theme: tui.Theme, width: u64, label: str, value: str, unit: str = "tokens") {
+    let inline = tui.width(" $label · $value") <= width
+    let room = if inline { width - tui.width(" $label · ") } else { width - std.num.min(1, width) }
+    let amount = if tui.width("$value $unit") <= room { "$value $unit" } else { value.clone() }
+    if inline {
+        rows.push(context_heading(theme, width, label, amount))
+    } else {
+        rows.push(context_heading(theme, width, label))
+        rows.push(context_line(theme, "uiValue", width, amount))
     }
-    row.clipped(theme, width)
 }
 
 priv fn ContextView.compact_at(view: ContextView) -> u64 {
@@ -142,25 +145,39 @@ priv fn ContextView.usage_rows(view: ContextView, theme: tui.Theme, width: u64) 
         ]
     }
     let origin = if view.provider_tokens == 0 { "Estimate" }
-        else if n == view.provider_tokens { "Provider count" } else { "Provider + estimate" }
+        else if n == view.provider_tokens { "Provider" } else { "Provider + estimate" }
+    let rows: Vec<str> = []
     let window = view.window
-    if window == 0 || width < 2 {
-        return [context_line(theme, "uiValue", width, "${grouped_count(n)} tokens · $origin")]
+    if window == 0 {
+        context_amount(mut rows, theme, width, origin, grouped_count(n))
+        rows.push(context_line(theme, "muted", width, "Window unknown"))
+        return rows
     }
     let percent = std.num.min(n, window).to_f64() / window.to_f64() * 100.0
     let rounded = percent.round().to_u64()
     let used = if n > window { ">100%" } else if n > 0 && rounded == 0 { "<1%" }
         else if n < window && rounded == 100 { ">99%" } else { "$rounded%" }
-    let role = tui.capacity_role(percent)
-    if role == "muted" && view.auto && n > view.compact_at() { role = "warning" }
+    let role = tui.capacity_role(percent, "uiValue")
+    if role == "uiValue" && view.auto && n > view.compact_at() { role = "warning" }
     let tokens = "${grouped_count(n)} / ${grouped_count(window)}"
-    if tui.width(" $tokens tokens  $used used") <= width { tokens.push(" tokens") }
+    if tui.width(" $tokens") <= width { context_amount(mut rows, theme, width, origin, tokens) }
+    else {
+        rows.push(context_heading(theme, width, origin))
+        rows.push(context_line(theme, "uiValue", width, "${grouped_count(n)} used"))
+        rows.push(context_line(theme, "uiValue", width, "${grouped_count(window)} total"))
+    }
+    if width > 1 { rows.push(" ${context_meter(theme, role, width - 1, n, window, true)}") }
     let free = if n > window { "${grouped_count(n - window)} over" } else { "${grouped_count(window - n)} free" }
-    [
-        context_pair(theme, width, tokens, "$used used", if role == "muted" { "uiValue" } else { role }),
-        " ${context_meter(theme, role, width - 1, n, window, true)}",
-        context_pair(theme, width, origin, free),
-    ]
+    let left = context_line(theme, role, width, "$used used")
+    let availability = if n > window { "error" } else { "muted" }
+    let occupied = tui.width(" $used used$free")
+    if occupied < width {
+        rows.push("$left${std.text.repeat(" ", width - occupied)}${theme.paint(availability, free)}")
+    } else {
+        rows.push(move left)
+        rows.push(context_line(theme, availability, width, free))
+    }
+    rows
 }
 
 /// Clip the label, never the count, when a tool has a long qualified name.
@@ -184,7 +201,17 @@ priv fn ContextView.source_rows(view: ContextView, theme: tui.Theme, width: u64)
     for (_, n) in view.parts { total += n }
     let split = width >= 78 && !view.largest.is_empty()
     let left = if split { width - 34 } else { width }
-    let rows: Vec<str> = [context_heading(theme, left, "Local estimates", "${grouped_count(total)} tokens")]
+    let rows: Vec<str> = []
+    if view.provider_tokens == 0 && view.used.is_some() {
+        rows.push(context_heading(theme, left, "By source"))
+    } else { context_amount(mut rows, theme, left, "Local estimate", grouped_count(total)) }
+    // These shares use Pi's character budget, independent of provider usage.
+    let method = if left >= 34 { "About 4 characters per text token" }
+        else if left >= 24 { "≈4 characters per token" } else { "≈4 chars/token" }
+    let note = " · ≈4 chars/token"
+    if split && tui.width(tui.plain(rows[0])) + tui.width(note) <= left {
+        rows[0].push(theme.paint("muted", note))
+    } else { rows.push(context_line(theme, "muted", left, method)) }
     for (label, n) in view.parts {
         if n > 0 { rows.push(context_stat(theme, left, label, n, total)) }
     }
@@ -212,17 +239,21 @@ pub fn ContextView.rows(mut view: ContextView, theme: tui.Theme, size: tui.Size,
     lines.append_move(view.source_rows(theme, w))
     if view.window != 0 {
         let limit = view.compact_at()
-        let mode = if view.auto { "after ${grouped_count(limit)}" } else { "off" }
-        if view.auto && tui.width(" Auto-compact · $mode tokens") <= w { mode.push(if limit == 1 { " token" } else { " tokens" }) }
         lines.push("")
-        lines.push(context_heading(theme, w, "Auto-compact", mode))
+        if view.auto { context_amount(mut lines, theme, w, "Auto-compact", "after ${grouped_count(limit)}", if limit == 1 { "token" } else { "tokens" }) }
+        else { lines.push(context_heading(theme, w, "Auto-compact", "off")) }
         let reserve = "Reserve ${grouped_count(view.reserve)}"
         let keep = grouped_count(view.keep)
         let unit = if view.keep == 1 { "token" } else { "tokens" }
         let policy = " $reserve · Keep recent $keep $unit"
+        if tui.width(policy) > w { policy = " $reserve · Keep recent $keep" }
         if tui.width(policy) > w { policy = " $reserve · Keep $keep" }
-        lines.push(theme.paint("muted", tui.clip(policy, w)))
-        lines.push(context_line(theme, "muted", w, view.preview))
+        if tui.width(policy) <= w { lines.push(theme.paint("muted", policy)) }
+        else {
+            lines.push(context_line(theme, "muted", w, reserve))
+            lines.push(context_line(theme, "muted", w, "Keep $keep"))
+        }
+        if !view.preview.is_empty() { lines.push(context_line(theme, "muted", w, view.preview)) }
     }
     // Drop optional whitespace before requiring the user to scroll.
     let room = std.num.max(3, size.rows) - 2
@@ -231,6 +262,7 @@ pub fn ContextView.rows(mut view: ContextView, theme: tui.Theme, size: tui.Size,
         i -= 1
         if lines[i].is_empty() { let _ = lines.remove(i) ?? break }
     }
+    if lines.len() + 1 < room { lines.insert(0, "") ?? () }
     if lines.len() < room { lines.push("") }
     view.limit = std.num.max(lines.len(), room) - room
     view.page = room
@@ -242,9 +274,11 @@ pub fn ContextView.rows(mut view: ContextView, theme: tui.Theme, size: tui.Size,
     }
     let rows: Vec<str> = [context_heading(theme, w, title, model)]
     rows.append_move(lines.slice(view.offset, std.num.min(view.offset + room, lines.len())))
-    let cancel = keys.hint("tui.select.cancel")
-    let close = if cancel.is_empty() { "q close" } else { "q/$cancel close" }
-    let scroll = if view.limit == 0 { close } else {
+    let cancel = keys.hint("tui.select.cancel", "close")
+    let close = if cancel.is_empty() || tui.width(cancel) >= w { "q close" } else { cancel }
+    let scroll = if view.limit == 0 { close } else if tui.width(" j/k scroll · $close") > w {
+        "$close · j/k"
+    } else {
         "j/k scroll · $close · gg/G ends · ${view.offset + 1}–${view.offset + room}/${lines.len()}"
     }
     if w > 0 { rows.push(" ${theme.shortcuts(scroll, w - 1)}") }
@@ -281,9 +315,9 @@ test "context inspector keeps wide labels, counts and pending usage in bounds" {
         }
     }
     view.used = .Some(128123)
-    let rows = view.rows(theme, .{ columns: 38, rows: 24 }, keys)
-    assert tui.plain(rows[1]).contains(">100% used")
-    assert tui.plain(rows[3]).contains("123 over")
+    let rows = view.usage_rows(theme, 37)
+    assert tui.plain(rows[2]).contains(">100% used") && tui.plain(rows[2]).ends_with("123 over")
+    assert rows[2].contains(theme.color("error"))
 }
 
 test "context inspector preserves exact large windows and model-specific compaction limits" {
@@ -296,9 +330,50 @@ test "context inspector preserves exact large windows and model-specific compact
     assert text.contains("Auto-compact · after 1,033,616") && !text.contains("…")
     view.reserve = 900000
     view.used = .Some(150000)
-    assert view.usage_rows(theme, 37)[1].contains(theme.color("muted"))
+    assert view.usage_rows(theme, 37)[1].contains(theme.color("uiValue"))
     view.used = .Some(150001)
     assert view.usage_rows(theme, 37)[1].contains(theme.color("warning"))
     view.auto = false
-    assert view.usage_rows(theme, 37)[1].contains(theme.color("muted"))
+    assert view.usage_rows(theme, 37)[1].contains(theme.color("uiValue"))
+}
+
+test "context inspector distinguishes provider usage from the local breakdown on a phone" {
+    let theme = tui.Theme.load("cosmic", .TrueColor, false)?
+    let keys = tui.Bindings.load()
+    let view = ContextView {
+        model: "lab/demo", window: 128000, used: .Some(1130), provider_tokens: 1130,
+        auto: true, reserve: 16384, keep: 20000, preview: "No older turns to summarize",
+        parts: [("System prompt", 1673), ("Tool schemas (17)", 5394), ("User input", 8),
+                ("Assistant", 33), ("Tool results", 24)],
+        largest: [("#7  assistant", 20), ("#6  read", 16), ("#2  input", 8)],
+    }
+    for columns in [38u64, 46, 104] {
+        let rows = view.rows(theme, .{ columns, rows: 23 }, keys)
+        let text = tui.plain(std.text.join(rows, "\n"))
+        assert text.contains("Provider · 1,130 / 128,000 tokens")
+        assert text.contains("1% used") && text.contains("126,870 free")
+        assert text.contains("Local estimate · 7,132 tokens") && text.contains("Tool schemas (17)")
+        assert text.contains("Keep recent 20,000") && !text.contains("…") && view.limit == 0
+        for row in rows { assert tui.width(tui.plain(row)) <= columns }
+    }
+    view.provider_tokens = 0
+    view.used = .Some(7132)
+    let estimate = tui.plain(std.text.join(view.rows(theme, .{ columns: 38, rows: 23 }, keys), "\n"))
+    assert estimate.contains("Estimate · 7,132 / 128,000 tokens") && estimate.contains("By source")
+    assert estimate.split("7,132").len() == 2 && !estimate.contains("Provider")
+}
+
+test "context inspector wraps exact totals before clipping on narrow displays" {
+    let theme = tui.Theme.load("minimal", .None, false)?
+    let view = ContextView { window: 128000, used: .Some(96024), provider_tokens: 96000 }
+    for width in 15..56 {
+        let rows = view.usage_rows(theme, width)
+        let text = tui.plain(std.text.join(rows, "\n"))
+        assert text.contains("96,024") && text.contains("128,000") && text.contains("31,976 free")
+        assert text.contains("75% used")
+        for row in rows { assert tui.width(tui.plain(row)) <= width }
+    }
+    view.window = 0
+    let unknown = tui.plain(std.text.join(view.usage_rows(theme, 37), "\n"))
+    assert unknown.contains("Window unknown") && !unknown.contains("% used") && !unknown.contains("free")
 }

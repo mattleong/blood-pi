@@ -11,6 +11,8 @@ pub struct Choice {
     pub help: str = "",
     pub tags: str = "",
     pub command_name: str = "",
+    /// A bound key is a complete control, separate from the explanation.
+    pub shortcut: str = "",
     pub section: str = "",
     /// Browsing groups are independent of search keywords and result kinds.
     pub group: str = "",
@@ -48,6 +50,16 @@ priv enum SuggestionKind { None, Actions, Paths }
 @derive(Copy, Eq)
 pub enum MenuGroups { None, Headings, Space }
 
+@derive(Copy)
+priv struct QueryField {
+    row: u64,
+    left: u64,
+    length: u64,
+    clear_width: u64,
+}
+
+priv struct FilterOrigin { query: Editor, selected: u64 }
+
 pub struct Menu {
     pub dirty: bool = true,
     pub model_picker: bool = false,
@@ -60,7 +72,7 @@ pub struct Menu {
     priv list_end: u64 = 0,
     priv list_first: u64 = 0,
     /// The last painted field, excluding the movement hint and any legend.
-    priv query_field: Option<(u64, u64, u64)> = .None,
+    priv query_field: Option<QueryField> = .None,
     priv headers: Vec<u64> = [],
     /// Descriptions in a short mobile search belong to the preceding result.
     priv continuations: Vec<u64> = [],
@@ -74,6 +86,7 @@ pub struct Menu {
     priv click: u64 = 0,
     pub title: str = "",
     pub hint: str = "",
+    pub primary_hint: str = "",
     /// Context that applies to every field, independent of its own help.
     pub note: str = "",
     pub instructions: Vec<(str, str)> = [],
@@ -92,13 +105,14 @@ pub struct Menu {
     pub local_actions: bool = false,
     pub key_guide: bool = false,
     pub movement: str = "↑↓",
+    pub clear_hint: str = "",
     priv suggestions: SuggestionKind = .None,
     pub more: bool = false,
     pub feedback: str = "",
     /// A successful edit marks its own value, independent of cursor motion.
     pub saved_key: str = "",
     priv saved_until: u64 = 0,
-    priv origin: Option<u64> = .None,
+    priv origin: Option<FilterOrigin> = .None,
     /// Only enumerable fields opt into inline changes while browsing.
     pub adjustable: Vec<str> = [],
     pub tabs: bool = false,
@@ -187,10 +201,18 @@ pub fn Menu.step(mut menu: Menu, delta: i64) {
     else { menu.selected = std.num.clamp(menu.selected.to_i64() + delta, 0, n.to_i64() - 1).to_u64() }
 }
 
-/// Return to the original choice when leaving a temporary settings search.
-/// Pointer focus and i edit the current query. A new / search can replace it.
+/// A temporary search starts from the current list, which may itself be
+/// filtered. Escape restores its editor and cursor as well as its selection.
+pub fn Menu.filter_return(menu: Menu) -> str {
+    if menu.origin is .Some(previous) && !previous.query.text.is_empty() { "restore" } else { "browse" }
+}
+
 priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
-    if menu.vi && menu.origin.is_none() { menu.origin = .Some(menu.visible.get(menu.selected) ?? 0) }
+    // An empty result has no previous selection to restore. Leave a way
+    // back to the complete list after a failed command-line filter.
+    if menu.vi && !menu.search_active && !menu.visible.is_empty() {
+        menu.origin = .Some(FilterOrigin { query: menu.query.clone(), selected: menu.selected })
+    }
     if fresh && menu.settings && !menu.query.text.is_empty() { menu.query.reset(""); menu.filter("") }
     menu.prefix = false
     menu.normal = false
@@ -225,19 +247,19 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
     let prefix = std.mem.take(mut menu.prefix)
     if menu.searchable && keys.matches("app.navigation", name) {
         if menu.vi {
-            if !menu.search_active && menu.origin.is_none() { menu.origin = .Some(menu.visible.get(menu.selected) ?? 0) }
-            menu.search_active = !menu.search_active
+            if menu.search_active { menu.search_active = false; menu.origin = .None }
+            else { menu.edit_query() }
         }
         else { menu.normal = !menu.normal }
         return .Pending
     }
     if menu.vi && menu.search_active && action == "cancel" {
         menu.search_active = false
-        let previous = menu.origin ?? menu.visible.get(menu.selected) ?? 0
-        menu.origin = .None
-        menu.query.reset("")
-        menu.filter("")
-        menu.selected = std.num.min(previous, std.num.max(1, menu.visible.len()) - 1)
+        let previous = std.mem.take(mut menu.origin) ?? FilterOrigin { query: Editor.new(), selected: 0 }
+        menu.query = move previous.query
+        let pattern = menu.query.text.clone()
+        menu.filter(pattern)
+        menu.selected = std.num.min(previous.selected, std.num.max(1, menu.visible.len()) - 1)
         return .Pending
     }
     if menu.browsing() {
@@ -381,7 +403,8 @@ pub fn Menu.list(mut menu: Menu, theme: Theme, width: u64, count: u64, mut rows:
             rows.push(move row)
             let start = rows.len()
             let limit: u64 = if spare > 0 { 2 } else { 1 }
-            detail_lines(theme, menu.choices[menu.visible[index]].detail, width, limit, mut rows)
+            let item = menu.choices[menu.visible[index]]
+            detail_lines(theme, item.caption(menu.list_width(width)), width, limit, mut rows)
             if rows.len() > start + 1 { spare -= 1 }
             for y in start..rows.len() { menu.continuations.push(y) }
             index += 1
@@ -489,14 +512,29 @@ pub fn Menu.hit(menu: Menu, y: u64) -> Option<u64> {
 }
 
 pub fn Menu.query_at(menu: Menu, y: u64, x: u64) -> bool {
-    let .Some((row, left, length)) = menu.query_field else { return false }
-    menu.searchable && row == y && x >= left && x < left + length
+    let field = menu.query_field ?? return false
+    menu.searchable && field.row == y && x >= field.left && x < field.left + field.length
 }
 
 pub fn Menu.point(mut menu: Menu, y: u64, now: u64, x: u64 = 0) -> Decision {
     if x >= menu.list_end { menu.click = 0; return .Pending }
     let previous = std.mem.take(mut menu.click)
-    if menu.query_at(y, x) && menu.query_field is .Some((_, left, length)) {
+    if !menu.browsing() && menu.query_field is .Some(field) && field.row == y && field.clear_width > 0 {
+        let start = field.left + field.length + 3
+        if x >= start && x < start + field.clear_width {
+            let end = menu.query.text.len()
+            menu.query.replace(0, end, "")
+            if menu.tree {
+                let key = if menu.current() is .Some(item) { item.key.clone() } else { "" }
+                return .Run { op: .Search, key, query: "" }
+            }
+            menu.filter("")
+            return .Pending
+        }
+    }
+    if menu.query_at(y, x) && menu.query_field is .Some(field) {
+        let left = field.left
+        let length = field.length
         let start = if menu.browsing() { 0 } else { query_window(menu.query, length).0 }
         let prompt: u64 = if length > 3 || menu.browsing() { 2 } else { 0 }
         let column = x - left - std.num.min(x - left, prompt)
@@ -642,6 +680,39 @@ test "settings navigation changes only the selected adjustable field outside sea
         assert menu.current() is .Some(back) && back.key == "profile"
         assert menu.handle(.Text("?"), keys, 50) is .Pending && menu.more
         assert menu.handle(.Key("escape"), keys, 50) is .Pending && !menu.more
+    }
+}
+
+test "menu search restores a filtered list and original cursor after editing or replacing" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let menu = Menu.options([Choice.item("a", "Alpha"), Choice.item("b", "Blue"), Choice.item("c", "Black")], "Colors")
+        menu.restore("bl", "c")
+        menu.query.at = 1
+        for activate in ["i", "/"] {
+            assert menu.handle(.Text(activate.clone()), keys, 38) is .Pending
+            assert !menu.browsing() && menu.filter_return() == "restore"
+            assert menu.query.text == if activate == "/" { "" } else { "bl" }
+            assert menu.handle(.Text("j"), keys, 38) is .Pending
+            assert menu.handle(.Text("?"), keys, 38) is .Pending && menu.more
+            assert menu.handle(.Key("escape"), keys, 38) is .Pending && !menu.more && !menu.browsing()
+            assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing()
+            assert menu.query.text == "bl" && menu.query.at == 1
+            assert menu.current() is .Some(choice) && choice.key == "c"
+        }
+        assert menu.handle(.Text("i"), keys, 38) is .Pending
+        assert menu.handle(.Key("end"), keys, 38) is .Pending
+        assert menu.handle(.Text("u"), keys, 38) is .Pending
+        assert menu.handle(.Key("alt+n"), keys, 38) is .Pending && menu.browsing()
+        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.query.text.is_empty()
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.query.text == "blu"
+        assert menu.current() is .Some(restored) && restored.key == "b"
+        menu.restore("missing", "")
+        assert menu.visible.is_empty()
+        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.filter_return() == "browse"
+        assert menu.handle(.Text("a"), keys, 38) is .Pending
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.query.text.is_empty()
+        assert menu.visible.len() == 3 && menu.selected == 0 && menu.browsing()
     }
 }
 

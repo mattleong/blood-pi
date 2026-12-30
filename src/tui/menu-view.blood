@@ -51,6 +51,18 @@ priv fn Menu.item_title(menu: Menu, choice: Choice, width: u64) -> str {
     "$marker$lead${line(name)}"
 }
 
+/// A shortcut which cannot fit beside its label moves to the selected
+/// description. Never leave a partial key combination on the right.
+priv fn Choice.key_fits(item: Choice, cells: u64) -> bool {
+    !item.shortcut.is_empty() && width(item.title) + width(item.shortcut) + 4 <= cells
+}
+
+pub fn Choice.caption(item: Choice, cells: u64) -> str {
+    if item.shortcut.is_empty() || item.key_fits(cells) { item.detail.clone() }
+    else if item.detail.is_empty() { item.shortcut.clone() }
+    else { "${item.shortcut} · ${item.detail}" }
+}
+
 pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<u64> = .None, counter: bool = true) -> Vec<str> {
     if width < 4 || max == 0 { return [] }
     let lines: Vec<str> = []
@@ -79,7 +91,10 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<
             total >= title_width + 6 && (!menu.model_picker || pi.tui.width(title) <= title_width)
         let name = clip(title, total - 2)
         let suffix = ""
-        if compact && menu.session_order.is_some() && menu.visible[i] < menu.sessions.len() {
+        if compact && menu.palette && choice.key_fits(total) {
+            let used = pi.tui.width(name) + pi.tui.width(choice.shortcut) + 2
+            suffix = "${std.text.repeat(" ", total - std.num.min(used, total))}${theme.paint("accent", choice.shortcut)}"
+        } else if compact && menu.session_order.is_some() && menu.visible[i] < menu.sessions.len() {
             let age = menu.sessions[menu.visible[i]].age
             let used = pi.tui.width(name) + pi.tui.width(age) + 2
             // Keep complete names when there isn't space for both.
@@ -90,9 +105,11 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<
             let kind = !choice.section.is_empty() && total >= 58 &&
                 (menu.palette && menu.groups == .None && (mixed || choice.section != "Command") ||
                  (menu.settings || menu.palette) && !menu.query.text.is_empty())
-            let section = if kind { line(choice.section) } else { "" }
+            let chord = menu.palette && choice.key_fits(total)
+            let section = if chord { choice.shortcut.clone() } else if kind { line(choice.section) } else { "" }
             let size = pi.tui.width(section)
-            let body = if size > 0 && size + 16 + title_width < total { total - size - 3 } else { total }
+            let reserve: u64 = if chord { 10 } else { 16 }
+            let body = if size > 0 && size + reserve + title_width < total { total - size - 3 } else { total }
             let detail = line(choice.detail)
             // Keep both complete when a single gutter cell is enough.
             let tight = menu.settings && pi.tui.width(title) + pi.tui.width(detail) + 3 == body
@@ -116,7 +133,7 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<
             suffix.push(theme.paint(role, detail))
             if body < total {
                 if !align { suffix.push(std.text.repeat(" ", slack)) }
-                suffix.push("   ${theme.paint("muted", section)}")
+                suffix.push("   ${theme.paint(if chord { "accent" } else { "muted" }, section)}")
             }
         }
         if matches { name = matched_label(name, menu.query.text) }
@@ -149,7 +166,7 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<
 
 /// Every filter shares a left-aligned input and a right-aligned movement
 /// hint. Keep the legend and movement keys outside the pointer target.
-priv fn Menu.search_line(menu: Menu, theme: Theme, width: u64) -> (str, u64) {
+priv fn Menu.search_line(menu: Menu, theme: Theme, width: u64) -> (str, u64, u64) {
     let cells = menu.list_width(width)
     let tail = ""
     if !menu.session_legend.is_empty() && menu.query.text.is_empty() && pi.tui.width(menu.session_legend) + 17 <= cells {
@@ -168,20 +185,31 @@ priv fn Menu.search_line(menu: Menu, theme: Theme, width: u64) -> (str, u64) {
             tail.push(theme.shortcuts(hint, room))
         }
     }
+    // Show the clear control only if the entire query still fits. Movement
+    // stays fixed on the right as the editable field grows.
+    let clear_width: u64 = 0
+    if !menu.clear_hint.is_empty() && !menu.more && !menu.browsing() && !menu.query.text.is_empty() {
+        let clear = pi.tui.width(menu.clear_hint)
+        let suffix = if tail.is_empty() { "" } else { "   $tail" }
+        if pi.tui.width(line(menu.query.text)) + clear + 6 + pi.tui.width(plain(suffix)) <= cells {
+            tail = "${theme.shortcuts(menu.clear_hint, clear)}$suffix"
+            clear_width = clear
+        }
+    }
     let used = pi.tui.width(plain(tail))
     let limit = if used == 0 { cells } else { cells - used - 3 }
     let row = menu.query_prompt(theme, limit)
     if used > 0 {
         row.push("${std.text.repeat(" ", cells - used - pi.tui.width(plain(row)))}$tail")
     }
-    (move row, limit)
+    (move row, limit, clear_width)
 }
 
 /// Scroll the search field around the insertion point. Treat double-width
 /// glyphs and combining sequences as a single caret cell.
 priv fn Menu.query_prompt(menu: Menu, theme: Theme, width: u64) -> str {
     if !menu.browsing() {
-        let row = query_line(menu.query, width)
+        let row = query_line(menu.query, width, theme)
         if width > 3 { row = "${theme.paint("accent", "/")}${row[1..]}" }
         if menu.query.text.is_empty() && width >= 14 {
             let prompt = if menu.key_guide && width >= 24 { "Search action or key" }
@@ -212,7 +240,7 @@ priv fn Menu.query_prompt(menu: Menu, theme: Theme, width: u64) -> str {
 priv fn query_window(editor: Editor, cells: u64) -> (u64, u64, str) {
     let room = if cells > 3 { cells - 2 } else { cells }
     let right = if editor.at < editor.text.len() { std.text.next_grapheme(editor.text, editor.at) } else { editor.at }
-    let caret = if right > editor.at { line(editor.text[editor.at..right]) } else { " " }
+    let caret = if right > editor.at { line(editor.text[editor.at..right]) } else { "▏" }
     if width(caret) > room || caret.is_empty() { caret = " " }
     let start = editor.at
     let n = width(caret)
@@ -225,12 +253,15 @@ priv fn query_window(editor: Editor, cells: u64) -> (u64, u64, str) {
     (start, right, caret)
 }
 
-priv fn query_line(editor: Editor, cells: u64) -> str {
+priv fn query_line(editor: Editor, cells: u64, theme: Theme) -> str {
     if cells == 0 { return "" }
     let prompt = if cells > 3 { "/ " } else { "" }
     let room = cells - prompt.len()
     let (start, right, caret) = query_window(editor, cells)
     let before = line(editor.text[start..editor.at])
+    // A terminal can reverse a character under the cursor. At the end
+    // there is only a thin insertion bar, which needs foreground ink.
+    if right == editor.at { return "$prompt$before${theme.paint("accent", caret)}" }
     let after = clip(line(editor.text[right..]), room - width(before) - width(caret), "")
     "$prompt$before$REVERSE$caret$RESET$after"
 }
@@ -291,18 +322,18 @@ priv fn Menu.heading(menu: Menu, theme: Theme, cells: u64, short: bool) -> Vec<s
     let n = menu.visible.len()
     let limit = menu.list_width(cells)
     let all = menu.palette && menu.query.text.is_empty()
-    let status = if menu.normal { "NORMAL" } else if n > 0 && (!all || menu.selected > 0) && (n > menu.max_rows || !menu.query.text.is_empty()) {
+    let status = if menu.normal { "NORMAL" } else if n > 0 && !(menu.palette && n == 1) &&
+        (!all || menu.selected > 0) && (n > menu.max_rows || !menu.query.text.is_empty()) {
         "(${menu.selected + 1}/$n)"
     } else { "" }
     if menu.quick_count.is_some() && cells < 88 && !menu.query.text.is_empty() &&
         menu.current() is .Some(field) && !field.section.is_empty() && width(text.text) + width(field.section) + width(status) + 5 <= limit {
         text.add(" · ${field.section}", "muted")
     }
-    if menu.palette && !all && !menu.local_actions {
-        if cells >= 66 { text.add("  ·  commands, settings and models", "muted") }
-        else if menu.current() is .Some(choice) && !choice.section.is_empty() && choice.section != "Command" &&
-            width(text.text) + width(choice.section) + width(status) + 5 <= limit {
-            text.add(" · ${choice.section}", "muted")
+    if menu.palette && !all && !menu.local_actions && menu.current() is .Some(choice) {
+        let kind = if choice.section == "Action" { "In this chat" } else { choice.section }
+        if !kind.is_empty() && kind != "Command" && width(text.text) + width(kind) + width(status) + 5 <= limit {
+            text.add(" · $kind", "muted")
         }
     }
     if !status.is_empty() && width(text.text) + width(status) + 2 <= limit {
@@ -351,7 +382,8 @@ priv fn Menu.description(menu: Menu, cells: u64) -> (str, str) {
             return (choice.compact_detail.clone(), "muted")
         }
     }
-    if (!menu.searchable || menu.palette) && compact && !choice.detail.is_empty() { return (choice.detail.clone(), "muted") }
+    if menu.palette && compact { return (choice.caption(menu.list_width(cells)), "muted") }
+    if !menu.searchable && compact && !choice.detail.is_empty() { return (choice.detail.clone(), "muted") }
     if compact && !choice.compact_detail.is_empty() { return (choice.compact_detail.clone(), "muted") }
     let total = menu.list_width(cells)
     if menu.settings && !choice.detail.is_empty() && width(menu.item_title(choice, cells)) + width(choice.detail) + 3 > total {
@@ -368,7 +400,13 @@ priv fn Menu.guide(menu: Menu, theme: Theme, cells: u64) -> Vec<str> {
     }
     let rows: Vec<str> = []
     for group in menu.hint.split("\n") {
-        rows.append_move(theme.shortcut_rows(group, cells, !menu.more || !menu.browsing()))
+        // Keep primary actions together, with return and help alongside
+        // one another. Only rebalance if a single hint was stranded.
+        let lines = theme.shortcut_rows(group, cells)
+        if lines.len() > 1 && !plain(lines[lines.len() - 1]).contains(" · ") {
+            lines = theme.shortcut_rows(group, cells, true)
+        }
+        rows.append_move(move lines)
     }
     rows
 }
@@ -416,7 +454,7 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let cells = width - 2 * inset
     let room = cells - std.num.min(cells, 2)
     let rows = Vec.with_capacity<str>(height)
-    let field: Option<(u64, u64, u64)> = .None
+    let field: Option<QueryField> = .None
     let framed = height >= 8 && (!menu.searchable || height >= 10)
     let rule = theme.paint("borderMuted", std.text.repeat("─", width))
     if framed { rows.push(rule.clone()) }
@@ -428,8 +466,8 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
         if height >= 12 && !menu.status.is_empty() { detail_lines(theme, menu.status, cells, 2, mut rows, menu.status_role) }
         if framed && height >= 10 { rows.push("") }
     } else if height >= 2 && menu.searchable {
-        let (query, length) = menu.search_line(theme, cells)
-        field = .Some((rows.len(), inset, length))
+        let (query, length, clear_width) = menu.search_line(theme, cells)
+        field = .Some(QueryField { row: rows.len(), left: inset, length, clear_width })
         rows.push(move query)
         if height >= 16 && !menu.note.is_empty() && pi.tui.width(menu.note) <= room {
             rows.push("  ${theme.paint("muted", line(menu.note))}")
@@ -440,10 +478,17 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     }
     let spacer = height >= 13 && menu.searchable && (!grouped || filtered || height >= 21)
     if spacer { rows.push("") }
-    let help = menu.guide(theme, room)
+    let indent = if cells < 30 { "" } else { "  " }
+    let key_width = cells - indent.len()
+    let help = menu.guide(theme, key_width)
     let ending: u64 = if framed { 1 } else { 0 }
     let beside = menu.has_aside() && cells >= 88 && height >= 12
     let space = height - std.num.min(height, rows.len() + ending + 1)
+    // On a short split, keep the active verb and return destination
+    // ahead of secondary shortcuts, even when the guide is open.
+    if help.len() > space && !menu.primary_hint.is_empty() {
+        help = theme.shortcut_rows(menu.primary_hint, key_width)
+    }
     let hints = std.num.min(space, help.len())
     let (detail, role) = menu.description(cells)
     // Short phone searches put detail directly under each result. Count
@@ -523,7 +568,7 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     // Keep the explanation and controls together after short searches.
     // Spare lines go below the controls, outside the clickable list.
     if after > 0 && !detail.is_empty() && menu.continuations.is_empty() { rows.push("") }
-    for i in 0..hints { rows.push("  ${help[i]}") }
+    for i in 0..hints { rows.push("$indent${help[i]}") }
     for _ in rows.len() + ending..sheet { rows.push("") }
     if inset > 0 {
         for i in ending..rows.len() {
@@ -535,11 +580,14 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
 }
 
 test "menu search keeps the caret visible within narrow terminals" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
     let edit = Editor.new()
     edit.reset("0123456789界xyz")
+    let end = query_line(edit, 38, theme)
+    assert end.ends_with(theme.paint("accent", "▏")) && !end.contains(REVERSE)
     edit.at = 10
     for n in 0..20 {
-        let row = query_line(edit, n)
+        let row = query_line(edit, n, theme)
         assert width(plain(row)) <= n
         if n > 0 { assert row.contains(REVERSE) }
         if n >= 4 { assert row.contains("${REVERSE}界") }
@@ -571,6 +619,32 @@ test "menu search clicks edit the displayed grapheme without activating a choice
         assert menu.point(field, 5, 3) is .Pending && menu.query.at == 7
         let _ = menu.rows(theme, .{ columns: 0, rows: 0 })
         assert !menu.query_at(field, 3)
+    }
+}
+
+test "palette shortcuts share the right edge and remain whole when the list wraps" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let menu = Menu.new([
+        Choice { key: "select", title: "Copy or quote lines", detail: "Select text", shortcut: "Option+N then v" },
+        Choice { key: "find", title: "Find in chat", detail: "Search text", shortcut: "Ctrl+Shift+F" },
+        Choice { key: "model", title: "/model", detail: "Choose a model", shortcut: "Ctrl+L" },
+    ], "Command palette")
+    menu.palette = true
+    for cells in [12u64, 22, 34, 38, 39, 56, 57, 62, 78, 92, 130] {
+        let rows = menu.items(theme, cells, 3)
+        let edge = menu.list_width(cells)
+        for i in 0..rows.len() {
+            let row = plain(rows[i])
+            let choice = menu.choices[i]
+            assert width(row) <= edge
+            if width(choice.title) + width(choice.shortcut) + 4 <= edge {
+                assert row.ends_with(choice.shortcut) && width(row) == edge
+                assert choice.caption(edge) == choice.detail
+            } else {
+                assert !row.contains("+")
+                assert choice.caption(edge).starts_with(choice.shortcut)
+            }
+        }
     }
 }
 
@@ -725,7 +799,7 @@ test "settings keep help, results and the search field anchored as the guide ope
         menu.hint = "Enter edit · Esc clear · ? more"
         let found = menu.rows(theme, size)
         let hit = menu.list_top
-        assert found.len() + 6 <= rows.len() && found[query].contains(REVERSE)
+        assert found.len() + 6 <= rows.len() && found[query].contains(theme.paint("accent", "▏"))
         assert plain(found[query]).contains("/ Option 27") && plain(found[hit]).contains("› Option 27")
         assert menu.hit(hit) == .Some(0) && menu.hit(hit + 1).is_none()
         let text = found.find_index { row => plain(row).contains("Explain this option") } ?? fail pi.problem("missing help")

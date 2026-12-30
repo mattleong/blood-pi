@@ -14,8 +14,12 @@ priv fn prepare_consent(mut p: Panel) needs { tui.Console } fails { Problem } {
 priv fn trust_menu(paths: Paths, once: bool) -> tui.Menu needs { std.sys.Fs, std.sys.Stdio } {
     let path = paths.cwd
     let allow = "Load local settings and resources. MCP can run commands."
-    let deny = "Skip project settings, resources and MCP servers."
     let choices: Vec<tui.Choice> = [
+        if once {
+            tui.Choice { key: "skip", title: "Skip for now", verb: "continue", detail: "Skip local resources for this run. Save nothing." }
+        } else {
+            tui.Choice { key: "cancel", title: "Cancel", verb: "keep settings", detail: "Keep the saved trust decision unchanged." }
+        },
         tui.Choice {
             key: "allow", title: "Trust project folder", verb: "save project trust", detail: allow.clone(),
         },
@@ -23,9 +27,9 @@ priv fn trust_menu(paths: Paths, once: bool) -> tui.Menu needs { std.sys.Fs, std
     let parent = std.path.parent(path) ?? ""
     if !parent.is_empty() && parent != path {
         choices.push(tui.Choice {
-            key: "parent", title: "Trust parent folder", role: "warning", verb: "save parent trust",
-            scope: parent.clone(), scope_title: "Trust parent folder?",
-            detail: "Trust sibling projects by default. MCP can run commands.",
+            key: "review-parent", title: "Trust parent folder…", role: "warning", verb: "review scope",
+            scope: parent.clone(), scope_title: "Trust sibling projects too?",
+            detail: "Sibling projects inherit trust. MCP can run commands.",
         })
     }
     if once {
@@ -35,21 +39,17 @@ priv fn trust_menu(paths: Paths, once: bool) -> tui.Menu needs { std.sys.Fs, std
         })
     }
     choices.push(tui.Choice {
-        key: "deny", title: "Do not trust", verb: "save as untrusted", detail: deny.clone(), scope_title: "Skip project resources?",
+        key: "deny", title: "Do not trust", verb: "save as untrusted",
+        detail: "Skip project settings, resources and MCP servers.", scope_title: "Skip project resources?",
     })
-    if once {
-        choices.push(tui.Choice {
-            key: "deny-once", title: "Do not trust (this session only)", verb: "skip trust",
-            detail: deny, scope_title: "Skip project resources?",
-        })
-    }
-    for i in 0..choices.len() {
-        if choices[i].scope.is_empty() { choices[i].scope = path.clone() }
+    for choice in mut choices {
+        if choice.scope.is_empty() { choice.scope = path.clone() }
     }
     let menu = tui.Menu.new(move choices, "Trust project folder?")
     menu.searchable = false
     menu.fresh_confirm = true
-    menu.instructions = [("tui.select.confirm", "choose"), ("tui.select.cancel", "skip trust")]
+    menu.wrap = false
+    menu.instructions = [("tui.select.confirm", "choose"), ("tui.select.cancel", "skip")]
     if !once {
         menu.instructions = [("tui.select.confirm", "choose"), ("tui.select.cancel", "cancel")]
         if saved_trust(paths) is .Some(saved) {
@@ -62,36 +62,103 @@ priv fn trust_menu(paths: Paths, once: bool) -> tui.Menu needs { std.sys.Fs, std
     menu
 }
 
+/// A parent rule applies to other projects and replaces any decision for
+/// this one. Opening its review is never enough to install it.
+priv fn parent_review(paths: Paths) -> Option<tui.Menu> {
+    let parent = std.path.parent(paths.cwd) ?? return .None
+    if parent.is_empty() || parent == paths.cwd { return .None }
+    let menu = tui.Menu.new([
+        tui.Choice { key: "cancel", title: "Cancel", scope: parent.clone(), verb: "go back",
+            detail: "Return to trust choices without saving." },
+        tui.Choice { key: "confirm-parent", title: "Trust parent and subfolders", scope: parent.clone(),
+            role: "warning", verb: "save parent trust",
+            detail: "Replaces this project's rule. MCP can run commands." },
+    ], "Trust parent and subfolders?")
+    menu.searchable = false
+    menu.wrap = false
+    menu.fresh_confirm = true
+    menu.status = "Trust by default for current and future sibling projects."
+    menu.status_role = "warning"
+    menu.instructions = [("tui.select.confirm", "choose"), ("tui.select.cancel", "back")]
+    .Some(menu)
+}
+
 priv fn trust_choice(decision: tui.Decision) -> TrustChoice {
     let .Accept { key, .. } = decision else { return .Once(false) }
     match key {
         "allow" => .Directory(true),
-        "parent" => .Parent,
         "deny" => .Directory(false),
         _ => .Once(key == "allow-once"),
     }
 }
 
-pub layer ProjectTrust.Startup: ProjectTrust needs { tui.Console, std.sys.Env } {
+priv fn choose_trust(paths: Paths, once: bool) -> TrustChoice needs { Display, std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    loop {
+        let choice = Display.choose(trust_menu(paths, once))?
+        if !(choice is .Accept { key: "review-parent", .. }) { return trust_choice(choice) }
+        let menu = parent_review(paths) ?? return .Once(false)
+        if Display.choose(move menu)? is .Accept { key: "confirm-parent", .. } { return .Parent }
+    }
+}
+
+pub layer ProjectTrust.Startup: ProjectTrust needs { Interactive } {
     fn choose(config: Config, screen: Screen) -> TrustChoice fails { Problem } {
-        let panel = standalone_panel(config, screen)?
-        defer panel.tty.close()
-        trust_choice(panel.choose(trust_menu(config.paths, true))?)
+        let ui = std.sync.Mutex.new<Panel>(standalone_panel(config, screen)?)
+        provide { Display.Local(move ui) } { choose_trust(config.paths, true)? }
     }
 }
 
 pub layer ProjectTrust.Dialog: ProjectTrust needs { Display, std.sys.Fs, std.sys.Stdio } {
     fn choose(config: Config, _screen: Screen) -> TrustChoice fails { Problem } {
-        trust_choice(Display.choose(trust_menu(config.paths, true))?)
+        choose_trust(config.paths, true)?
     }
 }
 
 priv fn trust_project(a: Agent) needs { App } fails { Problem } {
-    let choice = trust_choice(Display.choose(trust_menu(a.config.paths, false))?)
+    let choice = choose_trust(a.config.paths, false)?
     if choice is .Once(_) { return }
     save_trust(a.config.paths, choice)?
     let status = if choice == .Directory(false) { "untrusted" } else { "trusted" }
     let path = a.config.paths.cwd
     let scope = if choice == .Parent { std.path.parent(path) ?? path.clone() } else { path.clone() }
     notice("Saved trust decision: $status · ${tui.line(scope)}\nRestart bpi to apply the change.")?
+}
+
+test "project consent starts without granting or saving a decision" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, tui.SystemDictionary } {
+        let paths = Paths { cwd: "/work/project", home: "/me", agent: "/me/agent" }
+        let keys = tui.Bindings.load()
+        for startup in [true, false] {
+            let menu = trust_menu(paths, startup)
+            assert menu.fresh_confirm && !menu.searchable
+            assert menu.current() is .Some(first) && first.key == if startup { "skip" } else { "cancel" }
+            menu.step(-1)
+            assert trust_choice(menu.handle(.Key("enter"), keys, 38)) == .Once(false)
+            let _ = menu.handle(.Text("j"), keys, 38)
+            assert menu.current() is .Some(project) && project.scope == paths.cwd
+            assert trust_choice(menu.handle(.Key("enter"), keys, 38)) == .Directory(true)
+            let _ = menu.handle(.Key("down"), keys, 38)
+            assert menu.current() is .Some(parent) && parent.scope == "/work" && parent.role == "warning" &&
+                parent.scope_title.contains("sibling projects")
+            assert trust_choice(menu.handle(.Key("enter"), keys, 38)) == .Once(false)
+        }
+        let root = Paths { cwd: "/", ..paths }
+        assert parent_review(root).is_none()
+        assert !trust_menu(root, true).choices.any { row => row.key == "review-parent" }
+    }
+}
+
+test "parent consent requires a fresh confirmation on the explicit grant" {
+    provide { tui.SystemDictionary } {
+        let paths = Paths { cwd: "/work/project", home: "/me", agent: "/me/agent" }
+        let keys = tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":"ctrl+y"}"#)?)
+        let .Some(menu) = parent_review(paths) else { assert false; return }
+        assert menu.fresh_confirm && !menu.searchable && menu.status_role == "warning"
+        assert menu.current() is .Some(cancel) && cancel.scope == "/work" && menu.status.contains("future sibling projects")
+        assert menu.handle(.Key("ctrl+y"), keys, 38) is .Accept { key: "cancel", .. }
+        menu.step(1)
+        assert menu.current() is .Some(grant) && grant.role == "warning" && grant.scope == "/work"
+        assert menu.handle(.RepeatKey("ctrl+y"), keys, 38) is .Pending
+        assert menu.handle(.Key("ctrl+y"), keys, 38) is .Accept { key: "confirm-parent", .. }
+    }
 }

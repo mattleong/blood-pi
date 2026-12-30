@@ -39,7 +39,7 @@ python3 "$visual/capture.py" --scenario gallery
 | `long`, `suggest` | Multi-turn replies, inline code, fences, command, model and file completion |
 | `inspect`, `activity` | Context estimates, concurrent agents and a session-owned test process across All work and Agents |
 | `settings`, `profiles` | Search, shortcuts, inline changes, receipt, palette and profile model |
-| `pickers`, `decisions` | Model, Resume, folder scope, rename and delete confirmation. All prompts are cancelled. |
+| `pickers`, `decisions` | Model, Resume, project trust, sibling scope and its confirmation, rename and delete. All changes are cancelled. |
 | `drafts` | Leave a draft in a saved session, open a second session, find the pencil in Resume and restore the original draft |
 | `style`, `syntax` | Live footer and code preview, applied value and filter |
 | `gallery` | Thirteen overview cases varying one setting at a time across every theme, footer and grid |

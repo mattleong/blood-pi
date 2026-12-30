@@ -274,8 +274,19 @@ class NormalNavigation(Harness):
                     tty.until(self.request_started.is_set, "model request")
                     tty.send("pending draft\x1bn?")
                     tty.wait("Esc back")
+                    # A resize repaints the working row as well as the guide.
+                    # Esc closes help, but a custom interrupt takes priority.
+                    tty.resize(92, 28)
+                    tty.wait("Esc back")
+                    if chord == "escape":
+                        self.assertNotIn(b"Esc interrupt", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                    else:
+                        tty.wait("Ctrl+G interrupt")
                     tty.send("\x1b")
-                    tty.wait("? help")
+                    tty.wait("? more")
+                    tty.resize(96, 28)
+                    tty.wait("Esc interrupt" if chord == "escape" else "Ctrl+G interrupt")
+                    tty.wait("i edit")
                     tty.send(key)
                     tty.wait("Aborted")
                     self.release.set()
@@ -338,13 +349,14 @@ class NormalNavigation(Harness):
         ] + [("bash", {"command": "pwd"}, "hidden working directory")])
         with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="End of items") as tty:
             tty.send("draft\x1bn")
-            tty.wait("NORMAL j/k scroll  i edit   ? help")
-            tty.wait("v select    s jump   J/K tools")
+            tty.wait("NORMAL j/k scroll  ? more   i edit")
+            tty.wait("v select    s jump   / find")
             tty.send("?")
-            for hint in ("Move   / find", "h/l turn", "gg/G ends", "Text   v select/quote", "s jump",
-                         "Tools  J/K focus", "Enter toggle", "More   Ctrl+R actions", "a live agents"):
+            for hint in ("Move   h/l prompts", "/ find", "gg/G ends", "Text   v select/quote", "s jump",
+                         "Tools  J/K focus", "Enter toggle", "Open   Ctrl+R actions"):
                 tty.wait(hint)
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            self.assertNotIn(b"a live agents", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")
             tty.wait("j/k scroll")
             tty.send("J\r")

@@ -38,6 +38,7 @@ priv struct Issue {
     owner: u64 = 0,
     row: u64 = 0,
     controls: Vec<Control> = [],
+    confirm: str = "",
     entry: Option<Control> = .None,
 }
 
@@ -275,6 +276,22 @@ priv fn Issue.label(item: Issue, action: Remedy) -> str {
     }
 }
 
+/// Only attach the binding if it fits beside every choice. A longer label
+/// must not move the binding or displace another action when focus changes.
+priv fn Issue.binding_column(item: Issue) -> u64 {
+    let longest: u64 = 0
+    for action in item.actions { longest = std.num.max(longest, width(item.label(action))) }
+    longest + 4
+}
+
+priv fn Issue.inline_confirm(item: Issue, room: u64, keys: Bindings) -> str {
+    let confirm = keys.hint("tui.select.confirm")
+    if item.stacked(room) && item.binding_column() + width(confirm) + 1 <= room - issue_indent(room) {
+        return confirm
+    }
+    ""
+}
+
 priv fn paint_issue(mut item: Issue, mut rows: Vec<str>, theme: Theme, gap: str, room: u64, focused: bool, button: u64,
                     shortcut: str, guide: Vec<str>) {
     item.controls.clear()
@@ -303,8 +320,13 @@ priv fn paint_issue(mut item: Issue, mut rows: Vec<str>, theme: Theme, gap: str,
     for b in 0..item.actions.len() {
         let active = focused && b == button
         let lead = if active { "› " } else { "  " }
-        let label = clip("$lead${item.label(item.actions[b])} ", space)
+        let name = item.label(item.actions[b])
+        let label = clip("$lead$name ", space)
         let size = width(label)
+        if active && stack && !item.confirm.is_empty() && item.binding_column() + width(item.confirm) + 1 <= space {
+            label.push("${std.text.repeat(" ", item.binding_column() - size)}${theme.paint("accent", item.confirm)} ")
+            size = item.binding_column() + width(item.confirm) + 1
+        }
         if used > 0 && stack {
             rows.push(move row)
             row = pad.clone()
@@ -369,43 +391,55 @@ pub fn Recovery.toggle_help(mut r: Recovery) {
     r.reveal = true
 }
 
-pub fn Chat.recovery_hints(chat: Chat, theme: Theme, size: Size, keys: Bindings, scroll: bool = false) -> Vec<str> {
-    let cells = size.columns
-    let more = chat.recovery.more
-    let confirm = keys.hint("tui.select.confirm", "run")
+priv fn Recovery.exit_hint(r: Recovery, keys: Bindings) -> str {
     let cancel = keys.hint("tui.select.cancel")
-    let edit = if !more && !cancel.is_empty() && cancel != "Esc" { "$cancel edit" } else { "i edit" }
-    let exit = if !more { "? help" } else if cancel.is_empty() { "Esc back" } else { "$cancel back" }
-    let primary = if confirm.is_empty() { "j/k move" } else { "j/k move · $confirm" }
-    let actions = "$primary · $edit · $exit"
-    let errors = chat.recovery.active.len() > 1
-    let details = if errors { "d details · y copy · [e ]e errors" } else { "d details · y copy" }
-    if size.rows < 8 || cells < 26 {
-        let short = if more { "y copy · $exit" } else { "$confirm · $edit · $exit" }
-        return [theme.mode_hints("ERROR", cells, short, "")]
+    let key = if cancel.is_empty() { "Esc" } else { cancel.clone() }
+    if r.more { "$key back" } else { "$key edit" }
+}
+
+priv fn Issue.verb(item: Issue, button: u64) -> str {
+    match item.actions.get(button) ?? return "run" {
+        .Retry => "retry", .Cancel => "cancel", .Login | .Authorize => "sign in",
+        .Switch => "switch", .Reconnect => "reconnect", .Resume => "resume",
+        .Conversation => "open", .Images => "choose", .Remove => "remove",
+        .Output => "toggle", .Rerun => "rerun", .Dismiss => "dismiss",
+        .Details => if item.expanded { "hide" } else { "show" },
     }
-    let rows: Vec<str> = []
-    if width(actions) + 7 <= cells {
-        rows.push(theme.mode_hints("ERROR", cells, actions, ""))
-        if more {
-            if scroll { details.push(" · Ctrl+U/D scroll") }
-            rows.push("       ${theme.shortcuts(details, cells - 7)}")
-        }
-        return rows
+}
+
+pub fn Chat.recovery_hints(chat: Chat, theme: Theme, size: Size, keys: Bindings, scroll: bool = false) -> Vec<str> {
+    let r = chat.recovery
+    let item = r.issues[r.focus ?? return []]
+    let cells = size.columns
+    let confirm = if scroll && !item.confirm.is_empty() { "" } else { keys.hint("tui.select.confirm", item.verb(r.button)) }
+    let exit = r.exit_hint(keys)
+    let toggle = if r.more { "i edit" } else { "? more" }
+    let separate = !confirm.is_empty() && cells < width(confirm) + width(exit) + 31
+    let first = if separate { confirm.clone() } else { "j/k move" }
+    let extra = if separate { "" } else { confirm.clone() }
+    // On a very small split, give the action and exit their own lines.
+    // Never clip a custom confirmation key or leave it without a verb.
+    if size.rows >= 8 && cells >= 8 && cells < 37 && width(first) + width(exit) + 10 > cells {
+        let command = if width(first) + 7 <= cells { first.clone() }
+            else if separate { keys.hint("tui.select.confirm", "run") } else { "j/k move" }
+        let second = if r.more { "y copy" } else if separate { "j/k move" } else { "? more" }
+        let end = if width(exit) + width(second) + 4 <= cells { "$second · $exit" } else { exit.clone() }
+        return [theme.mode_hints("ERROR", cells, command, ""), " ${theme.shortcuts(end, cells - 1)}"]
     }
-    // Keep the action and the mode together. The second line stays in the
-    // same place when the guide opens, including with remapped bindings.
-    let second = if !more { "$edit · d details" }
-        else if errors { "$edit · y copy · [e ]e errors" } else { "$edit · d details · y copy" }
-    if cells >= 37 && width(confirm) + width(exit) + 18 <= cells {
-        guide_group(mut rows, theme, cells, "ERROR", "$primary · $exit", true)
-    } else {
-        let compact = std.text.join([x.clone() for x in [confirm, exit] if !x.is_empty()], " · ")
-        rows.push(theme.mode_hints("ERROR", cells, compact, ""))
-        second = if more { "j/k move · $edit · y copy" } else { "j/k move · $edit" }
-    }
-    if cells >= 37 && width(second) <= cells - 4 { guide_group(mut rows, theme, cells, "", second, true) }
-    else { rows.push(" ${theme.shortcuts(second, cells - 1)}") }
+    let rows: Vec<str> = [mode_row(theme, cells, .{ mode: "ERROR", primary: first, exit, middle: toggle, extra })]
+    if cells < 8 || size.rows < 8 { return rows }
+    let controls: Vec<str> = []
+    if separate { controls.push("j/k move") }
+    if r.more {
+        controls.push("d details")
+        controls.push("y copy")
+        if r.active.len() > 1 { controls.push("[e ]e errors") }
+        if scroll { controls.push("Ctrl+U/D scroll") }
+    } else if cells < 37 && !plain(rows[0]).contains("? more") { controls.push("? more") }
+    if controls.is_empty() { return rows }
+    let pad = if cells >= 37 { "        " } else { " " }
+    let details = theme.shortcuts(std.text.join(controls, " · "), cells - pad.len())
+    if !details.is_empty() { rows.push("$pad$details") }
     rows
 }
 
@@ -414,8 +448,12 @@ pub fn Chat.recovery_hints(chat: Chat, theme: Theme, size: Size, keys: Bindings,
 pub fn Chat.guide_issue(mut chat: Chat, theme: Theme, size: Size, keys: Bindings) {
     let index = chat.recovery.focus ?? return
     let room = Size { columns: std.num.max(1, size.columns) - 1, rows: size.rows }
+    let space = std.num.max(1, size.columns - chat.inset(size.columns) * 2)
+    let confirm = chat.recovery.issues[index].inline_confirm(space, keys)
+    let changed = confirm != chat.recovery.issues[index].confirm
+    chat.recovery.issues[index].confirm = move confirm
     let hints = chat.recovery_hints(theme, room, keys, true)
-    if hints == chat.recovery.guide { return }
+    if !changed && hints == chat.recovery.guide { return }
     chat.recovery.guide = move hints
     chat.recovery.reveal = true
     chat.invalidate(chat.recovery.issues[index].owner)
@@ -440,9 +478,8 @@ priv fn Recovery.away(r: Recovery, v: Viewport) -> bool {
 pub fn Recovery.return_hint(r: Recovery, v: Viewport, theme: Theme, size: Size, keys: Bindings) -> str {
     if !r.away(v) { return "" }
     let back = keys.hint("tui.select.confirm", "return")
-    let edit = if r.more { keys.hint("tui.select.cancel", "back") } else { "i edit" }
-    let text = std.text.join([x.clone() for x in [back, edit] if !x.is_empty()], " · ")
-    theme.mode_hints("ERROR", size.columns, text, "")
+    if back.is_empty() { return theme.mode_hints("ERROR", size.columns, r.exit_hint(keys), "") }
+    mode_row(theme, size.columns, .{ mode: "ERROR", primary: back, exit: r.exit_hint(keys), middle: "" })
 }
 
 pub fn Recovery.recenter(mut r: Recovery, v: Viewport) -> bool {

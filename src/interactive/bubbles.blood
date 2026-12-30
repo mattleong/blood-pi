@@ -8,7 +8,9 @@ priv enum UpdateHit { Outside, Open, Dismiss }
 @derive(Copy, Eq)
 pub enum QuestionAction { Answer, Later, Resume }
 
-priv struct Reminder { id: str, row: u64, right: u64 }
+priv struct Reminder { id: str, row: u64, right: u64, review: bool }
+
+priv struct UpdateStatus { label: str = "", live: bool = false, review: bool = false, switcher: str = "" }
 
 /// A modal or a question can interrupt an update. Only visible, unhovered
 /// time counts towards its five seconds. The queue never owns a draft.
@@ -134,7 +136,39 @@ pub fn Bubbles.avatar(b: Bubbles) -> Option<tui.Placement> {
     .Some(tui.avatar_placement(update.profile, b.portrait, b.first))
 }
 
-pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size: tui.Size, now: u64, mut rows: Vec<str>) {
+priv fn bubble_width(update: agents.Update, columns: u64) -> u64 {
+    if columns < 48 { columns } else { std.num.min(columns - 1, std.num.clamp(tui.width(update.text) + 4, 46, 60)) }
+}
+
+/// Let a finding carry its own sender's status when it fits. An unrelated
+/// report, a waiting agent or a second live item keeps its normal row.
+priv fn update_status(p: Panel, size: tui.Size) -> UpdateStatus {
+    if !p.full || p.lanes.expanded() || p.bubbles.question.is_some() ||
+            size.columns < 28 || size.rows < 9 { return UpdateStatus {} }
+    let update = p.bubbles.pending.get(0) ?? return UpdateStatus {}
+    let w = p.activity
+    let status = UpdateStatus {}
+    if w.review == 1 && w.sole_review == update.id && w.counts.input == 0 {
+        status = UpdateStatus { label: "1 to review", review: true }
+    } else if w.live.len() == 1 && w.failures.is_empty() {
+        let item = w.live[0]
+        if item.kind == .Agent && item.id == update.id && item.state == .Running && !item.awaited &&
+                !item.stalled && item.unread == 0 && !item.delivery_issue {
+            status = UpdateStatus { label: item.work(), live: true }
+        }
+    }
+    let width = bubble_width(update, size.columns)
+    if status.label.is_empty() || tui.width(update.name) + tui.width(" · Finding") +
+            tui.width(status.label) + 10 > width { return UpdateStatus {} }
+    if status.live && p.busy.is_empty() && p.can_expand() {
+        let hint = p.agent_switcher(size.columns)
+        if width + tui.width(hint) + 2 <= size.columns { status.switcher = move hint }
+    }
+    move status
+}
+
+pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size: tui.Size, now: u64,
+                      mut rows: Vec<str>, status: str = "") {
     if b.question.is_none() && b.pending.is_empty() { return }
     let question = b.question.is_some()
     let update = if b.question is .Some(q) { q } else { b.pending[0] }
@@ -146,7 +180,7 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let narrow = size.columns < 48
     b.left = if narrow { 0 } else { 1 }
     b.portrait = if narrow { 1 } else { b.left + 3 }
-    let width = if narrow { size.columns } else { std.num.min(size.columns - b.left, std.num.clamp(tui.width(update.text) + 4, 46, 60)) }
+    let width = bubble_width(update, size.columns)
     b.right = b.left + width
     if width < 21 || size.rows < 9 {
         let dismiss = if width < 5 { "" } else if question && width >= 18 { " Later" } else { " ×" }
@@ -166,7 +200,8 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let head = "${tui.avatar(theme, update.profile)} ${theme.paint(tone, name)}${theme.paint("muted", suffix)}"
     let free = width - 8 - tui.width(name) - tui.width(suffix)
     let fallback = question && keys.hint("app.agent.openUpdate").is_empty()
-    let route = if fallback && free >= 19 { " Reopen /ask-user " } else if fallback && free >= 13 { " /ask-user " } else { "" }
+    let route = if !question && !status.is_empty() && tui.width(status) + 2 <= free { " $status " }
+        else if fallback && free >= 19 { " Reopen /ask-user " } else if fallback && free >= 13 { " /ask-user " } else { "" }
     let border = if question { "warning" } else { "borderMuted" }
     if narrow {
         let space = if route.is_empty() { "" } else { std.text.repeat(" ", free + 4 - tui.width(route)) }
@@ -259,23 +294,26 @@ priv fn deferred_question(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool 
     let right = width - tui.width(interrupt) - 1
     let route = question_resume_hint(p, right - 3)
     let detail = tui.line(q.title)
+    let review = folded && w.review == 1 && w.sole_review == q.parent
+    let show_title = tui.width(route) + 10 <= right
     if folded {
-        let review = if w.review == 0 { "" } else { "${w.review} to review" }
-        if width < tui.width(review) + 12 { return false }
         let sender = w.live[1 - i]
-        let room = width - tui.width(review) - 8
+        // The completed assignment and unanswered question have distinct
+        // actions. A checkmark here would also appear to settle the question.
+        let report = if review { "1 report to review" } else { "Open chat ›" }
+        let room = width - tui.width(report) - 6
         let name = sender.caption(room)
-        let title = if tui.width(name) + tui.width(detail) + 3 <= room { "$name · $detail" } else { name }
+        let title = if !show_title && tui.width(name) + tui.width(detail) + 3 <= room { "$name · $detail" } else { name }
         let icon = tui.avatar(p.theme, sender.profile)
         let text = tui.pad(title, room + 2)
-        rows[0] = "$icon ${p.theme.paint("success", "✓")} ${p.theme.paint("text", text)}${p.theme.paint("uiValue", review)}"
+        rows[0] = "$icon ${p.theme.paint("text", text)}${p.theme.paint("muted", report)}"
     }
-    let label = if !folded && tui.width(route) + 10 <= right {
+    let label = if show_title {
         "${tui.end_elide(detail, right - tui.width(route) - 5)}  "
     } else { "" }
     let hint = tui.pad(route, right - tui.width(label) - 3)
     rows[row] = " ${p.theme.paint("warning", "?")} ${p.theme.paint("text", label)}${p.theme.paint("accent", hint)}${p.theme.paint("dim", interrupt)}"
-    p.bubbles.reminder = .Some(Reminder { id: q.id.clone(), row, right })
+    p.bubbles.reminder = .Some(Reminder { id: q.id.clone(), row, right, review })
     folded || root
 }
 

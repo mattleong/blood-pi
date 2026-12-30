@@ -31,7 +31,7 @@ The live rows above your draft show what each agent is doing. **Responding** mea
 
 In the quick switcher, move with `j`/`k`, the arrow keys or the wheel. Press Enter or click a row to chat. Press `1` or click **1 Agents** to preview the selected agent in the full list. Esc returns to the switcher while the selected assignment is still live. Esc, `a` or `q` closes the switcher. Press `i` to return to editing your main draft.
 
-The role appears beside the current activity on phones when space permits. Wider terminals show the model, elapsed time and a trace of model and tool events. Each cell represents one second, up to eight seconds, with the latest at the right. A dot means a quiet second.
+On phones, a shared **Thinking** or **Responding** heading applies to all visible agents. With different states, each agent shows its own status. The switcher shows individual activity and adds roles when both the name and status fit. Wider terminals show the model, elapsed time and a trace of model and tool events. Each cell represents one second, up to eight seconds, with the latest at the right. A dot means a quiet second.
 
 A subagent's explicit progress note or message to the primary agent can appear above the editor. Ordinary reads, tool calls and streaming text stay in the activity display. Updates appear one at a time, with room for up to 32 queued notices. Click the update or press Alt+O to open its conversation. Alt+X dismisses it. Findings disappear after five visible seconds. Hover pauses the timer. You can review recent progress in Activity or reopen the conversation.
 
@@ -43,7 +43,7 @@ In fullscreen, click the reminder or press the displayed **Resume** shortcut (Al
 
 In either list, Enter opens the selected agent’s chat. Press `l` for the assignment and details or `m` for a quick note that returns to the list after sending. For a temporary look at All work from Agents, the earlier `A` shortcut still returns to Agents on Esc.
 
-**Edit/write off** describes the two file tools. Shell and MCP tools can still modify files if available. Check the access note above the agent’s composer before sending a request.
+**Edit/write off** disables those two tools. Shell and MCP tools can still change files when enabled. **Edit/write allowed** means the role permits those tools. Only enabled tools are available. Check the access note above the agent’s composer before sending a request.
 
 | Key | In the dashboard |
 |---|---|
@@ -135,7 +135,7 @@ Esc in a conversation returns to Agents or Activity, or hides a Rex reader pane.
 - `/subagents profiles` lists the five roles. A star here marks a session override. Open a role directly with `/subagents profiles reviewer` or search for it with Ctrl+R.
 - Press Enter on **Model** to choose a model. **Parent model** follows the caller’s model at each launch. Choosing a specific model keeps it fixed. Use `j` and `k` to move, then `h` and `l` or ← and → to adjust the other fields.
 - **Effort** shows the role’s default at a level the current model supports. Under **Context**, `auto` starts explorers and reviewers fresh. An oracle needs a saved branch it can fork. Planners and workers can fork a saved branch on the same model when it fits, otherwise they start fresh.
-- Turning **Edit & write** off withholds the `edit` and `write` tools. Shell commands and MCP tools can still change files if available. Each model in the profile has its own setting.
+- **Edit/write tools** controls the `edit` and `write` tools for each model in a profile. **Off** withholds both. **Allowed** still respects the session’s enabled tools and any role restrictions. Shell commands and MCP tools can still change files if enabled.
 - **Add fallback** opens the model picker. At launch, bpi selects the first eligible model. Once the task starts, a failure does not trigger a retry on another model. Tab switches candidates. Use Alt+↑ or Alt+↓ to reorder them.
 - In a model or field picker, Enter updates the draft. Ctrl+S accepts the highlighted value and saves the whole role, including all fallbacks. If a model change would reset effort or speed, bpi returns to the draft for review before saving. A star in the editor heading marks unsaved changes. Esc returns from a field picker, then discards the draft from the editor.
 - The heading identifies the destination. **Session only** keeps the change in this session. A named set updates its saved configuration. Use Ctrl+S or the matching **Save** row. Disable, reset and undo take effect immediately. You can clear a session override only when one exists.

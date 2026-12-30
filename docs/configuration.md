@@ -18,7 +18,11 @@ Select a profile with `--agent-dir PATH` or `BPI_AGENT_DIR`. Set `--session-dir 
 | `prompts/`, `skills/`, `themes/` | Reusable resources |
 | `sessions/` | Session trees grouped by working directory |
 
-Project files live under `.blood-pi/`. At the first interactive prompt, trust the current project, its parent folder, or only this project for this run. Trusting a parent covers its other subfolders. More specific saved decisions take precedence. Escape continues without loading project resources. A temporary choice stays with its folder across `/reload` and session switches, and expires when bpi exits. `/trust` shows the saved scope and changes the saved decision for future runs.
+Project files live under `.blood-pi/`. The first trust prompt opens on **Skip for now**. Enter or Esc continues without loading this folder’s project resources and saves no decision. To trust the project permanently, move down once with `j` or ↓ and press Enter on **Trust project folder**. **Trust (this session only)** loads local resources without saving trust. Temporary choices stay with that folder across `/reload` and session switches and expire when bpi exits.
+
+`/trust` opens on **Cancel** and shows any saved decision. Enter on Cancel or Esc leaves it unchanged. Other choices save a rule for future runs. **Do not trust** saves a refusal for this project.
+
+**Trust parent folder…** opens a separate review with **Cancel** selected. Check the parent path before choosing **Trust parent and subfolders**. Saving the parent rule removes this project's saved decision and trusts existing and future sibling projects by default. Other, more specific rules still take precedence. Trusted projects can load local settings and start MCP servers that run commands.
 
 Use `--approve` to allow the starting project or `--no-approve` to exclude project resources throughout a run. The global `defaultProjectTrust` accepts `ask`, `always` or `never`. Unattended runs treat an unanswered prompt as a refusal. A project cannot grant itself trust.
 

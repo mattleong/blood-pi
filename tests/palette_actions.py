@@ -146,11 +146,13 @@ class AgentActions(subagents.Tree):
     def test_agent_actions_keep_the_draft_and_cannot_run_session_commands(self):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             self.chat(tty)
+            tty.wait("Ctrl+R menu")
             tty.send("drft\x1b[D\x1b[D")
             line = row_of(tty, "drft")
             tty.send(click(13, line))
             tty.wait("Actions · Scout")
             tty.wait("Copy or quote lines")
+            tty.wait("Esc chat")
             tty.send("/quit")
             tty.wait("No matches")
             tty.send("\x1b[27ua")
@@ -179,6 +181,7 @@ class AgentActions(subagents.Tree):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+q"}))
         with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             self.chat(tty)
+            tty.wait("Ctrl+Q actions")
             tty.send("held\x11")
             tty.wait("Actions · Scout")
             row = row_of(tty, "Copy or quote lines")
