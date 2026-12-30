@@ -27,6 +27,10 @@ priv struct PreviewSource {
     wrap: bool = true,
     prefix: bool = false,
     reply: Option<ReadReply> = .None,
+    search: SourceMatches = SourceMatches {},
+    query: Option<SourceQuery> = .None,
+    anchor: Option<u64> = .None,
+    body: Span = .{ start: 0, end: 0 },
 }
 
 priv fn safe_source_line(file: PreviewSource, i: u64) -> str {
@@ -150,6 +154,20 @@ priv fn navigate_source(mut file: PreviewSource, input: Input) {
     // can straddle the last visible cell before an ellipsis.
     let stride = if file.room > 2 { std.num.min(8, file.room - 2) } else { 1 }
     let prefix = std.mem.take(mut file.prefix)
+    if file.anchor.is_some() {
+        // Select logical source lines. Continuations must neither cause
+        // duplicate copies nor strand the head on a wrapped row.
+        if key is "k" | "up" | "j" | "down" {
+            let line = file.top.line
+            file.top = .{ line: if key is "k" | "up" { line - std.num.min(1, line) }
+                else { std.num.min(line + 1, file.lines.len() - 1) } }
+            return
+        }
+        if input is .Mouse(click) && click.button == .Left && click.y >= file.body.start && click.y < file.body.end {
+            file.top = file.shift(file.visible_top(), false, click.y - file.body.start)
+            return
+        }
+    }
     match key {
         "g" if !prefix => file.prefix = true,
         "g" | "gg" | "home" => file.top = .{ line: 0 },
@@ -210,8 +228,13 @@ priv fn PreviewSource.rows(mut file: PreviewSource, theme: Theme, columns: u64, 
     let rows: Vec<str> = [""]
     let end = top.line
     let clipped = false
+    let current: Option<SourceRow> = if file.search.index < file.search.hits.len() {
+        .Some(file.search.hits[file.search.index])
+    } else { .None }
     while end < file.lines.len() && rows.len() <= file.page {
-        let selected = end == file.start
+        let selected = if file.anchor.is_some() { end == file.top.line }
+            else if current is .Some(hit) { end == hit.line }
+            else { end == file.start }
         let marker = if selected { "›" } else { " " }
         let n = "${end + 1}"
         let text = painter.line(safe_source_line(file, end))
@@ -235,7 +258,15 @@ priv fn PreviewSource.rows(mut file: PreviewSource, theme: Theme, columns: u64, 
                 "$lead$join${std.text.repeat(" ", digits - n.len())}$n$gap${std.text.repeat(" ", inset)}"
             } else { "${std.text.repeat(" ", if tight { digits } else { digits + 1 + inset })}↳$gap" }
             let gutter = theme.paint(if selected { "accent" } else { "dim" }, label)
-            rows.push("$gutter$body")
+            let row = "$gutter$body"
+            if file.anchor is .Some(anchor) && end >= std.num.min(anchor, file.top.line) &&
+                    end <= std.num.max(anchor, file.top.line) {
+                let bg = theme.bg.get("selectedBg") ?? ""
+                row = styled_cells(row, 0, columns, if bg.is_empty() { REVERSE } else { bg })
+            } else if selected && file.anchor.is_none() && current is .Some(hit) {
+                mark_source_match(mut row, text.text, spans[i], hit.byte, file.search.text.len(), width(label), file.column, theme)
+            }
+            rows.push(move row)
         }
         end += 1
     }
@@ -250,6 +281,7 @@ priv fn PreviewSource.rows(mut file: PreviewSource, theme: Theme, columns: u64, 
 priv fn show_source(mut file: PreviewSource, theme: Theme, mut frame: Frame, size: Size, left: u64, available: u64,
                     window: Option<ChatWindow> = .None) {
     let height = std.num.min(frame.rows.len(), available)
+    file.body = .{ start: 0, end: 0 }
     if height < 2 || size.columns < left + 12 { return }
     let columns = size.columns - left
     let digits = "${file.lines.len()}".len()
@@ -263,6 +295,7 @@ priv fn show_source(mut file: PreviewSource, theme: Theme, mut frame: Frame, siz
     }
     // Use spare space only. The source keeps its normal page size, line
     // anchors and wrapping. A changed or clipped reply disappears intact.
+    let body = rows.len() - 1
     if rows.len() <= height / 2 && file.reply is .Some(reply) && window is .Some(view) &&
         reply.revision == view.revision && view.start <= reply.rows.start && reply.rows.end <= view.end &&
         rows.len() + reply.lines.len() + 3 <= height && !reply.lines.any({ text => width(text) > columns }) {
@@ -272,6 +305,7 @@ priv fn show_source(mut file: PreviewSource, theme: Theme, mut frame: Frame, siz
         context.append_move(move rows)
         rows = move context
     }
+    file.body = .{ start: rows.len() - body, end: rows.len() }
     for y in 0..height {
         let prefix = if left == 0 { "" } else { styled_cells(frame.rows[y], 0, left) }
         if y < rows.len() { prefix.push(rows[y]) }

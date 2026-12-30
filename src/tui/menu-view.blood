@@ -73,7 +73,7 @@ priv fn chord_label(binding: str, title: str, cells: u64) -> str {
     binding.clone()
 }
 
-/// Show the focused action's complete Browse sequence in place, without
+/// Show the focused action's complete Normal sequence in place, without
 /// taking over a caption or the Markdown / Rendered distinction. Explicit
 /// shortcut searches and help can spend more room teaching the full route.
 priv fn Menu.action_key(menu: Menu, choice: Choice, binding: str, cells: u64, focused: bool) -> str {
@@ -529,7 +529,7 @@ priv fn Menu.heading(menu: Menu, theme: Theme, cells: u64, short: bool, divider:
     let n = menu.visible.len()
     let limit = menu.list_width(cells)
     let all = menu.palette && menu.query.text.is_empty()
-    let status = if menu.normal { "BROWSE" } else if menu.quick_count.is_some() && menu.query.text.is_empty() { "" }
+    let status = if menu.quick_count.is_some() && menu.query.text.is_empty() { "" }
         else if !section && n > 0 && !(menu.palette && n == 1) &&
         (!all || menu.local_actions || menu.selected > 0) && (n > menu.max_rows || !menu.query.text.is_empty()) {
         "(${menu.selected + 1}/$n)"
@@ -549,19 +549,30 @@ priv fn Menu.heading(menu: Menu, theme: Theme, cells: u64, short: bool, divider:
     }
     if menu.palette && !all && !menu.local_actions && menu.current() is .Some(choice) {
         let kind = if choice.section == "Action" { "In this chat" } else { choice.section }
-        if !kind.is_empty() && kind != "Command" && width(text.text) + width(kind) + width(status) + 5 <= limit {
+        let focus_room: u64 = if menu.browsing() { 11 } else { 0 }
+        if !kind.is_empty() && kind != "Command" && width(text.text) + width(kind) + width(status) + 5 + focus_room <= limit {
             text.add(" · $kind", "muted")
         }
     }
-    if !status.is_empty() && width(text.text) + width(status) + 2 <= limit {
-        let gap = limit - width(text.text) - width(status)
+    // Keep focus secondary to the title, position and any save or scope
+    // shortcut. Never shrink a choice or displace a warning for the cue.
+    let mode = if menu.browsing() { "Normal" } else { "Insert" }
+    let count: u64 = if status.is_empty() { 0 } else { width(status) + 2 }
+    let reserved = if status.is_empty() && menu.title_bar is .Some((key, _, _)) &&
+        width(text.text) + width(key) + 5 <= limit { width(key) + 5 } else { 0 }
+    let cue = divider && menu.searchable && !menu.fresh_confirm && menu.suggestions == .None &&
+        !(all && !section && !menu.local_actions && cells < 57) &&
+        width(text.text) + width(mode) + count + reserved + 5 <= limit &&
+        !menu.instructions.any({ pair => pair.1 == mode })
+    if cue || !status.is_empty() && width(text.text) + width(status) + 2 <= limit {
+        let gap = limit - width(text.text) - if cue { width(mode) + count + reserved } else { width(status) }
         if divider && gap >= 5 { text.add(" ${std.text.repeat("─", gap - 2)} ", "borderMuted") }
         else { text.add(std.text.repeat(" ", gap)) }
-        text.add(status, if menu.normal { "accent" } else { "dim" })
-    } else if menu.normal && width(text.text) + 8 > cells {
-        let lead = theme.paint("accent", clip("BROWSE ", cells))
-        let room = cells - std.num.min(7, cells)
-        return ["$lead${text.clipped(theme, room)}"]
+        if cue {
+            text.add(mode, if menu.browsing() { "uiValue" } else { "accent" })
+            if !status.is_empty() { text.add("  ") }
+        }
+        if !status.is_empty() { text.add(status, "dim") }
     }
     if !short && (!menu.searchable || menu.settings) && width(text.text) > cells {
         let lines = text.rows(theme, cells)
@@ -1689,7 +1700,34 @@ test "a quiet search field brightens on focus and keeps clear inside its edge" {
     }
 }
 
-test "browse taps and keyboard focus retain the same query, caret and result" {
+test "picker focus shares the title rule without displacing the result count, controls or a decision" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let menu = Menu.new([Choice.item("a", "Alpha"), Choice.item("b", "Alpine")], "Names")
+    menu.restore("al", "b")
+    for cells in [36u64, 78, 102] {
+        menu.normal = false
+        let field = menu.heading(theme, cells, false, true)
+        assert field.len() == 1 && plain(field[0]).ends_with("Insert  (2/2)")
+        menu.normal = true
+        let list = menu.heading(theme, cells, false, true)
+        assert list.len() == 1 && plain(list[0]).ends_with("Normal  (2/2)")
+        assert width(plain(field[0])) == width(plain(list[0])) && width(plain(list[0])) <= cells
+    }
+    menu.restore("", "b")
+    menu.title_bar = .Some(("Ctrl+S save role", .None, MenuBar.new()))
+    let scoped = menu.heading(theme, 36, false, true)
+    assert !plain(scoped[0]).contains("Normal")
+    let wide = menu.heading(theme, 76, false, true)
+    assert plain(wide[0]).contains("Normal") && width(plain(wide[0])) + width("Ctrl+S save role") + 5 <= 76
+    menu.title_bar = .None
+    menu.fresh_confirm = true
+    menu.searchable = false
+    menu.title = "Trust sibling projects?"
+    let prompt = menu.heading(theme, 36, false, true)
+    assert plain(prompt[0]).contains(menu.title) && !plain(prompt[0]).contains("Normal")
+}
+
+test "Normal taps and keyboard focus retain the same query, caret and result" {
     provide { SystemDictionary } {
         let theme = Theme.load("cosmic", .TrueColor, false)?
         let keys = Bindings.load(std.json.Value.parse(r#"{"app.navigation":"ctrl+q"}"#)?)
@@ -1705,14 +1743,14 @@ test "browse taps and keyboard focus retain the same query, caret and result" {
                 pi.menu_controls(mut menu, keys, columns)
                 let rows = menu.rows(theme, size)
                 if columns == 38 {
-                    assert !rows.any { row => plain(row).contains("Ctrl+Q browse") }
+                    assert !rows.any { row => plain(row).contains("Ctrl+Q Normal") }
                     assert menu.handle(.Text("?"), keys, columns) is .Pending && menu.more
                     pi.menu_controls(mut menu, keys, columns)
                     rows = menu.rows(theme, size)
                 }
-                let y = rows.find_index { row => plain(row).contains("Ctrl+Q browse") } ?? fail pi.problem("missing browse")
+                let y = rows.find_index { row => plain(row).contains("Ctrl+Q Normal") } ?? fail pi.problem("missing Normal")
                 let text = plain(rows[y])
-                let i = text.find("Ctrl+Q browse") ?? fail pi.problem("missing browse")
+                let i = text.find("Ctrl+Q Normal") ?? fail pi.problem("missing Normal")
                 let x = width(text[..i])
                 assert !menu.query_at(y, x) && !menu.hover(y, x)
                 assert menu.point(y, 1, x - 1) is .Pending && !menu.browsing()
@@ -1774,7 +1812,7 @@ test "clicking a retained slash and the restore shortcut round trips a picker se
         menu.normal = true
         pi.menu_controls(mut menu, keys, columns)
         let rows = menu.rows(theme, size)
-        assert plain(rows[0]).contains("BROWSE") && plain(rows[1]).contains("/ al · i edit")
+        assert plain(rows[0]).contains("Normal") && plain(rows[1]).contains("/ al · i edit")
         assert menu.point(1, 1, 1) is .Pending && menu.temporary_filter() && menu.query.text.is_empty()
         pi.menu_controls(mut menu, keys, columns)
         let edit = menu.rows(theme, size)

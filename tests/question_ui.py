@@ -534,7 +534,7 @@ class QuestionUI(Tree):
             tty.until(arrived.is_set, "next request before interrupt", timeout=2)
             tty.send("b")
             tty.wait("+O Resume")
-            tty.send("\x1b")
+            tty.send("\x1b[27u\x1b[27u")
             tty.wait("Aborted", 3)
             self.release.set()
             tty.send("/ask-user\r")

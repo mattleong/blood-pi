@@ -10,6 +10,8 @@ pub struct Browse {
     /// A single disclosure can offer Enter without taking the reader's
     /// place. Only explicit tool focus changes where a selection starts.
     pub offered: Option<(u64, u64)> = .None,
+    /// Repeated Find result, pinned to its chat revision and header height.
+    pub found: Option<(Range, u64, u64)> = .None,
 }
 
 @derive(Copy, Eq)
@@ -18,7 +20,7 @@ pub enum ReaderSurface { Chat, ChatWithAgents, Agent, QuickNote }
 /// The same command can start in the composer or while browsing. Name
 /// the actual return destination, including the guide's own close step.
 priv fn reader_exit(from_draft: bool) -> str {
-    if from_draft { "Esc draft" } else { "Esc browse" }
+    if from_draft { "Esc draft" } else { "Esc Normal" }
 }
 
 priv struct ReaderPath {
@@ -84,7 +86,10 @@ priv fn reader_detail(theme: Theme, path: ReaderPath, cells: u64) -> str {
 priv fn reader_line(theme: Theme, columns: u64, path: ReaderPath) -> Option<str> {
     let toggle = if columns >= 48 { "   ${theme.shortcuts("? more", 6)}" }
         else if columns >= 40 { "  ${theme.control_key("?", true)}" } else { " ${theme.control_key("?", true)}" }
-    let exits = "${theme.shortcuts(path.exit, 14)}$toggle"
+    let back = theme.shortcuts(path.exit, width(path.exit))
+    let exits = if path.action == "Normal" && !path.edit_in_draft { "${theme.shortcuts("i edit", 6)} $back$toggle" }
+        else { "$back$toggle" }
+    if width(plain(exits)) >= columns { return .None }
     let end = columns - width(plain(exits)) - 1
     let note = if path.note.is_empty() { "" } else if path.prompt { "   ${theme.paint("muted", path.note)}" }
         else { "${theme.paint("muted", path.note)} " }
@@ -95,9 +100,15 @@ priv fn reader_line(theme: Theme, columns: u64, path: ReaderPath) -> Option<str>
     if cells == 0 || reserved + cells > end { return .None }
     let stop = std.num.min(10, end - context - cells - 1)
     let badge = reader_task(theme, path.action, stop)
-    let task = if path.prompt { "${theme.paint("text", primary)}$note" } else { "$note${theme.shortcuts(primary, cells, true)}" }
-    let gap = std.text.repeat(" ", end - stop - context - cells)
-    .Some("$badge$task$gap$exits")
+    let task = if path.prompt { "${theme.paint("text", primary)}$note" }
+        else if !primary.contains(" ") { theme.control_key(primary, true) }
+        else { "$note${theme.shortcuts(primary, cells, true)}" }
+    let remaining = end - stop - context - cells
+    let extra = if path.action == "Normal" && !path.extra.is_empty() && remaining >= width(path.extra) + 6 {
+        "   ${theme.shortcuts(path.extra, width(path.extra))}"
+    } else { "" }
+    let gap = std.text.repeat(" ", remaining - width(plain(extra)))
+    .Some("$badge$task$extra$gap$exits")
 }
 
 /// Keep one route to the draft visible. When Escape already goes there,
@@ -109,7 +120,7 @@ priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath, folded: bool =
     let split = columns < 80 && !folded
     let toggle = theme.shortcuts(if path.more { "? less" } else { "? more" }, 6)
     let back = if !path.more { path.exit.clone() } else if split { "Esc back" } else { "Esc close help" }
-    let exits = "${theme.shortcuts(back, 14)}   $toggle"
+    let exits = "${theme.shortcuts(back, width(back))}   $toggle"
     let edit = if back == "Esc draft" || path.edit_in_draft { "" } else { theme.shortcuts("i edit", 6) }
     let edge = columns - 1
     let right = if split || edit.is_empty() { exits.clone() } else { "$edit   $exits" }
@@ -248,20 +259,26 @@ priv fn mode_row(theme: Theme, columns: u64, row: ModeRow) -> str {
     rows[0].clone()
 }
 
-priv fn normal_strip(theme: Theme, size: Size, first: str, choices: Vec<str>, more: bool) -> Vec<str> {
+priv fn normal_strip(theme: Theme, size: Size, first: str, keys: Bindings, parent: str, more: bool,
+                     workspace: bool) -> Vec<str> {
     let cells = size.columns
-    let toggle = if more { "? less" } else { "? more" }
-    let exit = if more { "Esc close" } else if cells >= 17 { "Esc draft" } else { "i edit" }
-    let body = std.text.join(choices, if cells >= 37 { "  " } else { " · " })
-    if cells >= 37 && size.rows >= 8 && !more {
-        return reader_rows(theme, cells, .{ action: "Browse", exit, controls: first.clone(), extra: body, one_row: true })
+    let leader = if workspace { keys.leader_hint("actions") } else { "" }
+    let primary = if leader.is_empty() || more { first.clone() } else { leader.clone() }
+    if cells >= 37 && width(parent) + 16 < cells && !more {
+        // A nested conversation has two destinations. In the main
+        // transcript i, Esc and q all return to the same caret.
+        let exit = if parent.is_empty() { "i edit" } else { parent.clone() }
+        let extra = if !leader.is_empty() && first.starts_with("Enter ") { first.clone() } else { "" }
+        let shorter = if leader.is_empty() { "" } else { keys.leader_hint() }
+        return reader_rows(theme, cells, .{ action: "Normal", exit, controls: primary, shorter,
+            extra, one_row: true, edit_in_draft: parent.is_empty() })
     }
-    let primary = if cells < 37 && !more { "? more" } else { first.clone() }
-    let middle = if primary == toggle { "" } else { toggle.clone() }
-    let rows: Vec<str> = [mode_row(theme, cells, .{ mode: "Browse", primary: primary.clone(), exit, middle })]
+    let toggle = if more { "? less" } else { "? more" }
+    let exit = if more { "Esc close" } else if parent.is_empty() { "i edit" } else { parent.clone() }
+    let rows: Vec<str> = [mode_row(theme, cells, .{ mode: "Normal", primary: toggle.clone(), exit, middle: "" })]
     if size.rows < 9 || cells < 8 { return rows }
-    let commands = if cells < 26 && !more { "? more · $first · $body" }
-        else if primary == first { body.clone() } else { "$first · $body" }
+    let commands = if parent.is_empty() { primary.clone() } else { "$primary · i edit" }
+    if !plain(rows[0]).contains(toggle) { commands = "$toggle · $commands" }
     let row = theme.shortcuts(commands, cells - 1)
     if !row.is_empty() { rows.push(" $row") }
     rows
@@ -270,7 +287,7 @@ priv fn normal_strip(theme: Theme, size: Size, first: str, choices: Vec<str>, mo
 /// These routes have priority over ordinary motions in the main reader.
 /// The live switcher owns a even when its global binding is disabled.
 priv fn reader_reserved(keys: Bindings, key: str, live: bool, errors: bool) -> bool {
-    live && (key == "a" || keys.matches("app.agent.switcher", key)) ||
+    keys.leader_key(key) || live && (key == "a" || keys.matches("app.agent.switcher", key)) ||
         errors && keys.matches("app.recovery.focus", key)
 }
 
@@ -289,7 +306,7 @@ priv fn reader_command(keys: Bindings, name: str, verb: str, live: bool, errors:
 /// Put navigation, selection and the current destination on the first
 /// screen. The optional guide explains the rest without moving the caret.
 pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindings,
-                    surface: ReaderSurface = .Chat, edit_in_draft: bool = false) -> Vec<str> {
+                    surface: ReaderSurface = .Chat, edit_in_draft: bool = false, parent: str = "") -> Vec<str> {
     if b.labels.active {
         // The normal label prompt needs one row. Preserve extra space
         // for the guide, partial keys and destination previews.
@@ -306,7 +323,7 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
     let columns = size.columns
     let main = surface is .Chat | .ChatWithAgents
     let live = surface == .ChatWithAgents
-    let select = !chat.rows.is_empty() && !keys.matches("app.navigation", "v")
+    let select = !chat.rows.is_empty() && !keys.matches("app.navigation", "v") && !keys.leader_key("v")
     let target = if b.tool.is_some() { b.tool } else { suggested_tool(b, chat) }
     let errors = main && chat.recovery.pending()
     let jump = (!chat.rows.is_empty() || live) && !keys.matches("app.navigation", "s") &&
@@ -320,33 +337,18 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
         !keys.matches("app.navigation", "enter") && !reader_reserved(keys, "enter", live, errors) {
         if chat.items[index].toggle ?? chat.expanded { "Enter collapse" } else { "Enter expand" }
     } else { scroll.clone() }
-    let choices: Vec<str> = []
-    if !b.more {
-        if columns >= 37 {
-            if columns >= 80 {
-                if live { choices.push("a agents") }
-                else if select { choices.push("v select lines") }
-            }
-            return normal_strip(theme, size, action, choices, false)
-        }
-        if live { choices.push("a agents") }
-        if select { choices.push("v select lines") }
-        if main && choices.is_empty() {
-            let menu = reader_command(keys, "app.palette", "actions", live, errors)
-            if !menu.is_empty() { choices.push(move menu) }
-        }
-        return normal_strip(theme, size, action, choices, false)
+    if !b.more || size.rows < 8 {
+        return normal_strip(theme, size, action, keys, parent, b.more, main || !parent.is_empty())
     }
-    if size.rows < 8 { return normal_strip(theme, size, action, choices, true) }
     let next_error = errors && !reader_reserved(keys, "]", live, errors) && !reader_reserved(keys, "e", live, errors)
     let toggle = action != scroll
     let show_scroll = columns < 37 || toggle
     let bar: Vec<str> = []
     if columns >= 37 {
         let extra = if select { "v select lines" } else { "" }
-        bar = reader_rows(theme, columns, .{ action: "Browse", controls: action, extra, exit: "Esc close help", more: true, edit_in_draft })
+        bar = reader_rows(theme, columns, .{ action: "Normal", controls: action, extra, exit: "Esc close help", more: true, edit_in_draft })
     } else {
-        bar.push(mode_row(theme, columns, .{ mode: "Browse", primary: "? less", exit: "Esc close", middle: "i edit" }))
+        bar.push(mode_row(theme, columns, .{ mode: "Normal", primary: "? less", exit: "Esc close", middle: "i edit" }))
     }
 
     // Place time-sensitive destinations first. They survive even when a
@@ -575,6 +577,15 @@ priv fn Browse.move_tool(mut b: Browse, mut v: Viewport, chat: Chat, previous: b
 /// Highlight the rendered title only. Do not change cached transcript rows,
 /// selections, copy output or the positions used for mouse hit testing.
 pub fn Browse.mark(b: Browse, v: Viewport, chat: Chat, theme: Theme, mut rows: Vec<str>) {
+    if b.found is .Some((hit, revision, header)) && revision == chat.revision && header == v.header.len() &&
+        !v.searching() && !b.labels.active {
+        let first = std.num.max(hit.start.row, v.top)
+        let last = std.num.min(hit.end.row + 1, v.top + std.num.min(rows.len(), v.height))
+        if first < last {
+            let highlight = match_highlight(theme)
+            for row in first..last { mark_range(mut rows[row - v.top], row, hit, v.columns, highlight) }
+        }
+    }
     let i = b.tool ?? (suggested_tool(b, chat) ?? return)
     let header = chat.tool_row(i) ?? return
     let line = v.header.len() + header
@@ -611,6 +622,7 @@ pub fn Browse.handle(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Inpu
     let key = input.name()
     let toggle = keys.matches("app.navigation", key)
     if !b.active && !toggle { return false }
+    b.found = .None
     let prefix = std.mem.take(mut b.prefix)
     if toggle {
         if b.active { b = Browse {} } else { b.start(v, chat) }
@@ -620,6 +632,15 @@ pub fn Browse.handle(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Inpu
     if key == "?" || b.more && key == "escape" { b.more = !b.more; return true }
     if key == "enter" { activate_tool(mut b, mut v, mut chat); return true }
     b.offered = .None
+    if key is "n" | "N" && v.last_find.is_some() {
+        // Earlier application bindings retain priority over repeat-find.
+        let chord = if key == "n" { "n" } else { "shift+n" }
+        for binding in keys.keys.values_view() { if binding.keys.contains(chord) { return false } }
+        b.tool = .None
+        b.more = false
+        if repeat_find(mut v, chat, key == "N") is .Some(hit) { b.found = .Some((hit, chat.revision, v.header.len())) }
+        return true
+    }
     if key is "J" | "K" {
         b.move_tool(mut v, chat, key == "K")
         return true
@@ -698,7 +719,9 @@ test "browsing offers a visible group for Enter without scrolling or changing th
     let heading = chat.tool_row(0) ?? fail pi.problem("missing read heading")
     assert rows[heading] != chat.rows[heading] && plain(rows[heading]) == plain(chat.rows[heading])
     let hints = plain(std.text.join(b.hints(theme, area, chat, Bindings.load()), "\n"))
-    assert hints.contains("Enter expand") && !hints.contains("J/K tools")
+    assert hints.contains("Space actions") && !hints.contains("J/K tools")
+    let off = Bindings.load(std.json.Value.parse(r#"{"app.leader":[]}"#)?)
+    assert plain(b.hints(theme, area, chat, off)[0]).contains("Enter expand")
     b = Browse {}
     for i in 0..20 { chat.note("later $i") }
     chat.layout(theme, area.columns)
@@ -722,7 +745,7 @@ test "normal mode focuses whole tool groups and preserves the transcript through
     let b = Browse { active: true }
     let rows = v.render(mut chat, ["Title"], theme, area, "never")
     assert b.handle(mut v, mut chat, .Text("J"), keys) && b.tool == .Some(0)
-    assert plain(std.text.join(b.hints(theme, area, chat, keys), "\n")).contains("Enter expand")
+    assert plain(b.hints(theme, .{ columns: 79, rows: 12 }, chat, keys)[0]).contains("Enter expand")
     let header = chat.tool_row(0) ?? fail pi.problem("missing group")
     let original = chat.rows[header].clone()
     b.mark(v, chat, theme, mut rows)
@@ -762,8 +785,8 @@ test "normal mode hints fit, respect remaps and never advertise unavailable cont
         else if cols >= 12 { assert plain(std.text.join(inline, "\n")).contains("? more") }
         if cols >= 17 {
             let text = plain(std.text.join(inline, "\n"))
-            assert text.contains("Esc draft")
-            if cols >= 37 { assert !text.contains("i edit") }
+            assert text.contains("i edit")
+            if cols >= 37 { assert text.contains("Space actions") && !text.contains("Esc draft") }
         }
         b.more = true
         let help = b.hints(theme, size, chat, keys)
@@ -791,10 +814,14 @@ test "normal mode hints fit, respect remaps and never advertise unavailable cont
     b.more = false
     let inline = b.hints(theme, size, chat, keys)
     let head = plain(inline[0])
-    assert inline.len() == 1 && head.starts_with(" Browse   j/k scroll ") && head.ends_with("Esc draft ?")
-    for extra in ["v select", "s jump", "actions"] { assert !head.contains(extra) }
+    assert inline.len() == 1 && head.starts_with(" Normal   Space actions ") && head.ends_with("i edit ?")
+    for extra in ["v select", "s jump", "Ctrl+R"] { assert !head.contains(extra) }
     let wide = plain(b.hints(theme, .{ columns: 104, rows: 24 }, chat, keys)[0])
-    assert wide.contains("v select lines") && !wide.contains("s jump") && !wide.contains("actions")
+    assert wide.contains("Space actions") && wide.contains("i edit") && !wide.contains("v select lines")
+    for surface in [ReaderSurface.QuickNote, ReaderSurface.Agent] {
+        let external = plain(b.hints(theme, size, chat, keys, surface)[0])
+        assert !external.contains("Space") && external.contains("j/k scroll")
+    }
     b.more = true
     let live = plain(std.text.join(b.hints(theme, size, chat, keys, .ChatWithAgents), "\n"))
     for action in ["a agents", "v select lines", "s jump to item", "Esc back"] { assert live.contains(action) }

@@ -440,7 +440,7 @@ class OpenAI(Native):
         with self.terminal("--no-session", "--approve") as tty:
             tty.send("/openai image autumn\r")
             tty.wait("Generating image…")
-            tty.send("\x1b")
+            tty.send("\x1b[27u\x1b[27u")
             tty.wait("aborted")
             self.release.set()
             tty.send("/openai image spring\r")

@@ -99,6 +99,8 @@ priv struct QueryField {
 priv struct FilterOrigin {
     query: Editor,
     selected: u64 = 0,
+    first: u64 = 0,
+    page: u64 = 0,
     key: str = "",
     /// A leading slash can affect ranking or be the first separator
     /// in a Resume path without being part of the visible query.
@@ -404,7 +406,7 @@ pub fn Menu.temporary_filter(menu: Menu) -> bool {
 /// filtered. Escape restores its editor and cursor as well as its selection.
 pub fn Menu.filter_return(menu: Menu) -> str {
     if menu.origin is .Some(previous) && !previous.query.text.is_empty() { "restore" }
-    else if menu.query.text.is_empty() { "browse" } else { "show all" }
+    else if menu.query.text.is_empty() { "Normal" } else { "show all" }
 }
 
 pub fn Menu.can_clear_filter(menu: Menu) -> bool {
@@ -428,9 +430,16 @@ priv fn Menu.leave_search(mut menu: Menu) -> Decision {
     let previous = std.mem.take(mut menu.origin) ?? FilterOrigin { query: Editor.new() }
     menu.search_active = previous.slash
     menu.query = move previous.query
+    // Reuse the original viewport when the selection is still there.
+    // Menu.start clamps it if a refresh or resize changed the rows.
+    menu.list_first = previous.first
+    menu.page = previous.page
     let pattern = menu.query.text.clone()
     if menu.tree { return .Run { op: .Search, key: move previous.key, query: move pattern } }
     menu.filter(pattern)
+    // Filtering an empty query normally clears a typed slash. Restoring
+    // the moment just after "/" must keep that pending command or root.
+    if previous.slash && pattern.is_empty() { menu.search_active = true }
     // A model catalog or session scan may have reordered the rows.
     let fallback = std.num.min(previous.selected, std.num.max(1, menu.visible.len()) - 1)
     menu.selected = if previous.key.is_empty() { fallback }
@@ -451,6 +460,15 @@ pub fn Menu.search_available(menu: Menu, keys: Bindings, key: str) -> bool {
 }
 
 pub fn Menu.slash_search(menu: Menu, keys: Bindings) -> bool { menu.search_available(keys, "/") }
+
+/// Only an ordinary list can offer the leader. In particular a settings
+/// row may alias Space to Enter, but a multi-select owns its own toggles.
+/// The guide describes the list underneath it without intercepting input.
+pub fn Menu.leader_available(menu: Menu, keys: Bindings, guide: bool = false) -> bool {
+    menu.searchable && menu.browsing() && !menu.fresh_confirm && menu.suggestions == .None &&
+        (guide || !menu.more) && !keys.label("app.leader").is_empty() &&
+        !menu.shortcuts.any({ pair => pair.1 == .EnableAll })
+}
 
 /// Give remapped actions first refusal over a field's browsing keys.
 pub fn Menu.change_key(menu: Menu, keys: Bindings, key: str) -> bool {
@@ -490,12 +508,10 @@ pub fn Menu.question_help(menu: Menu, keys: Bindings) -> bool {
 }
 
 priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
-    // An empty result has no previous selection to restore. Leave a way
-    // back to the complete list after a failed command-line filter.
     if menu.browsing() {
         let key = if menu.selected < menu.visible.len() { menu.choices[menu.visible[menu.selected]].key.clone() } else { "" }
-        let query = if menu.visible.is_empty() { Editor.new() } else { menu.query.clone() }
-        menu.origin = .Some(FilterOrigin { query, key, selected: menu.selected, slash: !menu.vi && menu.search_active })
+        menu.origin = .Some(FilterOrigin { query: menu.query.clone(), key, selected: menu.selected,
+            first: menu.list_first, page: menu.page, slash: !menu.vi && menu.search_active })
     }
     if fresh && !menu.query.text.is_empty() { menu.query.reset(""); menu.filter("") }
     menu.prefix = false
@@ -518,6 +534,7 @@ priv fn Menu.start_search(mut menu: Menu) -> Decision {
 priv fn Menu.browse_matches(mut menu: Menu) {
     if menu.vi { menu.search_active = false }
     menu.normal = !menu.vi
+    menu.prefix = false
     menu.origin = .None
     menu.more = false
 }
@@ -542,6 +559,9 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         return .Pending
     }
     if menu.more && action == "cancel" { menu.more = false; return .Pending }
+    // The guide describes the underlying list. A leader pressed here
+    // must not fall through to the old Space alias for choosing a row.
+    if menu.more && keys.leader_key(name) && menu.leader_available(keys, true) { return .Pending }
     // A typed \? escapes the help shortcut. Pasted text bypasses it.
     let help = keys.matches("app.menu.help", name) || name == "?" && menu.question_help(keys)
     let escaped = help && name == "?" && !menu.browsing() && menu.query.at > 0 && menu.query.text.byte(menu.query.at - 1) == '\\'
@@ -561,7 +581,8 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         return .Pending
     }
     if menu.temporary_filter() && action == "cancel" { return menu.leave_search() }
-    let reserved = !menu.adjustable.is_empty() && name is "h" | "l" | "left" | "right" && !menu.change_key(keys, name)
+    let reserved = !action.is_empty() || keys.matches("tui.input.tab", name) ||
+        name is "h" | "l" | "left" | "right" && !menu.change_key(keys, name)
     if menu.browsing() && !reserved {
         if !menu.adjustable.is_empty() && name is "h" | "l" | "left" | "right" {
             let item = menu.current() ?? return .Pending
@@ -581,6 +602,10 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
             "g" if !prefix => { menu.prefix = true; return .Pending },
             "g" | "gg" => { menu.selected = 0; return .Pending },
             "G" => { menu.selected = std.num.max(1, menu.visible.len()) - 1; return .Pending },
+            "n" | "N" if !menu.query.text.is_empty() && menu.search_available(keys, name) => {
+                menu.step(if name == "n" { 1 } else { -1 })
+                return .Pending
+            },
             "q" | "h" => return .Cancel,
             "/" if menu.search_available(keys, name) => return menu.start_search(),
             "i" if menu.search_available(keys, name) => { menu.edit_query(); return .Pending },
@@ -603,7 +628,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         }
     }
     if menu.tree {
-        if action == "cancel" && !menu.query.text.is_empty() {
+        if action == "cancel" && !menu.browsing() && !menu.query.text.is_empty() {
             let key = if menu.current() is .Some(row) { row.key.clone() } else { "" }
             menu.query.reset("")
             return .Run { op: .Search, key, query: "" }
@@ -627,7 +652,9 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         return menu.start_search()
     }
     if name == "eof" || action == "cancel" { return .Cancel }
-    if action == "confirm" || name == "l" && !reserved && menu.browsing() && menu.searchable || menu.settings && name == "space" && menu.browsing() {
+    let alias = !reserved && menu.searchable && !menu.fresh_confirm && menu.browsing() &&
+        (name == "l" || menu.settings && name == "space")
+    if action == "confirm" || alias {
         if (!menu.searchable || menu.palette) && input.repeated() { return .Pending }
         let choice = menu.current() ?? return .Pending
         return .Accept { key: choice.key, query: menu.query.text.clone() }
@@ -903,8 +930,8 @@ priv fn Menu.navigate(mut menu: Menu, tap: MenuTap) -> Decision {
             menu.query.delete_to_line_start()
             return menu.query_changed()
         },
-        // “Esc browse” can restore a list or close a palette opened from
-        // Browse. Resolve the destination exactly as the cancel key does.
+        // “Esc Normal” can restore a list or close a palette opened from
+        // Normal. Resolve the destination exactly as the cancel key does.
         .Restore | .Back if !menu.more && menu.temporary_filter() => return menu.leave_search(),
         .Back if !menu.more => return .Cancel,
         .Section | .Scope => {
@@ -1085,6 +1112,70 @@ test "picker normal mode leaves filters intact and hover never confirms" {
     }
 }
 
+test "Insert owns ordinary text while only a Normal list can offer its leader" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let menu = Menu.new([Choice.item("a", "j k"), Choice.item("b", "j king")], "Names")
+        for word in ["j", " ", "k"] {
+            assert !menu.leader_available(keys)
+            assert menu.handle(.Text(word.clone()), keys, 38) is .Pending
+        }
+        assert menu.query.text == "j k" && menu.selected == 0
+        assert menu.handle(.Key("alt+n"), keys, 38) is .Pending && menu.leader_available(keys)
+        assert menu.handle(.Text("?"), keys, 38) is .Pending && menu.more
+        assert !menu.leader_available(keys) && menu.leader_available(keys, true)
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && !menu.more
+        menu = Menu.options([Choice.item("a", "Alpha"), Choice.item("b", "Blue")], "Letters")
+        assert menu.leader_available(keys)
+        assert menu.handle(.Text("?"), keys, 38) is .Pending && menu.more
+        assert menu.handle(.Text(" "), keys, 38) is .Pending && menu.more && menu.browsing()
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && !menu.more
+        assert menu.handle(.Text("i"), keys, 38) is .Pending && menu.filter_return() == "Normal"
+        assert !menu.leader_available(keys) && !menu.leader_available(keys, true)
+        assert menu.handle(.Text(" "), keys, 38) is .Pending && menu.query.text == " "
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.leader_available(keys)
+        let remap = Bindings.load(std.json.Value.parse(r#"{"tui.select.down":"space","tui.select.up":"j"}"#)?)
+        assert !menu.leader_available(remap)
+        assert menu.handle(.Text(" "), remap, 38) is .Pending && menu.selected == 1
+        assert menu.handle(.Text("j"), remap, 38) is .Pending && menu.selected == 0
+        menu.shortcuts = [("app.models.enableAll", .EnableAll)]
+        assert !menu.leader_available(keys)
+        menu.shortcuts.clear()
+        menu.searchable = false
+        menu.fresh_confirm = true
+        assert !menu.leader_available(keys) && !menu.leader_available(keys, true)
+        assert menu.handle(.Text(" "), keys, 38) is .Pending
+        assert menu.handle(.Text("l"), keys, 38) is .Pending
+    }
+}
+
+test "Normal match movement and temporary edits preserve the visible result row" {
+    provide { SystemDictionary } {
+        let theme = Theme.load("dark", .None, false)?
+        let keys = Bindings.load()
+        let menu = Menu.options([Choice.item("$i", "Rain $i") for i in 0..18], "Forecast")
+        menu.restore("rai", "6")
+        menu.query.at = 1
+        let lines: Vec<str> = []
+        menu.list(theme, 36, 5, mut lines)
+        assert menu.handle(.Text("n"), keys, 38) is .Pending && menu.selected == 7
+        assert menu.handle(.Text("N"), keys, 38) is .Pending && menu.selected == 6
+        assert menu.handle(.Key("ctrl+u"), keys, 38) is .Pending && menu.selected == 4
+        let top = menu.list_first
+        assert menu.handle(.Text("i"), keys, 38) is .Pending
+        assert menu.handle(.Text("n"), keys, 38) is .Pending && menu.query.text == "rnai"
+        assert menu.visible.is_empty()
+        lines.clear()
+        menu.list(theme, 36, 5, mut lines)
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing()
+        lines.clear()
+        menu.list(theme, 36, 5, mut lines)
+        assert menu.query.text == "rai" && menu.query.at == 1
+        assert menu.selected == 4 && menu.list_first == top && menu.hit(0) == .Some(4)
+        assert menu.handle(.Key("escape"), keys, 38) is .Cancel
+    }
+}
+
 test "slash from browsing restores a filter, its caret and its result after a reordered refresh" {
     provide { SystemDictionary } {
         let keys = Bindings.load()
@@ -1116,6 +1207,9 @@ test "slash from a filtered tree requests both the full tree and the restored br
         assert menu.handle(.Text("/"), keys, 38) is .Run { op: .Search, query: "", .. }
         assert menu.handle(.Key("escape"), keys, 38) is .Run { op: .Search, key: "a", query: "alpha" }
         assert menu.browsing() && !menu.temporary_filter()
+        assert menu.handle(.Key("escape"), keys, 38) is .Cancel
+        menu.normal = false
+        assert menu.handle(.Key("escape"), keys, 38) is .Run { op: .Search, query: "", .. }
     }
 }
 
@@ -1218,7 +1312,7 @@ test "menu search accepts slash commands without taking literal paths or pasted 
     }
 }
 
-test "Resume preserves a pending path slash and a literal path with spaces through Browse" {
+test "Resume preserves a pending path slash and a literal path with spaces through Normal" {
     provide { SystemDictionary } {
         let keys = Bindings.load()
         let menu = Menu.new([Choice.item("a", "A"), Choice.item("b", "B")])
@@ -1228,6 +1322,12 @@ test "Resume preserves a pending path slash and a literal path with spaces throu
             .{ id: "b", cwd: "/other", name: "b", messages: "", modified: 2 },
         ]
         assert menu.handle(.Text("/"), keys, 38) is .Pending
+        assert menu.handle(.Key("alt+n"), keys, 38) is .Pending && menu.browsing()
+        assert menu.handle(.Text("i"), keys, 38) is .Pending
+        assert menu.handle(.Text("other"), keys, 38) is .Pending && menu.visible == [1]
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.query.text.is_empty()
+        assert menu.browsing() && menu.search_active
+        assert menu.handle(.Text("i"), keys, 38) is .Pending
         assert menu.handle(.Text("projects"), keys, 38) is .Pending && menu.visible == [0]
         assert menu.handle(.Key("alt+n"), keys, 38) is .Pending && menu.browsing()
         assert menu.handle(.Text("i"), keys, 38) is .Pending
@@ -1370,10 +1470,11 @@ test "menu search restores a filtered list and original cursor after editing or 
         assert menu.current() is .Some(restored) && restored.key == "b"
         menu.restore("missing", "")
         assert menu.visible.is_empty()
-        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.filter_return() == "browse"
+        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.filter_return() == "restore"
         assert menu.handle(.Text("a"), keys, 38) is .Pending
-        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.query.text.is_empty()
-        assert menu.visible.len() == 3 && menu.selected == 0 && menu.browsing()
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.query.text == "missing"
+        assert menu.visible.is_empty() && menu.selected == 0 && menu.browsing()
+        assert menu.handle(.Key("escape"), keys, 38) is .Cancel
     }
 }
 

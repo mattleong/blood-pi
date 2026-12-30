@@ -21,8 +21,8 @@ priv fn Manager.chat_return(m: Manager) -> str {
 /// A quick entry already has a direct return in the footer. From the
 /// dashboard, keep that separate destination beside the list control.
 priv fn Manager.fold_return(m: Manager, view: pi.agents.Viewer, keys: pi.tui.Bindings, columns: u64) -> bool {
-    if !m.same_return() || view.quick || view.browse.active || view.viewport.searching() ||
-            view.viewport.visual() || view.actions.is_some() { return false }
+    if !m.same_return() || view.quick || view.viewport.searching() || view.viewport.visual() || view.actions.is_some() { return false }
+    if view.browse.active && m.roster.is_none() && !(m.quick_entry && view.normal_root()) { return false }
     if m.quick_entry {
         let back = keys.hint("tui.select.cancel", if m.switcher.is_some() { "switcher" } else { "chat" })
         return !back.is_empty() && pi.tui.width(back) + 2 <= columns
@@ -35,7 +35,7 @@ pub fn Manager.chat_size(m: Manager, size: pi.tui.Size, view: pi.agents.Viewer, 
     if !m.workspace() { return size }
     let top = m.chat_list_height(size)
     if top == m.tree.rows.len() + 2 && m.fold_return(view, keys, size.columns) { top -= 1 }
-    // With keyboard focus the highlighted list and the signed recipient
+    // With keyboard focus the marked list and the signed recipient
     // heading already separate the panes. Keep the same number of agents.
     if top > 0 && m.roster.is_some() { top -= 1 }
     .{ columns: size.columns - m.sidebar_width(size.columns, true), rows: size.rows - top }
@@ -63,12 +63,17 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
             else { trail(m, i, true) }
         } else { name.clone() }
     let actions = view.actions.is_some()
-    let nested = view.browse.active || view.viewport.searching() || view.viewport.visual() || actions
-    m.pointer.focus_list = !nested && !view.quick && !choosing
+    let nested = view.browse.active && !choosing || view.viewport.searching() || view.viewport.visual() || actions
+    m.pointer.focus_list = (!nested || view.normal_root()) && !view.quick && !choosing
+    let destination = if !m.quick_entry { m.scope() } else if m.switcher.is_some() { "switcher" } else { "chat" }
+    let parent = if view.quick { "" } else { keys.hint("tui.select.cancel", destination) }
+    if !view.quick && parent.is_empty() && !keys.matches("app.navigation", "q") && !keys.leader_key("q") {
+        parent = "q $destination"
+    }
     let back = if view.quick || nested { "" }
-        else if choosing { keys.hint("tui.select.cancel", "draft") }
-        else if m.quick_entry { keys.hint("tui.select.cancel", if m.switcher.is_some() { "switcher" } else { "chat" }) }
-        else { keys.hint("tui.select.cancel", m.scope()) }
+        else if choosing && !view.browse.active { keys.hint("tui.select.cancel", "draft") }
+        else if view.confirming.is_some() { keys.hint("tui.select.cancel", "cancel") }
+        else { keys.hint("tui.select.cancel", "Normal") }
     let spare = remaining(pane.columns, 1)
     // Leave a stable slot for the current activity next to the recipient.
     let available = remaining(spare, 1)
@@ -123,14 +128,6 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     // On phones the full header and a matching avatar leave room to type.
     // Keep the inline recipient if the header may be shortened or hidden.
     let named_above = compact && m.single && pane.columns < 52 && pane.rows >= 9 && pi.tui.width(name) <= limit
-    // A selected row and a signed prompt already name the recipient.
-    // Keep the breadcrumb for nested agents and stale selections.
-    let named_beside = if width > 0 && pane.rows >= 9 && !view.quick && !nested && !choosing &&
-            heading == name && m.inspect() is .Some(i) {
-        let item = m.tree.items[i]
-        item.kind == .Agent && item.id == view.card.id && item.owner == view.card.root &&
-            item.assignment == view.card.address.epoch && pi.tui.line(item.title) == name
-    } else { false }
     // A stacked roster can carry the live status. Use the role beside
     // the recipient only if this very assignment and update were painted.
     let stacked = if top > 0 {
@@ -144,7 +141,7 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
             item.state == .Running && item.work() == view.card.activity
     } else { false }
     let header = pi.agents.ViewHeader {
-        title: move heading, waiting, room: spare, back, list, list_position, compact, named_above, named_beside, switchable, status_above,
+        title: move heading, waiting, room: spare, back, parent, list, list_position, compact, named_above, switchable, status_above,
         roster: if !choosing { .Chat } else if m.pointer.candidate.is_some() { .Choosing } else { .Unavailable },
         candidate: if m.pointer.candidate is .Some(row) && m.tree.rows[row].source is .Some(index) {
             pi.tui.line(m.tree.items[index].title).trim()
@@ -192,21 +189,39 @@ priv fn Manager.roster_row(m: Manager, address: Assignment) -> Option<u64> {
     m.tree.rows.find_index { row => row.source == .Some(index) }
 }
 
-priv fn Manager.move_roster(mut m: Manager, down: bool) {
+/// Measure pages in visible recipients. Group headings, questions and
+/// the transcript below a stacked list do not count as agents.
+priv fn Manager.move_roster(mut m: Manager, motion: LaneMove) {
     let address = m.roster ?? return
-    let row = m.roster_row(address)
+    let down = motion is .Next | .First | .HalfDown | .PageDown
+    let row: Option<u64> = if motion is .First | .Last { .None } else { m.roster_row(address) }
     let count = m.tree.rows.len()
     let start = if row is .Some(i) { if down { i + 1 } else { count - i } } else { 0 }
+    let distance = match motion {
+        .HalfUp | .HalfDown => std.num.max(1, m.pointer.choices.len() / 2),
+        .PageUp | .PageDown => std.num.max(1, m.pointer.choices.len()),
+        _ => 1,
+    }
+    let target: Option<u64> = .None
     for step in start..count {
         let i = if down { step } else { count - step - 1 }
-        let item = m.tree.items[m.tree.rows[i].source ?? continue]
-        if item.can_chat() { m.roster = .Some(item.lane_assignment()); return }
+        let index = m.tree.rows[i].source ?? continue
+        if !m.tree.items[index].can_chat() { continue }
+        target = .Some(index)
+        if distance == 1 { break }
+        distance -= 1
     }
+    if target is .Some(index) { m.roster = .Some(m.tree.items[index].lane_assignment()) }
+}
+
+/// Cancelling restores the original sidebar preference and recipient.
+priv fn Manager.cancel_roster(mut m: Manager) {
+    m.roster = .None
+    m.chat_list = false
 }
 
 priv fn Manager.end_roster(mut m: Manager, hide: bool) {
-    m.roster = .None
-    m.chat_list = false
+    m.cancel_roster()
     if !m.single { m.selection.sidebar_hidden = hide }
 }
 
@@ -216,30 +231,134 @@ priv fn Manager.pick_roster(mut m: Manager, index: u64, view: pi.agents.Viewer) 
     if item.id == view.card.id && item.owner == view.card.root && item.assignment == view.card.address.epoch {
         return .Edit(.Continue)
     }
-    .Navigate(m.open_row(index))
+    .Navigate(m.open_row(index, view.browse.active))
 }
 
-/// Only explicit opens from a composer acquire keyboard focus. Movement
+/// Coordinates of the transcript pane within the full terminal.
+pub fn Manager.chat_origin(m: Manager) -> (u64, u64) {
+    if m.direct { (0, 0) } else if m.pointer.chat_top > 0 { (0, m.pointer.chat_top) } else { (m.pointer.width, 0) }
+}
+
+/// Keep one selection path for Tab, pointer and Normal actions. A list
+/// never owns the editor or changes the address of its saved draft.
+pub fn Manager.focus_roster(mut m: Manager, mut view: pi.agents.Viewer) -> ConversationInput {
+    if !m.workspace() || m.direct || m.roster.is_some() { return .Edit(.Continue) }
+    if m.single && (view.size.columns < 20 || view.size.rows + m.pointer.chat_top < 14) {
+        m.selection.sidebar_hidden = false
+        m.details = false
+        return .Navigate(.Continue)
+    }
+    if !view.quick && (!view.browse.active || view.normal_root()) && !view.viewport.searching() && !view.viewport.visual() {
+        view.browse.prefix = false
+        m.roster = .Some(Assignment { id: view.card.id.clone(), owner: view.card.root.clone(), epoch: view.card.address.epoch })
+    } else if m.single { m.chat_list = !m.chat_list }
+    else { m.toggle_sidebar() }
+    view.dirty = true
+    .Edit(.Continue)
+}
+
+pub fn Manager.cycle_agent(mut m: Manager, view: pi.agents.Viewer, next: bool) -> ConversationInput {
+    if !m.workspace() || m.direct { return .Edit(.Continue) }
+    let n = m.tree.rows.len()
+    for delta in 1..n {
+        let i = (m.current + if next { delta } else { n - delta }) % n
+        if m.tree.rows[i].source is .Some(j) && m.tree.items[j].can_chat() {
+            return .Navigate(m.open_row(i, view.browse.active))
+        }
+    }
+    .Edit(.Continue)
+}
+
+priv fn Manager.roster_menu(m: Manager, normal: bool, keys: pi.tui.Bindings, now: u64) -> pi.tui.Leader {
+    let menu = pi.tui.Leader.start(keys, now, "Agent list", false, "roster")
+    if m.tree.rows.any({ row => row.source is .Some(i) && m.tree.items[i].can_chat() &&
+            m.roster is .Some(address) && !address.identifies(m.tree.items[i]) }) {
+        menu.add(keys, ("next", "j"), "Next agent", "j")
+        menu.add(keys, ("previous", "k"), "Previous agent", "k")
+        menu.add(keys, ("first", "g"), "First agent", "gg")
+        menu.add(keys, ("last", "G"), "Last agent", "G")
+        if m.pointer.choices.len() >= 4 {
+            menu.add(keys, ("halfUp", "u"), "Half page up", "ctrl+u")
+            menu.add(keys, ("halfDown", "d"), "Half page down", "ctrl+d")
+        }
+    }
+    if normal { menu.add(keys, ("edit", "i"), "Edit current draft", "i") }
+    menu.add(keys, ("back", "b"), if normal { "Back to Normal" } else { "Back to draft" }, "back")
+    menu.ready()
+    move menu
+}
+
+/// The list borrows the reader's prefix only while it owns focus.
+/// All prefix input stays local, including an unknown chord or a paste.
+/// Only Enter and direct taps can open a verified, visible assignment.
+pub fn Manager.roster_keys(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tui.Input,
+                           keys: pi.tui.Bindings, now: u64) -> Option<ConversationInput> {
+    if m.roster.is_none() { return .None }
+    let prefix = std.mem.take(mut view.browse.prefix)
+    let key = input.name()
+    if key == "eof" { view.whichkey = pi.tui.Leader.new(); return .None }
+    let command = if view.whichkey.active {
+        view.dirty = true
+        view.whichkey.press(input, keys) ?? return .Some(.Edit(.Continue))
+    } else {
+        if keys.leader_key(key) {
+            if !input.repeated() {
+                view.whichkey = m.roster_menu(view.browse.active, keys, now)
+                view.dirty = true
+            }
+            return .Some(.Edit(.Continue))
+        }
+        if !keys.action("tui.select", key).is_empty() || keys.matches("tui.input.tab", key) ||
+                keys.matches("app.navigation", key) || keys.matches("app.palette", key) { return .None }
+        if key == "space" { return .Some(.Edit(.Continue)) }
+        if key == "g" && !prefix {
+            view.browse.prefix = true
+            return .Some(.Edit(.Continue))
+        }
+        if key is "g" | "gg" | "G" | "home" | "end" | "ctrl+u" | "ctrl+d" || key == "i" && view.browse.active {
+            move key
+        } else { return .None }
+    }
+    view.dirty = true
+    match command {
+        "j" => m.move_roster(.Next),
+        "k" => m.move_roster(.Previous),
+        "g" | "gg" | "home" => m.move_roster(.First),
+        "G" | "end" => m.move_roster(.Last),
+        "ctrl+u" => m.move_roster(.HalfUp),
+        "ctrl+d" => m.move_roster(.HalfDown),
+        "back" => m.cancel_roster(),
+        "i" if view.browse.active => {
+            m.cancel_roster()
+            view.browse = pi.tui.Browse {}
+        },
+        _ => {},
+    }
+    .Some(.Edit(.Continue))
+}
+
+/// Only explicit opens from the chat acquire keyboard focus. Movement
 /// never calls select(), which belongs to the displayed conversation.
 /// Return None to resume the original draft with this very input.
 priv fn Manager.roster_input(mut m: Manager, view: pi.agents.Viewer, input: pi.tui.Input,
                              keys: pi.tui.Bindings, hit: pi.agents.ChatControl) -> Option<ConversationInput> {
     let key = input.name()
     let action = keys.action("tui.select", key)
-    if action == "cancel" || hit == .Back || key == "ctrl+c" {
+    if action == "cancel" || hit == .Back || key == "ctrl+c" || view.browse.active && key == "q" && action.is_empty() {
         // Esc restores the draft and its previous docking preference.
         // Only a second Tab explicitly folds a docked sidebar.
-        m.roster = .None
-        m.chat_list = false
+        m.cancel_roster()
     } else if action == "confirm" || hit == .Open {
         if !input.repeated() && m.roster is .Some(address) && m.pointer.candidate is .Some(i) &&
                 m.pointer.list.contains(i) && m.roster_row(address) == .Some(i) {
             return .Some(m.pick_roster(i, view))
         }
     } else if action is "up" | "down" || action.is_empty() && key is "j" | "k" {
-        m.move_roster(action == "down" || action.is_empty() && key == "j")
+        m.move_roster(if action == "down" || action.is_empty() && key == "j" { .Next } else { .Previous })
+    } else if action is "pageUp" | "pageDown" {
+        m.move_roster(if action == "pageDown" { .PageDown } else { .PageUp })
     } else if input is .Mouse(e) {
-        if e.button is .Up | .Down { m.move_roster(e.button == .Down) }
+        if e.button is .Up | .Down { m.move_roster(if e.button == .Down { .Next } else { .Previous }) }
         else if e.button == .Left {
             let map = m.pointer
             if e.y == 0 && map.back_at is .Some(x) && e.x >= x && e.x < map.back_end && m.same_return() {
@@ -281,8 +400,7 @@ pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tu
     // Keep sibling agents out of the hit area until the list is closed.
     if view.actions.is_some() && !m.direct {
         if input is .Mouse(event) {
-            let top = m.pointer.chat_top
-            let left = if top == 0 { m.pointer.width } else { 0 }
+            let (left, top) = m.chat_origin()
             if event.y < top || event.x < left { return .Edit(.Continue) }
             return .Edit(view.handle(.Mouse(.{ button: event.button, alt: event.alt, x: event.x - left, y: event.y - top }), keys))
         }
@@ -306,10 +424,9 @@ pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tu
             }
             return .Edit(.Continue)
         }
-        let top = m.pointer.chat_top
-        let left = if top == 0 { m.pointer.width } else { 0 }
+        let (left, top) = m.chat_origin()
         let hit: pi.agents.ChatControl = if input is .Mouse(e) && e.button == .Left && e.x >= left && e.y >= top {
-            view.control_at(e.x - left, e.y - top)
+            view.control_at(e.x - left, e.y - top, m.roster.is_some())
         } else { .None }
         let mouse = if input is .Mouse(e) && e.button == .Left && m.pointer.width > 0 {
             m.toggle_hit(e.x, e.y)
@@ -319,18 +436,12 @@ pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tu
             view.confirming = .None
             view.info = ""
             view.dirty = true
+            if hit == .Normal { return .Edit(.Continue) }
         }
         if toggle {
             if input.repeated() { return .Edit(.Continue) }
-            if m.roster.is_some() { m.end_roster(true) }
-            else if m.single && (view.size.columns < 20 || view.size.rows + m.pointer.chat_top < 14) {
-                m.selection.sidebar_hidden = false
-                m.details = false
-                return .Navigate(.Continue)
-            } else if !view.quick && !view.browse.active && !view.viewport.searching() && !view.viewport.visual() {
-                m.roster = .Some(Assignment { id: view.card.id.clone(), owner: view.card.root.clone(), epoch: view.card.address.epoch })
-            } else if m.single { m.chat_list = !m.chat_list }
-            else { m.toggle_sidebar() }
+            if m.roster.is_none() { return m.focus_roster(mut view) }
+            m.end_roster(true)
             view.dirty = true
             return .Edit(.Continue)
         }
@@ -339,15 +450,7 @@ pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tu
             if m.roster_input(view, input, keys, hit) is .Some(result) { return move result }
         }
         if m.workspace() && (key is "alt+up" | "alt+down" || hit is .Previous | .Next) {
-            let n = m.tree.rows.len()
-            let next = key == "alt+down" || hit == .Next
-            for delta in 1..n {
-                let i = (m.current + if next { delta } else { n - delta }) % n
-                if m.tree.rows[i].source is .Some(j) && m.tree.items[j].kind == .Agent {
-                    return .Navigate(m.open_row(i, view.browse.active))
-                }
-            }
-            return .Edit(.Continue)
+            return m.cycle_agent(view, key == "alt+down" || hit == .Next)
         }
         if input is .Mouse(e) {
             if e.y < top || e.x < left {
@@ -362,7 +465,10 @@ pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tu
                 if hit == .Back {
                     return if m.quick_entry { .Navigate(.Close) } else { .Edit(.Close) }
                 }
-                if view.reader_press(e.x - left, e.y - top, keys) is .Some(action) { return .Edit(move action) }
+                if view.reader_press(e.x - left, e.y - top, keys) is .Some(action) {
+                    if m.quick_entry && action is .Close | .Hide { return .Navigate(.Close) }
+                    return .Edit(move action)
+                }
                 view.point(e.x - left, e.y - top, keys)
                 return .Edit(.Continue)
             }
@@ -424,13 +530,12 @@ priv fn Item.rail_state(item: Item) -> str {
 }
 
 priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u64, y: u64,
-                           mut pictures: Vec<pi.tui.Placement>, now: u64) -> str {
+                           mut pictures: Vec<pi.tui.Placement>, now: u64, selected: bool) -> str {
     let row = m.tree.rows[i]
-    // The check belongs to the open assignment. The arrow and tint
-    // belong to the keyboard cursor, even while both share one row.
+    // In the chat the filled row and check belong to its recipient.
+    // Moving the caret only changes the proposed destination.
     let open = row.source.is_some() && row.source == m.pointer.recipient
-    let selected = if m.roster.is_some() { m.pointer.candidate == .Some(i) }
-        else { i == m.current && !open && !m.pointer.focus_list }
+    let highlight = if m.roster.is_some() { open } else { selected }
     let cursor = if open && selected { "${theme.paint("accent", "›")}${theme.paint("success", "✓")}" }
         else if open { theme.paint("success", "✓ ") }
         else if selected { theme.paint("accent", "› ") } else { "  " }
@@ -459,7 +564,7 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
             pictures.push(pi.tui.avatar_placement(item.profile, 2, y))
             let (body, _) = item.phone_lane(theme, width, now)
             let line = "$cursor${pi.tui.avatar(theme, item.profile)} $body"
-            return if selected { theme.focused(line) } else { line }
+            return if highlight { theme.focused(line) } else { line }
         }
         let tint = if item.has_issue(m.selection.seen) { "error" } else if item.stalled { "warning" } else { "accent" }
         let room = remaining(width, pi.tui.width(branch) + pi.tui.width(badge) + 3)
@@ -519,7 +624,7 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         "${theme.paint("accent", label)}${theme.paint("dim", " · ")}$word"
     }
     let line = contained("$cursor$label", width)
-    if !selected { return line }
+    if !highlight { return line }
     theme.focused(line)
 }
 
@@ -580,7 +685,13 @@ priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, si
                 }
                 if actions && m.dashboard && m.tree.rows[i].source.is_none() && m.tree.rows[i].section == .Agent {
                     std.text.repeat(" ", cells)
-                } else { m.agent_line(i, theme, cells, y, mut body.pictures, now) }
+                } else {
+                    // Only the workspace has its own selection. A conversation
+                    // without a matching assignment must not inherit it.
+                    let selected = if m.roster.is_some() { m.pointer.candidate == .Some(i) }
+                        else { !header.is_empty() && i == m.current }
+                    m.agent_line(i, theme, cells, y, mut body.pictures, now, selected)
+                }
             } else { std.text.repeat(" ", cells) }
         body.rows[y] = "$line$rail${body.rows[y]}"
     }
@@ -949,4 +1060,28 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
     } else { rows.push(theme.paint("border", " ${std.text.repeat("─", cells)}")) }
     rows.append_move(move footer)
     m.with_sidebar(theme, width, size, pi.tui.Frame { rows, cursor: editor.cursor }, keys, header, false, now)
+}
+
+test "a roster half-page counts visible agents and skips nested requests" {
+    let workers: Vec<Item> = []
+    for i in 0..6 {
+        let child = example("Worker $i", .Agent, .Running)
+        child.actions.push(.{ key: "o", label: "Open" })
+        workers.push(move child)
+    }
+    let m = Manager { dashboard: true, selection: Selection {} }
+    let items = workers.clone()
+    items.push(example("Branch", .Question, .User, "Worker 0"))
+    m.update(move items, .Some(.Agent), true, "Worker 0")
+    m.roster = .Some(workers[0].lane_assignment())
+    for i in 0..4 { m.pointer.choices.push((i + 1, workers[i].lane_assignment())) }
+    m.move_roster(.HalfDown)
+    assert m.roster is .Some(mark) && mark.identifies(workers[2])
+    m.move_roster(.Last)
+    assert m.roster is .Some(mark) && mark.identifies(workers[5])
+    m.move_roster(.HalfUp)
+    assert m.roster is .Some(mark) && mark.identifies(workers[3])
+    m.move_roster(.First)
+    assert m.roster is .Some(mark) && mark.identifies(workers[0])
+    assert m.selection.id == "Worker 0" && m.selection.seen.is_empty()
 }

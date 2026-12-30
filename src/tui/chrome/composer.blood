@@ -18,6 +18,8 @@ pub struct Composer {
     pub standalone: bool = false,
     pub side: u64 = 0,
     pub content: Rendered = Rendered {},
+    pub pinned_hint: bool = false,
+    pub insert_at: Option<u64> = .None,
 }
 
 /// Offer unused space on the upper border without replacing a workspace
@@ -27,9 +29,53 @@ pub fn Composer.rail_hint(mut c: Composer, theme: pi.tui.Theme, hint: str, role:
     let cells = pi.tui.width(hint)
     if !c.content.rails[0].right.is_empty() || c.content.rails[0].gap < cells + 4 { return .None }
     c.content.rails[0].right = if role.is_empty() { theme.shortcuts(hint, cells) } else { theme.paint(role, hint) }
+    c.pinned_hint = true
     c.content.rails[0].gap -= cells
     c.content.rows[0] = rail_row(c.content.rails[0], theme, c.focus.rail(), true)
     .Some(c.width - cells - 3)
+}
+
+/// Add the mode last, after all readouts and agent actions have claimed
+/// their cells. A command may already own its returned mouse column.
+pub fn Composer.insert_mode(mut c: Composer, theme: pi.tui.Theme) -> Option<u64> {
+    if c.standalone || c.shape == .Bare || c.focus == .Navigation { return .None }
+    if c.insert_at.is_some() { return c.insert_at }
+    let label = theme.paint("accent", "Insert")
+    if c.shape == .Rounded {
+        if c.content.rails.len() != 2 { return .None }
+        let right = c.content.rails[0].right
+        let cells = if right.is_empty() { 6u64 } else { 8u64 }
+        if c.content.rails[0].gap < cells + 2 { return .None }
+        let start = c.width - 3 - pi.tui.width(pi.tui.plain(right))
+        if c.pinned_hint {
+            c.content.rails[0].right = "$label  $right"
+            c.insert_at = .Some(start - cells)
+        } else {
+            // Move the complete readout, including its hover targets.
+            // Appending also preserves the token pair's byte offsets.
+            for hit in mut c.content.targets {
+                if hit.row == 0 && hit.start >= start { hit.start -= cells; hit.end -= cells }
+            }
+            c.content.rails[0].right = if right.is_empty() { label.clone() } else { "$right  $label" }
+            c.insert_at = .Some(c.width - 9)
+        }
+        c.content.rails[0].gap -= cells
+        c.content.rows[0] = rail_row(c.content.rails[0], theme, c.focus.rail(), true)
+    } else if c.shape == .Columns {
+        // The last column has no trailing padding. Keep its outer margin.
+        for i in 0..c.content.rows.len() {
+            let used = pi.tui.width(pi.tui.plain(c.content.rows[i]))
+            if used + 10 > c.width { continue }
+            c.content.rows[i].push("${" ".repeat(c.width - 8 - used)}$label")
+            c.insert_at = .Some(c.width - 8)
+            break
+        }
+    } else if c.content.insert_space is .Some((row, byte, x)) {
+        let line = c.content.rows[row]
+        c.content.rows[row] = "${line[..byte]}$label${line[byte + 6..]}"
+        c.insert_at = .Some(x)
+    }
+    c.insert_at
 }
 
 /// Let a nearby decision take priority over the counts. Repaint the
@@ -293,6 +339,54 @@ pub fn Composer.draw(c: Composer, theme: pi.tui.Theme, area: InputArea, window: 
         }
     }
     result
+}
+
+test "Insert keeps the workspace, metrics and mouse positions through a pulsing frame" {
+    if !pi.plugins.Plan.base().supports(.CustomUI) { return }
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let data = Footer { model: "demo", provider: "lab", location: "~/猫", tokens: .{ input: 42, output: 2 } }
+    let size = pi.tui.Size { columns: 38, rows: 24 }
+    let c = data.composer(Settings {}, Repository {}, theme, size, true, .Writing)
+    let before = c.content.clone()
+    assert c.insert_mode(theme) == .Some(29)
+    assert c.insert_mode(theme) == .Some(29)
+    c.quiet_tokens(theme)
+    let pair = theme.paint("muted", "42 in · 2 out")
+    let cue = theme.paint("accent", "Insert")
+    assert c.content.rails[0].right == "$pair  $cue"
+    assert c.content.rails[0].left == before.rails[0].left && c.content.rows[1] == before.rows[1]
+    for t in before.targets {
+        let shift = if t.key == "metrics.cost" { 8u64 } else { 0u64 }
+        for x in t.start..t.end { assert c.content.at(x - shift, t.row) == t.key }
+    }
+    for x in 29..35 { assert c.content.at(x, 0).is_empty() }
+    let editor = pi.tui.Editor.new()
+    editor.reset("cat")
+    let area = c.area(0)
+    let pulse = Pulse.new()
+    pulse.text("done")
+    assert pulse.tick(1, true)
+    let frame = c.draw(theme, area, editor.prompt(area.cells, size.rows), size.rows, false, pulse)
+    assert frame.rows[0].contains("$pair  $cue") && pi.tui.width(pi.tui.plain(frame.rows[0])) == 38
+    assert pi.tui.plain(frame.rows[frame.top]).contains("cat")
+}
+
+test "Insert yields to occupied rails and preserves a pinned agent action" {
+    if !pi.plugins.Plan.base().supports(.CustomUI) { return }
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let size = pi.tui.Size { columns: 38, rows: 24 }
+    let data = Footer { model: "demo", location: "~/app" }
+    let c = data.composer(Settings {}, Repository {}, theme, size, false, .Recipient)
+    assert c.rail_hint(theme, "Tab list") == .Some(27)
+    assert c.insert_mode(theme) == .Some(19)
+    assert pi.tui.plain(c.content.rows[0]).ends_with("Insert  Tab list ─╮")
+    let tight = Footer { model: "demo", location: "~/long-project-name", tokens: .{ input: 42, output: 2 } }
+    let busy = tight.composer(Settings {}, Repository {}, theme, size, false, .Writing)
+    let prior = busy.content.rows.clone()
+    assert busy.insert_mode(theme).is_none() && busy.content.rows == prior
+    let reader = data.composer(Settings {}, Repository {}, theme, size, false, .Navigation)
+    let disabled = data.composer(Settings { enabled: false }, Repository {}, theme, size, false)
+    assert reader.insert_mode(theme).is_none() && disabled.insert_mode(theme).is_none()
 }
 
 test "quiet question counts keep all targets, duplicate labels and pulsing rails intact" {

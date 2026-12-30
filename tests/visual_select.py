@@ -34,6 +34,24 @@ class Visual(Harness):
             peer.chunk({"role": "assistant", "content": reply})
         peer.chunk({}, "stop")
 
+    def test_selection_leader_quotes_only_the_parked_selection_at_the_saved_caret(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"leader.selection.quote": "x"}))
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
+                tty.send("prompt\r")
+                tty.wait("Omega")
+                tty.send("draft!\x1b[D\x1bnv")
+                tty.wait_frame(" Select   ")
+                tty.send(" ")
+                tty.wait_frame("Quote in draft")
+                self.assertIn("Copy selection", tty.painted_rows())
+                tty.send("x")
+                tty.wait_frame("> Omega")
+                tty.send("here")
+                tty.wait("here!")
+                tty.send("\x03")
+        self.assertEqual(len(self.requests), 2)
+
     def test_copy_and_quote_uses_plain_text_in_transcript_order(self):
         copied = private_clipboard(self)
         with self.terminal("--no-session") as tty:
@@ -107,7 +125,7 @@ class Visual(Harness):
             tty.wait("v select")
             tty.send("v")
             tty.wait_frame(" Select   ")
-            for hint in (" 1 line ", "↵ quote", "Esc browse ?", "i edit"):
+            for hint in (" 1 line ", "↵ quote", "Esc Normal ?", "i edit"):
                 self.assertIn(hint, tty.painted_rows())
             tty.send("k")
             tty.wait_frame(" 2 lines ")
@@ -125,10 +143,10 @@ class Visual(Harness):
             tty.wait("Esc back")
             tty.wait("? less")
             tty.send("\x1b")
-            tty.wait_frame("Esc browse")
+            tty.wait_frame("Esc Normal")
             self.assertIn(" 2 lines ", tty.painted_rows())
             tty.send("\x1b[A\x1b[B\x17\x1b[200~replace\x1b[201~\x1b")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame(" Normal   ")
             self.assertEqual(len(self.requests), 1)
             tty.send("i!\r")
             tty.until(lambda: len(self.requests) == 2, "original draft")
@@ -140,7 +158,7 @@ class Visual(Harness):
             tty.send("prompt\r")
             tty.wait("Omega")
             tty.send("draft!\x1b[D\x1bnv")
-            tty.wait("Esc browse")
+            tty.wait("Esc Normal")
             tty.send("ki\x1b[13;1:2u kept")
             tty.wait("draft kept!")
             self.assertEqual(len(self.requests), 1)
@@ -154,7 +172,7 @@ class Visual(Harness):
             tty.send("draft\x1bnv")
             tty.wait_frame(" Select   ")
             tty.send("\x1b")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame(" Normal   ")
             tty.send("v")
             tty.wait_frame(" Select   ")
             self.release.set()
@@ -202,7 +220,9 @@ class AgentVisual(subagents.Tree):
             tty.wait("completed")
             expected = json.dumps("Parent reply: draft\n> " + text + "\ntrunk", ensure_ascii=False)
             self.assertIn(expected[1:-1], subagents.content(self.children[-1]))
-            tty.send("\x1b")
+            tty.send("\x1b[27u")
+            tty.wait_frame("Esc Agents")
+            tty.send("\x1b[27u")
             tty.wait_frame("Esc chat")
             tty.send("q")
             tty.wait("Done ✓")

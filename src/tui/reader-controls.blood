@@ -98,14 +98,79 @@ pub fn Viewport.reader_bar(mut v: Viewport, first: u64, hints: Vec<str>) {
     v.controls = ReaderBar { first, rows: hints.clone() }
 }
 
-pub enum ReaderPress { Stay, Copy { text: str }, Quote { text: str }, Agents, Actions, Compare, NextError }
+pub enum ReaderPress { Stay, Copy { text: str }, Quote { text: str }, Agents, Actions, Compare, NextError, Leader, Close }
+
+/// The same local actions authorize a leader choice before and after
+/// the popup. A stale choice cannot turn into an editor or Jump input.
+priv struct ReaderCommand {
+    id: str,
+    key: str,
+    title: str,
+    press: str = "",
+}
+
+priv struct ReaderCommands {
+    scope: str,
+    title: str,
+    items: Vec<ReaderCommand> = [],
+}
+
+priv fn ReaderCommand.target(item: ReaderCommand) -> str {
+    if item.press.is_empty() { item.key.clone() } else { item.press.clone() }
+}
+
+priv fn reader_commands(b: Browse, v: Viewport) -> Option<ReaderCommands> {
+    if !b.active || v.searching() { return .None }
+    if b.labels.active { return preview_commands(b.labels) }
+    if v.visual() { return selection_commands(v) }
+    .None
+}
+
+pub fn Browse.reader_menu(b: Browse, viewport: Viewport, keys: Bindings, now: u64) -> Option<Leader> {
+    if keys.leader_hint().is_empty() { return .None }
+    let list = reader_commands(b, viewport) ?? return .None
+    let menu = Leader.start(keys, now, list.title, false, list.scope)
+    for item in list.items {
+        let press = item.target()
+        if list.scope == "selection" && press != "i" && press != "q" &&
+            (keys.matches("app.navigation", press) ||
+                press is "up" | "down" && keys.matches("tui.input.copy", press)) { continue }
+        menu.add(keys, (item.id.clone(), item.key.clone()), item.title, "reader ${list.scope}.${item.id}")
+    }
+    menu.ready()
+    if menu.active { .Some(move menu) } else { .None }
+}
+
+pub fn Browse.reader_input(b: Browse, viewport: Viewport, route: str) -> Input {
+    let list = reader_commands(b, viewport) ?? return .Ignored
+    for item in list.items {
+        if route == "reader ${list.scope}.${item.id}" { return .Key(item.target()) }
+    }
+    .Ignored
+}
 
 /// Local actions never pass through editor key bindings. In particular
 /// a tap cannot submit a draft, send a command or interrupt a live turn.
 pub fn Viewport.press_reader(mut v: Viewport, mut b: Browse, mut chat: Chat, x: u64, y: u64,
-                            keys: Bindings) -> Option<ReaderPress> {
+                            keys: Bindings, parent: str = "") -> Option<ReaderPress> {
     if !b.active || b.labels.active || v.searching() || y < v.controls.first ||
             y - v.controls.first >= v.controls.rows.len() { return .None }
+    if !b.more && !v.visual() && x >= v.controls.left {
+        let row = plain(v.controls.rows[y - v.controls.first])
+        let cell = x - v.controls.left
+        if !parent.is_empty() && over(row, cell, parent) { return .Some(.Close) }
+        // A compact parent strip can show just the leader key. Match
+        // only the leading action, never a substring of a remapped chord.
+        let action = if row.starts_with(" Normal ") { row[8..].trim_start() } else { row.trim_start() }
+        let start = width(row) - width(action)
+        if cell >= start {
+            for hint in [keys.leader_hint("actions"), keys.leader_hint()] {
+                if !hint.is_empty() && (action == hint || action.starts_with("$hint ")) && cell - start < width(hint) {
+                    return .Some(.Leader)
+                }
+            }
+        }
+    }
     let button = pressed_reader_button(v.controls, x, y, keys.hint("app.palette", "actions"),
         keys.hint("app.tools.expand", "all tools")) ?? return .Some(.Stay)
     let motion = reader_motion(button)
@@ -144,13 +209,13 @@ test "the narrow reader keeps whole actions and only their painted hit areas" {
     for depth in [Depth.TrueColor, Depth.Indexed, Depth.None] {
         let theme = Theme.load("cosmic", depth, false)?
         for columns in 37u64..80 {
-            for mode in ["Browse", "Select", "Jump"] {
+            for mode in ["Normal", "Select", "Jump"] {
                 let primary = match mode {
-                    "Browse" => "Enter collapse", "Select" => "Enter quote", _ => "Tap or type key",
+                    "Normal" => "Enter collapse", "Select" => "Enter quote", _ => "Tap or type key",
                 }
-                let back = reader_exit(mode == "Browse")
+                let back = reader_exit(mode == "Normal")
                 let rows = reader_rows(theme, columns, .{ action: mode.clone(), controls: primary.clone(), exit: back.clone(),
-                    one_row: true, shorter: if mode == "Select" { "↵ quote" } else { "" },
+                    one_row: true, edit_in_draft: mode == "Normal", shorter: if mode == "Select" { "↵ quote" } else { "" },
                     prompt: mode == "Jump", note: if mode == "Select" { "4 lines" } else { "" } })
                 assert rows.len() == 1
                 let text = plain(rows[0])
@@ -164,7 +229,7 @@ test "the narrow reader keeps whole actions and only their painted hit areas" {
                     let button = pressed_reader_button(bar, x + 4, 2, "")
                     if x == columns - 2 || over(text, x, "? more") { assert button == .Some(.Help) }
                     else if over(text, x, back) { assert button == .Some(.Back) }
-                    else if mode == "Browse" && over(text, x, action) { assert button == .Some(.Toggle) }
+                    else if mode == "Normal" && over(text, x, action) { assert button == .Some(.Toggle) }
                     else if mode == "Select" && over(text, x, action) { assert button == .Some(.Quote) }
                     else { assert button.is_none() }
                 }
@@ -178,13 +243,13 @@ test "two-row reader details keep a common action column and one unambiguous way
     for depth in [Depth.TrueColor, Depth.Indexed, Depth.None] {
         let theme = Theme.load("cosmic", depth, false)?
         for columns in [37u64, 38, 39, 40, 64, 79, 80, 104] {
-            for mode in ["Browse", "Select", "Jump", "Path", "File"] {
+            for mode in ["Normal", "Select", "Jump", "Path", "File"] {
                 let primary = match mode {
-                    "Browse" => "Enter collapse", "Select" => "Enter quote", "Jump" => "Type or tap label",
+                    "Normal" => "Enter collapse", "Select" => "Enter quote", "Jump" => "Type or tap label",
                     "Path" => "y copy path", _ => "j/k scroll",
                 }
                 let back = match mode {
-                    "Browse" => "Esc draft", "Path" => "Esc jump", _ => "Esc browse",
+                    "Normal" => "Esc draft", "Path" => "Esc jump", _ => "Esc Normal",
                 }
                 let rows = reader_rows(theme, columns, .{ action: mode.clone(), controls: primary.clone(), exit: back.clone(),
                     shorter: if mode == "Jump" { "Tap or type" } else { "" },
@@ -221,7 +286,7 @@ test "two-row reader details keep a common action column and one unambiguous way
                     assert pressed_reader_button(bar, end + 1, 3 + last, "").is_none()
                     if columns == 38 {
                         assert plain(bar.rows[0]) == " Select   1 line  y copy       i edit"
-                        assert plain(bar.rows[1]) == " Enter quote      Esc browse   ? more"
+                        assert plain(bar.rows[1]) == " Enter quote      Esc Normal   ? more"
                         assert pressed_reader_button(bar, 18, 3, "").is_none()
                         assert pressed_reader_button(bar, 25, 3, "") == .Some(.Copy)
                         assert pressed_reader_button(bar, 30, 3, "") == .Some(.Copy)
@@ -279,6 +344,42 @@ test "paired guide actions keep both directions and the adjacent gutter distinct
     assert pressed_reader_button(bar, 14, 6, "") == .Some(.PageDown)
     assert pressed_reader_button(bar, 14, 7, "") == .Some(.Select)
     assert pressed_reader_button(bar, 15, 7, "").is_none()
+}
+
+test "Normal hit targets follow the resolved leader and the whole nested destination" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let chat = Chat.new()
+    let b = Browse { active: true }
+    let v = Viewport.new()
+    for columns in [37u64, 38, 48, 79, 104] {
+        let size = Size { columns, rows: 24 }
+        for config in [r#"{}"#, r#"{"app.leader":"ctrl+space"}"#, r#"{"app.leader":","}"#] {
+            let keys = Bindings.load(std.json.Value.parse(config)?)
+            let rows = b.hints(theme, size, chat, keys)
+            let name = keys.leader_hint("actions")
+            let row = plain(rows[0])
+            assert row.contains(name) && row.contains("i edit")
+            let x = width(row.split(name)[0])
+            v.reader_bar(2, rows)
+            for cell in x..x + width(name) {
+                assert v.press_reader(mut b, mut chat, cell, 2, keys) is .Some(.Leader)
+            }
+            assert v.press_reader(mut b, mut chat, x + width(name), 2, keys) is .Some(.Stay)
+        }
+        let keys = Bindings.load()
+        for parent in ["Esc Agents", "Ctrl+Y All work"] {
+            let rows = b.hints(theme, size, chat, keys, .Agent, false, parent)
+            let y = rows.len() - 1
+            let line = plain(rows[y])
+            assert line.contains(parent) && line.contains("Space")
+            let x = width(line.split(parent)[0])
+            let start = width(line.split("Space")[0])
+            v.reader_bar(4, rows)
+            assert v.press_reader(mut b, mut chat, start, y + 4, keys, parent) is .Some(.Leader)
+            assert v.press_reader(mut b, mut chat, x + width(parent) - 1, y + 4, keys, parent) is .Some(.Close)
+            assert v.press_reader(mut b, mut chat, x + width(parent), y + 4, keys, parent) is .Some(.Stay)
+        }
+    }
 }
 
 test "select exits go back one step while edit always returns directly to the draft" {

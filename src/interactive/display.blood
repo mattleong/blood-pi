@@ -20,6 +20,7 @@ pub service Display {
     fn copied_reply(text: str)
     fn pulse(a: Agent, force: bool)
     fn palette(move entries: Vec<tui.Choice>, query: str)
+    fn attention(a: Agent)
     fn inspect(move view: ContextView)
     fn compare(args: str)
     fn open_tree(a: Agent, target: str, initial: str)
@@ -218,6 +219,7 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
     fn palette(move entries: Vec<tui.Choice>, query: str) {
         ui.with { mut p => p.palette(move entries, query) }
     }
+    fn attention(a: Agent) { ui.with { mut p => p.open_attention(a) } }
     fn inspect(move view: ContextView) {
         ui.with { mut p => p.inspector = .Some(move view); p.dirty = true }
     }
@@ -285,6 +287,7 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
     }
     fn configure(agent: Agent) fails { Problem } {
         ui.with { mut p =>
+            p.close_leader()
             p.footer_width = 0
             p.settings = agent.config.effective.clone()
             if p.settings.reduced_motion { p.feedback = Feedback {} }
@@ -320,6 +323,7 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
         ui.with { mut p =>
             if p.exiting { return ask.Action.Exit }
             if !p.presenting_form {
+                p.close_leader()
                 p.release_compare()
                 p.working.pause(std.sys.Clock.now())
                 let title = if view.request.questions.is_empty() { "Question" } else { view.request.questions[0].title.clone() }
@@ -371,22 +375,26 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
             let reflow = view.chat.update_cells(cells)
             let pane = manager.chat_size(size, view, p.keys)
             view.tick(p.cosmic && p.style.pulses(p.theme, pane, p.settings.reduced_motion))
+            if p.index >= p.pending.len() && view.whichkey.tick(std.sys.Clock.now()) { view.dirty = true }
             if view.dirty || pane != view.size || reflow || manager.workspace() && paint {
                 view.style = p.style.clone()
                 if !p.cosmic { view.style.enabled = false }
                 if view.card.cwd == p.repo.probe.cwd { view.repository = p.repo.probe.repo.clone() }
                 let frame = manager.chat_frame(mut view, p.theme, size, p.hardware, p.keys, milliseconds())
+                let (left, _) = manager.chat_origin()
+                view.whichkey.paint(mut frame, p.theme, size.columns, left, 5)
                 p.tty.draw(move frame, size, view.chat.gallery)?
                 p.dirty = true
             }
-            let input = p.read(chrome.frame_wait(wait, view.deadline()))? ?? return activity.ConversationInput.Edit(.Continue)
-            manager.chat_key(mut view, input, p.keys)
+            let due = std.num.min(view.deadline(), view.whichkey.deadline())
+            let input = p.read(chrome.frame_wait(wait, due))? ?? return activity.ConversationInput.Edit(.Continue)
+            agent_key(mut view, mut manager, input, p.keys)
         }
     }
     fn show_activity(visible: bool) {
         let changed = ui.with { mut p =>
             if p.presenting_activity == visible { return false }
-            if visible { p.release_compare() }
+            if visible { p.release_compare(); p.close_leader() }
             p.presenting_activity = visible
             p.dirty = true
             true
@@ -397,13 +405,16 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
         ui.with { mut p =>
             if p.exiting { return activity.Decision.Close }
             let size = p.tty.size()
-            if paint {
+            let reveal = p.index >= p.pending.len() && view.leader.tick(std.sys.Clock.now())
+            if paint || reveal {
                 let frame = view.frame(p.theme, size, milliseconds(), p.keys)
                 frame.pointer = p.full && !view.details && !view.filtering && view.sessions.composing.is_empty()
+                view.leader.paint(mut frame, p.theme, size.columns, 0, 2)
                 p.tty.draw(move frame, size, p.chat.gallery)?
             }
-            let key = p.read(wait, true)? ?? return activity.Decision.Continue
+            let key = p.read(chrome.frame_wait(wait, view.leader.deadline()), true)? ?? return activity.Decision.Continue
             if !(key is .Mouse(tui.Mouse { button: .Hover, .. })) { view.refresh_at = 0 }
+            if p.full && view.leader_key(key, p.keys, size.columns) is .Some(result) { return move result }
             view.key(key, p.keys, size.columns)
         }
     }
@@ -413,7 +424,7 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
     fn choose(move menu: tui.Menu) -> tui.Decision fails { Problem } {
         kernel.Dispatcher.dialog(true)
         defer kernel.Dispatcher.dialog(false)
-        ui.with { mut p => p.choose(move menu)? }
+        ui.with { mut p => p.close_leader(); p.choose(move menu)? }
     }
     fn ask(title: str, initial: str, masked: bool) -> Option<str> fails { Problem } {
         kernel.Dispatcher.dialog(true)
@@ -582,8 +593,10 @@ pub layer Interaction.Terminal: Interaction needs { Display, Runtime } {
                 notice("Restart queued for the end of this turn.")?
                 Display.later(.Command("restart"))
             },
+            .Pick { kind: "attention", value } => activate_attention(mut agent, value)?,
             .Pick { kind: "command", value } => {
-                let handled = live_view(mut agent, value, "") catch {
+                let end = value.find(" ") ?? value.len()
+                let handled = live_view(mut agent, value[..end], value[end..].trim()) catch {
                     e => { notice(e.message, "error")?; true },
                 }
                 if !handled {

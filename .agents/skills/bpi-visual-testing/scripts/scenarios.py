@@ -185,11 +185,11 @@ export async function refresh() {
 
 def agents(t):
     t.wait("underway")
-    t.snap("live", "2 responding" if t.cols == 38 else "Token audit", pictures=None)
+    t.snap("live", "⌥J" if t.cols == 38 else "Token audit", pictures=None)
     t.send("\x1bj")
-    t.snap("switch", "Enter open", pictures=None)
+    t.snap("switch", "Enter chat" if t.cols == 38 else "Enter open", pictures=None)
     t.key("escape")
-    t.wait("Enter open", absent=True)
+    t.wait("1 dashboard", absent=True)
     t.send("/subagents")
     t.key("enter")
     t.snap("dashboard", "Esc chat", pictures=None)
@@ -200,7 +200,7 @@ def agents(t):
     t.wait("▾ Agents", absent=True)
     t.key("enter")
     if t.cols in (38, 104):
-        t.wait("Ctrl+R actions")
+        t.wait("Insert")
     t.snap("conversation", "Checking the refresh", pictures=None)
     t.send("Keep the retry guard.")
     t.wait("guard.")
@@ -499,18 +499,18 @@ def run_scenario(t, h):
         t.snap("select", quote)
         t.key("escape")
         t.wait(quote, absent=True)
-        t.wait(" Browse   ", absent=True)
+        t.wait(" Normal   ", absent=True)
         t.send("\x1bn")
-        t.wait(" Browse   ")
+        t.wait(" Normal   ")
         t.send("\x12")
         t.wait("In this chat")
         t.snap("reading", "Copy or quote lines")
         send_line(t, "quote lines")
         t.snap("reader", quote)
         t.key("escape")
-        t.wait(" Browse   ")
+        t.wait(" Normal   ")
         t.send("i")
-        t.wait(" Browse   ", absent=True)
+        t.wait(" Normal   ", absent=True)
         t.wait("timeout.")
         t.send("\x1bn/")
         t.wait(" Find     Type to search")
@@ -526,20 +526,21 @@ def run_scenario(t, h):
         t.send(DRAFT)
         t.wait("timeout.")
         t.send("\x1bna")
-        t.wait("Enter open")
+        opened = "Enter chat" if t.cols == 38 else "Enter open"
+        t.wait(opened)
         time.sleep(1.6)
-        t.snap("live", "Enter open", pictures=None)
+        t.snap("live", opened, pictures=None)
         t.send("t")
-        t.snap("events", "t tasks", pictures=None)
+        t.snap("events", "t summary", pictures=None)
         t.send("t")
-        t.wait("t tasks", absent=True)
+        t.wait("t summary", absent=True)
         t.send("j")
         # The narrow switcher keeps room for the open and back keys.
         # Verify the actual cursor beside the second agent in that layout.
         t.snap("move", "›    Race review" if t.cols < 52 else "2/2", pictures=None)
         t.key("enter")
         if t.cols == 38:
-            t.wait("Esc switcher")
+            t.wait("Esc Normal")
             t.wait("Responding")
         t.snap("enter", "Reading concurrent", pictures=None)
         return
@@ -603,7 +604,11 @@ def run_scenario(t, h):
         return
     if t.scenario == "activity":
         t.wait("underway")
-        t.snap("busy", "2 responding" if t.cols == 38 else "Token audit", pictures=None)
+        t.snap("busy", "⌥J" if t.cols == 38 else "Token audit", pictures=None)
+        t.send("\x1b[27u w")
+        t.snap("attention", "Background tasks")
+        t.send("\x1b[27ui")
+        t.wait("Background tasks", absent=True)
         send_line(t, "/activity")
         t.wait("Retry tests")
         t.snap("inspect", "Checking the refresh", pictures=None)
@@ -645,6 +650,15 @@ def run_scenario(t, h):
         t.snap("file-help", "? less")
         t.key("escape")
         t.wait("? less", absent=True)
+        if t.cols >= 38 and t.rows >= 20:
+            t.send("/return")
+            t.snap("file-find", "1/2")
+            t.key("enter")
+            t.wait("y copy path")
+            t.send("nNvjjj")
+            t.snap("file-range", "4 lines")
+            t.key("escape")
+            t.wait("y copy path")
         t.send("s")
         t.wait(" Jump   ")
         t.send("qvkkk")
@@ -687,7 +701,7 @@ def run_scenario(t, h):
     if t.scenario == "overview":
         return
     # Complete text has arrived but the provider may still be active.
-    # Only an idle editor offers Esc to browse. An unmatched Tab must
+    # Verify that the turn settled on both layouts. An unmatched Tab must
     # preserve the caret, regardless of which tool heading is visible.
     t.wait("Esc interrupt", absent=True)
     t.send("\t")
@@ -696,15 +710,24 @@ def run_scenario(t, h):
     t.send("\x7f")
     t.wait("timeout.!", absent=True)
     t.key("escape")
-    t.snap("tool-focus", "Enter expand")
+    t.snap("tool-focus", "Space actions" if t.cols < 80 else "Enter expand")
+    if t.cols >= 38 and t.rows >= 20:
+        t.send(" ")
+        t.snap("leader", "Esc close")
+        t.send("a")
+        t.snap("agents-menu", "Esc back")
+        t.key("escape")
+        t.wait("Esc close")
+        t.key("escape")
+        t.wait("Esc close", absent=True)
     t.send("i")
-    t.wait(" Browse   ", absent=True)
+    t.wait(" Normal   ", absent=True)
     # Once the reply arrives a successful pair folds. Target the real
     # read heading after expansion, even on a phone-width terminal.
     t.send("\x0f")
     t.snap("expanded", "read session.ts")
     t.key("escape")
-    t.snap("browse", " Browse   ")
+    t.snap("browse", " Normal   ")
     if "v select" in t.screen():
         tap_hint(t, "v select")
     else:
@@ -741,11 +764,11 @@ def run_scenario(t, h):
     t.wait("timeout.")
     t.snap("notification", "Session restored")
     t.send("\x1bn")
-    t.snap("navigation", " Browse   ")
+    t.snap("navigation", " Normal   ")
     t.send("?")
     t.snap("more", "Esc back" if 37 <= t.cols < 80 else "Esc close help")
     t.send("i")
-    t.wait(" Browse   ", absent=True)
+    t.wait(" Normal   ", absent=True)
     t.wait("timeout.")
     t.send("\x12")
     t.wait("Command palette")

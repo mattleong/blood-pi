@@ -126,7 +126,7 @@ class Keybindings(Harness):
                 slash = label_cell(tty, "/ search settings")
                 tty.send(click(*slash))
                 tty.wait_frame("/ ▏ Search settings")
-                self.assertIn("Esc browse", tty.painted_rows())
+                self.assertIn("Esc Normal", tty.painted_rows())
                 tty.send("ijk")
                 tty.wait("/ ijk▏")
                 tty.send("\x1b[27u")
@@ -157,7 +157,7 @@ class Keybindings(Harness):
                 tty.wait("Ctrl+U clear")
                 if columns == 38:
                     tty.send("?")
-                tty.send(click(*label_cell(tty, "Ctrl+Q browse")))
+                tty.send(click(*label_cell(tty, "Ctrl+Q Normal")))
                 tty.wait("/ image · i edit")
                 tty.wait("j/k move")
                 tty.send("k")
@@ -231,7 +231,7 @@ class Keybindings(Harness):
             tty.send("\x12")
             tty.wait("Ctrl+Y more")
             tty.send("\x19")
-            tty.wait("Ctrl+Q browse")
+            tty.wait("Ctrl+Q Normal")
             tty.wait("Esc back")
             self.assertNotIn(b"j/k move", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")
@@ -242,7 +242,7 @@ class Keybindings(Harness):
             tty.wait(" /theme▏")
             tty.wait("Esc show all")
             tty.send("\x1b[27u")
-            tty.wait_frame("BROWSE")
+            tty.wait_frame("Normal")
             self.assertNotIn(" /theme▏", tty.painted_rows())
             tty.send("\x1b[27u")
             tty.wait_editor()
@@ -331,7 +331,7 @@ class Keybindings(Harness):
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             tty.send("/hotkeys\r")
             tty.wait_frame("Essentials 1/8")
-            for number, name in enumerate(("Agents", "Browse", "Transcript", "Compose",
+            for number, name in enumerate(("Agents", "Normal", "Transcript", "Compose",
                                            "Command prefixes", "Editing", "Session"), start=2):
                 tty.send("\t")
                 tty.wait_frame(f"{number}/8")

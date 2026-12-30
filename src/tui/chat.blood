@@ -29,6 +29,7 @@ pub struct Chat {
     priv docked: Option<u64> = .None,
     priv docked_request: str = "",
     priv deferred: bool = false,
+    priv admissions: Vec<Admission> = [],
     priv agent_questions: Vec<QuestionRow> = [],
     priv peers: pi.intercom.Names = pi.intercom.Names.new(),
     priv streaming: Option<u64> = .None,
@@ -216,7 +217,14 @@ priv fn Chat.tool_output(mut chat: Chat, id: str, name: str, content: Vec<pi.ai.
                 for part in content { if part is .Image { .. } { entry.image_count += 1 } }
             }
             entry.text_only = content.len() == 1 && content[0] is .Text { .. }
+            let prior = entry.state
             entry.result(policy.settings, state, body, details)
+            if kind == .Success && name == "ask_user_async" {
+                // ToolExecutionEnd and its saved ToolResult describe one
+                // admission. A late second paint must not reopen it.
+                if prior == .Running { track_admission(mut chat, i, entry) }
+                else if prior == .Info { entry.state = .Info }
+            }
             if entry.renderer == .Image { entry.image_result(policy, content) }
             if kind == .Success && entry.text_only && card.file.is_empty() && card.unsupported.is_empty() {
                 chat.items[i].group = group_key(entry, body)
@@ -843,6 +851,27 @@ test "question dock suppresses only its own pending call" {
     chat.question_dock("")
     chat.layout(theme, 60)
     assert flat(chat) == before
+}
+
+test "the saved tool result cannot duplicate or reactivate an async admission" {
+    if !pi.plugins.Plan.base().supports(.ToolPreviews) { return }
+    let chat = Chat.new()
+    chat.policy = .Some(pi.previews.Policy {})
+    let theme = Theme.load("minimal", .None, false)?
+    let args = std.json.Value.parse(r#"{"questions":[{"key":"q","title":"Branch"}]}"#)?
+    let data = std.json.Value.parse(r#"{"requestId":"first","status":"pending","presentation":"open","delivery":"pending","deliveryId":"one"}"#)?
+    let index = chat.tool("call", "ask_user_async", args)
+    for _ in 0..2 {
+        chat.tool_output("call", "ask_user_async", [], .Some(data.clone()), .Success)
+        assert chat.admissions.len() == 1
+    }
+    chat.layout(theme, 80)
+    assert flat(chat).contains("Needs your input")
+    chat.admissions.clear()
+    question_state(mut chat, index, .Info)
+    chat.tool_output("call", "ask_user_async", [], .Some(data.clone()), .Success)
+    chat.layout(theme, 80)
+    assert chat.admissions.is_empty() && !flat(chat).contains("Needs your input") && flat(chat).contains("Branch")
 }
 
 test "a preview follows the async request across turns without hiding simultaneous activity" {

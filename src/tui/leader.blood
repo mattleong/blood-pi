@@ -1,0 +1,249 @@
+namespace pi.tui
+
+/// The pending prefix belongs to its surface. Hiding the overlay does
+/// not delay interpretation, and closing the prefix drops its only timer.
+pub struct Leader {
+    pub active: bool = false,
+    priv reveal: u64 = std.u64.MAX,
+    priv title: str = "",
+    priv prefix: str = "",
+    priv scope: str = "",
+    priv page: str = "",
+    priv entries: Vec<LeaderEntry> = [],
+    priv offset: u64 = 0,
+    priv visible: u64 = 0,
+    priv total: u64 = 0,
+    priv back: Option<(u64, u64, u64)> = .None,
+}
+
+priv struct LeaderEntry {
+    parent: str,
+    key: str,
+    title: str,
+    route: str,
+    group: bool,
+    mapped: bool,
+    hit: Option<(u64, u64, u64)> = .None,
+}
+
+pub fn Leader.new() -> Leader { Leader {} }
+
+pub fn Leader.start(keys: Bindings, now: u64, title: str = "Actions", show: bool = false, scope: str = "") -> Leader {
+    Leader { active: true, title: title.clone(), prefix: keys.leader_hint(), scope: scope.clone(),
+        reveal: if show { 0 } else { now + 200_000_000 } }
+}
+
+/// A remap takes precedence over a default. If two explicit mappings
+/// collide the first wins. Never advertise the shadowed action.
+pub fn Leader.add(mut m: Leader, keys: Bindings, binding: (str, str), title: str, route: str = "") {
+    let (id, fallback) = binding
+    let selector = if m.scope.is_empty() { id.clone() } else { "${m.scope}.$id" }
+    let key = keys.chord(selector, fallback)
+    if key.is_empty() { return }
+    let parent = if (try std.text.split_once(id, ".")) is .Ok(parts) { parts.before.clone() } else { "" }
+    let mapped = keys.chord_set(selector)
+    if m.entries.find_index({ entry => entry.parent == parent && entry.key == key }) is .Some(i) {
+        if !mapped || m.entries[i].mapped { return }
+        let _ = m.entries.remove(i) ?? return
+    }
+    m.entries.push(LeaderEntry { parent, key, title: title.clone(), mapped,
+        group: route.is_empty(), route: if route.is_empty() { id.clone() } else { route.clone() } })
+}
+
+pub fn Leader.ready(mut m: Leader) {
+    let pages = [item.parent.clone() for item in m.entries if !item.parent.is_empty()]
+    m.entries.retain { item => !item.group || pages.contains(item.route) }
+    if !m.entries.any({ item => item.parent.is_empty() }) { m = Leader {} }
+}
+
+pub fn Leader.deadline(m: Leader) -> u64 { if m.reveal == 0 { std.u64.MAX } else { m.reveal } }
+
+pub fn Leader.shown(m: Leader) -> bool { m.active && m.reveal == 0 }
+
+pub fn Leader.tick(mut m: Leader, now: u64) -> bool {
+    if !m.active || m.reveal == 0 || now < m.reveal { return false }
+    m.reveal = 0
+    true
+}
+
+priv fn Leader.change_page(mut m: Leader, page: str) {
+    m.page = page.clone()
+    m.offset = 0
+    m.visible = 0
+    m.total = 0
+    m.back = .None
+    for entry in mut m.entries { entry.hit = .None }
+}
+
+priv fn hit_leader(zone: Option<(u64, u64, u64)>, mouse: Mouse) -> bool {
+    zone is .Some((y, left, end)) && mouse.y == y && mouse.x >= left && mouse.x < end
+}
+
+/// Every key after a prefix is consumed here, including rejected keys.
+/// In particular a paste or unknown sequence can never submit the draft.
+pub fn Leader.press(mut m: Leader, input: Input, keys: Bindings) -> Option<str> {
+    if !m.active || input.repeated() { return .None }
+    let key = input.name()
+    let cancel = key is "escape" | "backspace" || keys.matches("tui.select.cancel", key)
+    let up = key == "up"
+    let down = key == "down"
+    if input is .Mouse(mouse) {
+        if mouse.button == .Left { cancel = hit_leader(m.back, mouse) }
+        else if mouse.button == .Up { up = true }
+        else if mouse.button == .Down { down = true }
+        else { return .None }
+    }
+    if cancel {
+        if m.page.is_empty() { m = Leader {} } else { m.change_page("") }
+        return .None
+    }
+    if up || down {
+        if up && m.offset > 0 { m.offset -= 1 }
+        if down && m.offset + m.visible < m.total { m.offset += 1 }
+        return .None
+    }
+    for entry in m.entries {
+        if entry.parent != m.page { continue }
+        if input is .Mouse(click) {
+            if !hit_leader(entry.hit, click) { continue }
+        } else if entry.key != key { continue }
+        let route = entry.route.clone()
+        if entry.group { m.change_page(route); return .None }
+        m = Leader {}
+        return .Some(move route)
+    }
+    m = Leader {}
+    .None
+}
+
+priv fn Leader.heading(m: Leader) -> str {
+    for item in m.entries {
+        if item.group && item.route == m.page { return "${m.prefix} ${item.key}  ·  ${item.title}" }
+    }
+    "${m.prefix}  ·  ${m.title}"
+}
+
+priv fn leader_label(entry: LeaderEntry, theme: Theme, cells: u64) -> str {
+    let key_width = std.num.max(2, width(entry.key))
+    if cells < key_width + 4 { return theme.paint("accent", clip(entry.key, cells)) }
+    let room = cells - key_width - 2
+    let label = pad(clip(entry.title, room), room)
+    let mark = if entry.group { theme.paint("muted", "›") } else { " " }
+    let role = if entry.group { "uiValue" } else { "text" }
+    "$BOLD${theme.paint("accent", pad(entry.key, key_width))}\x1b[22m ${theme.paint(role, label)}$mark"
+}
+
+/// Obscure a whole transcript line, but keep the adjacent agent list.
+priv fn leader_row(mut row: str, columns: u64, left: u64, start: u64, overlay: str) {
+    if left == 0 { overlay_row(mut row, columns, start, overlay); return }
+    let sidebar = styled_cells(row, 0, left)
+    overlay_row(mut row, columns, start, overlay)
+    stamp(mut row, columns, 0, sidebar)
+}
+
+/// Draw over the transcript, leaving the mode line and parked draft
+/// intact. The same cell geometry drives keyboard hints and mouse hits.
+pub fn Leader.paint(mut m: Leader, mut frame: Frame, theme: Theme, columns: u64, left: u64 = 0,
+                    reserve: u64 = 3) {
+    if !m.shown() { return }
+    frame.pointer = true
+    frame.cursor.hardware = false
+    let height = frame.rows.len()
+    m.back = .None
+    for item in mut m.entries { item.hit = .None }
+    if columns < left + 14 || height < 3 { return }
+    let limit = if height >= reserve + 5 { height - reserve } else { height }
+    let inset: u64 = if columns - left >= 30 { 2 } else { 0 }
+    let start = left + inset
+    let available = columns - start - inset
+    let indices: Vec<u64> = []
+    let longest: u64 = 0
+    for i in 0..m.entries.len() {
+        if m.entries[i].parent != m.page { continue }
+        indices.push(i)
+        longest = std.num.max(longest, width(m.entries[i].title) + std.num.max(2, width(m.entries[i].key)) + 5)
+    }
+    if indices.is_empty() { return }
+    let heading = m.heading()
+    let pair = indices.len() > 1 && available >= std.num.max(48, 2 * longest + 9)
+    let cols: u64 = if pair { 2 } else { 1 }
+    let title_width = std.num.max(22, width(heading) + 6)
+    let gap: u64 = if pair { 3 } else { 0 }
+    let cells = std.num.min(available, std.num.max(title_width, longest * cols + gap + 6))
+    let inside = cells - 6
+    let column = (inside - gap) / cols
+    let rows = std.num.min(limit - 2, (indices.len() + cols - 1) / cols)
+    let y = limit - 2 - rows
+    m.visible = rows * cols
+    m.total = indices.len()
+    m.offset = std.num.min(m.offset, m.total - std.num.min(m.visible, m.total))
+    let title = clip(heading, cells - 6)
+    let fill = std.text.repeat("─", cells - width(title) - 5)
+    let head = "${theme.paint("border", "╭─ ")}$BOLD${theme.paint("accent", title)}\x1b[22m${theme.paint("border", " $fill╮")}"
+    leader_row(mut frame.rows[y], columns, left, start, theme.background("userMessageBg", head))
+    let side = theme.paint("border", "│")
+    for row in 0..rows {
+        let text = "$side  "
+        for col in 0..cols {
+            if col > 0 { text.push(std.text.repeat(" ", gap)) }
+            let i = m.offset + col * rows + row
+            if i >= indices.len() { text.push(std.text.repeat(" ", column)); continue }
+            let index = indices[i]
+            let x = start + 3 + col * (column + gap)
+            m.entries[index].hit = .Some((y + 1 + row, x - 1, x + column + 1))
+            text.push(leader_label(m.entries[index], theme, column))
+        }
+        let space = std.text.repeat(" ", cells - 1 - width(plain(text)))
+        let line = theme.background("userMessageBg", "$text$space$side".replace(RESET, "\x1b[22;23;24;29;39m"))
+        leader_row(mut frame.rows[y + 1 + row], columns, left, start, line)
+    }
+    let back = if m.page.is_empty() { "Esc close" } else { "Esc back" }
+    let bottom = y + 1 + rows
+    let label = if m.visible < m.total && cells >= 22 { "↑↓  $back" } else { back.clone() }
+    let rule = std.text.repeat("─", cells - width(label) - 5)
+    let foot = "${theme.paint("border", "╰$rule ")}${theme.paint("muted", label)}${theme.paint("border", " ─╯")}"
+    m.back = .Some((bottom, start + cells - width(back) - 4, start + cells))
+    leader_row(mut frame.rows[bottom], columns, left, start, theme.background("userMessageBg", foot))
+    frame.pictures.retain { box =>
+        box.x + box.columns <= start || box.x >= start + cells || box.y + box.rows <= y || box.y > bottom
+    }
+}
+
+test "the leader reveal is one deadline per prefix and never delays input" {
+    let keys = Bindings.load()
+    for fast in [false, true] {
+        let m = Leader.start(keys, 8)
+        m.add(keys, ("agents", "a"), "Agents")
+        m.add(keys, ("agents.profiles", "p"), "Profiles", "show")
+        m.ready()
+        assert !m.tick(200_000_007) && !m.shown()
+        if !fast { assert m.tick(200_000_008) && m.shown() }
+        assert m.press(.Text("a"), keys).is_none() && m.shown() == !fast
+        assert m.press(.Key("escape"), keys).is_none() && m.active && m.shown() == !fast
+        assert m.press(.Text("a"), keys).is_none() && m.shown() == !fast
+        assert m.press(.Text("p"), keys) is .Some("show")
+        assert !m.active && !m.tick(300_000_000) && m.deadline() == std.u64.MAX
+    }
+}
+
+test "leader overlays fit after resize, preserve sidebars and discard old click targets" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load()
+    let m = Leader.start(keys, 0, "Actions", true)
+    m.add(keys, ("profiles", "p"), "Subagent profiles", "show")
+    m.add(keys, ("file", "f"), "日本語 session.ts", "open")
+    m.ready()
+    for width_in_cells in 14..81 {
+        for n in [1u64, 3, 4, 6, 10, 24] {
+            let columns = width_in_cells + 7
+            let frame = Frame { rows: ["agent │sample" for _ in 0..n] }
+            m.paint(mut frame, theme, columns, 7)
+            assert frame.rows.len() == n
+            for row in frame.rows {
+                assert plain(row).starts_with("agent │") && width(plain(row)) <= columns
+            }
+            if n < 3 { assert m.back.is_none() && m.entries.all({ e => e.hit.is_none() }) }
+            else { assert m.back.is_some() && m.entries[0].hit.is_some() }
+        }
+    }
+}

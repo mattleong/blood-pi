@@ -71,8 +71,8 @@ priv fn clear_editor(mut p: Panel) {
     p.image_focus = .None
 }
 
-/// Only a deliberate Esc may move from a plain, idle draft into the
-/// conversation. File completion must never transfer keyboard focus.
+/// Only display the optional draft invitation in a plain, idle draft.
+/// Escape itself works with empty drafts, shell input and attachments.
 priv fn can_browse_draft(p: Panel) -> bool {
     if !p.full || p.editor.text.is_empty() || p.chat.rows.is_empty() ||
         !p.chat.gallery.drafts.is_empty() || !p.keys.matches("app.navigation", "alt+n") {
@@ -84,6 +84,47 @@ priv fn can_browse_draft(p: Panel) -> bool {
 
 pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs { tui.Dictionary, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, clipboard.Reader } {
     let now = std.sys.Clock.now()
+    if !p.chat.recovery.focused() && p.issue_origin.is_some() { p.issue_origin = .None }
+    if p.leader.active && input.name() == "eof" { return .Quit }
+    if p.leader.active && std.mem.take(mut p.palette) is .Some(menu) {
+        p.dirty = true
+        return p.palette_key(move menu, input, busy)
+    }
+    if p.leader.active && has_prompt(p) {
+        if p.browse.labels.active || p.viewport.visual() {
+            let route = p.leader.press(input, p.keys)
+            p.dirty = true
+            if route is .Some(id) {
+                return p.key_body(p.browse.reader_input(p.viewport, id), busy, now)
+            }
+            return .None
+        }
+        return p.leader_key(input, busy)
+    }
+    if p.full && has_prompt(p) && !p.viewport.searching() && !p.browse.labels.finding() && !p.chat.recovery.focused() {
+        let key = input.name()
+        if p.keys.leader_key(key) && !input.repeated() {
+            if p.lanes.expanded() || p.browse.active && !p.browse.more && !p.browse.labels.active && !p.viewport.visual() {
+                p.begin_leader(now)
+                return .None
+            }
+            if p.browse.reader_menu(p.viewport, p.keys, now) is .Some(menu) {
+                p.leader = move menu
+                p.dirty = true
+                return .None
+            }
+        }
+        if p.keys.escape_space(key) && !p.keys.label("app.navigation").is_empty() && !p.browse.active && !p.lanes.expanded() &&
+                !p.completion.active() && p.image_focus.is_none() && !input.repeated() {
+            p.browse.start(p.viewport, p.chat)
+            p.begin_leader(now)
+            return .None
+        }
+    }
+    p.key_body(input, busy, now)
+}
+
+priv fn Panel.key_body(mut p: Panel, input: tui.Input, busy: bool, now: u64) -> UserAction needs { tui.Dictionary, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, clipboard.Reader } {
     let tools: PointTools = if input is .Mouse(m) && m.button == .Hover { point_tools(p, m) } else { .None }
     if p.point_tools != tools { p.point_tools = tools; p.dirty = true }
     if p.flip.is_some() { return p.compare_key(input) }
@@ -167,9 +208,11 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
             if p.browse.more { p.clear_confirmation() }
             match action {
                 .Actions => return .Command("palette"),
+                .Close => {},
+                .Leader => p.begin_leader(now, true),
                 .Agents => p.open_lanes(),
                 .Compare => p.compare(""),
-                .NextError => { if p.chat.next_issue(false) { p.browse = tui.Browse {} } },
+                .NextError => { if p.chat.next_issue(false) { park_issue(mut p) } },
                 .Copy(text) => return p.copy_selection(move text),
                 .Quote(text) => { p.completion.close(); p.editor.quote(text) },
                 .Stay => {},
@@ -271,6 +314,23 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
     }
     let key = input.name()
     if key == "eof" { return .Quit }
+    if p.browse.active && p.last_escape > 0 {
+        let last = std.mem.take(mut p.last_escape)
+        if key == "escape" && busy == p.escape_busy && !input.repeated() && now - last < 500_000_000 &&
+                !p.browse.more && !p.viewport.searching() && !p.viewport.visual() {
+            if busy && p.keys.matches("app.interrupt", key) {
+                p.browse = tui.Browse {}
+                return .Abort
+            }
+            if !busy && p.editor.text.is_empty() && p.chat.gallery.drafts.is_empty() {
+                let name = p.settings.double_escape_action
+                if name == "tree" || name == "fork" {
+                    p.browse = tui.Browse {}
+                    return .Command(name.clone())
+                }
+            }
+        }
+    }
     if input.repeated() && key == "enter" { return .None }
     if p.full && p.browse.active {
         match p.viewport.visual_key(mut p.browse, p.chat, input, p.keys) {
@@ -337,25 +397,21 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
         p.last_escape = 0
         return .None
     }
+    if p.full && key == "escape" && !p.keys.label("app.navigation").is_empty() {
+        if input.repeated() { return .None }
+        p.last_clear = 0
+        p.last_escape = now
+        p.escape_busy = busy
+        p.draft_guide.show_browse = false
+        p.completion.close()
+        p.browse.start(p.viewport, p.chat)
+        return .None
+    }
     if p.keys.matches("app.interrupt", key) {
         if input.repeated() && key == "escape" { return .None }
         if busy { return .Abort }
         if p.editor.text.starts_with("!") { clear_editor(mut p); return .None }
-        if !p.viewport.follow {
-            // Closing a short preview can leave reading paused even when
-            // the whole chat fits again. Only spend Esc if it scrolls.
-            let at_end = p.viewport.top == p.viewport.limit()
-            p.viewport.bottom()
-            if !at_end || key != "escape" || !can_browse_draft(p) { return .None }
-        }
-        if key == "escape" && can_browse_draft(p) {
-            p.last_clear = 0
-            p.last_escape = 0
-            p.draft_guide.show_browse = false
-            p.completion.close()
-            p.browse.start(p.viewport, p.chat)
-            return .None
-        }
+        if !p.viewport.follow { p.viewport.bottom(); return .None }
         if p.editor.text.is_empty() && p.chat.gallery.drafts.is_empty() && p.last_escape != 0 && now - p.last_escape < 500_000_000 {
             p.last_escape = 0
             let name = p.settings.double_escape_action
@@ -481,7 +537,8 @@ pub fn Panel.next(mut p: Panel, busy: bool) -> UserAction needs { tui.Console, s
         // J/K in the same input batch needs the new positions immediately.
         let reflow = p.browse.active && p.chat.needs_layout() || p.browse.labels.active && p.dirty
         if !read_first { p.draw(reflow || p.dirty && p.index >= p.pending.len() && (edited || !busy))? }
-        let delay = chrome.frame_wait(editor_wait(p, busy), std.num.min(p.pulse.deadline(), p.feedback.deadline()))
+        let deadline = std.num.min(p.leader.deadline(), std.num.min(p.pulse.deadline(), p.feedback.deadline()))
+        let delay = chrome.frame_wait(editor_wait(p, busy), deadline)
         if p.paste_ticket != 0 {
             if !poll_paste(mut p, busy)? { return .None }
             edited = true

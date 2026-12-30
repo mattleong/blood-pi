@@ -76,7 +76,7 @@ class TreeTests(Harness):
             tty.send("\x1b[B\r")
             tty.wait("Summarizing branch")
             tty.until(self.request_started.is_set, "summary request", timeout=1)
-            tty.send("\x1b")
+            tty.send("\x1b[27u\x1b[27u")
             tty.wait("Session tree")
             tty.send("\x1b")
             tty.wait("Branch summarization cancelled")
@@ -228,6 +228,34 @@ class TreeTests(Harness):
 class NormalNavigation(Harness):
     terminal = terminal.TerminalTests.terminal
 
+    def test_normal_repeats_a_closed_find_and_returns_at_the_saved_caret(self):
+        from preview_cosmic_reference import fixture
+
+        log = fixture(self, [])
+        rows = [json.loads(row) for row in log.read_text().splitlines()]
+        lines = ["needle first", *(f"line {i}" for i in range(50)), "needle second", "End of items"]
+        rows[-1]["message"]["content"][0]["text"] = "\n\n".join(lines)
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("drft\x1b[D\x1b[D\x1bngg")
+                tty.wait_frame("needle first")
+                tty.send("/needle")
+                tty.wait_frame("1/2")
+                tty.send("\x1b[27u")
+                tty.wait_frame("Space actions")
+                tty.send("n")
+                tty.wait_frame("needle second")
+                self.assertNotIn("needle first", tty.painted_rows())
+                tty.send("N")
+                tty.wait_frame("needle first")
+                self.assertNotIn("needle second", tty.painted_rows())
+                tty.send("ia")
+                tty.wait_draft("draft")
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
     def test_spare_space_hint_is_clickable_and_retires_without_moving_the_draft(self):
         from interaction import click, hover, row_of
         from preview_cosmic_reference import fixture
@@ -240,10 +268,10 @@ class NormalNavigation(Harness):
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("drft\x1b[D\x1b[D")
                 tty.wait_draft("drft")
-                self.assertNotIn("Esc browse", tty.painted_rows())
+                self.assertNotIn("Esc Normal", tty.painted_rows())
                 editor = row_of(tty, "drft", history=True)
                 tty.send(hover(4, editor))
-                hint = row_of(tty, "Esc browse")
+                hint = row_of(tty, "Esc Normal")
                 tty.wait("Ctrl+W actions")
                 self.assertLess(hint, editor)
                 tty.send(click(21, hint))
@@ -251,14 +279,14 @@ class NormalNavigation(Harness):
                 tty.send("\x1b[27u")
                 tty.wait_draft("drft")
                 tty.send(hover(5, hint))
-                tty.wait("Esc browse")
+                tty.wait("Esc Normal")
                 tty.wait("Browse chat")
                 tty.wait("Return to the draft")
                 tty.send(click(5, hint))
-                tty.wait_frame(" Browse   ")
+                tty.wait_frame(" Normal   ")
                 tty.send("ia")
                 self.assertEqual(row_of(tty, "draft"), editor)
-                self.assertNotIn(b"Esc browse", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                self.assertNotIn(b"Esc Normal", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\x03")
         self.assertFalse(self.requests)
 
@@ -278,7 +306,7 @@ class NormalNavigation(Harness):
                 tty.send(hover(4, row_of(tty, "drft", history=True)))
                 original = row_of(tty, "Ctrl+W actions")
                 tty.send("\x1b[27u")
-                tty.wait_frame(" Browse   ")
+                tty.wait_frame(" Normal   ")
                 tty.send("i\x0f")
                 tty.wait_frame("Tool output: expanded")
                 tty.wait("file contents 0")
@@ -293,7 +321,7 @@ class NormalNavigation(Harness):
                 tty.send("\x1b[27ua")
                 tty.wait_frame("draft")
                 frame = terminal.CONTROL.sub(b"", tty.log[tty.start:])
-                self.assertNotIn(b"Esc browse", frame)
+                self.assertNotIn(b"Esc Normal", frame)
                 self.assertNotIn(b"Ctrl+W actions", frame)
                 tty.send("\x03")
         self.assertFalse(self.requests)
@@ -306,9 +334,9 @@ class NormalNavigation(Harness):
         with self.terminal("--session", str(log), "--approve", columns=38, rows=16, ready="End of items") as tty:
             tty.send("unsent draft")
             tty.wait("unsent draft")
-            self.assertNotIn(b"Esc browse", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            self.assertNotIn(b"Esc Normal", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b[27u")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame(" Normal   ")
             tty.send("i\x03")
         self.assertFalse(self.requests)
 
@@ -322,7 +350,7 @@ class NormalNavigation(Harness):
             with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("Add tail\x1b[D\x1b[D\x1b[D\x1b[D\x1b[27u\x1b[27;1:2u")
-                tty.wait_frame(" Browse   ")
+                tty.wait_frame(" Normal   ")
                 tty.send("v")
                 tty.wait("↵ quote" if columns == 38 else "Enter quote")
                 tty.send("\r")
@@ -345,16 +373,18 @@ class NormalNavigation(Harness):
                 tty.wait("unique-file.txt")
                 tty.send(" and review.\tNow")
                 tty.wait("review.Now")
-                self.assertNotIn(b" Browse   ", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                self.assertNotIn(b" Normal   ", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\x1b[27u")
-                tty.wait("Enter expand")
+                tty.wait_frame("Space actions")
                 if columns >= 80:
-                    tty.wait("v select")
+                    tty.wait("Enter expand")
                 else:
-                    tty.wait("Esc draft ?")
+                    tty.wait("i edit ?")
                 self.assertNotIn(b"J/K tools", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\r")
                 tty.wait("hidden body 1")
+                if columns == 38:
+                    tty.send("?")
                 tty.wait("Enter collapse")
                 tty.send("i!")
                 tty.wait("review.Now!")
@@ -374,13 +404,13 @@ class NormalNavigation(Harness):
     def test_normal_mode_protects_the_draft_and_cursor(self):
         with self.terminal("--no-session") as tty:
             tty.send("one two\x1b[D\x1b[D\x1b[D\x1bn")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame(" Normal   ")
             # Delete both ways, clear twice, insert a newline, paste and
             # submit a follow-up. All belong to the editor, even on repeat.
             tty.send("\x17\x0b\x03\x03\n\x1b[200~replace\x1b[201~\x1b\r\r\x1b[119;5:2u?")
             tty.wait("h prev prompt")
             tty.send("\x1b")
-            tty.wait("j/k scroll")
+            tty.wait_frame("Space actions")
             self.assertFalse(self.requests)
             tty.send("iJ/K? \r")
             tty.wait("Done ✓")
@@ -394,11 +424,12 @@ class NormalNavigation(Harness):
         }))
         with self.terminal("--no-session") as tty:
             tty.send("keep this\x1bm")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame(" Normal   ")
             tty.send("\x05\x0b\x17")
-            tty.wait("Command palette")
-            tty.send("\x1b")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame("Esc Normal")
+            self.assertIn("Command palette", tty.painted_rows())
+            tty.send("\x1b[27u")
+            tty.wait_frame("Space actions")
             tty.send("\x19")
             tty.wait("Tool output: expanded")
             self.assertFalse(self.requests)
@@ -409,7 +440,7 @@ class NormalNavigation(Harness):
 
     def test_normal_escape_returns_to_typing_and_only_the_next_explicit_interrupt_stops_a_turn(self):
         self.pause = True
-        for chord, key in (("escape", "\x1b"), ("ctrl+g", "\x07")):
+        for chord, key in (("escape", "\x1b[27u\x1b[27u"), ("ctrl+g", "\x07")):
             with self.subTest(chord=chord):
                 self.request_started.clear()
                 self.release.clear()
@@ -430,13 +461,20 @@ class NormalNavigation(Harness):
                     tty.send("\x1b")
                     tty.wait("? more")
                     tty.resize(96, 28)
-                    tty.wait("Esc draft")
+                    tty.wait("i edit")
                     if chord == "escape":
                         self.assertNotIn(b"Esc interrupt", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                         tty.send("\x1b[27u\x1b[27;1:2u typed")
                         tty.wait("pending draft typed")
-                        tty.wait("Esc interrupt")
+                        tty.wait("Esc Esc interrupt")
                         self.assertNotIn(b"Aborted", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                        # A single Escape still enters Normal during a live
+                        # reply. Only a quick second press interrupts it.
+                        tty.send("\x1b[27u")
+                        tty.wait_frame("Space actions")
+                        self.assertNotIn(b"Aborted", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                        tty.send("i")
+                        tty.wait_frame("Esc Esc interrupt")
                     else:
                         tty.wait("Ctrl+G interrupt")
                     tty.send(key)
@@ -501,9 +539,9 @@ class NormalNavigation(Harness):
         ] + [("bash", {"command": "pwd"}, "hidden working directory")])
         with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="End of items") as tty:
             tty.send("draft\x1bn")
-            tty.wait_frame(" Browse   ")
-            tty.wait("j/k scroll")
-            tty.wait("Esc draft ?")
+            tty.wait_frame(" Normal   ")
+            tty.wait_frame("Space actions")
+            tty.wait("i edit ?")
             self.assertNotIn("v select lines", tty.painted_rows())
             self.assertNotIn(b"Ctrl+R actions", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("?")
@@ -515,7 +553,7 @@ class NormalNavigation(Harness):
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertNotIn(b"a live agents", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")
-            tty.wait_frame("Esc draft ?")
+            tty.wait_frame("i edit ?")
             tty.send("J\r")
             tty.wait("hidden body 2")
             self.assertNotIn(b"hidden working directory", terminal.CONTROL.sub(b"", tty.log))

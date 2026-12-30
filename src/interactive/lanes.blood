@@ -5,7 +5,7 @@ pub fn Panel.can_expand(p: Panel) -> bool {
 }
 
 /// The same control follows live agents from the working row to the
-/// editor. In Browse mode the keyboard guide already names the shortcut.
+/// editor. In Normal mode the keyboard guide already names the shortcut.
 pub fn Panel.agent_switcher(p: Panel, room: u64) -> str {
     let arrow = if p.lanes.expanded() { "▾" } else { "▸" }
     if room < 9 { return if room >= 2 { " $arrow" } else { "" } }
@@ -49,7 +49,7 @@ pub fn Panel.live_rows(mut p: Panel, size: tui.Size, now: u64, waiting: bool, st
         p.bubbles.question.is_none() && p.bubbles.pending.is_empty() && p.busy.is_empty() &&
         p.queued.is_empty() && p.chat.gallery.drafts.is_empty()
     if inline && size.columns >= 34 && size.columns < 52 && size.rows >= 16 {
-        // Browse already has a tappable agents control. A second disclosure
+        // Normal already has a tappable agents control. A second disclosure
         // would shorten every name, status and task to make room for it.
         if p.browse.active { return p.activity_rows.render(p.activity, p.theme, size, now, .{ parent_model: model }) }
         // Keep the shortcut out of the phone's name and activity columns.
@@ -119,8 +119,37 @@ pub fn Panel.agent_at(p: Panel, row: u64, x: u64) -> Option<str> {
     p.activity_rows.agent_at(p.activity, row, .Some(x))
 }
 
+/// Pointer, leader menu and keyboard share one action path. Resolve a
+/// chat or dashboard recipient against the currently live assignment.
+pub fn Panel.lane_action(mut p: Panel, action: activity.LaneButton) -> UserAction {
+    if !p.lanes.expanded() { return .None }
+    p.lanes.pending_g = false
+    match action {
+        .Idle => {},
+        .Back => { if !p.lanes.hide_guide() { p.close_lanes() } },
+        .More => p.lanes.toggle_guide(),
+        .Times => p.lanes.toggle_times(),
+        .First => p.lanes.step(p.activity, .First),
+        .Last => p.lanes.step(p.activity, .Last),
+        .HalfUp => p.lanes.step(p.activity, .HalfUp),
+        .HalfDown => p.lanes.step(p.activity, .HalfDown),
+        .Edit => p.close_lanes(true),
+        .Close => p.close_lanes(),
+        .Next => p.lanes.step(p.activity, .Next),
+        .Previous => p.lanes.step(p.activity, .Previous),
+        .Chat | .Agents => {
+            let id = p.lanes.selected(p.activity) ?? return .None
+            return .FromSwitcher { id, chat: action == .Chat }
+        },
+    }
+    .None
+}
+
 pub fn Panel.lane_input(mut p: Panel, input: tui.Input) -> Option<UserAction> {
     if !p.full || !p.cosmic { return .None }
+    // A prefix belongs to the next motion in this list, never to a
+    // subsequent click or to the underlying conversation.
+    let prefix = std.mem.take(mut p.lanes.pending_g)
     if input is .Mouse(mouse) {
         let local = p.local_row(mouse.y)
         if mouse.button == .Left && !p.lanes.expanded() && local is .Some(row) {
@@ -135,24 +164,7 @@ pub fn Panel.lane_input(mut p: Panel, input: tui.Input) -> Option<UserAction> {
         if mouse.button == .Left && local is .Some(row) && p.lanes.control(row, mouse.x) {
             if !p.lanes.expanded() { p.open_lanes(); return .Some(.None) }
             let action = p.lanes.button(row, mouse.x)
-            match action {
-                .Idle => {},
-                .Back => { if !p.lanes.hide_guide() { p.close_lanes() } },
-                .More => p.lanes.toggle_guide(),
-                .Times => p.lanes.toggle_times(),
-                .First => p.lanes.step(p.activity, .First),
-                .Last => p.lanes.step(p.activity, .Last),
-                .Edit => p.close_lanes(true),
-                .Close => p.close_lanes(),
-                .Next => p.lanes.step(p.activity, .Next),
-                .Previous => p.lanes.step(p.activity, .Previous),
-                .Chat | .Agents => {
-                    if p.lanes.selected(p.activity) is .Some(id) {
-                        return .Some(.FromSwitcher { id: id.clone(), chat: action == .Chat })
-                    }
-                },
-            }
-            return .Some(.None)
+            return .Some(p.lane_action(action))
         }
         if !p.lanes.expanded() { return .None }
         if local is .Some(row) && p.lanes.agent_at(p.activity, row) is .Some(id) {
@@ -186,18 +198,23 @@ pub fn Panel.lane_input(mut p: Panel, input: tui.Input) -> Option<UserAction> {
     let action = p.keys.action("tui.select", key)
     if action is "up" | "down" || action.is_empty() && key is "j" | "k" {
         p.lanes.step(p.activity, if action == "up" || action.is_empty() && key == "k" { .Previous } else { .Next })
-    } else if action.is_empty() && key is "g" | "G" | "home" | "end" {
-        p.lanes.step(p.activity, if key is "g" | "home" { .First } else { .Last })
+    } else if action is "pageUp" | "pageDown" {
+        p.lanes.step(p.activity, if action == "pageUp" { .PageUp } else { .PageDown })
+    } else if action.is_empty() && key is "ctrl+u" | "ctrl+d" && !p.keys.matches("app.navigation", key) {
+        p.lanes.step(p.activity, if key == "ctrl+u" { .HalfUp } else { .HalfDown })
+    } else if action.is_empty() && key is "g" | "gg" | "G" | "home" | "end" && !p.keys.matches("app.navigation", key) {
+        if key == "g" && !prefix { p.lanes.pending_g = true }
+        else { p.lanes.step(p.activity, if key is "G" | "end" { .Last } else { .First }) }
     } else if !input.repeated() {
-        if action == "confirm" || key == "1" && activity.workspace_key(p.keys, key) {
-            if p.lanes.selected(p.activity) is .Some(id) {
-                return .Some(.FromSwitcher { id: id.clone(), chat: action == "confirm" })
-            }
-        } else if key == "?" && activity.lane_help(p.keys) { p.lanes.toggle_guide() }
-        else if (key is "t" | "r") && key == activity.lane_clock(p.keys) { p.lanes.toggle_times() }
-        else if action == "cancel" { if !p.lanes.hide_guide() { p.close_lanes() } }
-        else if key is "a" | "q" { p.close_lanes() }
-        else if key == "i" || p.keys.matches("app.navigation", key) { p.close_lanes(true) }
+        let button: activity.LaneButton = if action == "confirm" { .Chat }
+            else if key == "1" && activity.lane_dashboard(p.keys) { .Agents }
+            else if key == "?" && activity.lane_help(p.keys) { .More }
+            else if (key is "t" | "r") && key == activity.lane_clock(p.keys) { .Times }
+            else if action == "cancel" { .Back }
+            else if key is "a" | "q" { .Close }
+            else if key == "i" || p.keys.matches("app.navigation", key) { .Edit }
+            else { .Idle }
+        return .Some(p.lane_action(button))
     }
     .Some(.None)
 }

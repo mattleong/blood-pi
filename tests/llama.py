@@ -173,7 +173,13 @@ class LlamaTests(Harness):
             tty.wait("Keep loaded and load")
             tty.send("\x1b[B\r")
             tty.wait("Loading load tensors")
-            tty.send("\x1b")
+            # The progress message runs in the live composer. Normal alone
+            # must not interrupt it and confirmation still gates unloading.
+            tty.send("\x1b[27u")
+            tty.wait_frame("Space actions")
+            self.assertNotIn("Stop loading?", tty.painted_rows())
+            self.assertEqual(self.changes, [("/models/load", "blue")])
+            tty.send("\x1b[27u")
             tty.wait("Stop loading?")
             tty.send("\r")
             tty.wait("llama.cpp models")

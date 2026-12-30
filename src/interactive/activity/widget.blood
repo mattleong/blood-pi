@@ -465,6 +465,11 @@ priv fn WidgetRows.pair(mut painted: WidgetRows, w: Widget, group: Vec<u64>, the
     let gap = if row == 0 { 4 } else { width / 3 }
     let space = std.num.min(gap, remaining(width, pi.tui.width(titles[0]) + pi.tui.width(titles[1]) + 9))
     if space < 3 { return "" }
+    painted.named_pair(w, group, theme, titles, row, space)
+}
+
+priv fn WidgetRows.named_pair(mut painted: WidgetRows, w: Widget, group: Vec<u64>, theme: pi.tui.Theme,
+                              titles: Vec<str>, row: u64, space: u64) -> str {
     let line = "  "
     for i in 0..2 {
         let item = w.live[group[i]]
@@ -476,6 +481,39 @@ priv fn WidgetRows.pair(mut painted: WidgetRows, w: Widget, group: Vec<u64>, the
         line.push("${pi.tui.avatar(theme, item.profile)} ${theme.paint("text", titles[i])}")
     }
     move line
+}
+
+/// The one-line summary can shorten a multiword title only when
+/// the first words distinguish the pair. All targets retain their full
+/// assignment, and names in the switcher and delivery path are untouched.
+priv fn WidgetRows.compact_pair(mut painted: WidgetRows, w: Widget, group: Vec<u64>, theme: pi.tui.Theme,
+                                columns: u64, phase: str) -> str {
+    let header = painted.options.header
+    if !header.ends_with(" switch") || group.len() != 2 || columns >= 52 { return "" }
+    let shortcut = header[..header.len() - " switch".len()].clone()
+    let titles = [pi.tui.line(w.live[i].title).trim() for i in group]
+    for brief in [false, true] {
+        if brief {
+            let stems = [title.split(" ")[0].clone() for title in titles]
+            if std.text.lower(stems[0]) == std.text.lower(stems[1]) { return "" }
+            for i in 0..2 {
+                if stems[i] != titles[i] { titles[i] = "${stems[i]}…" }
+            }
+        }
+        if titles[0].is_empty() || titles[1].is_empty() || titles[0] == titles[1] { return "" }
+        // Two-cell gutter, two portraits with a space, two cells between
+        // names, a gap on either side of the status and a trailing margin.
+        let used = 10 + pi.tui.width(titles[0]) + pi.tui.width(titles[1]) + pi.tui.width(phase)
+        let room = remaining(columns, used + 1)
+        let key = if pi.tui.width(shortcut) + 2 <= room { shortcut.clone() }
+            else if shortcut == "Option+J" && room >= 4 { "⌥J" } else { continue }
+        let air = room - pi.tui.width(key)
+        let gap = std.num.min(4, air / 2)
+        let names = painted.named_pair(w, group, theme, titles, 0, 2)
+        let state = theme.paint("uiValue", phase)
+        return "$names${std.text.repeat(" ", gap)}$state${std.text.repeat(" ", air - gap)}${theme.control_key(key)}"
+    }
+    ""
 }
 
 /// Group only identical routine phases. A question, tool, custom update,
@@ -502,12 +540,16 @@ priv fn WidgetRows.group_work(mut painted: WidgetRows, w: Widget, theme: pi.tui.
     let responding = streams.len() >= thinking.len()
     let group = if responding { move streams } else { move thinking }
     let hidden: Set<u64> = Set.new()
-    let summary = ""
+    let phase = if responding { "responding" } else { "thinking" }
+    let summary = painted.compact_pair(w, group, theme, size.columns, phase)
     let names = ""
-    let label = if responding { "${group.len()} responding" } else { "${group.len()} thinking" }
+    let label = "${group.len()} $phase"
     let room = remaining(size.columns, pi.tui.width(painted.options.header) + 1)
     let slots = remaining(room, pi.tui.width(label) + 4) / 3
-    if group.len() >= 2 && slots >= 2 {
+    if !summary.is_empty() {
+        painted.grouped = true
+        for i in group { let _ = hidden.insert(i) }
+    } else if group.len() >= 2 && slots >= 2 {
         if painted.options.grouping == .Names {
             let a = w.live[group[0]]
             let b = w.live[group[1]]
@@ -521,12 +563,9 @@ priv fn WidgetRows.group_work(mut painted: WidgetRows, w: Widget, theme: pi.tui.
             summary = painted.pair(w, group, theme, remaining(room, pi.tui.width(label) + 3), 0)
             if summary.is_empty() {
                 if wide { return false }
-                // On a phone distinct silhouettes are direct chat targets.
-                // Lookalikes need their names, even in a colour terminal.
-                if pi.tui.plain(pi.tui.avatar(theme, a.profile)) == pi.tui.plain(pi.tui.avatar(theme, b.profile)) {
-                    names = painted.pair(w, group, theme, size.columns, 1)
-                    if names.is_empty() { return false }
-                }
+                // A second line is safer than ambiguous short names.
+                names = painted.pair(w, group, theme, size.columns, 1)
+                if names.is_empty() { return false }
             }
         }
         let inline = !summary.is_empty()
@@ -599,12 +638,13 @@ test "a phone keeps the same pair above a task and leaves distinct work individu
     let second = WidgetRows.new()
     let names = first.render(pair, theme, size, 1000, options)
     let rows = second.render(busy, theme, size, 1000, options)
-    assert names.len() == 2 && rows.len() == 3 && names[0] == rows[0] && names[1] == rows[1]
-    assert pi.tui.plain(names[0]).contains("2 responding") && pi.tui.plain(rows[2]).contains("Running cases")
-    assert first.agent_at(pair, 1, .Some(5)) == .Some("Alpha") && second.agent_at(busy, 1, .Some(25)) == .Some("Beta")
-    assert second.agent_at(busy, 1, .Some(15)).is_none() && second.agent_at(busy, 2, .Some(5)).is_none()
+    assert names.len() == 1 && rows.len() == 2 && names[0] == rows[0]
+    assert pi.tui.plain(names[0]).contains("Alpha  ⢞⡳ Beta") && pi.tui.plain(names[0]).contains("responding")
+    assert pi.tui.plain(rows[1]).contains("Running cases")
+    assert first.agent_at(pair, 0, .Some(5)) == .Some("Alpha") && second.agent_at(busy, 0, .Some(15)) == .Some("Beta")
+    assert second.agent_at(busy, 0, .Some(11)).is_none() && second.agent_at(busy, 1, .Some(5)).is_none()
     assert first.due == std.u64.MAX && second.due == std.u64.MAX
-    for label in ["Alpha", "Another agent with a long title", "Review"] {
+    for label in ["Alpha", "Alpha with another very long title", "Review"] {
         let other = b.clone()
         other.title = label.clone()
         if label == "Review" { other.summary = "Reading retry tests" }
@@ -614,6 +654,34 @@ test "a phone keeps the same pair above a task and leaves distinct work individu
         assert !rendered.grouped && individual.len() == 3
         assert rendered.agent_at(distinct, 1) == .Some("Alpha") && rendered.agent_at(distinct, 2) == .Some("Beta")
         if label == "Review" { assert pi.tui.plain(individual[2]).contains("Reading retry tests") }
+    }
+}
+
+test "a narrow summary never invents an ambiguous recipient or an unbound shortcut" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let a = example("Token audit", .Agent, .Running)
+    a.profile = "explorer"
+    a.task = "Review tokens"
+    a.summary = "Responding"
+    let b = Item { id: "b", title: "Token races", profile: "reviewer", ..a.clone() }
+    let same = Widget.collect([a.clone(), b.clone()], Set.new(), 1000)
+    let painted = WidgetRows.new()
+    let narrow = pi.tui.Size { columns: 38, rows: 24 }
+    let options = WidgetOptions { grouping: .Names, header: "Option+J switch" }
+    let rows = painted.render(same, theme, narrow, 1000, options)
+    assert rows.len() == 2 && pi.tui.plain(rows[1]) == "  ⡯⢽ Token audit       ⣗⣺ Token races"
+    assert painted.agent_at(same, 1, .Some(27)) == .Some("b")
+    b.title = "Race review"
+    let agents = Widget.collect([a, b], Set.new(), 1000)
+    let custom = WidgetRows.new()
+    options.header = "Option+H switch"
+    let adapted = custom.render(agents, theme, narrow, 1000, options)
+    assert adapted.len() == 2 && pi.tui.plain(adapted[0]).ends_with("Option+H switch")
+    assert pi.tui.plain(adapted[1]).contains("Race review") && custom.agent_at(agents, 1, .Some(23)) == .Some("b")
+    for width in 34..52 {
+        let lines = custom.render(agents, theme, .{ columns: width, rows: 24 }, 1000, options)
+        for row in lines { assert pi.tui.width(pi.tui.plain(row)) <= width }
+        assert pi.tui.plain(lines[0]).contains("Option+H")
     }
 }
 

@@ -446,7 +446,7 @@ class PreviewReference(unittest.TestCase):
         finally:
             h.doCleanups()
 
-    def compare(self, samples, exposure=None):
+    def compare(self, samples, exposure=None, *, retired_admissions=False):
         extensions = cosmic_reference.extension_paths(Path(os.environ["PI_COSMIC_REFERENCE_DIR"]))
         for style in ("preview", "compact"):
             reference = self.run_client(os.environ["PI_REFERENCE_BINARY"], extensions, style, samples(), exposure)
@@ -454,7 +454,43 @@ class PreviewReference(unittest.TestCase):
             for phase, expected, actual in zip(("collapsed", "expanded"), reference, native):
                 with self.subTest(style=style, phase=phase):
                     self.assertTrue(expected)
+                    if retired_admissions:
+                        expected = self.historical_questions(expected, style, phase)
                     self.assertEqual(actual, expected)
+
+    def historical_questions(self, reference, style, phase):
+        """Only the two saved admissions lack a live questionnaire in this replay.
+
+        Preserve the exact comparison of every other line, including answers,
+        status records, IDs and warnings. Require the upstream cues to exist
+        exactly once so a change in the reference cannot pass silently.
+        """
+        expanded = phase == "expanded"
+        replacements = {}
+        if style == "compact":
+            end = "" if expanded else " ▸"
+            summary = "• ask asynchronously Branch" + end
+            replacements["? ask asynchronously Branch · needs your input" + end] = summary
+            replacements["○ ask asynchronously Branch" + end] = summary
+        else:
+            replacements["? Needs your input"] = None
+            if not expanded:
+                replacements["○ Queued"] = None
+        if expanded:
+            replacements["ℹ Queued until earlier questionnaires close"] = None
+            replacements["Queued questionnaires open automatically in order."] = None
+            for i in (1, 2):
+                key = f"request-{i} · delivery ID request-{i}-answer · "
+                replacements[key + "not delivered yet"] = key + "pending at admission"
+        # Subsequent status queries legitimately repeat the queue text.
+        # Stop at the second admission and compare that entire tail verbatim.
+        last = list(replacements)[-1]
+        stop = reference.index(last) + 1
+        admissions = reference[:stop]
+        for original in replacements:
+            self.assertEqual(admissions.count(original), 1, original)
+        updated = [replacements.get(row, row) for row in admissions]
+        return [row for row in updated if row is not None] + reference[stop:]
 
     def test_agent_receipts(self):
         self.compare(agent_calls)
@@ -466,7 +502,7 @@ class PreviewReference(unittest.TestCase):
         self.compare(worktree_cases)
 
     def test_questionnaire_replay_and_answer_notices(self):
-        self.compare(question_calls)
+        self.compare(question_calls, retired_admissions=True)
 
     def test_builtin_and_image_rows(self):
         self.compare(sample_calls)

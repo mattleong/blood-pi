@@ -52,6 +52,7 @@ priv fn defaults() -> Vec<(str, Vec<str>)> {
         ("tui.altScreen.bottom", ["ctrl+end"]),
         ("app.interrupt", ["escape"]),
         ("app.navigation", ["alt+n"]),
+        ("app.leader", ["space"]),
         ("app.recovery.focus", ["alt+e"]),
         ("app.menu.help", ["alt+k"]),
         ("app.build.review", ["alt+r"]),
@@ -114,6 +115,7 @@ pub struct Bindings {
     pub issue: str = "",
     priv keys: Map<str, Bound> = Map.new(),
     priv by_group: Map<str, str> = Map.new(),
+    priv chords: Map<str, str> = Map.new(),
 }
 
 priv fn Bindings.register(mut bindings: Bindings, command: str, move keys: Vec<str>) {
@@ -146,26 +148,29 @@ priv fn wsl_defaults(command: str, move original: Vec<str>) -> Vec<str> {
 
 pub fn Bindings.load(config: std.json.Value = .Null, wsl: bool = false) -> Bindings {
     let bindings = Bindings {}
-    let custom = overrides(config)
+    let custom = overrides(config, mut bindings.chords)
     // A newly introduced contextual shortcut must not take a user's
     // existing editor or application binding when a failure arrives.
     if !custom.contains("app.recovery.focus") {
-        let occupied = for keys in custom.values_view() {
-            if keys.contains("alt+e") { break true }
+        let occupied = for id in custom.keys_view() {
+            if id != "app.leader" && custom.get_view(id) is .Some(keys) && keys.contains("alt+e") { break true }
         } else { false }
         if occupied { custom.insert("app.recovery.focus", []) }
     }
     let switcher: Vec<str> = []
     let open: Vec<str> = []
+    let leader: Vec<str> = []
     for (name, keys) in move defaults() {
         let chosen = if custom.remove(name) is .Some(value) { move value }
             else if wsl { wsl_defaults(name, move keys) } else { move keys }
         if name == "app.agent.switcher" { switcher = move chosen }
         else if name == "app.agent.openUpdate" { open = move chosen }
+        else if name == "app.leader" { leader = move chosen }
         else { bindings.register(name, move chosen) }
     }
-    bindings.agent_key("app.agent.openUpdate", move open)
-    bindings.agent_key("app.agent.switcher", move switcher)
+    bindings.context_key("app.agent.openUpdate", move open)
+    bindings.context_key("app.agent.switcher", move switcher)
+    bindings.context_key("app.leader", move leader)
     // Autocomplete shares the editor. Never offer a clearing shortcut
     // as a way to dismiss just the suggestions, even after a remap.
     let dismiss: Vec<str> = []
@@ -180,18 +185,52 @@ pub fn Bindings.load(config: std.json.Value = .Null, wsl: bool = false) -> Bindi
     bindings
 }
 
-/// An arriving update, deferred question or live agent must not take
-/// an editor or application key. Resolve aliases before testing conflicts.
-priv fn Bindings.agent_key(mut bindings: Bindings, action: str, move keys: Vec<str>) {
+/// Normal handles these motions before ordinary application commands.
+/// A shifted letter reaches the reader as text and the keymap as a chord.
+priv fn normal_key(key: str) -> bool {
+    key is "i" | "a" | "c" | "j" | "k" | "h" | "l" | "g" | "n" | "q" | "s" | "v" | "?" | "/" | "[" | "]" |
+        "G" | "J" | "K" | "N" | "y" | "w" | "0" | "shift+g" | "shift+j" | "shift+k" | "shift+n" |
+        "escape" | "backspace" | "enter" | "up" | "down" | "left" | "right" | "home" | "end" |
+        "pageup" | "pagedown" | "ctrl+u" | "ctrl+d" | "ctrl+b" | "ctrl+f"
+}
+
+/// Contextual shortcuts must not take an editor or application key.
+/// Resolve aliases before testing conflicts, with the leader last.
+priv fn Bindings.context_key(mut bindings: Bindings, action: str, move keys: Vec<str>) {
     let available: Vec<str> = []
     for key in move keys {
         let chord = canonical_key(key) ?? continue
+        if action == "app.leader" && normal_key(chord) { continue }
         let claimed = for other in bindings.keys.values_view() {
             if other.keys.contains(chord) { break true }
         } else { false }
         if !claimed { available.push(move key) }
     }
     bindings.register(action, move available)
+}
+
+/// The caller owns focus. A leader is offered in Normal only, never in a
+/// draft, a search field or any other input that accepts ordinary text.
+pub fn Bindings.leader_hint(keys: Bindings, verb: str = "") -> str { keys.hint("app.leader", verb) }
+
+pub fn Bindings.leader_key(keys: Bindings, key: str) -> bool { keys.matches("app.leader", key) }
+
+/// Legacy terminals can send Esc and Space together as a single Alt
+/// event. Preserve an explicit Alt+Space binding and all text input.
+pub fn Bindings.escape_space(keys: Bindings, key: str) -> bool {
+    if key != "alt+space" || !keys.leader_key("space") { return false }
+    for binding in keys.keys.values_view() { if binding.keys.contains(key) { return false } }
+    true
+}
+
+/// Distinguish an explicit mapping (including []) from a default when
+/// two siblings would otherwise use the same character.
+pub fn Bindings.chord_set(keys: Bindings, id: str) -> bool { keys.chords.contains(id) }
+
+pub fn Bindings.chord(keys: Bindings, id: str, fallback: str) -> str {
+    let key = keys.chords.get(id) ?? fallback.clone()
+    if !chord_character(key) || keys.matches("tui.select.cancel", key) || keys.matches("app.interrupt", key) { return "" }
+    key
 }
 
 pub fn Bindings.read(path: str) -> Bindings needs { std.sys.Env, std.sys.Fs } {
@@ -322,6 +361,57 @@ test "a slash in the primary chord is a key, not a separator" {
     let keys = Bindings.load(std.json.Value.parse(r#"{"app.menu.help":["ctrl+/","alt+k"], "app.navigation":"/"}"#)?)
     assert keys.hint("app.menu.help", "keys") == "Ctrl+/ keys"
     assert keys.hint("app.navigation") == "/"
+}
+
+test "leader key names match ordinary and enhanced terminals without taking draft text" {
+    let decoder = Decoder.new()
+    let events = decoder.feed(" ,\x00\x1b[32;5u")
+    assert events == [.Text(" "), .Text(","), .Key("ctrl+space"), .Key("ctrl+space")]
+    let keys = Bindings.load()
+    assert keys.leader_hint("actions") == "Space actions" && keys.leader_key(events[0].name())
+    let remap = Bindings.load(std.json.Value.parse(r#"{"app.leader":["ctrl+space",","]}"#)?)
+    assert remap.leader_hint() == "Ctrl+Space" && !remap.leader_key("space")
+    assert remap.leader_key(events[1].name()) && remap.leader_key(events[2].name()) && remap.leader_key(events[3].name())
+    provide { SystemDictionary } {
+        let editor = Editor.new()
+        assert editor.handle(events[0], keys, 38) && editor.handle(events[1], remap, 38)
+        assert editor.text == " ,"
+    }
+    let disabled = Bindings.load(std.json.Value.parse(r#"{"app.leader":[]}"#)?)
+    assert disabled.leader_hint("actions").is_empty() && !disabled.leader_key("space")
+}
+
+test "leader yields to Normal motions, commands and remaps before publishing a hint" {
+    let conflict = Bindings.load(std.json.Value.parse(r#"{"app.navigation":"space"}"#)?)
+    assert conflict.matches("app.navigation", "space") && conflict.leader_hint().is_empty()
+    let keys = Bindings.load(std.json.Value.parse(r#"{
+        "app.leader":["return","i","shift+n","j","?","space","alt+e","alt+j","ctrl+r","ctrl+space",","],
+        "app.session.tree":"space","tui.altScreen.search":"ctrl+space"
+    }"#)?)
+    assert keys.leader_hint("actions") == ", actions" && keys.hints("app.leader") == ","
+    assert keys.leader_key(",") && !keys.leader_key("j") && !keys.leader_key("N")
+    assert keys.matches("app.recovery.focus", "alt+e") && keys.matches("app.agent.switcher", "alt+j")
+    assert keys.matches("app.palette", "ctrl+r") && keys.action("app.session", "space") == "tree"
+    assert keys.matches("tui.altScreen.search", "ctrl+space") && !keys.leader_key("ctrl+space")
+}
+
+test "leader selectors are local, case sensitive and distinguish defaults from explicit unbinding" {
+    let keys = Bindings.load(std.json.Value.parse(r#"{
+        "leader.agents":"?","leader.agents.profiles":["/"],"leader.tools.mcp":"j","leader.reader.copy":"J",
+        "leader.menu.previous":",","leader.attention.next":[],"leader.files.open":"ctrl+x",
+        "leader.conversation.quote":["q","v"],"leader.sessions.resume":" ",
+        "leader.conversation.copy":"c","tui.select.cancel":"c","app.interrupt":"x"
+    }"#)?)
+    assert keys.chord_set("agents") && keys.chord("agents", "a") == "?"
+    assert keys.chord("agents.profiles", "p") == "/" && keys.chord("tools.mcp", "m") == "j"
+    assert keys.chord("reader.copy", "y") == "J" && keys.chord("menu.previous", "p") == ","
+    assert keys.chord_set("attention.next") && keys.chord("attention.next", "n").is_empty()
+    assert !keys.chord_set("conversation.quote") && keys.chord("conversation.quote", "q") == "q"
+    assert !keys.chord_set("files.open") && keys.chord("files.open", "o") == "o"
+    assert !keys.chord_set("sessions.resume") && keys.chord("sessions.resume", "r") == "r"
+    assert keys.chord("conversation.copy", "y").is_empty() && keys.chord("reader.close", "x").is_empty()
+    assert keys.chord("invalid", "escape").is_empty() && keys.chord("invalid", "backspace").is_empty()
+    assert keys.leader_hint() == "Space" && keys.matches("app.message.copy", "ctrl+x")
 }
 
 test "same shortcut can operate in multiple contexts" {

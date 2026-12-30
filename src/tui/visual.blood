@@ -15,6 +15,25 @@ pub enum VisualAction { Pass, Handled, Copy { text: str }, Quote { text: str } }
 
 pub fn Viewport.visual(v: Viewport) -> bool { v.selection.visual.is_some() }
 
+priv fn selection_commands(v: Viewport) -> Option<ReaderCommands> {
+    let selection = v.selection.visual ?? return .None
+    let list = ReaderCommands { scope: "selection", title: "Selection" }
+    if v.selection.selected.is_none() {
+        list.items.push(.{ id: "retry", key: "v", title: "Select again" })
+    } else if !selection.lines.is_empty() {
+        if selection.lines.any({ line => !plain(line.text).trim().is_empty() }) {
+            list.items.push(.{ id: "quote", key: "q", title: "Quote in draft", press: "enter" })
+            list.items.push(.{ id: "copy", key: "y", title: "Copy selection" })
+        }
+        if selection.head > 0 { list.items.push(.{ id: "up", key: "k", title: "Move up", press: "up" }) }
+        let end = selection.lines[selection.lines.len() - 1].rows.end
+        if v.header.len() + end + 1 < v.total { list.items.push(.{ id: "down", key: "j", title: "Move down", press: "down" }) }
+    }
+    list.items.push(.{ id: "edit", key: "i", title: "Edit draft" })
+    if !selection.from_draft { list.items.push(.{ id: "back", key: "b", title: "Back to Normal", press: "q" }) }
+    .Some(move list)
+}
+
 /// The moving end of a selection can cross its anchor. Mark the line
 /// that j/k will move, using only the transcript's empty left margin.
 /// Keep the indicator out of the frozen text, copy and quote paths.
@@ -204,9 +223,12 @@ pub fn Viewport.begin_visual(mut v: Viewport, mut b: Browse, chat: Chat) {
     let selected = if focus is .Some(row) && row >= first && row < last { row } else {
         // At gg the startup header can occupy the whole viewport. Reveal
         // the nearest transcript row if no text is visible on this page.
-        let count = if v.follow { last } else { chat.rows.len() - first }
+        // A disclosure temporarily pins the viewport even when there is
+        // no scrollback. It must not redirect v to the very first prompt.
+        let latest = v.follow || v.top == 0 && last == chat.rows.len()
+        let count = if latest { last } else { chat.rows.len() - first }
         for i in 0..count {
-            let row = if v.follow { last - 1 - i } else { first + i }
+            let row = if latest { last - 1 - i } else { first + i }
             if !plain(chat.rows[row]).trim().is_empty() { break row }
         } else { return }
     }
@@ -310,6 +332,39 @@ pub fn Editor.quote(mut e: Editor, text: str) {
     e.insert("$gap> ${text.replace("\n", "\n> ")}\n")
 }
 
+test "selection leader respects local selectors and rejects a quote after text changes" {
+    let keys = Bindings.load(std.json.Value.parse(r#"{"leader.selection.quote":"x","leader.selection.copy":[]}"#)?)
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let b = Browse { active: true }
+    let v = Viewport.new()
+    let chat = Chat.new()
+    chat.rows = ["first", "last"]
+    let _ = v.render(mut chat, [], theme, .{ columns: 38, rows: 12 }, "never")
+    assert b.reader_menu(v, keys, 0).is_none()
+    v.begin_visual(mut b, chat)
+    for key in ["y", "q", "j"] {
+        let menu = b.reader_menu(v, keys, 0) ?? fail pi.problem("missing selection menu")
+        assert menu.press(.Text(key.clone()), keys).is_none()
+    }
+    let menu = b.reader_menu(v, keys, 0) ?? fail pi.problem("missing quote")
+    let quote = menu.press(.Text("x"), keys) ?? fail pi.problem("missing remapped quote")
+    assert quote == "reader selection.quote" && b.reader_input(v, quote).name() == "enter"
+    chat.rows[1] = "new answer"
+    v.sync_visual(chat)
+    assert b.reader_input(v, quote) is .Ignored
+    let retry = b.reader_menu(v, keys, 0) ?? fail pi.problem("missing selection retry")
+    let route = retry.press(.Text("v"), keys) ?? fail pi.problem("missing retry")
+    let action = b.reader_input(v, route)
+    assert v.visual_key(mut b, chat, action, keys) is .Handled
+    assert b.reader_input(v, route) is .Ignored
+    let fresh = b.reader_menu(v, keys, 0) ?? fail pi.problem("missing fresh selection menu")
+    let enter = b.reader_input(v, fresh.press(.Text("x"), keys) ?? fail pi.problem("missing fresh quote"))
+    assert v.visual_key(mut b, chat, enter, keys) is .Quote(text) && text == "new answer"
+    assert !b.active && !v.visual() && b.reader_input(v, quote) is .Ignored
+    v.start_search()
+    assert b.reader_menu(v, keys, 0).is_none()
+}
+
 test "selecting from a draft restores the editor even after retry or copy" {
     let theme = Theme.load("dark", .TrueColor, false)?
     let keys = Bindings.load()
@@ -334,7 +389,7 @@ test "selecting from a draft restores the editor even after retry or copy" {
         let stale = plain(std.text.join(v.visual_hints(theme, .{ columns: 38, rows: 9 }), "\n"))
         assert stale.starts_with(" Select   Text changed") && stale.contains("v retry")
         assert !stale.contains("Enter quote") && !stale.contains("y copy")
-        assert stale.ends_with(if reader { "Esc browse   ? more" } else { "Esc draft   ? more" })
+        assert stale.ends_with(if reader { "Esc Normal   ? more" } else { "Esc draft   ? more" })
         assert v.visual_key(mut b, chat, .Text("v"), keys) is .Handled
         assert v.visual_key(mut b, chat, .Text("y"), keys) is .Copy(value) && value == "changed"
         assert b.active == reader && v.copy_target(chat).is_some()
@@ -538,8 +593,8 @@ test "visual mode extends offscreen in both directions and never selects the sta
             let exits = plain(hints[hints.len() - 1])
             let close = if columns < 80 { "Esc back   ? less" } else { "Esc close help   ? less" }
             let slim = !more && columns < 80 && hints.len() == 1
-            if slim && columns < 48 { assert exits.contains("Esc browse") && exits.ends_with(" ?") }
-            else { assert exits.ends_with(if more { close } else { "Esc browse   ? more" }) }
+            if slim && columns < 48 { assert exits.contains("Esc Normal") && exits.ends_with(" ?") }
+            else { assert exits.ends_with(if more { close } else { "Esc Normal   ? more" }) }
             assert labels.contains("i edit") == !slim
             assert labels.contains("j extend down") == more && labels.contains("k extend up") == more
             assert labels.split("y copy").len() == if slim { 1 } else { 2 }
@@ -626,6 +681,22 @@ test "the moving line stays visible without modifying the range or replacing a d
         assert plain(top[0]).starts_with("猫") && width(plain(top[0])) == area.columns
         assert v.visual_key(mut b, chat, .Key("enter"), keys) is .Quote(text) && text == "猫\nmiddle\nlast"
     }
+}
+
+test "a pinned but fully visible conversation selects its reply until the reader scrolls away" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let chat = Chat.new()
+    chat.rows = ["request", "tool", "reply"]
+    let v = Viewport.new()
+    let b = Browse { active: true }
+    v.follow = false
+    let _ = v.render(mut chat, [], theme, .{ columns: 38, rows: 8 }, "never")
+    v.begin_visual(mut b, chat)
+    assert v.selection(chat) == .Some("reply")
+    v.leave_visual(mut b)
+    let _ = v.render(mut chat, [], theme, .{ columns: 38, rows: 2 }, "never")
+    v.begin_visual(mut b, chat)
+    assert v.selection(chat) == .Some("request")
 }
 
 test "visual mode crosses the anchor and shows the first message below a tall header" {

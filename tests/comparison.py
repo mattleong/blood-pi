@@ -318,7 +318,7 @@ class Comparison(Harness):
             tty.send("k")
             tty.wait("Identical")
             tty.send("q")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame(" Normal   ")
             tty.send("i\x12compare")
             tty.wait("/compare")
             tty.send("\r")

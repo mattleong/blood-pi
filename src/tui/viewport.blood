@@ -37,6 +37,7 @@ pub struct Viewport {
     priv columns: u64 = 0,
     priv header: Vec<str> = [],
     priv search: Option<Search> = .None,
+    priv last_find: Option<LastFind> = .None,
     priv find_height: u64 = 0,
     pub follow: bool = true,
     priv selection: Selection = Selection {},
@@ -82,7 +83,10 @@ pub fn Viewport.searching(v: Viewport) -> bool { v.search.is_some() }
 pub fn Viewport.handle(mut v: Viewport, input: Input, keys: Bindings) -> bool needs { pi.tui.Dictionary } {
     let search = std.mem.take(mut v.search) ?? return false
     let name = input.name()
-    if keys.matches("tui.altScreen.searchClose", name) || keys.matches("app.clear", name) { return true }
+    if keys.matches("tui.altScreen.searchClose", name) || keys.matches("app.clear", name) {
+        v.remember_find(search)
+        return true
+    }
     search.handle(input, keys)
     v.search = .Some(move search)
     true
@@ -97,14 +101,23 @@ priv fn find_height(size: Size) -> u64 {
 @derive(Copy, Eq)
 priv enum FindAction { Next, Previous, Close }
 
-pub fn Viewport.close_search(mut v: Viewport) { v.search = .None }
+priv fn Viewport.remember_find(mut v: Viewport, search: Search) {
+    if search.editor.text.trim().is_empty() { return }
+    let position: Option<Position> = if search.index < search.matches.len() { .Some(search.matches[search.index].start) }
+        else { .None }
+    v.last_find = .Some(LastFind { query: search.editor.text.clone(), position })
+}
+
+pub fn Viewport.close_search(mut v: Viewport) {
+    if std.mem.take(mut v.search) is .Some(search) { v.remember_find(search) }
+}
 
 pub fn Viewport.press_search(mut v: Viewport, x: u64, y: u64) -> bool {
     let search = std.mem.take(mut v.search) ?? return false
     if search.control_row == y {
         for (span, action) in search.controls {
             if x < span.start || x >= span.end { continue }
-            if action == .Close { return true }
+            if action == .Close { v.remember_find(search); return true }
             search.navigate(action == .Previous)
             break
         }
@@ -119,7 +132,7 @@ priv fn find_controls(mut search: Search, theme: Theme, keys: Bindings, browse: 
     search.control_row = y
     let room = if split { cells - 2 } else if cells >= 84 { cells - 34 } else { 0 }
     if room == 0 { return "" }
-    let destination = if browse { "browse" } else { "draft" }
+    let destination = if browse { "Normal" } else { "draft" }
     let close = keys.hint("tui.altScreen.searchClose", destination)
     if close.is_empty() { close = keys.hint("app.clear", destination) }
     if width(close) > room { close = close.split(" ")[0].clone() }
@@ -185,17 +198,27 @@ pub fn Viewport.draw_search(mut v: Viewport, theme: Theme, mut frame: Frame, key
 
 priv fn Viewport.reveal(mut v: Viewport, chat: Chat) {
     let s = std.mem.take(mut v.search) ?? return
-    if s.update(v.header, chat) is .Some(hit) {
-        if hit.start.row < v.top || hit.end.row >= v.top + v.height {
-            let margin = v.height / 3
-            v.top = std.num.min(v.limit(), std.num.max(hit.start.row, margin) - margin)
-        }
-        v.follow = false
-    }
+    if s.update(v.header, chat) is .Some(hit) { v.reveal_hit(hit) }
     v.search = .Some(move s)
 }
 
-priv fn Viewport.mark(v: Viewport, mut rows: Vec<str>) {
+priv fn Viewport.reveal_hit(mut v: Viewport, hit: Range) {
+    if hit.start.row < v.top || hit.end.row >= v.top + v.height {
+        let margin = v.height / 3
+        v.top = std.num.min(v.limit(), std.num.max(hit.start.row, margin) - margin)
+    }
+    v.follow = false
+}
+
+priv fn repeat_find(mut v: Viewport, chat: Chat, previous: bool) -> Option<Range> {
+    let last = std.mem.take(mut v.last_find) ?? return .None
+    let result = advance_find(mut last, v.header, chat.rows, v.top, v.height, previous)
+    v.last_find = .Some(move last)
+    if result is .Some(hit) { v.reveal_hit(hit) }
+    result
+}
+
+priv fn Viewport.mark(v: Viewport, theme: Theme, mut rows: Vec<str>) {
     if v.search is .Some(s) {
         let first: u64 = 0
         let last = s.matches.len()
@@ -206,7 +229,7 @@ priv fn Viewport.mark(v: Viewport, mut rows: Vec<str>) {
         for i in first..s.matches.len() {
             let hit = s.matches[i]
             if hit.start.row >= v.top + v.height { break }
-            let effect = if i == s.index { REVERSE } else { "\x1b[4m" }
+            let effect = if i == s.index { match_highlight(theme) } else { "\x1b[4m" }
             let start = std.num.max(hit.start.row, v.top)
             let end = std.num.min(hit.end.row + 1, v.top + v.height)
             for r in start..end { mark_range(mut rows[r - v.top], r, hit, v.columns, effect) }
@@ -300,7 +323,7 @@ pub fn Viewport.render(mut v: Viewport, mut chat: Chat, move header: Vec<str>, t
     if edge == .Divider { behind_actions(theme, mut rows) }
     v.show_reads = reads && !v.searching() && !v.visual() && !chat.recovery.focused() && v.height >= 4
     if v.show_reads && !chat.read_headers.is_empty() { mark_reads(v, chat, theme, mut rows) }
-    v.mark(mut rows)
+    v.mark(theme, mut rows)
     if v.selection.selected is .Some(area) {
         let background = theme.bg.get("selectedBg") ?? ""
         let surface = if v.visual() && !background.is_empty() { background } else { REVERSE }
@@ -342,6 +365,34 @@ test "action palettes soften the visible transcript without changing links, aler
     }
 }
 
+test "Normal n and N repeat a closed Find by occurrence without taking configured shortcuts" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load()
+    let chat = Chat.new()
+    chat.rows = ["needle needle", "two", "needle"]
+    let v = Viewport.new()
+    let b = Browse { active: true }
+    let search = Search.open(0)
+    search.editor.reset("needle")
+    search.reveal = .Query
+    v.search = .Some(move search)
+    let size = Size { columns: 38, rows: 10 }
+    let _ = v.render(mut chat, [], theme, size, "never")
+    v.close_search()
+    assert !v.searching()
+    for (key, row, column) in [("n", 0u64, 7u64), ("n", 2, 0), ("n", 0, 0), ("N", 2, 0)] {
+        assert b.handle(mut v, mut chat, .Text(key.clone()), keys)
+        let (hit, _, _) = b.found ?? fail pi.problem("expected a repeated match")
+        assert hit.start.row == row && hit.start.column == column
+        let rows = chat.rows.clone()
+        b.mark(v, chat, theme, mut rows)
+        assert rows[row].contains(match_highlight(theme)) && plain(rows[row]) == pad(chat.rows[row], size.columns)
+    }
+    let remap = Bindings.load(std.json.Value.parse(r#"{"app.palette":"n"}"#)?)
+    assert !b.handle(mut v, mut chat, .Text("n"), remap)
+    assert b.handle(mut v, mut chat, .Text("i"), keys) && !b.active
+}
+
 test "a search never paints over its first result, including a narrow split with a header" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     let keys = Bindings.load()
@@ -367,7 +418,7 @@ test "a search never paints over its first result, including a narrow split with
         if columns >= 37 {
             let controls = plain(panel.rows[panel.rows.len() - 1])
             assert plain(panel.rows[y]).starts_with(" Find     refresh")
-            assert controls.ends_with("Esc browse") && controls.contains("Shift+Enter")
+            assert controls.ends_with("Esc Normal") && controls.contains("Shift+Enter")
             if columns == 38 { assert controls.starts_with(" Enter ↓") }
             assert panel.cursor.x >= 10 && panel.cursor.x < columns
         }

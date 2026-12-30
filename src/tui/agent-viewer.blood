@@ -13,9 +13,9 @@ pub struct ViewHeader {
     pub room: u64 = 0,
     pub compact: bool = false,
     pub named_above: bool = false,
-    pub named_beside: bool = false,
     pub status_above: bool = false,
     pub back: str = "",
+    pub parent: str = "",
     pub list: str = "",
     pub list_position: str = "",
     pub roster: RosterFocus = .Chat,
@@ -32,6 +32,10 @@ pub struct ChatTarget { row: u64, left: u64, right: u64, action: ChatControl }
 
 pub struct Viewer {
     pub targets: Vec<ChatTarget> = [],
+    pub leader: bool = false,
+    pub whichkey: pi.tui.Leader = pi.tui.Leader.new(),
+    pub leader_targets: Option<pi.tui.Menu> = .None,
+    pub parent: str = "",
     pub destination: Option<Address> = .None,
     pub confirming: Option<Address> = .None,
     pub quick: bool = false,
@@ -141,8 +145,14 @@ pub fn Viewer.quick_title(view: Viewer) -> str {
 
 pub fn switch_chord() -> str { if std.os.macos() { "Option+↑↓" } else { "Alt+↑↓" } }
 
-pub fn Viewer.control_at(view: Viewer, x: u64, y: u64) -> ChatControl {
-    if view.actions.is_some() || view.browse.active || view.viewport.searching() || view.viewport.visual() { return .None }
+/// A guide, jump, search or selection keeps the first Escape.
+pub fn Viewer.normal_root(view: Viewer) -> bool {
+    !view.quick && !view.external && view.browse.active && !view.browse.more && !view.browse.labels.active &&
+        !view.viewport.searching() && !view.viewport.visual() && view.actions.is_none()
+}
+
+pub fn Viewer.control_at(view: Viewer, x: u64, y: u64, choosing: bool = false) -> ChatControl {
+    if view.actions.is_some() || view.browse.active && !choosing || view.viewport.searching() || view.viewport.visual() { return .None }
     for target in view.targets {
         if y == target.row && x >= target.left && x < target.right { return target.action }
     }
@@ -150,7 +160,7 @@ pub fn Viewer.control_at(view: Viewer, x: u64, y: u64) -> ChatControl {
 }
 
 priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, cells: u64,
-                     header: ViewHeader, mut targets: Vec<ChatTarget>) -> str {
+                     header: ViewHeader, mut targets: Vec<ChatTarget>, show_insert: bool) -> str {
     let card = view.card
     let sender = if card.resumable { "resume" } else if card.question.is_empty() { "send" } else { "reply" }
     let choosing = header.roster != .Chat
@@ -188,7 +198,7 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, c
     let dock: u64 = 0
     if choosing {
         if header.roster == .Unavailable { hints.push(("List changed", .None)) }
-        // The highlight already shows where Enter will go. Offer a way
+        // The caret already shows where Enter will go. Offer a way
         // to recover a lost selection or find a nonstandard binding.
         if header.roster == .Unavailable || keys.action("tui.select", "down") != "down" {
             hints.push((keys.hint("tui.select.down", "next"), .None))
@@ -209,6 +219,9 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, c
             }
             let required = fixed + pi.tui.width(menu)
             if required + 2 * count > width { spacing = 1 } else { spacing = 2 }
+            if show_insert && submit_width == 0 && list.is_empty() && required + 8 <= width {
+                hints.push(("Insert", .None))
+            }
             hints.push((list, .List))
             hints.push((menu, .Menu))
         } else {
@@ -227,7 +240,7 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, c
             hints.push((menu, .Menu))
             let limit = if dock > 0 { dock - 5 } else if side == 0 { width } else { 0 }
             if show_browse {
-                let browse = keys.hint("app.navigation", "browse")
+                let browse = keys.hint("app.navigation", "Normal")
                 if chat + 3 + pi.tui.width(browse) <= limit { hints.push((browse, .Normal)) }
             }
             hints.push((list, .List))
@@ -263,13 +276,15 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, c
             }
             targets.push(.{ row, left, right: end + 1, action })
         }
-        text.push(theme.shortcuts(hint, width, used == 0 && submit_width > 0 && !header.title.is_empty()))
+        if hint == "Insert" && action == .None { text.push(theme.paint("accent", hint)) }
+        else { text.push(theme.shortcuts(hint, width, used == 0 && submit_width > 0 && !header.title.is_empty())) }
         used = end
     }
     if edge < cells {
         text.push(std.text.repeat(" ", edge - used))
         text.push(theme.shortcuts(back, exit))
-        targets.push(.{ row, left: edge + 1, right: cells, action: .Back })
+        let action: ChatControl = if !choosing && !view.quick && !header.title.is_empty() { .Normal } else { .Back }
+        targets.push(.{ row, left: edge + 1, right: cells, action })
     }
     text
 }
@@ -302,6 +317,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
                     keys: pi.tui.Bindings, header: ViewHeader = ViewHeader {}) -> pi.tui.Frame {
     let width = size.columns
     let card = view.card
+    view.parent = header.parent.clone()
     let dashboard = !header.title.is_empty()
     let compact = header.compact
     let name = if card.name.is_empty() { "Agent" } else { card.name.clone() }
@@ -390,7 +406,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     view.editor_left = area.left
     view.editor_right = width - composer.side
     let hide_cursor = hardware || header.roster != .Chat || view.browse.active || view.viewport.searching()
-    // Switching recipients can keep Browse active while replacing every
+    // Switching recipients can keep Normal active while replacing every
     // chat row. Resolve its actions from the incoming transcript on the
     // first paint. The layout below still owns the final image height.
     if view.browse.active && view.chat.rows.is_empty() && view.chat.needs_layout() {
@@ -398,10 +414,12 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     }
     // Reserve one editor row now. Its actions depend on the transcript
     // produced by this frame's layout, including the very first frame.
-    let editing = !view.viewport.visual() && !view.browse.active && !view.viewport.searching()
-    let hints: Vec<str> = if view.viewport.searching() { [] }
+    let choosing = header.roster != .Chat
+    let editing = choosing || !view.viewport.visual() && !view.browse.active && !view.viewport.searching()
+    let hints: Vec<str> = if choosing { [""] }
+        else if view.viewport.searching() { [] }
         else if view.viewport.visual() { view.viewport.visual_hints(theme, size) }
-        else if view.browse.active { view.browse.hints(theme, size, view.chat, keys, if view.quick { .QuickNote } else { .Agent }) }
+        else if view.browse.active { view.browse.hints(theme, size, view.chat, keys, if view.quick { .QuickNote } else { .Agent }, false, view.parent) }
         else { [""] }
     let fixed = hints.len() + notice.len() + 2
     let height = std.num.max(fixed + 1, size.rows) - fixed
@@ -423,6 +441,10 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         composer.rail_hint(theme, pi.tui.line(state), status.role()).is_some()
     let list_above = together || on_rail
     let list_at: Option<u64> = if list_above { .None } else { composer.rail_hint(theme, list) }
+    // Insert can share a pinned list shortcut without moving its target.
+    // Keep it separate from a live status such as "Responding".
+    let show_insert = dashboard && editing && !choosing && !view.quick && view.actions.is_none() &&
+        (on_rail || composer.insert_mode(theme).is_none())
     let prompt = composer.draw(theme, area, field, height, false, view.pulse)
     let rows: Vec<str> = []
     if size.rows > 3 {
@@ -430,14 +452,9 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         if compact && header.status_above && !role.is_empty() && pi.tui.width(title) + pi.tui.width(role) <= edge {
             line.push(theme.paint("muted", role))
         } else if inline {
-            // The draft carries the full name beside the avatar on a
-            // wide split. Restore the name here if the prompt clips it.
-            let profile = pi.tui.line(card.profile)
-            if header.named_beside && !profile.is_empty() && !notice.is_empty() &&
-                    pi.tui.width(name) <= (width - composer.side) / 3 &&
-                    pi.tui.width(profile) + pi.tui.width(state) + 9 <= edge {
-                line = "${theme.paint("muted", " Role  ")}${theme.paint("text", profile)}"
-            } else if full { line.push(theme.paint("muted", details)) }
+            // Keep the conversation title stable even as roster focus,
+            // viewport width and the editor's mode change.
+            if full { line.push(theme.paint("muted", details)) }
             else if on_rail || pi.tui.width(state) + pi.tui.width(role) <= room { line.push(theme.paint("muted", role)) }
             if together { line.push("   ${theme.paint(status.role(), pi.tui.line(state))}") }
             let mark = if list_above { theme.shortcuts(list, list_cells) }
@@ -555,10 +572,11 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     rows.append_move(move prompt.rows)
     view.browse.labels.hint_row = rows.len()
     if rows.len() < size.rows {
-        if editing && width > 1 { hints[0] = " ${view.hints(theme, keys, width - 1, header, mut targets)}" }
+        if editing && width > 1 { hints[0] = " ${view.hints(theme, keys, width - 1, header, mut targets, show_insert)}" }
         hints.truncate(std.num.min(hints.len(), size.rows - rows.len()))
         view.browse.labels.hint_rows = hints.len()
         if !editing { view.viewport.reader_bar(rows.len(), hints) }
+        else if choosing { view.viewport.reader_bar(rows.len(), []) }
         rows.append_move(move hints)
     }
     view.targets = move targets
@@ -578,7 +596,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
 
 /// A conversation menu can manipulate only the local transcript. It has
 /// no send, interrupt or agent mutation and never consumes a draft.
-priv fn Viewer.open_actions(mut view: Viewer, keys: pi.tui.Bindings) {
+pub fn Viewer.open_actions(mut view: Viewer, keys: pi.tui.Bindings) {
     let choices: Vec<pi.tui.Choice> = []
     let reply = view.chat.reply_for_draft(view.editor)
     let paths = pi.Paths { cwd: view.card.cwd.clone(), home: view.home.clone(), agent: "" }
@@ -590,7 +608,7 @@ priv fn Viewer.open_actions(mut view: Viewer, keys: pi.tui.Bindings) {
     menu.palette = true
     menu.local_actions = true
     menu.clear_query = true
-    menu.instructions = [("tui.select.confirm", "open"), ("tui.select.cancel", if view.browse.active { "browse" } else { "chat" })]
+    menu.instructions = [("tui.select.confirm", "open"), ("tui.select.cancel", if view.browse.active { "Normal" } else { "chat" })]
     view.actions = .Some(move menu)
 }
 
@@ -612,37 +630,41 @@ priv fn Viewer.action_input(mut view: Viewer, move menu: pi.tui.Menu, input: pi.
     } else { menu.handle(input, keys, view.size.columns) }
     match decision {
         .Pending => view.actions = .Some(move menu),
-        .Accept { key, .. } => {
-            if key == "chat tool" {
-                view.actions = pi.accept_tool(move menu, mut view.viewport, mut view.chat)
-                return
-            }
-            if key.starts_with("source ") {
-                let paths = pi.Paths { cwd: view.card.cwd.clone(), home: view.home.clone(), agent: "" }
-                view.actions = pi.tui.accept_source(move menu, key, mut view.browse, view.chat, paths)
-                return
-            }
-            if key == "chat quote" && menu.reply is .Some(text) {
-                view.browse = pi.tui.Browse {}
-                view.editor.quote(text)
-                if view.destination.is_none() { view.destination = .Some(view.card.address) }
-                return
-            }
-            if (try std.text.split_once(key, " ")) is .Ok(pair) && pair.before == "chat" {
-                pi.transcript_action(pair.after, mut view.browse, mut view.viewport, mut view.chat)
-            }
-        },
+        .Accept { key, .. } => view.accept_local(move menu, key),
         _ => {},
+    }
+}
+
+pub fn Viewer.accept_local(mut view: Viewer, move menu: pi.tui.Menu, key: str) needs { std.sys.Fs } {
+    if key == "chat tool" {
+        view.actions = pi.accept_tool(move menu, mut view.viewport, mut view.chat)
+        return
+    }
+    if key.starts_with("source ") {
+        let paths = pi.Paths { cwd: view.card.cwd.clone(), home: view.home.clone(), agent: "" }
+        view.actions = pi.tui.accept_source(move menu, key, mut view.browse, view.chat, paths)
+        return
+    }
+    if key == "chat quote" && menu.reply is .Some(text) {
+        view.browse = pi.tui.Browse {}
+        view.editor.quote(text)
+        if view.destination.is_none() { view.destination = .Some(view.card.address) }
+        return
+    }
+    if (try std.text.split_once(key, " ")) is .Ok(pair) && pair.before == "chat" {
+        pi.transcript_action(pair.after, mut view.browse, mut view.viewport, mut view.chat)
     }
 }
 
 pub fn Viewer.reader_press(mut view: Viewer, x: u64, y: u64, keys: pi.tui.Bindings) -> Option<ViewAction> {
     if view.viewport.press_search(x, y) { view.dirty = true; return .Some(.Continue) }
     if y > 0 && view.viewport.press_visual(view.chat, x, y - 1) { view.dirty = true; return .Some(.Continue) }
-    let action = view.viewport.press_reader(mut view.browse, mut view.chat, x, y, keys) ?? return .None
+    let action = view.viewport.press_reader(mut view.browse, mut view.chat, x, y, keys, view.parent) ?? return .None
     view.dirty = true
     match action {
         .Actions if !view.quick => view.open_actions(keys),
+        .Leader if !view.quick && !view.external => view.leader = true,
+        .Close => return .Some(.Close),
         .Copy(text) => return .Some(.Copy(move text)),
         .Quote(text) => {
             view.editor.quote(text)
@@ -720,12 +742,27 @@ pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Binding
             return .Continue
         },
     }
-    if view.viewport.handle(input, keys) || view.browse.handle(mut view.viewport, mut view.chat, input, keys) { return .Continue }
+    if view.viewport.handle(input, keys) { return .Continue }
+    let cancel = key != "ctrl+c" && keys.matches("tui.select.cancel", key)
+    if !view.quick && !view.external && !keys.matches("app.navigation", key) {
+        if cancel && view.browse.active && view.browse.more {
+            view.browse.more = false
+            return .Continue
+        }
+        if view.normal_root() && (cancel || key == "q") {
+            return if input.repeated() { .Continue } else { .Close }
+        }
+        if cancel && !view.browse.active && !keys.matches("app.palette", key) {
+            if !input.repeated() && confirming.is_none() { view.browse.start(view.viewport, view.chat) }
+            return .Continue
+        }
+    }
+    if view.browse.handle(mut view.viewport, mut view.chat, input, keys) { return .Continue }
     if !view.quick && keys.matches("app.palette", key) {
         if !input.repeated() { view.open_actions(keys) }
         return .Continue
     }
-    if key != "ctrl+c" && keys.matches("tui.select.cancel", key) {
+    if cancel {
         return if view.external { .Hide } else { .Close }
     }
     if key == "ctrl+d" && view.editor.text.is_empty() { return .Close }

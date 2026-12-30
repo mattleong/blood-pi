@@ -1,0 +1,122 @@
+namespace pi
+
+/// A list can offer navigation, filtering and help. Acceptance still
+/// belongs to the list itself, including all its confirmation rules.
+priv fn list_keys(menu: tui.Menu, keys: tui.Bindings, now: u64) -> tui.Leader {
+    let m = tui.Leader.start(keys, now, "List", false, "picker")
+    if menu.slash_search(keys) { m.add(keys, ("find", "/"), "Search list", "/") }
+    if menu.search_available(keys, "i") { m.add(keys, ("edit", "i"), "Edit filter", "i") }
+    if menu.visible.len() > 1 {
+        if menu.search_available(keys, "g") { m.add(keys, ("first", "g"), "First item", "gg") }
+        if menu.search_available(keys, "G") { m.add(keys, ("last", "G"), "Last item", "G") }
+        if !menu.query.text.is_empty() {
+            if menu.search_available(keys, "n") { m.add(keys, ("next", "n"), "Next match", "n") }
+            if menu.search_available(keys, "N") { m.add(keys, ("previous", "N"), "Previous match", "N") }
+        }
+    }
+    if menu.question_help(keys) { m.add(keys, ("help", "?"), "Shortcuts", "?") }
+    m.ready()
+    move m
+}
+
+priv fn list_input(mut guide: tui.Leader, mut menu: tui.Menu, input: tui.Input, keys: tui.Bindings, columns: u64)
+    -> Option<tui.Decision> needs { tui.Dictionary, std.sys.Clock } {
+    if input.name() == "eof" { guide = tui.Leader.new(); return .None }
+    if guide.active {
+        if !menu.leader_available(keys) { guide = tui.Leader.new(); return .Some(.Pending) }
+        let action = guide.press(input, keys) ?? return .Some(.Pending)
+        return .Some(menu.handle(.Key(move action), keys, columns))
+    }
+    if keys.leader_key(input.name()) && menu.leader_available(keys) {
+        if !input.repeated() { guide = list_keys(menu, keys, std.sys.Clock.now()) }
+        return .Some(.Pending)
+    }
+    .None
+}
+
+priv fn agent_leader(mut view: agents.Viewer, manager: activity.Manager, keys: tui.Bindings, now: u64, show: bool) {
+    let m = tui.Leader.start(keys, now, tui.clip(tui.line(view.card.name), 16), show)
+    view.browse.prefix = false
+    view.open_actions(keys)
+    view.leader_targets = std.mem.take(mut view.actions)
+    if manager.workspace() && !manager.direct {
+        m.add(keys, ("agents", "a"), "Agents")
+        m.add(keys, ("agents.switch", "s"), "Switch agent", "roster")
+        if manager.tree.items.any({ item => item.id != view.card.id && item.can_chat() }) {
+            m.add(keys, ("agents.next", "n"), "Next agent", "next")
+            m.add(keys, ("agents.previous", "p"), "Previous agent", "previous")
+        }
+        m.add(keys, ("agents.return", "b"), "Back to chat", "back")
+    }
+    conversation_keys(mut m, keys, view.leader_targets)
+    m.add(keys, ("palette", "p"), "All actions", "palette")
+    m.add(keys, ("shortcuts", "?"), "Shortcuts", "help")
+    m.ready()
+    view.whichkey = move m
+    view.dirty = true
+}
+
+/// No application or parent-session commands are routed to the child.
+/// Navigation reuses the dashboard's stamped assignment checks.
+priv fn agent_key(mut view: agents.Viewer, mut manager: activity.Manager, input: tui.Input, keys: tui.Bindings)
+    -> activity.ConversationInput needs { tui.Dictionary, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    if input.name() == "eof" || view.browse.labels.finding() { return manager.chat_key(mut view, input, keys) }
+    if manager.roster.is_some() && manager.roster_keys(mut view, input, keys, now) is .Some(choice) { return move choice }
+    if view.actions.is_some() && (view.whichkey.active || keys.leader_key(input.name())) {
+        if std.mem.take(mut view.actions) is .Some(menu) {
+            let handled = list_input(mut view.whichkey, mut menu, input, keys, view.size.columns)
+            view.actions = .Some(move menu)
+            if handled.is_some() { view.dirty = true; return .Edit(.Continue) }
+        }
+    }
+    if view.whichkey.active {
+        view.dirty = true
+        let chosen = view.whichkey.press(input, keys)
+        if view.whichkey.active { return .Edit(.Continue) }
+        let targets = std.mem.take(mut view.leader_targets)
+        let route = chosen ?? return .Edit(.Continue)
+        if route.starts_with("reader ") {
+            let key = view.browse.reader_input(view.viewport, route)
+            if key is .Ignored { return .Edit(.Continue) }
+            return manager.chat_key(mut view, key, keys)
+        }
+        if !view.normal_root() || manager.roster.is_some() { return .Edit(.Continue) }
+        match route {
+            "roster" => return manager.focus_roster(mut view),
+            "previous" | "next" => return manager.cycle_agent(view, route == "next"),
+            "back" => return .Navigate(.Close),
+            "help" => view.browse.more = true,
+            "palette" => view.open_actions(keys),
+            "chat edit" => view.browse = tui.Browse {},
+            _ => {
+                if targets is .Some(menu) && selected_target(mut menu, route) {
+                    view.accept_local(move menu, route)
+                }
+            },
+        }
+        return .Edit(.Continue)
+    }
+    if manager.roster.is_none() && !input.repeated() {
+        if keys.leader_key(input.name()) {
+            if view.normal_root() {
+                agent_leader(mut view, manager, keys, now, false)
+                return .Edit(.Continue)
+            }
+            if view.browse.reader_menu(view.viewport, keys, now) is .Some(menu) {
+                view.whichkey = move menu
+                view.dirty = true
+                return .Edit(.Continue)
+            }
+        }
+        if keys.escape_space(input.name()) && !view.quick && !view.external && !view.browse.active &&
+                !view.viewport.searching() && view.actions.is_none() && view.confirming.is_none() {
+            view.browse.start(view.viewport, view.chat)
+            agent_leader(mut view, manager, keys, now, false)
+            return .Edit(.Continue)
+        }
+    }
+    let action = manager.chat_key(mut view, input, keys)
+    if std.mem.take(mut view.leader) && view.normal_root() { agent_leader(mut view, manager, keys, now, true) }
+    move action
+}

@@ -1,0 +1,242 @@
+namespace pi.tui
+
+/// Search the immutable, bounded preview. Match offsets are UTF-8 byte
+/// positions in the same sanitized source used for wrapping and copying.
+priv struct SourceMatches {
+    text: str = "",
+    hits: Vec<SourceRow> = [],
+    index: u64 = 0,
+}
+
+priv struct SourceQuery {
+    saved: SourceMatches,
+    top: SourceRow,
+    column: u64,
+    at: u64 = 0,
+    rows: Vec<str> = [],
+}
+
+priv fn source_find(mut file: PreviewSource) {
+    file.prefix = false
+    let saved = std.mem.replace(mut file.search, SourceMatches {})
+    file.query = .Some(.{ saved, top: file.top, column: file.column })
+}
+
+priv fn source_reveal(mut file: PreviewSource) {
+    let hit = file.search.hits.get(file.search.index) ?? return
+    file.top = hit
+    if !file.wrap || file.column > 0 {
+        let left = std.text.str_width_range(safe_source_line(file, hit.line), 0, hit.byte)
+        file.column = left - std.num.min(left, file.room / 4)
+    }
+}
+
+priv fn source_repeat(mut file: PreviewSource, previous: bool) {
+    let n = file.search.hits.len()
+    if n == 0 { return }
+    file.search.index = (file.search.index + if previous { n - 1 } else { 1 }) % n
+    source_reveal(mut file)
+}
+
+/// Enter keeps the new matches. Escape restores the previous match and
+/// the precise scroll position, including a panned or wrapped row.
+priv fn source_query(mut file: PreviewSource, input: Input) {
+    let query = std.mem.take(mut file.query) ?? return
+    let key = input.name()
+    if !input.repeated() && key is "escape" | "ctrl+c" {
+        file.top = query.top
+        file.column = query.column
+        file.search = move query.saved
+        return
+    }
+    if !input.repeated() && key == "enter" { return }
+    let text = file.search.text.clone()
+    let at = query.at
+    if input is .Paste(s) | .Text(s) | .RepeatText(s) {
+        let insert = line(s)
+        if text.len() + insert.len() <= 2048 {
+            text = "${text[..at]}$insert${text[at..]}"
+            query.at += insert.len()
+        }
+    } else {
+        match key {
+            "left" if at > 0 => query.at = std.text.prev_grapheme(text, at),
+            "right" if at < text.len() => query.at = std.text.next_grapheme(text, at),
+            "home" | "ctrl+a" => query.at = 0,
+            "end" | "ctrl+e" => query.at = text.len(),
+            "backspace" | "ctrl+h" if at > 0 => {
+                query.at = std.text.prev_grapheme(text, at)
+                text = "${text[..query.at]}${text[at..]}"
+            },
+            "delete" if at < text.len() => text = "${text[..at]}${text[std.text.next_grapheme(text, at)..]}",
+            "ctrl+u" => { text = text[at..].clone(); query.at = 0 },
+            _ => {},
+        }
+    }
+    if text != file.search.text {
+        file.top = query.top
+        file.column = query.column
+        let hits: Vec<SourceRow> = []
+        if !text.is_empty() {
+            if query.rows.is_empty() { query.rows = [safe_source_line(file, i) for i in 0..file.lines.len()] }
+            for i in 0..query.rows.len() {
+                let row = query.rows[i]
+                let start: u64 = 0
+                while start < row.len() {
+                    let byte = std.text.find_from(row, text, start) ?? break
+                    hits.push(.{ line: i, byte })
+                    start = byte + text.len()
+                }
+            }
+        }
+        let index = hits.find_index { hit => hit >= query.top } ?? 0
+        file.search = SourceMatches { text, hits, index }
+        source_reveal(mut file)
+    }
+    file.query = .Some(move query)
+}
+
+priv fn mark_source_match(mut row: str, text: str, part: Span, byte: u64, length: u64, gutter: u64, pan: u64, theme: Theme) {
+    let start = std.num.max(part.start, byte)
+    let end = std.num.min(part.end, byte + length)
+    if start >= end { return }
+    let x = std.text.str_width_range(text, part.start, start)
+    let y = std.text.str_width_range(text, part.start, end)
+    let cells = width(plain(row))
+    if y <= pan || gutter + x >= pan + cells { return }
+    mark_range(mut row, 0, .{ start: .{ row: 0, column: gutter + x - std.num.min(x, pan) },
+        end: .{ row: 0, column: gutter + y - pan } }, cells, match_highlight(theme))
+}
+
+priv fn source_copy(file: PreviewSource, anchor: u64) -> str {
+    let first = std.num.min(anchor, file.top.line)
+    let end = std.num.max(anchor, file.top.line) + 1
+    std.text.join([safe_source_line(file, i) for i in first..end], "\n")
+}
+
+priv fn source_action(mut file: PreviewSource, input: Input) -> JumpAction {
+    if file.query.is_some() { source_query(mut file, input); return .None }
+    let key = input.name()
+    if input.repeated() && key is "v" | "y" | "escape" | "q" | "backspace" | "/" { return .None }
+    if file.anchor is .Some(anchor) {
+        if key is "v" | "y" | "escape" | "q" | "backspace" | "ctrl+c" {
+            file.anchor = .None
+            file.prefix = false
+            if key == "y" { return .Copy(source_copy(file, anchor)) }
+        } else { navigate_source(mut file, input) }
+        return .None
+    }
+    file.prefix = false
+    match key {
+        "/" => source_find(mut file),
+        "n" | "N" => source_repeat(mut file, key == "N"),
+        "v" => file.anchor = .Some(file.top.line),
+        _ => {},
+    }
+    .None
+}
+
+/// Keep the query out of the shortcut hit map. A file called “Esc file”
+/// or a pasted “Enter apply” must never become an action.
+priv fn source_query_rows(file: PreviewSource, theme: Theme, cells: u64, split: bool) -> Vec<str> {
+    let query = file.query ?? return []
+    if cells < 12 { return [clip(" Find", cells)] }
+    let count = file.search.hits.len()
+    let label = if file.search.text.is_empty() { "" } else if count == 0 { "No matches" }
+        else { "${file.search.index + 1}/$count" }
+    let task = reader_task(theme, "Find", if cells < 48 { 6 } else { 10 })
+    let actions = if cells >= 58 || split && cells >= 24 { "Enter apply   Esc file" }
+        else if cells >= 32 { "↵   Esc file" } else { "" }
+    let controls = if actions.is_empty() { "" } else {
+        let enter = if actions.starts_with("↵") { theme.control_key("↵", true) }
+            else { theme.shortcuts("Enter apply", 11, true) }
+        "$enter   ${theme.shortcuts("Esc file", 8)}"
+    }
+    let room = cells - width(plain(task)) - 1
+    let field = if split || actions.is_empty() { room } else { room - width(actions) - 2 }
+    let status = if width(label) + 6 <= field { " ${theme.paint(if count == 0 { "warning" } else { "uiValue" }, label)}" }
+        else { "" }
+    let available = field - width(plain(status))
+    let editor = Editor.new()
+    editor.reset(file.search.text)
+    editor.at = query.at
+    let value = if file.search.text.is_empty() { theme.paint("muted", clip("Type to search", available)) }
+        else { editor.render(available, 1).rows[0].clone() }
+    let space = std.text.repeat(" ", available - std.num.min(available, width(plain(value))))
+    let prompt = "$task${theme.background("userMessageBg", "$value$space$status")}"
+    if split { return [move prompt, "${std.text.repeat(" ", cells - 1 - width(actions))}$controls"] }
+    if actions.is_empty() { return [move prompt] }
+    ["$prompt  $controls"]
+}
+
+priv fn query_button(bar: ReaderBar, click: Mouse) -> str {
+    if click.button != .Left || bar.rows.is_empty() || click.x < bar.left ||
+            click.y != bar.first + bar.rows.len() - 1 { return "" }
+    let row = plain(bar.rows[bar.rows.len() - 1])
+    let x = click.x - bar.left
+    let end = width(row)
+    // The unsplit prompt has no clickable actions under 32 columns.
+    // Never interpret its query as the right-aligned action suffix.
+    if bar.rows.len() == 1 && end < 31 || x >= end { return "" }
+    let enter = if row.ends_with("Enter apply   Esc file") { 11u64 }
+        else if row.ends_with("↵   Esc file") { 1u64 } else { return "" }
+    if x >= end - 8 { return "escape" }
+    if x + enter >= end - 11 && x < end - 11 { "enter" } else { "" }
+}
+
+test "a narrow unsplit query cannot impersonate a file button" {
+    let bar = ReaderBar { first: 4, left: 3, rows: [" Find Enter apply   Esc file"] }
+    for x in 0..36 { assert query_button(bar, .{ button: .Left, x, y: 4 }).is_empty() }
+    let split = ReaderBar { first: 4, left: 3, rows: [" Find Enter apply", "  Enter apply   Esc file"] }
+    assert query_button(split, .{ button: .Left, x: 10, y: 4 }).is_empty()
+    assert query_button(split, .{ button: .Left, x: 10, y: 5 }) == "enter"
+    assert query_button(split, .{ button: .Left, x: 23, y: 5 }) == "escape"
+}
+
+test "source find keeps literal spaces, wraps occurrences and restores the previous panned match" {
+    let file = PreviewSource { name: "probe.py", lang: "py", start: 1, top: .{ line: 1 }, column: 3, wrap: false,
+        room: 12, lines: ["i  mode?", "i mode?", "password=i  mode?", "prefix i  mode? 猫 i  mode?"] }
+    let _ = source_action(mut file, .Text("/"))
+    for s in ["i", " ", " ", "mode", "?", "猫"] { let _ = source_action(mut file, .Text(s.clone())) }
+    assert file.search.hits.is_empty()
+    let _ = source_action(mut file, .Key("backspace"))
+    assert file.search.text == "i  mode?" && file.search.hits.len() == 3 && file.top.line == 3
+    let _ = source_action(mut file, .Key("enter"))
+    assert file.query.is_none() && file.top.byte == 7
+    let _ = source_action(mut file, .Text("n"))
+    assert file.top.line == 3 && file.top.byte > 7 && file.column > 0
+    let top = file.top
+    let pan = file.column
+    let _ = source_action(mut file, .Text("/"))
+    let _ = source_action(mut file, .Paste("i mode?"))
+    assert file.top.line == 1
+    let _ = source_action(mut file, .Key("escape"))
+    assert file.query.is_none() && file.top == top && file.column == pan
+    let _ = source_action(mut file, .Text("n"))
+    assert file.top.line == 0
+    let _ = source_action(mut file, .Text("N"))
+    assert file.top == top
+}
+
+test "file selection copies sanitized logical lines in source order across wrap, pan and resize" {
+    let first = "  ${std.text.repeat("item", 25)}猫"
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    for snapshot in [true, false] {
+        let file = PreviewSource { name: "entry.ts", lang: "ts", snapshot, top: .{ line: 1 }, start: 1,
+            lines: [first.clone(), "password=hidden", "\x1b[31mend\x1b[0m"] }
+        let frame = Frame { rows: ["", "", "", "", "", "", "", "draft"] }
+        let _ = source_action(mut file, .Text("v"))
+        let _ = source_action(mut file, .Text("k"))
+        for columns in [38u64, 104] {
+            show_source(mut file, theme, mut frame, .{ columns, rows: 8 }, 0, 7)
+            assert frame.rows[7] == "draft"
+            for row in frame.rows { assert width(plain(row)) <= columns && !row.contains("hidden") }
+        }
+        assert source_action(mut file, .Text("y")) is .Copy(text) && text == "$first\n[REDACTED]"
+        assert file.anchor.is_none()
+        let _ = source_action(mut file, .Text("v"))
+        let last = file.body.end - 1
+        let _ = source_action(mut file, .Mouse(.{ x: 1, y: last, button: .Left }))
+        assert source_action(mut file, .Text("y")) is .Copy(all) && all == "$first\n[REDACTED]\nend"
+    }
+}

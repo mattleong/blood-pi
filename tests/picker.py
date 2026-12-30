@@ -127,7 +127,7 @@ class Selector(Harness):
         with self.terminal("--resume", *self.scope, columns=104, rows=28) as tty:
             tty.wait("› Token00")
             tty.send("Tken\x1b[D\x1b[D\x1b[D\x1bn")
-            tty.wait("BROWSE")
+            tty.wait("Normal")
             tty.send("\x13")
             tty.wait("recent")
             tty.send("\x10")
@@ -145,7 +145,7 @@ class Selector(Harness):
             tty.send("\x1b[27u")
             tty.wait_frame("/ Tken · i edit")
             restored = tty.painted_rows()
-            for label in ("recent · paths", "BROWSE", "› Token06", "Token06.jsonl"):
+            for label in ("recent · paths", "Normal", "› Token06", "Token06.jsonl"):
                 self.assertIn(label, restored)
             tty.send("\x1b[27u")
             tty.wait("No session selected")

@@ -1,0 +1,268 @@
+namespace pi
+
+/// Stable across output appended to a running task, but never across
+/// owners, assignments, a new questionnaire draft or a replaced failure.
+/// The opaque key never becomes a search term, command or recent action.
+priv fn attention_identity(item: activity.Item) -> str {
+    let token = if item.kind == .Question || item.state == .Failed { item.inspection() } else { item.review() }
+    "work ${item.kind.section()}\0$token\0${item.started}"
+}
+
+priv fn attention_row(item: activity.Item, seen: Set<str>, updates: Vec<agents.Update>) -> Option<tui.Choice> {
+    let group = ""
+    let detail = ""
+    let help = ""
+    let verb = "review"
+    let role = "text"
+    let title = tui.line(plugins.redact(item.title))
+    if local_question(item) {
+        group = "Questions"
+        title = reminder_subject(item.title)
+        detail = item.route.clone()
+        verb = "answer"
+        help = "Open the form to review and answer."
+    } else if (item.state == .Failed && !seen.contains(item.inspection())) || item.has_issue(seen) {
+        group = "Failures"
+        detail = if item.has_issue(seen) { "Delivery" } else if item.kind == .Question { "Question" }
+            else if item.kind == .Task { "Task" } else { "Agent" }
+        role = "warning"
+        help = if item.kind == .Task { "Inspect the failure and task output." }
+            else if item.kind == .Question { "The questionnaire closed without an answer." }
+            else { "Review the failure in the agent chat." }
+    } else if item.kind == .Task && item.state.live() {
+        group = "Background tasks"
+        detail = item.state.label()
+        help = "Inspect progress and output."
+        verb = "view log"
+    } else if item.kind == .Agent && item.state == .Parent {
+        group = "Questions"
+        detail = "Agent"
+        help = "Open the conversation to reply."
+        verb = "open chat"
+    } else if item.kind == .Agent {
+        group = "Updates"
+        if item.needs_review(seen) { detail = "Report" }
+        else if item.stalled { detail = "Stalled" }
+        else if updates.find_index({ update => update.id == item.id }) is .Some(i) {
+            detail = if updates[i].message { "Message" } else { "Finding" }
+        } else { return .None }
+        verb = "open chat"
+        help = "Review the update in the agent chat."
+    } else { return .None }
+    .Some(tui.Choice {
+        key: "attention ${attention_identity(item)}", tags: "$group $detail $verb",
+        title, group, detail, verb, help, role,
+    })
+}
+
+/// Only local counts are needed here. Do not discover peers or read a
+/// message while painting the menu. A new inbox gets a different ticket.
+priv fn attention_inbox(ticket: u64, unread: u64, failed: u64) -> Option<tui.Choice> {
+    if ticket == 0 || unread == 0 && failed == 0 { return .None }
+    .Some(tui.Choice {
+        key: "attention inbox $ticket", title: "Session messages",
+        tags: "intercom sessions delivery unread", verb: "view list",
+        group: if failed > 0 { "Failures" } else { "Updates" },
+        detail: if failed > 0 { "$failed failed" } else { "$unread unread" },
+        role: if failed > 0 { "warning" } else { "text" },
+        help: if failed > 0 && unread > 0 { "$unread unread · Choose a session to review." }
+            else { "Choose a session to review." },
+    })
+}
+
+priv fn attention_menu(move choices: Vec<tui.Choice>) -> tui.Menu {
+    choices.sort_by_key { item =>
+        match item.group { "Questions" => 0u64, "Failures" => 1u64, "Background tasks" => 2u64, _ => 3u64 }
+    }
+    let menu = tui.Menu.options(move choices, "Attention")
+    let sections: u64 = 0
+    for i in 0..menu.choices.len() {
+        if i == 0 || menu.choices[i].group != menu.choices[i - 1].group { sections += 1 }
+    }
+    menu.max_rows = std.num.clamp(menu.choices.len() + sections, 3, 9)
+    menu.groups = .Headings
+    menu.instructions = [("tui.select.confirm", "review"), ("tui.select.cancel", "back")]
+    if menu.choices.is_empty() {
+        menu.max_rows = 1
+        menu.empty = "Nothing needs attention"
+        menu.searchable = false
+        menu.instructions = [("tui.select.cancel", "back")]
+    }
+    move menu
+}
+
+/// A short-lived snapshot, like the command palette. Merely opening it
+/// never consumes a notification, receipt, questionnaire or review flag.
+pub fn Panel.open_attention(mut p: Panel, a: Agent) needs { Runtime } {
+    let choices: Vec<tui.Choice> = []
+    for (revision, title) in move p.chat.recovery.issue_titles() {
+        choices.push(.{
+            key: "attention failure $revision\0${p.session_id}", title, group: "Failures",
+            detail: "Chat", role: "warning", tags: "failure error chat",
+            verb: "review", help: "Focus the available recovery actions.",
+        })
+    }
+    for item in activity_items(a) {
+        if attention_row(item, a.native.activity.seen, p.bubbles.pending) is .Some(row) { choices.push(move row) }
+    }
+    if a.native.intercom != 0 {
+        let (unread, failed) = session_counts(a.native.intercom)
+        if attention_inbox(a.native.intercom, unread, failed) is .Some(row) { choices.push(move row) }
+    }
+    if p.build.notice is .Available(id) {
+        choices.push(.{
+            key: "attention build $id", title: "Update ready", group: "Updates",
+            detail: "bpi", tags: "update build restart", verb: "review",
+            help: "Review restart options.",
+        })
+    }
+    p.bubbles.suspend(std.sys.Clock.now())
+    p.palette = .Some(attention_menu(move choices))
+    p.dirty = true
+}
+
+pub fn Panel.select_attention(mut p: Panel, value: str) -> UserAction {
+    if value.starts_with("work ") || value.starts_with("inbox ") { return .Pick { kind: "attention", value: value.clone() } }
+    if p.build.notice is .Available(id) && value == "build $id" {
+        p.build.focused = true
+        p.build.later = false
+        p.build.selected = 1
+        return .None
+    }
+    for (revision, _) in p.chat.recovery.issue_titles() {
+        if value != "failure $revision\0${p.session_id}" || !p.chat.focus_revision(revision) { continue }
+        park_issue(mut p)
+        return .None
+    }
+    p.chat.note("That item changed. Reopen Attention to review it.", "warning")
+    .None
+}
+
+/// Resolve the chosen owner again on the agent loop. Never dispatch a
+/// default task action (stop or clear), or take over a live pane's form.
+priv fn activate_attention(mut a: Agent, value: str) needs { Display, Runtime } fails { Problem } {
+    let stale = "That item changed. Reopen Attention to review it."
+    if value.starts_with("inbox ") {
+        let (unread, failed) = session_counts(a.native.intercom)
+        let inbox = attention_inbox(a.native.intercom, unread, failed) ?? return notice(stale, "warning")?
+        if inbox.key != "attention $value" { return notice(stale, "warning")? }
+        let view = activity_manager(mut a, .Some(.Agent), "")
+        view.filter.reset()
+        view.selection.focus = ""
+        view.selection.sidebar_hidden = false
+        view.selection.id = "Sessions"
+        view.focus_sessions = true
+        return show_manager(mut a, move view)?
+    }
+    let items = activity_items(a)
+    let i = items.find_index { item => attention_identity(item) == value } ?? return notice(stale, "warning")?
+    let item = items[i]
+    if item.kind == .Question && item.state != .Failed {
+        if !local_question(item) { return notice(stale, "warning")? }
+        let at = item.actions.find_index { action => action.key == "u" && action.confirm.is_empty() } ?? return notice(stale, "warning")?
+        let target = activity.Target {
+            owner: item.owner.clone(), kind: .Question, id: item.id.clone(),
+            assignment: item.assignment, action: item.actions[at].clone(),
+        }
+        let status = plugin_action(mut a, target)? ?? stale
+        if !status.is_empty() { notice(status, "warning")? }
+        return
+    }
+    let id = item.id.clone()
+    let agent = item.kind == .Agent && item.can_chat()
+    let view = if agent { activity_manager(mut a, .Some(.Agent), id, false) } else {
+        // A task can sit behind a folded owner or a different question.
+        // Reuse Activity's path reveal without its first-question priority.
+        let details = activity.Manager { selection: std.mem.replace(mut a.native.activity, activity.Selection {}), details: true }
+        details.selection.id = id.clone()
+        details.selection.focus = ""
+        details.update(move items)
+        move details
+    }
+    if !(view.inspect() is .Some(index) && attention_identity(view.tree.items[index]) == value) {
+        save_dashboard(mut a, move view)
+        return notice(stale, "warning")?
+    }
+    if agent && view.open_row(view.current) is .Invoke(target) {
+        view.message = activity_action(mut a, mut view, target) catch { e => e.message }
+        view.quick_entry = view.conversation.is_some()
+    }
+    show_manager(mut a, move view)?
+}
+
+test "attention keeps progressing logs selectable but rejects changed owners, drafts and assignments" {
+    let item = activity.Item {
+        kind: .Task, owner: "main", id: "shared", title: "Build", state: .Running,
+        started: 100, revision: 1,
+    }
+    let log = attention_identity(item)
+    item.revision = 42
+    assert attention_identity(item) == log
+    item.owner = "child"
+    assert attention_identity(item) != log
+    item.owner = "main"
+    item.kind = .Question
+    assert attention_identity(item) != log
+    let request = attention_identity(item)
+    item.revision += 1
+    assert attention_identity(item) != request
+    item.kind = .Agent
+    let agent = attention_identity(item)
+    item.assignment += 1
+    assert attention_identity(item) != agent
+}
+
+test "attention shows local questions first and leaves reviews, messages and failures unread" {
+    let seen: Set<str> = Set.new()
+    let updates: Vec<agents.Update> = [.{ id: "a", name: "Scout", profile: "explorer", text: "private excerpt" }]
+    let agent = activity.Item { owner: "main", kind: .Agent, id: "a", title: "Scout", state: .Running, revision: 1 }
+    let choices: Vec<tui.Choice> = []
+    assert attention_row(agent, seen, []).is_none()
+    choices.push(attention_row(agent, seen, updates) ?? fail problem("missing update"))
+    agent.state = .Done
+    assert attention_row(agent, seen, []) is .Some(report) && report.detail == "Report"
+    let failed = activity.Item { owner: "main", kind: .Task, id: "t", title: "Checks", state: .Failed, revision: 2 }
+    choices.push(attention_row(failed, seen, updates) ?? fail problem("missing failure"))
+    let question = activity.Item {
+        owner: "main", kind: .Question, id: "q", title: "Branch", state: .User, revision: 1,
+        summary: "private prompt", actions: [.{ key: "u", label: "Resume" }],
+    }
+    choices.push(attention_row(question, seen, updates) ?? fail problem("missing question"))
+    question.in_pane = true
+    assert attention_row(question, seen, updates).is_none()
+    let menu = attention_menu(move choices)
+    assert menu.choices[0].group == "Questions" && menu.choices[1].group == "Failures" && menu.choices[2].group == "Updates"
+    let theme = tui.Theme.load("cosmic", .None, false)?
+    for cells in [38u64, 104] {
+        menu_controls(mut menu, tui.Bindings.load(), cells)
+        let rows = menu.rows(theme, .{ columns: cells, rows: 24 })
+        let text = tui.plain(std.text.join(rows, "\n"))
+        assert text.contains("Enter answer") && text.contains("Branch") && !text.contains("private")
+        for row in rows { assert tui.width(tui.plain(row)) <= cells }
+    }
+    assert seen.is_empty() && updates.len() == 1
+    let _ = seen.insert(agent.review())
+    let _ = seen.insert(failed.inspection())
+    assert attention_row(agent, seen, []).is_none() && attention_row(failed, seen, updates).is_none()
+}
+
+test "attention links only the current inbox and never opens a peer when discovery completes" {
+    assert attention_inbox(0, 1, 0).is_none() && attention_inbox(8, 0, 0).is_none()
+    let first = attention_inbox(8, 1, 0) ?? fail problem("missing inbox")
+    let changed = attention_inbox(8, 2, 1) ?? fail problem("missing delivery warning")
+    let other = attention_inbox(9, 1, 0) ?? fail problem("missing replacement inbox")
+    assert first.key == changed.key && first.key != other.key && changed.group == "Failures"
+    let view = activity.Manager { selection: activity.Selection {}, dashboard: true, focus_sessions: true }
+    let agent = activity.Item { owner: "main", kind: .Agent, id: "a", title: "Scout", state: .Running, revision: 1 }
+    let peer = activity.Item { owner: "peer", kind: .Session, id: "peer-b", title: "Build", state: .Pending, revision: 1, unread: 2 }
+    view.update([agent.clone()])
+    assert view.focus_sessions
+    view.update([agent.clone(), peer.clone()])
+    assert !view.focus_sessions && view.selection.id == "Sessions" && !view.details && view.sessions.opened.is_empty()
+    view.focus_sessions = true
+    provide { tui.SystemDictionary } {
+        let _ = view.key(.Text("k"), tui.Bindings.load(), 104)
+    }
+    view.update([agent, peer])
+    assert !view.focus_sessions && view.selection.id == "a"
+}

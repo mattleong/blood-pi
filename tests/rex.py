@@ -310,7 +310,9 @@ class Split(Tree):
             self.assertNotIn(b"open pane", tty.log)
             self.assertFalse((self.dir / "split").exists())
             tty.send("\x1b")
-            tty.wait("Agents")
+            tty.wait_frame("Esc Agents")
+            tty.send("\x1b")
+            tty.wait_frame("Enter open")
             tty.send("q")
 
 

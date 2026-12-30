@@ -37,6 +37,106 @@ class JumpTests(Harness):
         self.serve_model = serve
         self.settings({"terminal": {"hyperlinks": True}})
 
+    def test_file_find_is_literal_and_selection_copies_visible_source_without_losing_position(self):
+        path = self.cwd / "focus.py"
+        self.linked_reply("Read focus.py:2.")
+        for columns in (38, 104):
+            lines = [f"row_{i} = {i}" for i in range(58)]
+            lines[1] = f"first_{columns} = 'i  mode?'"
+            lines[2] = "password=hidden_from_reader"
+            lines[39] = "other = 'i mode?'"
+            lines[44] = "second = 'i  mode?'"
+            path.write_text("\n".join(lines))
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
+                tty.send("inspect\r")
+                tty.wait("\x1b]8;;" + path.resolve().as_uri())
+                tty.send("drft\x1b[D\x1b[D\x1bnsa")
+                tty.wait_frame(lines[1])
+                path.write_text("changed_after_open")
+                tty.send("/i  mode?")
+                tty.wait_frame("1/2")
+                self.assertIn("Esc file", tty.painted_rows())
+                tty.send("\r")
+                tty.wait_frame("Esc Normal")
+                tty.send("n")
+                tty.wait_frame(lines[44])
+                tty.send("/first_")
+                tty.wait_frame(lines[1])
+                tty.send("\x1b[27u")
+                tty.wait_frame(lines[44])
+                tty.send("N")
+                tty.wait_frame(lines[1])
+                tty.send("vj")
+                tty.wait_frame("2 lines")
+                self.assertIn("Esc file", tty.painted_rows())
+                tty.send("y")
+                tty.wait_frame("Esc Normal")
+                expected = lines[1] + "\n[REDACTED]"
+                tty.until(lambda: self.copied.exists() and self.copied.read_text() == expected, "source selection")
+                self.assertNotIn(b"changed_after_open", tty.log)
+                self.assertNotIn(b"hidden_from_reader", tty.log)
+                tty.send("\x1b[27u")
+                tty.wait_frame("Space actions")
+                tty.send("ia")
+                tty.wait_draft("draft")
+                tty.send("\x03")
+        self.assertEqual(len(self.requests), 2)
+
+    def test_snapshot_search_and_select_unwind_to_the_recorded_file_before_the_draft(self):
+        for columns in (38, 104):
+            line = f"const retry = {columns};"
+            log = fixture(self, [("read", {"path": "a.ts"}, "const version = 1;"),
+                                 ("read", {"path": "b.ts"}, line + "\npassword=hidden_in_snapshot")])
+            (self.cwd / "b.ts").write_text("live_file_unrelated")
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("draft!\x1b[D\x0f")
+                tty.wait_frame("read b.ts")
+                viewer_start = len(tty.log)
+                tty.send(click(*label_cell(tty, "read b.ts", history=True)))
+                tty.wait_frame("Snapshot · b.ts")
+                tty.send(" /")
+                tty.wait_frame("Type to search")
+                tty.send("retry\r")
+                tty.wait_frame("Esc draft")
+                tty.send("v")
+                tty.wait_frame("Esc file")
+                tty.send(click(*label_cell(tty, "Esc file", history=True)))
+                tty.wait_frame("Esc draft")
+                tty.send("vjy")
+                expected = line + "\n[REDACTED]"
+                tty.until(lambda: self.copied.exists() and self.copied.read_text() == expected, "snapshot selection")
+                self.assertNotIn(b"live_file_unrelated", tty.log[viewer_start:])
+                self.assertNotIn(b"hidden_in_snapshot", tty.log[viewer_start:])
+                tty.send("ix")
+                tty.wait_draft("draftx!")
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
+    def test_file_leader_only_offers_actions_for_the_opened_source(self):
+        path = self.cwd / "focus.py"
+        path.write_text("active_item = 1\n")
+        self.linked_reply("Read focus.py:1.")
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
+                tty.send("inspect\r")
+                tty.wait("\x1b]8;;" + path.resolve().as_uri())
+                tty.send("drft\x1b[D\x1b[D\x1bnsa")
+                tty.wait_frame("active_item = 1")
+                tty.send(" ")
+                tty.wait_frame("Copy path")
+                self.assertIn("Show labels", tty.painted_rows())
+                self.assertNotIn("Unwrap lines", tty.painted_rows())
+                self.assertNotIn("Last line", tty.painted_rows())
+                tty.send(click(*label_cell(tty, "Copy path", history=True)))
+                tty.wait("Copied")
+                self.assertEqual(self.copied.read_text(), "focus.py:1")
+                tty.send("ia")
+                tty.wait_draft("draft")
+                tty.send("\x03")
+        self.assertEqual(len(self.requests), 2)
+        self.assertFalse(self.opened.exists())
+
     def test_palette_opens_visible_sources_and_returns_to_the_original_reader_or_draft(self):
         first = self.cwd / "session.ts"
         first.write_text("first_line\nselected_line\npassword=never_in_palette\n")
@@ -85,9 +185,9 @@ class JumpTests(Harness):
                 tty.send("\r")
                 tty.wait_frame("retry_code")
                 self.assertRegex(tty.painted_rows(), r"On disk · retry\.ts +1/1")
-                tty.wait("Esc browse")
+                tty.wait("Esc Normal")
                 tty.send("\x1b[27u")
-                tty.wait_frame(" Browse   ")
+                tty.wait_frame(" Normal   ")
                 tty.send("\x12retry.ts\r")
                 tty.wait("retry_code")
                 tty.send("iy")
@@ -145,7 +245,7 @@ class JumpTests(Harness):
             self.assertFalse(self.opened.exists())
             tty.send("\r")
             tty.until(self.opened.exists, "explicit browser request")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame(" Normal   ")
             self.assertEqual(self.opened.read_text(), url)
             tty.send("say")
             tty.wait("Copied")
@@ -161,13 +261,13 @@ class JumpTests(Harness):
             tty.wait("Done ✓")
             tty.send("draft!\x1b[D")
             for steps, cue, destination, addition in (
-                ("", "Tap or type key", "browse", "1"),
-                ("a", "y copy path", "browse", "2"),
-                ("a\r", "y copy path", "browse", "3"),
+                ("", "Tap or type key", "Normal", "1"),
+                ("a", "y copy path", "Normal", "2"),
+                ("a\r", "y copy path", "Normal", "3"),
             ):
                 tty.send("\x1bns" + steps)
                 tty.wait(cue)
-                tty.wait("Esc browse ?" if not steps else "? more")
+                tty.wait("Esc Normal ?" if not steps else "? more")
                 tty.wait(f"Esc {destination}")
                 tty.wait("i edit")
                 tty.send("?")
@@ -188,27 +288,27 @@ class JumpTests(Harness):
                 tty.wait("Done ✓")
                 tty.send("keep!\x1b[D\x1bns")
                 tty.wait_frame(" Jump   ")
-                tty.wait("Esc browse")
+                tty.wait("Esc Normal")
                 tty.send("?")
                 tty.wait("a read")
                 # Esc closes the guide. The file label needs no second confirmation.
                 tty.send("\x1b[27ua")
                 tty.wait_frame(" File   ")
                 tty.wait("refresh()")
-                tty.wait("Esc browse")
+                tty.wait("Esc Normal")
                 tty.wait("y copy path")
                 self.assertNotIn(b"Enter view", tty.log[tty.start:])
                 tty.send("?")
                 tty.wait_frame("Esc back" if columns < 80 else "Esc close help")
                 self.assertIn("s show labels", tty.painted_rows())
                 tty.send("\x1b[27u")
-                tty.wait("Esc browse")
+                tty.wait("Esc Normal")
                 tty.send("\x1b[27u\x1b[27;1:2u")
-                tty.wait_frame(" Browse   ")
+                tty.wait_frame(" Normal   ")
                 tty.send("sa")
                 tty.wait_frame(" File   ")
                 tty.send("q\x1b[113;1:2u")
-                tty.wait_frame(" Browse   ")
+                tty.wait_frame(" Normal   ")
                 tty.send("i me")
                 tty.wait("keep me!")
                 tty.send("\x12jump file\r")
@@ -344,7 +444,7 @@ class JumpTests(Harness):
                     self.assertIn("Saved tool output", frame)
                 tty.send("\r")
                 tty.wait("Snapshot · a.ts")
-                tty.wait_frame("Esc browse")
+                tty.wait_frame("Esc Normal")
                 self.assertIn("End of items", tty.painted_rows())
                 tty.send("iy")
                 tty.wait("draftxy!")
@@ -465,7 +565,7 @@ class JumpTests(Harness):
             tty.wait("answer_1 = 1")
             self.assertNotIn(b"replaced_after_read", tty.log)
             tty.send("q")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame(" Normal   ")
             tty.send("i check\r")
             tty.wait("Done ✓")
         self.assertFalse(self.opened.exists())
@@ -514,7 +614,7 @@ class JumpTests(Harness):
             tty.wait_frame("↳ { break; }")
             self.assertEqual(label_cell(tty, "|| attempts"), (x, y + 1))
             tty.send("\x1b")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame(" Normal   ")
             tty.send("i still\r")
             tty.wait("Done ✓")
         self.assertNotIn(b"never_visible", tty.log)
@@ -573,14 +673,14 @@ class JumpTests(Harness):
             tty.send("\x1bns")
             tty.wait_frame(" Jump   ")
             tty.send("\x1b")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame(" Normal   ")
             tty.send("s")
             tty.wait_frame(" Jump   ")
             self.release.set()
             tty.wait("Read beta.py")
             tty.wait("No visible targets")
             tty.send("ayq")
-            tty.wait_frame(" Browse   ")
+            tty.wait_frame(" Normal   ")
             tty.send("i")
         self.assertFalse(self.copied.exists())
 
@@ -603,7 +703,9 @@ class AgentJumps(Tree):
             tty.send("note.txt\r")
             tty.wait("completed")
             self.assertIn("Parent reply: note.txt", content(self.children[-1]))
-            tty.send(click(106, row_of(tty, "Esc chat", history=True)))  # Esc chat
+            tty.send("\x1b[27u")
+            tty.wait_frame("Esc chat")
+            tty.send(click(*label_cell(tty, "Esc chat", history=True)))
             tty.wait("main draft")
             tty.send("i\x15")
 

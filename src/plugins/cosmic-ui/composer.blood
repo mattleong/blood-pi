@@ -20,6 +20,11 @@ priv fn pair_line(left: Readout, right: Readout, width: u64, top: bool, rounded:
         out.rows.push(rail_row(rail, theme, focus.rail(), top))
         out.rails.push(move rail)
     } else {
+        let reserve = if right.cells == 0 { 6u64 } else { 8u64 }
+        if gap >= reserve + 2 {
+            let byte = pad + left.text.len() + gap - reserve
+            out.insert_space = .Some((out.rows.len(), byte, start - reserve))
+        }
         out.rows.push("${std.text.repeat(" ", pad)}${left.text}${std.text.repeat(" ", gap)}${right.text}")
     }
 }
@@ -172,6 +177,34 @@ test "footer layouts respect cell budgets and keep hover targets on the painted 
     }
 }
 
+test "plain layouts only borrow unclaimed cells for the Insert cue" {
+    if !pi.plugins.Plan.base().supports(.CustomUI) { return }
+    let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+    let data = Footer { model: "二倍", provider: "lab", location: "~/猫", tokens: .{ input: 42 } }
+    for layout in ["columns", "single", "side"] {
+        for columns in [38u64, 104] {
+            let settings = Settings { layout: layout.clone() }
+            let c = data.composer(settings, Repository {}, theme, .{ columns, rows: 24 }, true, .Writing)
+            let prior = c.content.clone()
+            let x = c.insert_mode(theme) ?? std.u64.MAX
+            assert x < columns
+            assert c.content.rows.len() == prior.rows.len()
+            let found = false
+            for i in 0..prior.rows.len() {
+                let line = c.content.rows[i]
+                if line == prior.rows[i] { continue }
+                assert !found && line.contains(theme.paint("accent", "Insert"))
+                assert pi.tui.width(pi.tui.plain(line)) <= columns
+                assert pi.tui.plain(line).replace("Insert", "      ").trim() == pi.tui.plain(prior.rows[i]).trim()
+                for j in x..x + 6 { assert c.content.at(j, i).is_empty() }
+                found = true
+            }
+            assert found
+            for hit in prior.targets { assert c.content.at(hit.start, hit.row) == hit.key }
+        }
+    }
+}
+
 test "composer keeps its accent, measured values and capacity warnings at both widths" {
     let s = Settings { layout: "rounded", density: "comfortable" }
     let data = Footer {
@@ -215,10 +248,32 @@ test "automatic rounded usage keeps costs, session and warnings together with a 
         assert top.contains("Review") && top.contains("$$0.25") && !top.contains("3.2k")
         assert c.content.rows[1].contains(theme.paint("error", "${pi.tui.BOLD}92%\x1b[22m"))
         assert c.content.at(width - 4, 1) == "context"
+        let lower = c.content.rows[1].clone()
+        assert c.insert_mode(theme) == .Some(width - 9)
+        assert pi.tui.plain(c.content.rows[0]).contains("$$0.25 · Review  Insert")
+        assert c.content.at(width - 12, 0) == "metrics.cost" && c.content.rows[1] == lower
     }
     s.hidden = ["context"]
     let c = data.composer(s, Repository {}, theme, .{ columns: 104, rows: 24 }, false)
     assert pi.tui.plain(c.content.rows[0]).contains("3.2k in · 228 out")
+}
+
+test "Insert never replaces read-only access or stale quota warnings" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let data = Footer { model: "demo", provider: "lab", read_only: true, location: "~/repo",
+        quotas: [pi.plugins.Quota { key: "openai.usage", provider: "OpenAI (stale)", windows: [
+            pi.plugins.UsageWindow { label: "5h", left: .Some(7) },
+        ] }],
+    }
+    for columns in [38u64, 104] {
+        let c = data.composer(Settings {}, Repository {}, theme, .{ columns, rows: 24 }, false, .Recipient)
+        let prior = c.content.clone()
+        assert c.insert_mode(theme).is_some() == (columns == 104)
+        assert c.content.rails[0].left == prior.rails[0].left && pi.tui.plain(c.content.rows[0]).contains("edit/write off")
+        assert c.content.rows[0].contains(theme.paint("warning", "stale"))
+        assert c.content.rows[0].contains(prior.rails[0].right)
+        if columns == 38 { assert c.content.rows == prior.rows }
+    }
 }
 
 test "token captions share one hover target and yield to the workspace, cost and cache" {
