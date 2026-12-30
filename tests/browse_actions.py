@@ -1,0 +1,143 @@
+"""Exercise visible reader actions through a terminal mouse, without desktop access."""
+import re
+
+from cli import Harness
+import interaction
+from preview_cosmic_reference import fixture
+import subagents
+import terminal
+
+
+def tap(tty, label, *, history=False, offset=1):
+    """Use the real column of the shortcut in either full-width or split layouts."""
+    if not history:
+        tty.wait(label)
+    paints = re.findall(rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;\d+H|\x1b_G|$)", tty.log, re.S)
+    for y, data in reversed(paints):
+        text = terminal.CONTROL.sub(b"", data).decode(errors="replace")
+        # Only the navigation key and its uniform spaces precede these
+        # labels. Sidebar icons live above these rows.
+        if label in text:
+            tty.send(interaction.click(text.index(label) + offset + 1, int(y)))
+            return
+    raise AssertionError(f"no painted shortcut {label}")
+
+
+class BrowseActions(Harness):
+    terminal = terminal.TerminalTests.terminal
+
+    def test_opening_welcome_help_does_not_expand_later_tools(self):
+        with self.terminal("--no-session", columns=104, rows=28) as tty:
+            tty.send("\x0f")
+            tty.wait("hide this guide")
+            tty.send("first\r")
+            tty.wait("Done ✓")
+            tty.send("\x0f")
+            tty.wait("Tool output: expanded")
+            self.assertNotIn(b"hide this guide", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("\x0f")
+            tty.wait("Tool output: collapsed")
+        self.assertEqual(len(self.requests), 1)
+
+    def test_enter_operates_one_visible_group_without_retargeting_a_quote(self):
+        log = fixture(self, [("read", {"path": f"test-{i}.txt"}, f"read body {i}") for i in range(2)])
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("drft\x1b[D\x1b[D\x1b[27u")
+                tty.wait("Enter expand")
+                tap(tty, "v select", history=True)
+                tty.wait("SELECT")
+                tap(tty, "i edit", history=True)
+                tty.send("a\x1b[27u")
+                tty.wait("Enter expand")
+                tty.send("\r")
+                tty.wait("read body 0")
+                tty.wait("Enter collapse")
+                tap(tty, "Enter collapse", history=True, offset=9)
+                tty.wait("Enter expand")
+                tty.send("i\x1b[27uv")
+                tty.wait("Enter quote")
+                tap(tty, "Enter quote", history=True, offset=8)
+                tty.wait("> End of items")
+                tty.send("here ")
+                tty.wait("here ft")
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
+    def test_multiple_results_stay_independent_and_ignore_taps_in_the_gutter(self):
+        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact", "groupToolCalls": False}})
+        log = fixture(self, [("read", {"path": "alpha.txt"}, "alpha details"),
+                             ("bash", {"command": "echo x"}, "beta details")])
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("held\x1b[27u")
+                tty.wait("NORMAL")
+                self.assertNotIn(b"Enter expand", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                tty.send("\r")
+                tap(tty, "? more", history=True, offset=-1)
+                tap(tty, "? more", history=True)
+                tty.wait("gg/G")
+                self.assertNotIn(b"beta details", tty.log)
+                tap(tty, "Esc ", history=True)
+                tty.wait("? more")
+                tap(tty, "i edit", history=True)
+                tty.send(" safely")
+                tty.wait("held safely")
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
+    def test_tapping_a_preview_and_reader_never_sends_the_draft(self):
+        (self.cwd / "probe.py").write_text("first = 0\nsecond = 1\n")
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
+                tty.send("inspect probe.py:2\r")
+                tty.wait("Done ✓")
+                tty.send("held\x1bns")
+                tty.wait("Type label")
+                tty.send("a")
+                tty.wait("Enter view")
+                tap(tty, "Enter view", history=True)
+                tty.wait("READ")
+                tap(tty, "? more", history=True)
+                tty.wait("? less")
+                tap(tty, "Esc ", history=True)
+                tty.wait("? more")
+                tap(tty, "i edit", history=True)
+                tty.send(" safely")
+                tty.wait("held safely")
+                tty.send("\x03")
+        self.assertEqual(len(self.requests), 2)
+
+
+class AgentReaderActions(subagents.Tree):
+    terminal = terminal.TerminalTests.terminal
+
+    def test_tap_quote_stays_in_the_current_agent(self):
+        self.scripts = [subagents.start(subagents.launch(name="Inspector"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which branch?"}), None]
+        with self.terminal("--no-session", "--approve", rows=40, columns=104) as tty:
+            tty.send("investigate\r")
+            tty.wait("Which branch?")
+            tty.send("/subagents\r")
+            tty.wait("Inspector")
+            tty.send("o")
+            tty.wait("Enter reply")
+            tty.send("draft\x1bnv")
+            tty.wait("SELECT")
+            tap(tty, "Enter quote", history=True, offset=6)
+            tty.wait("> ")
+            tty.send("kept")
+            tty.wait("kept")
+            self.assertEqual(len(self.children), 1)
+            self.assertFalse(any("Parent reply:" in subagents.content(child) for child in self.children))
+            tty.send("\r")
+            tty.wait("completed")
+            reply = subagents.content(self.children[-1])
+            self.assertIn("Parent reply: draft", reply)
+            self.assertIn("kept", reply)
+            tty.send("\x1b")
+            tty.wait("Agents")
+            tty.send("q")
+            tty.wait("Done ✓")

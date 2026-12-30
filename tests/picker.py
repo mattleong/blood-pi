@@ -144,6 +144,23 @@ class Selector(Harness):
             self.assertNotIn(b"Delete session?", tty.log)
         self.assertTrue(all(p.is_file() for p in paths))
 
+    def test_resume_slash_finds_a_session_by_name_and_preserves_path_separators(self):
+        self.add("Review", 60)
+        self.add("Audit", 40)
+        with self.terminal("--resume", *self.scope, columns=38, rows=24) as tty:
+            tty.wait("› Audit")
+            tty.send("/")
+            tty.wait("/ ▏ Search sessions")
+            tty.send("Review")
+            tty.wait("/ Review▏")
+            tty.wait("› Review")
+            tty.send("\x15")
+            tty.wait("› Audit")
+            tty.send("/opt/demo")
+            tty.wait("/ /opt/demo▏")
+            tty.send("\x1b")
+            tty.wait("No session selected")
+
     def test_resume_limits_workspace_names_to_the_shortest_unambiguous_suffix(self):
         self.add("Local", 140)
         self.add("Review", 60, cwd=self.dir / "first" / "shared" / "project")

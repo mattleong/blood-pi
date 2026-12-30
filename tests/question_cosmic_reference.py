@@ -302,7 +302,7 @@ class DialogReference(unittest.TestCase):
                         for word in ("Move", "Switch", "Note", "Hide", "Back", "Save", "Newline",
                                      "Editor", "Toggle", "Submit", "More", "Less"):
                             hint = hint.replace(" " + word, " " + word.lower())
-                        hint = hint.replace(" Choose", " select")
+                        hint = hint.replace(" Choose", " select").replace("b hide", "b later")
                         hint = hint.replace("Esc Cancel", "Esc back" if reference[-1].endswith("? Less") else "Esc cancel")
                         hints.append(hint)
                     # The native guide also shows the motion and hide keys
@@ -312,6 +312,6 @@ class DialogReference(unittest.TestCase):
                         self.assertEqual(len(hints), 1)
                         actions, closing = hints[0].split(" · Esc cancel")
                         primary = "j/k move · " + actions
-                        secondary = "b hide · Esc cancel" + closing
+                        secondary = "b later · Esc cancel request" + closing
                         hints = [primary, secondary] if width == 57 else [primary + " · " + secondary]
                     self.assertEqual(hints, row[start:])

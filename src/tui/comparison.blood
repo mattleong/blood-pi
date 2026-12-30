@@ -81,6 +81,18 @@ priv struct ComparisonTarget {
     action: str,
 }
 
+@derive(Copy, Eq)
+priv struct PanTrack {
+    x: u64, y: u64, cells: u64, vertical: bool,
+    grip: Span, limit: u64,
+}
+
+@derive(Copy)
+priv enum PanGrab {
+    Image { start: Mouse, area: PixelBox },
+    Track { bar: PanTrack, offset: u64 },
+}
+
 // Graphics support does not tell us whether the keyboard reports releases.
 @derive(Copy, Eq)
 priv enum SpaceAction { Unknown, Hold, Toggle }
@@ -99,6 +111,8 @@ pub struct Flipbook {
     priv x: u64 = 0,
     priv y: u64 = 0,
     priv targets: Vec<ComparisonTarget> = [],
+    priv tracks: Vec<PanTrack> = [],
+    priv grab: Option<PanGrab> = .None,
     priv viewport: PixelBox = .{ left: 0, top: 0, right: 0, bottom: 0 },
     priv slots: Vec<Option<u64>> = [.None, .None],
     pub gallery: Gallery = Gallery {},
@@ -115,6 +129,7 @@ priv fn Flipbook.select(mut f: Flipbook, gallery: Gallery, index: u64) needs { s
     f.index = index
     f.flush()
     f.page = .None
+    f.tracks.clear()
     f.error = ""
     f.zoom = 1
     f.x = 0
@@ -237,6 +252,7 @@ priv fn Flipbook.pan(mut f: Flipbook, key: str) {
         _ => return,
     }
     if zoom != f.zoom {
+        f.tracks.clear()
         f.zoom = zoom
         let dx = (w + zoom - 1) / zoom
         let dy = (h + zoom - 1) / zoom
@@ -245,12 +261,55 @@ priv fn Flipbook.pan(mut f: Flipbook, key: str) {
         f.x = std.num.min(w - dx, center_x - std.num.min(center_x, dx / 2))
         f.y = std.num.min(h - dy, center_y - std.num.min(center_y, dy / 2))
     }
+    f.grab = .None
     if comparison_area(f, page) != area { f.flush() }
+}
+
+// Measure against the original press so subpixel moves accumulate without
+// drift. Clamp terminal coordinates before multiplying by a pixel count.
+priv fn drag_origin(start: u64, point: u64, origin: u64, span: u64, pixels: u64, total: u64) -> u64 {
+    let distance = std.num.max(start, point) - std.num.min(start, point)
+    let delta = (std.num.min(distance, span * 8) * pixels + span / 2) / span
+    if point > start { origin - std.num.min(delta, origin) }
+    else { std.num.min(origin + delta, total - pixels) }
+}
+
+priv fn PanTrack.position(bar: PanTrack, event: Mouse) -> u64 {
+    let (point, first) = if bar.vertical { (event.y, bar.y) } else { (event.x, bar.x) }
+    point - std.num.min(first, point)
+}
+
+priv fn PanTrack.contains(bar: PanTrack, event: Mouse) -> bool {
+    if bar.vertical { event.x == bar.x && event.y >= bar.y && event.y < bar.y + bar.cells }
+    else { event.y == bar.y && event.x >= bar.x && event.x < bar.x + bar.cells }
+}
+
+priv fn Flipbook.drag(mut f: Flipbook, event: Mouse) {
+    let grab = f.grab ?? return
+    let .Some(page) = f.page else { return }
+    let old = comparison_area(f, page)
+    match grab {
+        .Image { start, area } => {
+            if event.x == start.x && event.y == start.y && f.pointer { return }
+            f.pointer = false
+            f.x = drag_origin(start.x, event.x, area.left, pixel_width(f.viewport), pixel_width(area), page.original.w.to_u64())
+            f.y = drag_origin(start.y, event.y, area.top, pixel_height(f.viewport), pixel_height(area), page.original.h.to_u64())
+        },
+        .Track { bar, offset } => {
+            let distance = bar.cells - (bar.grip.end - bar.grip.start)
+            let point = bar.position(event)
+            let at = std.num.min(point - std.num.min(point, offset), distance)
+            let origin = (at * bar.limit + distance / 2) / distance
+            if bar.vertical { f.y = origin } else { f.x = origin }
+        },
+    }
+    if comparison_area(f, page) != old { f.flush() }
 }
 
 pub fn Flipbook.release(mut f: Flipbook) {
     f.space = false
     f.pointer = false
+    f.grab = .None
 }
 
 priv fn show_after(f: Flipbook) -> bool { !f.single() && f.after != (f.space || f.pointer) }
@@ -260,10 +319,25 @@ priv fn show_after(f: Flipbook) -> bool { !f.single() && f.after != (f.space || 
 pub fn Flipbook.handle(mut f: Flipbook, input: Input, gallery: Gallery) -> bool needs { std.sys.Fs } {
     let key = input.name()
     if input is .Mouse(m) {
-        if m.button == .Release { f.pointer = false; return true }
+        if m.button == .Release { f.pointer = false; f.grab = .None; return true }
+        if m.button == .Drag { f.drag(m); return true }
         if m.button != .Left { return true }
+        f.grab = .None
+        f.pointer = false
         if m.y >= f.viewport.top && m.y < f.viewport.bottom && m.x >= f.viewport.left && m.x < f.viewport.right {
             f.pointer = !f.single()
+            if f.zoom > 1 && f.page is .Some(page) {
+                f.grab = .Some(.Image { start: m, area: comparison_area(f, page) })
+            }
+            return true
+        }
+        if f.tracks.find_index({ bar => bar.contains(m) }) is .Some(index) {
+            let bar = f.tracks[index]
+            let at = bar.position(m)
+            let inside = at >= bar.grip.start && at < bar.grip.end
+            let offset = if inside { at - bar.grip.start } else { (bar.grip.end - bar.grip.start) / 2 }
+            f.grab = .Some(.Track { bar, offset })
+            if !inside { f.drag(m) }
             return true
         }
         let i = f.targets.find_index { t => t.row == m.y && m.x >= t.left && m.x < t.right } ?? return true

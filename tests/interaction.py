@@ -15,15 +15,21 @@ from cli import Harness
 ATTACHMENTS_KEY = "Option+A" if sys.platform == "darwin" else "Alt+A"
 
 
-def row_of(tty, label, *, history=False):
-    """Find the last absolute screen row painted with a given label."""
+def label_cell(tty, label, *, history=False):
+    """Locate a painted label. Picker control rows use single-cell characters."""
     if not history:
         tty.wait(label)
     paints = re.findall(rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;\d+H|\x1b_G|$)", tty.log, re.S)
-    matches = [int(y) for y, row in paints if label.encode() in terminal.CONTROL.sub(b"", row)]
-    if not matches:
-        raise AssertionError(f"no painted row for {label}")
-    return matches[-1]
+    for y, row in reversed(paints):
+        before, match, _ = terminal.CONTROL.sub(b"", row).partition(label.encode())
+        if match:
+            return len(before.decode(errors="replace")) + 1, int(y)
+    raise AssertionError(f"no painted row for {label}")
+
+
+def row_of(tty, label, *, history=False):
+    """Find the last absolute screen row painted with a given label."""
+    return label_cell(tty, label, history=history)[1]
 
 
 def click(x, y, button=0):
@@ -699,6 +705,62 @@ class Interaction(Harness):
             tty.send("?q")
             tty.wait_editor(rows=24)
 
+    def test_menu_footer_taps_follow_the_section_and_restore_the_settings_filter(self):
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
+                tty.send("/settings\r")
+                tty.wait("› Auto-compact")
+                x, y = label_cell(tty, "? more")
+                toggle = label_cell(tty, "Enter turn")
+                section = label_cell(tty, "Tab section")
+                # Hover, secondary button, spacer and a double tap on the
+                # immediate toggle label must all leave the picker unchanged.
+                tty.send(hover(x, y) + click(x, y, 2) + click(x - 1, y) + click(*toggle) * 2 + click(*section))
+                tty.wait("Choose section")
+                tty.send(click(*label_cell(tty, "Esc back")))
+                tty.wait("› Auto-compact")
+                tty.send(click(*label_cell(tty, "? more")))
+                tty.wait("gg/G first/last")
+                tty.send(click(*label_cell(tty, "Esc back")))
+                tty.wait("? more")
+                tty.send("/image\x1b[B")
+                tty.wait("› Image width")
+                tty.send("\x1bn")
+                tty.wait("/ image · i edit")
+                tty.send("/theme")
+                tty.wait("/ theme▏")
+                tty.send(click(*label_cell(tty, "Esc restore")))
+                tty.wait("/ image · i edit")
+                tty.wait("› Image width")
+                tty.send(click(*label_cell(tty, "Esc close")))
+                tty.wait_editor(rows)
+                self.assertNotIn("compaction", json.loads((self.agent / "settings.json").read_text()))
+        self.assertFalse(self.requests)
+
+    def test_menu_footer_taps_preserve_the_nested_palette_and_draft_caret(self):
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
+                tty.send("kept drft\x1b[D\x1b[D\x12")
+                tty.wait("Quick access")
+                tty.send(click(*label_cell(tty, "Enter select")) + click(*label_cell(tty, "? more")))
+                tty.send(click(*label_cell(tty, "? less")))
+                tty.wait("? more")
+                # The section control can share a divider on the phone.
+                tty.send(click(*label_cell(tty, "Tab section", history=True)))
+                tty.wait("› /new")
+                tty.send("hotkeys\r")
+                tty.wait("Keyboard Shortcuts")
+                tty.send(click(*label_cell(tty, "Esc palette")))
+                tty.wait("Command palette")
+                tty.wait("/ hotkeys")
+                tty.send(click(*label_cell(tty, "Esc close")))
+                tty.wait("kept drft")
+                tty.send("a")
+                tty.wait("kept draft")
+                tty.send("\x03")
+                tty.wait_editor(rows)
+        self.assertFalse(self.requests)
+
     def test_clicking_the_shared_filter_preserves_modes_draft_and_caret(self):
         for columns, rows in ((38, 24), (104, 28)):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
@@ -707,10 +769,10 @@ class Interaction(Harness):
                 tty.send("j")
                 tty.wait("› Subagent profiles")
                 tty.send(click(5, query))
-                tty.wait("Type to search settings")
+                tty.wait("/ ▏ Search settings")
                 tty.send("ijk/l")
                 tty.wait("/ ijk/l")
-                tty.wait("Esc list")
+                tty.wait("Esc browse")
                 tty.send("\x1b[27u")
                 tty.wait("› Subagent profiles")
                 tty.send("k")
@@ -843,13 +905,13 @@ class Interaction(Harness):
                 tty.wait("Esc back")
                 self.assertEqual(row_of(tty, "› Auto-compact", history=True), first)
                 tty.send("?/")
-                self.assertEqual(row_of(tty, "Type to search settings"), query)
+                self.assertEqual(row_of(tty, "/ ▏ Search settings"), query)
                 tty.send("image")
                 filtered = row_of(tty, "/ image")
                 self.assertGreaterEqual(filtered, query)
                 first_match = row_of(tty, "› Image protocol")
                 self.assertEqual(first_match, filtered + 2)
-                tty.wait("Esc list")
+                tty.wait("Esc browse")
                 tty.send(hover(5, first_match + 1))
                 tty.wait("› Image width")
                 tty.send(" prot")

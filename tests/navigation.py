@@ -372,11 +372,11 @@ class NormalNavigation(Harness):
                     tty.send("running\r")
                     tty.until(self.request_started.is_set, "model request")
                     tty.send("pending draft\x1bn?")
-                    tty.wait("Esc back")
+                    tty.wait("Esc close")
                     # A resize repaints the working row as well as the guide.
                     # Esc closes help, but a custom interrupt takes priority.
                     tty.resize(92, 28)
-                    tty.wait("Esc back")
+                    tty.wait("Esc close")
                     if chord == "escape":
                         self.assertNotIn(b"Esc interrupt", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                     else:
@@ -463,7 +463,8 @@ class NormalNavigation(Harness):
             tty.wait("Ctrl+R actions")
             tty.send("?")
             tty.wait("? less")
-            for hint in ("Move   h/l prompts", "/ find", "gg/G ends", "Text   v select/quote", "s jump",
+            tty.wait("Esc close")
+            for hint in ("Move   h/l prompts", "/ find", "gg/G ends", "Text   v select", "s jump",
                          "Tools  J/K focus", "Enter toggle", "Open   Ctrl+R actions"):
                 tty.wait(hint)
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))

@@ -50,6 +50,34 @@ priv enum SuggestionKind { None, Actions, Paths }
 @derive(Copy, Eq)
 pub enum MenuGroups { None, Headings, Space }
 
+/// A displayed control can only navigate the menu. Confirm, mutation
+/// and discard actions have no pointer operation.
+@derive(Copy, Eq)
+pub enum MenuTap { None, More, Less, Back, Restore, Section, Scope }
+
+pub struct MenuBar {
+    priv labels: Vec<str> = [],
+    priv taps: Vec<MenuTap> = [],
+}
+
+pub fn MenuBar.new() -> MenuBar { MenuBar {} }
+
+pub fn MenuBar.add(mut bar: MenuBar, move label: str, tap: MenuTap = .None) {
+    if label.is_empty() { return }
+    bar.labels.push(move label)
+    bar.taps.push(tap)
+}
+
+pub fn MenuBar.extend(mut bar: MenuBar, move group: MenuBar) {
+    bar.labels.append_move(move group.labels)
+    bar.taps.append_move(move group.taps)
+}
+
+pub fn MenuBar.text(bar: MenuBar) -> str { std.text.join(bar.labels, " · ") }
+
+@derive(Copy)
+priv struct MenuTarget { row: u64, left: u64, end: u64, tap: MenuTap }
+
 @derive(Copy)
 priv struct QueryField {
     row: u64,
@@ -86,9 +114,11 @@ pub struct Menu {
     priv click: u64 = 0,
     pub title: str = "",
     pub hint: str = "",
-    pub primary_hint: str = "",
+    pub controls: Vec<MenuBar> = [],
+    pub primary_hint: MenuBar = MenuBar {},
+    priv targets: Vec<MenuTarget> = [],
     /// The section shortcut and the remaining controls, resolved together.
-    pub section_bar: Option<(str, str)> = .None,
+    pub section_bar: Option<(str, MenuBar)> = .None,
     /// Context that applies to every field, independent of its own help.
     pub note: str = "",
     pub instructions: Vec<(str, str)> = [],
@@ -101,6 +131,8 @@ pub struct Menu {
     /// A trust decision must be made after opening its own prompt.
     pub fresh_confirm: bool = false,
     pub vi: bool = false,
+    /// A temporary filter in a Vim list, or an explicit leading slash
+    /// in a picker that already accepts type-ahead.
     pub search_active: bool = false,
     pub settings: bool = false,
     pub palette: bool = false,
@@ -161,6 +193,8 @@ pub fn Menu.options(move choices: Vec<Choice>, title: str, current: str = "") ->
 
 pub fn Menu.filter(mut menu: Menu, pattern: str) {
     menu.click = 0
+    if !menu.vi && pattern.is_empty() { menu.search_active = false }
+    menu.targets.clear()
     let previous = menu.selected
     menu.selected = 0
     menu.visible = if menu.session_order is .Some(order) { filter_sessions(menu.sessions, pattern, order) }
@@ -179,14 +213,18 @@ pub fn Menu.restore(mut menu: Menu, query: str, key: str) {
 
 /// A catalog refresh or sort change may replace every row. Preserve the
 /// search editor (including its caret and undo history) and navigation mode.
-pub struct MenuFocus { priv query: Editor, priv normal: bool, priv more: bool }
+pub struct MenuFocus { priv query: Editor, priv normal: bool, priv more: bool, priv search_active: bool }
 
 pub fn Menu.take_focus(mut menu: Menu) -> MenuFocus {
-    MenuFocus { query: std.mem.replace(mut menu.query, Editor.new()), normal: menu.normal, more: menu.more }
+    MenuFocus { query: std.mem.replace(mut menu.query, Editor.new()), normal: menu.normal, more: menu.more,
+        search_active: menu.search_active }
 }
 
 pub fn Menu.resume(mut menu: Menu, move focus: MenuFocus) {
-    if menu.query.text == focus.query.text { menu.query = move focus.query }
+    if menu.query.text == focus.query.text {
+        menu.query = move focus.query
+        menu.search_active = focus.search_active
+    }
     menu.normal = focus.normal
     menu.more = focus.more
 }
@@ -208,7 +246,16 @@ pub fn Menu.step(mut menu: Menu, delta: i64) {
 /// A temporary search starts from the current list, which may itself be
 /// filtered. Escape restores its editor and cursor as well as its selection.
 pub fn Menu.filter_return(menu: Menu) -> str {
-    if menu.origin is .Some(previous) && !previous.query.text.is_empty() { "restore" } else { "list" }
+    if menu.origin is .Some(previous) && !previous.query.text.is_empty() { "restore" } else { "browse" }
+}
+
+priv fn Menu.leave_search(mut menu: Menu) {
+    menu.search_active = false
+    let previous = std.mem.take(mut menu.origin) ?? FilterOrigin { query: Editor.new(), selected: 0 }
+    menu.query = move previous.query
+    let pattern = menu.query.text.clone()
+    menu.filter(pattern)
+    menu.selected = std.num.min(previous.selected, std.num.max(1, menu.visible.len()) - 1)
 }
 
 /// A search accelerator must not take over the user's selection, section
@@ -218,6 +265,15 @@ pub fn Menu.search_available(menu: Menu, keys: Bindings, key: str) -> bool {
     menu.searchable && keys.action("tui.select", key).is_empty() &&
         !keys.matches("app.menu.help", key) && !(section && keys.matches("tui.input.tab", key)) &&
         !menu.shortcuts.any({ pair => keys.matches(pair.0, key) })
+}
+
+/// Once the text editor owns the keyboard its bindings also take
+/// precedence. Use this same test to decide whether to show the slash.
+pub fn Menu.slash_search(menu: Menu, keys: Bindings) -> bool {
+    menu.suggestions == .None && menu.search_available(keys, "/") &&
+        !((menu.palette || menu.key_guide) && keys.matches("app.palette", "/")) &&
+        !keys.matches("app.navigation", "/") && keys.action("tui.editor", "/").is_empty() &&
+        !keys.matches("tui.input.newLine", "/")
 }
 
 priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
@@ -230,7 +286,16 @@ priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
     menu.prefix = false
     menu.normal = false
     menu.more = false
-    menu.search_active = true
+    menu.search_active = menu.vi || fresh && menu.query.text.is_empty()
+}
+
+/// In Resume, /name searches names just like typing name. A second
+/// separator in that same term makes /folder/file an absolute path.
+/// Preserve quoted phrases, regular expressions and pasted text.
+priv fn Menu.session_path(menu: Menu) -> bool {
+    let text = menu.query.text
+    menu.session_order.is_some() && menu.search_active && !text.is_empty() && menu.query.at == text.len() &&
+        !text.contains("/") && !text.contains(" ") && !text.contains("\"") && !text.starts_with("re:")
 }
 
 pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -> Decision needs { pi.tui.Dictionary } {
@@ -271,12 +336,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         return .Pending
     }
     if menu.vi && menu.search_active && action == "cancel" {
-        menu.search_active = false
-        let previous = std.mem.take(mut menu.origin) ?? FilterOrigin { query: Editor.new(), selected: 0 }
-        menu.query = move previous.query
-        let pattern = menu.query.text.clone()
-        menu.filter(pattern)
-        menu.selected = std.num.min(previous.selected, std.num.max(1, menu.visible.len()) - 1)
+        menu.leave_search()
         return .Pending
     }
     if menu.browsing() {
@@ -333,13 +393,10 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         menu.section_step(!tab)
         return .Pending
     }
-    // Fuzzy lists accept / as the same accelerator as their Vim counterparts.
-    // Already-open Vim searches, paths, the tree and pasted text are literal.
-    if name == "/" && !menu.vi && !menu.browsing() && menu.query.text.is_empty() &&
-        menu.session_order.is_none() && !menu.tree && menu.suggestions == .None &&
-        menu.search_available(keys, name) && keys.action("tui.editor", name).is_empty() &&
-        !keys.matches("tui.input.newLine", name) {
-        menu.more = false
+    // A leading slash focuses an empty field once. A second slash is
+    // literal, as are slashes inserted into an existing query.
+    if name == "/" && !menu.browsing() && !menu.search_active && menu.query.text.is_empty() && menu.slash_search(keys) {
+        menu.edit_query(true)
         return .Pending
     }
     if name == "eof" || action == "cancel" { return .Cancel }
@@ -374,8 +431,10 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
                 menu.edit_query()
             }
             let before = menu.query.text.clone()
+            let path = name == "/" && menu.session_path() && menu.slash_search(keys)
+            if path { menu.query.replace(0, before.len(), "/$before/") }
             if escaped { menu.query.replace(menu.query.at - 1, menu.query.at, "?") }
-            if escaped || menu.query.handle(input, keys, columns) {
+            if path || escaped || menu.query.handle(input, keys, columns) {
                 if menu.query.text == before { return .Pending }
                 menu.more = false
                 let pattern = menu.query.text.clone()
@@ -413,6 +472,7 @@ pub enum SectionHint { Separate, Shared }
 pub fn Menu.list(mut menu: Menu, theme: Theme, width: u64, count: u64, mut rows: Vec<str>, counter: bool = true,
                  hint: SectionHint = .Separate) {
     menu.query_field = .None
+    menu.targets.clear()
     menu.list_top = rows.len()
     menu.list_end = width + 2
     menu.headers.clear()
@@ -557,7 +617,43 @@ pub fn Menu.query_at(menu: Menu, y: u64, x: u64) -> bool {
     menu.searchable && field.row == y && x >= field.left && x < field.left + field.length
 }
 
+/// Dispatch the declared navigation operation, never a simulated keypress.
+/// A keymap can assign the same key to unrelated commands.
+priv fn Menu.navigate(mut menu: Menu, tap: MenuTap) -> Decision {
+    menu.click = 0
+    menu.prefix = false
+    menu.targets.clear()
+    if !menu.searchable || menu.fresh_confirm { return .Pending }
+    match tap {
+        .More => menu.more = true,
+        .Less => menu.more = false,
+        .Restore if menu.vi && menu.search_active => menu.leave_search(),
+        .Back if !menu.more => return .Cancel,
+        .Section | .Scope => {
+            for (binding, op) in menu.shortcuts {
+                if binding != "tui.input.tab" { continue }
+                if tap == .Section && op == .Sections || tap == .Scope && op == .Projects {
+                    let key = if menu.current() is .Some(choice) { choice.key.clone() } else { "" }
+                    return .Run { op, key, query: menu.query.text.clone() }
+                }
+                return .Pending
+            }
+            if tap == .Scope && menu.tabs { return .Shortcut("tab") }
+            if tap == .Section && menu.groups == .Headings && menu.query.text.is_empty() && menu.selected < menu.visible.len() {
+                menu.section_step(false)
+            }
+        },
+        _ => {},
+    }
+    .Pending
+}
+
 pub fn Menu.point(mut menu: Menu, y: u64, now: u64, x: u64 = 0) -> Decision {
+    // Footers use the whole window, even when a side pane limits the list.
+    if menu.targets.find_index({ t => t.row == y && t.left <= x && x < t.end }) is .Some(i) {
+        let tap = menu.targets[i].tap
+        return menu.navigate(tap)
+    }
     if x >= menu.list_end { menu.click = 0; return .Pending }
     let previous = std.mem.take(mut menu.click)
     if !menu.browsing() && menu.query_field is .Some(field) && field.row == y && field.clear_width > 0 {
@@ -734,11 +830,15 @@ test "menu search accepts slash commands without taking literal paths or pasted 
             menu.model_picker = kind == "models"
             menu.more = true
             assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.query.text.is_empty() && !menu.more
+            assert menu.search_active && !menu.browsing()
             assert menu.handle(.Text("model"), keys, 38) is .Pending && menu.visible == [0]
             assert menu.handle(.Key("home"), keys, 38) is .Pending && menu.query.at == 0
             assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.query.text == "/model" && menu.query.at == 1
             menu.restore("", "")
             assert menu.handle(.Paste("/model"), keys, 38) is .Pending && menu.query.text == "/model"
+            menu.restore("", "")
+            for part in ["/", "/", "model"] { assert menu.handle(.Text(part.clone()), keys, 38) is .Pending }
+            assert menu.query.text == "/model" && menu.visible == [0]
         }
         let resume = Menu.new([Choice.item("one", "One"), Choice.item("two", "Two")])
         resume.session_order = .Some(.Threaded)
@@ -746,10 +846,46 @@ test "menu search accepts slash commands without taking literal paths or pasted 
             .{ id: "one", cwd: "/projects/demo", name: "one", messages: "", modified: 1 },
             .{ id: "two", cwd: "/other", name: "two", messages: "", modified: 2 },
         ]
-        for part in ["/", "projects", "/", "demo"] {
+        assert resume.handle(.Text("/"), keys, 38) is .Pending && resume.query.text.is_empty()
+        assert resume.handle(.Text("two"), keys, 38) is .Pending && resume.visible == [1]
+        assert resume.handle(.Key("ctrl+u"), keys, 38) is .Pending && !resume.search_active
+        assert resume.handle(.Text("/"), keys, 38) is .Pending
+        assert resume.handle(.Text("projects"), keys, 38) is .Pending
+        let focus = resume.take_focus()
+        resume.restore("projects", "")
+        resume.resume(move focus)
+        assert resume.handle(.Text("/"), keys, 38) is .Pending
+        assert resume.handle(.Text("demo"), keys, 38) is .Pending
+        assert resume.query.text == "/projects/demo" && resume.visible == [0]
+        resume.restore("", "")
+        for part in ["/", "re:^", "/", "other"] {
             assert resume.handle(.Text(part.clone()), keys, 38) is .Pending
         }
-        assert resume.query.text == "/projects/demo" && resume.visible == [0]
+        assert resume.query.text == "re:^/other" && resume.visible == [1]
+        resume.restore("", "")
+        assert resume.handle(.Paste("/projects/demo"), keys, 38) is .Pending && resume.visible == [0]
+        assert resume.query.text == "/projects/demo"
+    }
+}
+
+test "slash focus respects remaps and leaves literal commands and punctuation searchable" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let menu = Menu.new([Choice.item("a", "/test"), Choice.item("b", "Other")])
+        menu.palette = true
+        let select = Bindings.load(std.json.Value.parse(r#"{"tui.select.down":"/"}"#)?)
+        assert !menu.slash_search(select)
+        assert menu.handle(.Text("/"), select, 38) is .Pending && menu.selected == 1 && !menu.search_active
+        let edit = Bindings.load(std.json.Value.parse(r#"{"tui.editor.cursorLeft":"/"}"#)?)
+        assert !menu.slash_search(edit)
+        assert menu.handle(.Text("/"), edit, 38) is .Pending && !menu.search_active
+        menu.palette = false
+        menu.tree = true
+        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.search_active
+        assert menu.handle(.Text("/"), keys, 38) is .Run { op: .Search, query: "/", .. }
+        assert menu.handle(.Text("test"), keys, 38) is .Run { op: .Search, query: "/test", .. }
+        assert menu.handle(.Paste("?"), keys, 38) is .Run { op: .Search, query: "/test?", .. }
+        assert menu.handle(.Text("?"), keys, 38) is .Pending && menu.more
     }
 }
 
@@ -809,7 +945,7 @@ test "menu search restores a filtered list and original cursor after editing or 
         assert menu.current() is .Some(restored) && restored.key == "b"
         menu.restore("missing", "")
         assert menu.visible.is_empty()
-        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.filter_return() == "list"
+        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.filter_return() == "browse"
         assert menu.handle(.Text("a"), keys, 38) is .Pending
         assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.query.text.is_empty()
         assert menu.visible.len() == 3 && menu.selected == 0 && menu.browsing()

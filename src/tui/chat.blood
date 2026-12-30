@@ -23,6 +23,7 @@ priv struct Bubble {
 
 pub struct Chat {
     pub recovery: Recovery = Recovery {},
+    priv pinned_tool: Option<PinnedTool> = .None,
     priv items: Vec<Bubble> = [],
     priv tools: Map<str, u64> = Map.new(),
     priv docked: Option<u64> = .None,
@@ -42,6 +43,9 @@ pub struct Chat {
     pub expand_key: str = "ctrl+o",
     pub interrupt_key: str = "escape",
     priv offsets: Vec<u64> = [],
+    /// One bit of layout state per item. A clipped heading can gain a
+    /// disclosure when resizing, so keep it with the offsets, not the call.
+    priv disclosures: Vec<bool> = [],
     priv wraps: Vec<ProseLine> = [],
     priv columns: u64 = 0,
     pub rows: Vec<str> = [],
@@ -84,6 +88,7 @@ pub fn Chat.invalidate(mut chat: Chat, from: u64 = 0) {
     }
     chat.rows.truncate(first)
     chat.offsets.truncate(start)
+    chat.disclosures.truncate(start)
 }
 
 /// An async admission has already returned, and a later turn can reuse
@@ -245,6 +250,7 @@ pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
         .Assistant(a) => {
             let notices: Vec<Bubble> = []
             if chat.streaming is .Some(start) {
+                forget_tools_from(mut chat, start)
                 chat.reply_boundary(start)
                 chat.invalidate(start)
                 // Only the model's provisional bubbles are being replaced.
@@ -364,6 +370,7 @@ pub fn Chat.event(mut chat: Chat, event: pi.Event, now: u64 = 0) {
             .ToolcallEnd { content_index, tool_call } => {
                 if chat.provisional.remove(content_index) is .Some(i) && i < chat.items.len() &&
                     tool_call is .ToolCall { name, arguments, .. } {
+                    forget_tools_from(mut chat, i, i + 1)
                     chat.invalidate(i)
                     chat.items[i].card = .Some(tool_card(name, arguments, chat.policy, chat.peers))
                 }
@@ -479,6 +486,7 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
     let open = false
     for i in chat.offsets.len()..chat.items.len() {
         chat.offsets.push(chat.rows.len())
+        chat.disclosures.push(false)
         let item = chat.items[i]
         if item.issue is .Some(index) {
             chat.recovery.issues[index].owner = i
@@ -494,7 +502,10 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
         if i >= group_end && chat.group_tools && !item.group.is_empty() {
             group_end = chat.group_end(i)
             open = item.toggle ?? chat.expanded
-            if chat.grouped(i, group_end) { chat.group_header(i, group_end, open, theme, columns) }
+            if chat.grouped(i, group_end) {
+                chat.group_header(i, group_end, open, theme, columns)
+                chat.disclosures[i] = true
+            }
             else { group_end = 0 }
         }
         if i < group_end && !open { continue }
@@ -522,10 +533,12 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
             }
             if compact && !expanded { images = false }
             if chat.syntax.is_none() { chat.syntax = .Some(code_theme(theme, policy.settings.shiki_theme)) }
-            match chat.syntax {
+            let (rows, disclosure) = match chat.syntax {
                 .Some(syntax) => render_preview(policy, boxed.view(), card, item, syntax, available, expanded, chat.gallery, i >= group_end, chat.expand_key, docked, margin),
                 .None => render_preview(policy, boxed.view(), card, item, theme, available, expanded, chat.gallery, i >= group_end, chat.expand_key, docked, margin),
             }
+            if disclosure { chat.disclosures[i] = true }
+            rows
         } else { render(item, theme, available, expanded, chat.gallery, chat.format,
                         chat.streaming is .Some(start) && i >= start, chat.expand_key, mut wraps) }
         // Keep adjacent operations together, including expanded tool groups.
@@ -581,6 +594,7 @@ test "incremental assistant content is replaced once at message end" {
 /// MessageEnd replaces this preview using the same path as live streaming.
 pub fn Chat.preview(mut chat: Chat, text: str) {
     if chat.streaming is .Some(i) {
+        forget_tools_from(mut chat, i)
         chat.reply_boundary(i)
         chat.invalidate(i)
         chat.items.truncate(i)

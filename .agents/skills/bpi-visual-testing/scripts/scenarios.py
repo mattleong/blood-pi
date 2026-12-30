@@ -5,7 +5,7 @@ import shutil
 import struct
 import time
 
-from interaction import drop, hover
+from interaction import click, drop, hover
 from picker import Selector
 from questionnaires import question, request
 from subagents import Tree, launch, start, tools
@@ -18,6 +18,15 @@ SCENARIOS = (
 PROMPT = "Check the session refresh logic."
 DRAFT = "Add a test for a timeout."
 ANSWER = "Refresh retries **twice** on server errors. A 401 ends the session immediately."
+
+
+def tap_hint(t, label):
+    """Press the label as painted. Only use on single-cell shortcut rows."""
+    for y, text in enumerate(t.wait(label).splitlines(), 1):
+        if label in text:
+            t.send(click(text.index(label) + 2, y))
+            return
+    raise AssertionError(f"missing visible shortcut {label}")
 
 
 def serve(h, scenario, peer, req):
@@ -257,6 +266,13 @@ def attachments(t, h):
         original.seek(16)
         width, height = struct.unpack(">II", original.read(8))
     t.snap("pan", f"x {(width + 1) // 10}  y {(height + 1) // 10}", pictures=1)
+    if t.cols >= 38 and t.rows >= 20:
+        # Grab the raster itself and pull it up and right to its lower-left corner.
+        x0, y0, x1 = t.cols // 3, t.rows - 4, 2 * t.cols // 3
+        t.update_picture(f"\x1b[<0;{x0};{y0}M\x1b[<32;{x1};3M\x1b[<0;{x1};3m")
+        t.snap("drag", "Lower left", pictures=1)
+        tap_hint(t, "0 fit")
+        t.wait("Fit")
     t.key("escape")
     t.wait("z zoom")
     t.wait("▼")
@@ -586,6 +602,11 @@ def run_scenario(t, h):
         t.wait("Which failures")
         t.key("down")
         t.snap("question", "› 2. Network errors only")
+        if t.cols >= 38 and t.rows >= 20:
+            tap_hint(t, "? more")
+            t.snap("descriptions", "? less")
+            tap_hint(t, "? less")
+            t.wait("? more")
         t.send("1")
         t.wait("Done")
         return
@@ -622,9 +643,15 @@ def run_scenario(t, h):
     t.snap("expanded", "read session.ts")
     t.key("escape")
     t.snap("browse", "NORMAL")
-    t.send("v")
+    if t.cols >= 38 and t.rows >= 20:
+        tap_hint(t, "v select")
+    else:
+        t.send("v")
     t.snap("selection", "Enter quote")
-    t.send("i")
+    if t.cols >= 38 and t.rows >= 20:
+        tap_hint(t, "i edit")
+    else:
+        t.send("i")
     t.wait("Enter quote", absent=True)
     t.wait("timeout.")
     t.send(hover(4, t.row("read session.ts")))

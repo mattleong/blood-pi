@@ -75,6 +75,83 @@ pub fn Chat.toggle_all(mut chat: Chat) {
     chat.invalidate()
 }
 
+/// A menu belongs to one transcript. Its target is an item range, never
+/// a screen row or a provider call ID (both can be reused during a turn).
+@derive(Copy)
+priv struct PinnedTool { start: u64, end: u64, open: bool }
+
+/// Appending a reply or rewrapping a card preserves identity. Replacing
+/// provisional bubbles can put a different operation in the same slot.
+priv fn forget_tools_from(mut chat: Chat, first: u64, end: u64 = std.u64.MAX) {
+    if chat.pinned_tool is .Some(t) && t.start < end && t.end > first { chat.pinned_tool = .None }
+}
+
+priv fn Chat.tool_label(chat: Chat, start: u64, end: u64) -> str {
+    let count = end - start
+    let item = chat.items[start]
+    if chat.grouped(start, end) {
+        match item.group {
+            "inspection" => {
+                for i in start..end {
+                    let .Some(card) = chat.items[i].card else { return "$count inspections" }
+                    if !(card.native is .Some(box) && box.view().renderer == .Read) { return "$count inspections" }
+                }
+                return "$count reads"
+            },
+            "completed" => return "completed work",
+            "changes" => return "$count file changes",
+            "program" => return "$count CodeMode runs",
+            _ => return "$count MCP results",
+        }
+    }
+    let card = item.card ?? return "tool details"
+    let box = card.native ?? return "tool details"
+    let entry = box.view()
+    match entry.renderer {
+        .Program => "CodeMode run", .Bash => "shell output", .Agent => "agent details",
+        .Task => "task details", .Question => "question", .Session => "session details",
+        .Mcp | .Resources | .Templates | .Resource => "MCP details",
+        _ => pi.previews.tool_title(entry.name),
+    }
+}
+
+pub fn Chat.pin_tool(mut chat: Chat, index: Option<u64>) -> Option<Choice> {
+    chat.pinned_tool = .None
+    let i = index ?? return .None
+    if !chat.disclosed(i) { return .None }
+    let (start, end) = chat.tool_span(i)
+    let row = chat.tool_row(start) ?? return .None
+    let open = chat.items[start].toggle ?? chat.expanded
+    let verb = if open { "Collapse" } else { "Expand" }
+    let label = chat.tool_label(start, end)
+    // Reuse the rendered, redacted heading. Do not inspect hidden output
+    // or raw arguments to construct a menu description or search term.
+    let detail = plain(chat.rows[row]).trim()
+    let marker = tool_marker(open)
+    if detail.starts_with(marker) { detail = detail[marker.len()..].trim() }
+    if detail.ends_with(marker) { detail = detail[..detail.len() - marker.len()].trim() }
+    chat.pinned_tool = .Some(PinnedTool { start, end, open })
+    .Some(Choice {
+        key: "tool", title: "$verb $label", detail,
+        tags: "inspect visible group tool output details",
+    })
+}
+
+/// The menu itself can shrink the viewport. Reveal the original heading
+/// on return, even if a newer result is now closer to the bottom.
+pub fn Viewport.toggle_pinned(mut v: Viewport, mut chat: Chat) -> bool {
+    let target = std.mem.take(mut chat.pinned_tool) ?? return false
+    if target.end > chat.items.len() || !chat.disclosed(target.start) { return false }
+    let (start, end) = chat.tool_span(target.start)
+    if start != target.start || end != target.end || (chat.items[start].toggle ?? chat.expanded) != target.open { return false }
+    let row = chat.tool_row(start) ?? return false
+    if chat.item_at(row) != .Some(start) || !chat.toggle_at(row) { return false }
+    let line = v.header.len() + row
+    v.follow = false
+    if line < v.top || line - v.top > v.height / 2 { v.top = line - std.num.min(line, v.height / 3) }
+    true
+}
+
 priv fn clicked_row(v: Viewport, event: Mouse) -> Option<u64> {
     if event.button != .Release || !v.selection.dragging || v.selection.selected.is_some() ||
         event.y >= v.height || v.selection.unit != .Character { return .None }

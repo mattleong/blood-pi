@@ -14,7 +14,15 @@ pub struct ViewHeader {
     pub switchable: bool = false,
 }
 
+/// Only navigation is tappable. Submitting or clearing a draft stays explicit.
+@derive(Copy, Eq)
+pub enum ChatControl { None, List, Menu, Normal, Previous, Next, Back }
+
+@derive(Copy)
+pub struct ChatTarget { row: u64, left: u64, right: u64, action: ChatControl }
+
 pub struct Viewer {
+    pub targets: Vec<ChatTarget> = [],
     pub destination: Option<Address> = .None,
     pub confirming: Option<Address> = .None,
     pub quick: bool = false,
@@ -123,30 +131,64 @@ pub fn Viewer.quick_title(view: Viewer) -> str {
 
 pub fn switch_chord() -> str { if std.os.macos() { "Option+↑↓" } else { "Alt+↑↓" } }
 
-priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64, header: ViewHeader) -> str {
+pub fn Viewer.control_at(view: Viewer, x: u64, y: u64) -> ChatControl {
+    if view.actions.is_some() || view.browse.active || view.viewport.searching() || view.viewport.visual() { return .None }
+    for target in view.targets {
+        if y == target.row && x >= target.left && x < target.right { return target.action }
+    }
+    .None
+}
+
+priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64,
+                     header: ViewHeader, mut targets: Vec<ChatTarget>) -> str {
     let card = view.card
     let sender = if card.resumable { "resume" } else if card.question.is_empty() { "send" } else { "reply" }
-    let hints: Vec<str> = [keys.hint("tui.input.submit", sender)]
+    let hints: Vec<(str, ChatControl)> = [(keys.hint("tui.input.submit", sender), .None)]
     if view.quick {
         let back = if view.editor.text.is_empty() { "back" } else if width < 42 { "save" } else { "keep draft" }
-        hints.push(keys.hint("tui.select.cancel", back))
-        if !view.editor.text.is_empty() { hints.push("Ctrl+C clear") }
+        hints.push((keys.hint("tui.select.cancel", back), .Back))
+        if !view.editor.text.is_empty() { hints.push(("Ctrl+C clear", .None)) }
     } else if !header.title.is_empty() {
         let terse = width < 44 && !view.chat.rows.is_empty()
         if !header.list.is_empty() {
-            hints.push(keys.hint("tui.input.tab", if terse && header.list == "show list" { "list" } else { header.list }))
+            let list = if terse && header.list == "show list" { "list" } else { header.list }
+            hints.push((keys.hint("tui.input.tab", list), .List))
         }
-        if !view.chat.rows.is_empty() { hints.push(keys.hint("app.palette", if terse { "menu" } else { "actions" })) }
-        if header.switchable { hints.push("${switch_chord()} switch") }
-        if !header.switchable || !header.compact { hints.push(keys.hint("app.navigation", "normal")) }
+        if !view.chat.rows.is_empty() { hints.push((keys.hint("app.palette", if terse { "menu" } else { "actions" }), .Menu)) }
+        if header.switchable { hints.push(("${switch_chord()} switch", .Next)) }
+        if !header.switchable || !header.compact { hints.push((keys.hint("app.navigation", "Normal"), .Normal)) }
     } else {
-        hints.push(keys.hint("tui.select.cancel", if view.external { "hide" } else { "back" }))
-        if !view.editor.text.is_empty() { hints.push("Ctrl+C clear") }
-        else if card.state.receives() { hints.push("Ctrl+C interrupt") }
-        if view.external && view.editor.text.is_empty() { hints.push(if view.writer || card.state.finished() { "Ctrl+D close" } else { "Ctrl+D stop" }) }
-        if hints.len() < 4 { hints.push(keys.hint("app.tools.expand", "tools")) }
+        hints.push((keys.hint("tui.select.cancel", if view.external { "hide" } else { "back" }), .None))
+        if !view.editor.text.is_empty() { hints.push(("Ctrl+C clear", .None)) }
+        else if card.state.receives() { hints.push(("Ctrl+C interrupt", .None)) }
+        if view.external && view.editor.text.is_empty() {
+            hints.push((if view.writer || card.state.finished() { "Ctrl+D close" } else { "Ctrl+D stop" }, .None))
+        }
+        if hints.len() < 4 { hints.push((keys.hint("app.tools.expand", "tools"), .None)) }
     }
-    theme.shortcuts(std.text.join([s.clone() for s in hints if !s.is_empty()], " · "), width)
+    // Record only painted cells, including the leading inset. A long remap
+    // may remove one hint while a later, shorter hint still fits.
+    let row = view.browse.labels.hint_row
+    let used: u64 = 0
+    let text = ""
+    for (hint, action) in move hints {
+        let space: u64 = if used > 0 { 3 } else { 0 }
+        let end = used + space + pi.tui.width(hint)
+        if hint.is_empty() || end > width { continue }
+        if space > 0 { text.push(" · ") }
+        if action != .None {
+            let left = used + space + 1
+            if action == .Next {
+                let down = left + pi.tui.width(switch_chord()) - 1
+                targets.push(.{ row, left, right: down, action: .Previous })
+                left = down
+            }
+            targets.push(.{ row, left, right: end + 1, action })
+        }
+        text.push(hint)
+        used = end
+    }
+    theme.shortcuts(text, width)
 }
 
 /// Keep the actual tool policy next to Send, including quick notes and
@@ -313,12 +355,15 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     cursor.y += view.editor_top
     rows.append_move(move prompt.rows)
     view.browse.labels.hint_row = rows.len()
+    let targets: Vec<ChatTarget> = []
     if rows.len() < size.rows {
-        if editing && width > 1 { hints[0] = " ${view.hints(theme, keys, width - 1, header)}" }
+        if editing && width > 1 { hints[0] = " ${view.hints(theme, keys, width - 1, header, mut targets)}" }
         hints.truncate(std.num.min(hints.len(), size.rows - rows.len()))
         view.browse.labels.hint_rows = hints.len()
+        if !editing { view.viewport.reader_bar(rows.len(), hints) }
         rows.append_move(move hints)
     }
+    view.targets = move targets
     let pictures = view.chat.gallery.visible(view.viewport.top, std.num.min(room, view.viewport.height), start)
     if area.avatar_x is .Some(x) { pictures.push(pi.tui.avatar_placement(card.profile, x, view.editor_top)) }
     view.size = size
@@ -346,7 +391,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
 /// no send, interrupt or agent mutation and never consumes a draft.
 priv fn Viewer.open_actions(mut view: Viewer, keys: pi.tui.Bindings) {
     let choices: Vec<pi.tui.Choice> = []
-    pi.transcript_actions(keys, view.browse, view.viewport, view.chat, mut choices)
+    pi.transcript_actions(keys, view.browse, view.viewport, mut view.chat, mut choices)
     if choices.is_empty() { return }
     let menu = pi.tui.Menu.new(move choices, "Actions · ${pi.tui.line(view.card.name)}")
     menu.palette = true
@@ -369,6 +414,10 @@ priv fn Viewer.action_input(mut view: Viewer, move menu: pi.tui.Menu, input: pi.
     match decision {
         .Pending => view.actions = .Some(move menu),
         .Accept { key, .. } => {
+            if key == "chat tool" {
+                view.actions = pi.accept_tool(move menu, mut view.viewport, mut view.chat)
+                return
+            }
             if (try std.text.split_once(key, " ")) is .Ok(pair) && pair.before == "chat" {
                 pi.transcript_action(pair.after, mut view.browse, mut view.viewport, mut view.chat)
             }
@@ -377,10 +426,28 @@ priv fn Viewer.action_input(mut view: Viewer, move menu: pi.tui.Menu, input: pi.
     }
 }
 
+pub fn Viewer.reader_press(mut view: Viewer, x: u64, y: u64, keys: pi.tui.Bindings) -> Option<ViewAction> {
+    let action = view.viewport.press_reader(mut view.browse, mut view.chat, x, y, keys) ?? return .None
+    view.dirty = true
+    match action {
+        .Actions if !view.quick => view.open_actions(keys),
+        .Copy(text) => return .Some(.Copy(move text)),
+        .Quote(text) => {
+            view.editor.quote(text)
+            if view.destination.is_none() { view.destination = .Some(view.card.address) }
+        },
+        _ => {},
+    }
+    .Some(.Continue)
+}
+
 /// The dashboard passes local coordinates, excluding the sidebar.
 pub fn Viewer.point(mut view: Viewer, x: u64, y: u64, keys: pi.tui.Bindings) {
+    let action = view.control_at(x, y)
     view.viewport.leave_visual(mut view.browse)
-    if y >= view.editor_top && y < view.editor_top + view.editor_height && view.size.columns >= 6 && view.size.rows >= 6 {
+    if action == .Menu { view.open_actions(keys) }
+    else if action == .Normal { view.browse = pi.tui.Browse { active: true } }
+    else if y >= view.editor_top && y < view.editor_top + view.editor_height && view.size.columns >= 6 && view.size.rows >= 6 {
         if x >= view.editor_right { return }
         if !view.quick && y == view.editor_top && x + 2 == view.editor_left {
             view.open_actions(keys)
@@ -420,7 +487,8 @@ pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Binding
         return .Continue
     }
     if input is .Mouse(event) {
-        view.browse.tool = .None
+        if event.button == .Left && view.reader_press(event.x, event.y, keys) is .Some(action) { return action }
+        view.browse.clear_tool()
         if event.button is .Up | .Down | .Left { view.viewport.leave_visual(mut view.browse) }
         if event.button == .Up { view.viewport.scroll(true, 3) }
         if event.button == .Down { view.viewport.scroll(false, 3) }

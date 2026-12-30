@@ -152,10 +152,6 @@ priv fn Lanes.paint_button(mut lanes: Lanes, theme: pi.tui.Theme, mut line: str,
     line.push(std.text.repeat(" ", remaining(x, pi.tui.width(pi.tui.plain(line)))))
     line.push(theme.shortcuts(text, width))
     if action != .Idle { lanes.buttons.push(.{ row, left: x, right: x + width, action }) }
-    else if text.starts_with("j/k") {
-        lanes.buttons.push(.{ row, left: x, right: x + 1, action: .Next })
-        lanes.buttons.push(.{ row, left: x + 2, right: x + 3, action: .Previous })
-    }
 }
 
 priv fn Lanes.bars(mut lanes: Lanes, theme: pi.tui.Theme, keys: pi.tui.Bindings, columns: u64,
@@ -166,10 +162,10 @@ priv fn Lanes.bars(mut lanes: Lanes, theme: pi.tui.Theme, keys: pi.tui.Bindings,
     let open = keys.hint("tui.select.confirm", "chat")
     let close = keys.hint("tui.select.cancel", "back")
     let agents = if workspace_key(keys, "1") { "1 Agents" } else { "" }
-    let down = keys.hint("tui.select.down")
-    let up = keys.hint("tui.select.up")
-    let motion = if keys.action("tui.select", "j").is_empty() && keys.action("tui.select", "k").is_empty() { "j/k" }
-        else if !down.is_empty() && !up.is_empty() { "$down/$up" } else { "" }
+    let vim = keys.action("tui.select", "j").is_empty() && keys.action("tui.select", "k").is_empty()
+    let down = if vim { "j" } else { keys.hint("tui.select.down") }
+    let up = if vim { "k" } else { keys.hint("tui.select.up") }
+    let motion = if !down.is_empty() && !up.is_empty() { "$down/$up" } else { "" }
     let movement = if motion.is_empty() { "" } else { "$motion move" }
     let verbs = pi.tui.width(open) + pi.tui.width(agents) + pi.tui.width(close) + pi.tui.width(movement)
     let can_name = split || pi.tui.width(title) + verbs + 8 <= columns
@@ -212,6 +208,17 @@ priv fn Lanes.bars(mut lanes: Lanes, theme: pi.tui.Theme, keys: pi.tui.Bindings,
     let x = first + margin + if first > 0 { gap } else { 0 }
     for (word, action) in labels {
         lanes.paint_button(theme, mut controls, y, x, word, action)
+        if action == .Idle {
+            // Motion is the only compound button. Both remapped chords
+            // are targets, and tapping the verb advances the selection.
+            let slash = x + pi.tui.width(down)
+            let end = slash + 1 + pi.tui.width(up)
+            lanes.buttons.push(.{ row: y, left: x, right: slash, action: .Next })
+            lanes.buttons.push(.{ row: y, left: slash + 1, right: end, action: .Previous })
+            if end < x + pi.tui.width(word) {
+                lanes.buttons.push(.{ row: y, left: end + 1, right: x + pi.tui.width(word), action: .Next })
+            }
+        }
         x += pi.tui.width(word) + gap
     }
     if !split { heading = controls; controls = "" }
@@ -305,8 +312,17 @@ pub fn Lanes.render(mut lanes: Lanes, w: Widget, theme: pi.tui.Theme, size: pi.t
     let current = order.find_index { i => focus.matches(w.live[i]) } ?? return []
     let rest = w.rest()
     let area = pi.tui.Size { columns: size.columns, rows: remaining(size.rows, 4) }
-    let rows = rest.rows(theme, area, now)
-    due = rest.redraw_at(area, now)
+    // Keep ordinary task names and their output in the same columns
+    // while switching. Mixed notices retain the full activity renderer.
+    let rows = if size.columns < 52 && !rest.live.is_empty() && !rest.live.any({ row => row.kind != .Task }) {
+        let tasks = WidgetRows.new()
+        let lines = tasks.render(rest, theme, area, now)
+        due = tasks.due
+        lines
+    } else {
+        due = rest.redraw_at(area, now)
+        rest.rows(theme, area, now)
+    }
     lanes.first = rows.len()
     lanes.targets.clear()
     lanes.icons.clear()
@@ -457,6 +473,13 @@ test "resting rows align each name and status with tasks, while the switcher kee
     assert pi.tui.plain(lines[3]) == "  ◷  Retry tests  Running retry cases"
     assert rendered.agent_at(widget, 0).is_none() && rendered.agent_at(widget, 2) == .Some("Race review")
     assert rendered.agent_at(widget, 3).is_none() && rendered.avatars()[0].x == 2 && rendered.avatars()[1].y == 2
+    let switching = Lanes.new()
+    assert switching.open(widget, true)
+    let due = std.u64.MAX
+    let compact = switching.render(widget, theme, narrow, 1000, pi.tui.Bindings.load(), mut due)
+    assert pi.tui.plain(compact[0]) == pi.tui.plain(lines[3]) && due == std.u64.MAX
+    assert switching.agent_at(widget, 0).is_none() && switching.agent_at(widget, 2) == .Some("Token audit")
+    assert switching.agent_at(widget, 3) == .Some("Race review")
     for columns in 27..109 {
         let rows = rendered.render(widget, theme, .{ columns, rows: 24 }, 1300, "", "lab/demo")
         for line in rows { assert pi.tui.width(pi.tui.plain(line)) <= columns }
@@ -495,6 +518,15 @@ test "lane controls reserve back on short phones and hit test the actual remappe
         let lanes = Lanes.new()
         assert lanes.open(widget, true)
         let due = std.u64.MAX
+        let motion = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.down":"k","tui.select.up":"ctrl+p"}"#)?)
+        let moved = lanes.render(widget, theme, .{ columns: 38, rows: 24 }, 1000, motion, mut due)
+        let footer = pi.tui.plain(moved[3])
+        assert footer.contains("K/Ctrl+P move")
+        if (try footer.find("K/Ctrl+P move")) is .Ok(x) {
+            assert lanes.button(3, x) == .Next && lanes.button(3, x + 1) == .Idle
+            assert lanes.button(3, x + 2) == .Previous && lanes.button(3, x + 7) == .Previous
+            assert lanes.button(3, x + 9) == .Next
+        }
         for columns in [12u64, 18, 24, 31, 34, 38, 41, 51, 52, 66, 79, 80, 100] {
             for rows in [16u64, 19, 24] {
                 let view = lanes.render(widget, theme, .{ columns, rows }, 1000, keys, mut due)

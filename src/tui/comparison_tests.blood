@@ -106,15 +106,60 @@ test "flipbook aligns both sides at every grid size, preserves focus and never o
     assert area.left == 48 && area.top == 24 && area.right == 64 && area.bottom == 32
 }
 
-test "zoom tracks encode the cropped span and exact pan limits in monochrome" {
-    let theme = Theme.load("system", .None, false)?
-    assert plain(pan_track(theme, 0, 32, 64, 8, false)) == "→━━━━┄┄┄┄"
-    assert plain(pan_track(theme, 16, 48, 64, 8, false)) == "↔┄┄━━━━┄┄"
-    assert plain(pan_track(theme, 32, 64, 64, 8, false)) == "←┄┄┄┄━━━━"
-    assert plain(pan_track(theme, 0, 16, 64, 8, true)) == "↓━━┄┄┄┄┄┄"
-    assert plain(pan_track(theme, 55, 63, 64, 8, true)) == "↕┄┄┄┄┄┄┄━"
-    assert plain(pan_track(theme, 56, 64, 64, 8, true)) == "↑┄┄┄┄┄┄┄━"
-    assert plain(pan_track(theme, 0, 1, 1, 8, true)) == "·━━━━━━━━"
+test "zoom grips represent extent and reserve the final step for the exact edge" {
+    assert pan_grip(0, 32, 64, 8) == Span { start: 0, end: 4 }
+    assert pan_grip(16, 32, 64, 8) == Span { start: 2, end: 6 }
+    assert pan_grip(32, 32, 64, 8) == Span { start: 4, end: 8 }
+    assert pan_grip(55, 8, 64, 8) == Span { start: 6, end: 7 }
+    assert pan_grip(56, 8, 64, 8) == Span { start: 7, end: 8 }
+    for n in 2..80 {
+        let prior: u64 = 0
+        for origin in 0..62 {
+            let g = pan_grip(origin, 21, 82, n)
+            assert g.start >= prior && g.start < g.end && g.end <= n
+            prior = g.start
+        }
+    }
+}
+
+test "zoomed images drag with the pointer and stationary presses preserve the independent Space hold" {
+    provide { std.sys.MemFs } {
+        let f = sample_flipbook()?
+        let g = Gallery { protocol: .Kitty }
+        let theme = Theme.load("system", .None, false)?
+        let size = Size { columns: 38, rows: 24 }
+        assert f.handle(.Text("+"), g)
+        let center = f.render(g, theme, size)
+        assert plain(center.rows[21]).contains("Center") && f.x == 16 && f.y == 8
+        let box = f.viewport
+        assert pixel_width(box) == 36 && pixel_height(box) == 9
+        assert plain(center.rows[box.top]).trim() == "┊" && plain(center.rows[box.top + 2]).trim() == "┃"
+        assert plain(center.rows[box.bottom]).trim() == "┄┄┄┄┄┄┄┄┄━━━━━━━━━━━━━━━━━━┄┄┄┄┄┄┄┄┄"
+        let press = Input.Mouse(.{ button: .Left, x: box.left + 24, y: box.top + 6 })
+        assert f.handle(press, g) && !show_after(f)
+        assert f.handle(.Mouse(.{ button: .Drag, x: box.left + 24, y: box.top + 6 }), g) && !show_after(f)
+        assert f.handle(.Key("space:press"), g)
+        assert f.handle(.Mouse(.{ button: .Drag, x: box.left + 6, y: box.top + 2 }), g)
+        assert !f.pointer && f.space && !show_after(f) && f.x == 32 && f.y == 15
+        assert f.handle(.Mouse(.{ button: .Release, x: 0, y: 0 }), g) && !show_after(f)
+        assert f.handle(.Key("space:release"), g) && show_after(f)
+        let corner = f.render(g, theme, size)
+        assert plain(corner.rows[21]).contains("Lower right") && f.viewport == box
+        assert f.handle(.Mouse(.{ button: .Drag, x: 36, y: 21 }), g) && f.x == 32 && f.y == 15
+        // A fresh press on the grip keeps its offset. Moving along the
+        // horizontal rail must not change the vertical coordinate or side.
+        assert f.handle(.Mouse(.{ button: .Left, x: box.right - 1, y: box.bottom }), g)
+        assert f.x == 32 && f.y == 15 && show_after(f)
+        assert f.handle(.Mouse(.{ button: .Drag, x: box.left, y: box.bottom }), g)
+        assert f.x == 0 && f.y == 15
+        assert f.handle(.Mouse(.{ button: .Left, x: box.right, y: box.top }), g) && f.y == 0
+        f.release()
+        assert f.handle(.Mouse(.{ button: .Drag, x: box.right, y: std.u64.MAX }), g) && f.y == 0
+        assert f.handle(press, g)
+        let small = f.render(g, theme, .{ columns: 12, rows: 4 })
+        assert small.pictures.is_empty() && !f.pointer && f.grab.is_none() && f.tracks.is_empty()
+        assert f.handle(.Mouse(.{ button: .Drag, x: 0, y: 0 }), g) && f.x == 0 && f.y == 0
+    }
 }
 
 test "single image zoom uses one placement and stays clear of comparison controls" {
@@ -134,9 +179,10 @@ test "single image zoom uses one placement and stays clear of comparison control
         let text = plain(std.text.join(frame.rows, "\n"))
         assert !text.contains("Identical") && !text.contains("Diff") && !text.contains("Space")
         if columns >= 38 {
-            assert text.contains("Preview  Image 1") && text.contains("arrows/hjkl pan")
+            assert text.contains("Preview  Image 1") && text.contains("Upper left")
             assert text.contains("+/− zoom") && text.contains("0 fit") && text.contains("Esc back")
-            assert text.contains("→━━━━") && text.contains("↓━━━━")
+            assert text.contains("drag") && text.contains("hjkl")
+            assert text.contains("┃") && text.contains("┊")
         }
     }
 }
@@ -152,12 +198,15 @@ test "phone preview preserves three digit pan coordinates" {
     let frame = f.render(source, theme, .{ columns: 38, rows: 24 })
     let header = plain(frame.rows[0])
     assert header.contains("Preview  Image 1") && header.contains("x 100  y 123") && width(header) == 38
-    assert plain(frame.rows[22]).contains("↔┄┄┄━━━━┄ ↕┄┄┄┄━━━━")
+    assert plain(frame.rows[22]).contains("Lower right")
+    assert f.tracks.len() == 2 && f.tracks[0].vertical && !f.tracks[1].vertical
+    assert f.tracks[0].grip == Span { start: 8, end: 17 }
+    assert f.tracks[1].grip == Span { start: 14, end: 32 }
     f.zoom = 1
     f.x = 0
     f.y = 0
     let fit = f.render(source, theme, .{ columns: 38, rows: 24 })
-    assert !plain(fit.rows[22]).contains("━")
+    assert f.tracks.is_empty() && !plain(std.text.join(fit.rows, "\n")).contains("━")
 }
 
 test "Kitty flipbook reuses uploads, releases both pictures on exit and recovers after a modal" {
@@ -204,9 +253,10 @@ test "comparison keeps Back, flip and zoom in place across narrow change counts"
         f.zoom = 8
         let marked = f.render(g, theme, size)
         assert marked.pictures[0].y + marked.pictures[0].rows <= 2
-        assert before.len() == f.targets.len()
+        let stable = [t.clone() for t in f.targets if t.action != "0" || t.row == 3]
+        assert before.len() == stable.len()
         for i in 0..before.len() {
-            let t = f.targets[i]
+            let t = stable[i]
             assert before[i].action == t.action && before[i].row == t.row
             assert before[i].left == t.left && before[i].right == t.right && t.right <= cols
         }
@@ -228,8 +278,9 @@ test "comparison keeps Back, flip and zoom in place across narrow change counts"
             assert plain(marked.rows[3]).contains("d Diff ✓")
             assert plain(regular.rows[4]).contains("+/− zoom")
             assert plain(marked.rows[2]).contains("0 fit")
-            assert plain(marked.rows[2]).contains("→") && plain(marked.rows[2]).contains("↓")
-            assert plain(marked.rows[4]).contains("pan")
+            assert plain(marked.rows[2]).contains("Upper left")
+            assert plain(marked.rows[4]).contains("HJKL/drag pan")
+            assert f.targets.any { t => t.action == "0" && t.row == 2 && t.right - t.left == 5 }
             assert f.targets.any { t => t.action == "escape" && t.row == 4 && t.left == 14 }
         }
     }

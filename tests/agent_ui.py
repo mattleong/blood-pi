@@ -224,6 +224,53 @@ class Activity(Tree):
             tty.wait("hold again")
             tty.send("\x15")
 
+    def test_tapping_chat_controls_never_sends_or_redirects_a_draft(self):
+        self.scripts = [start(launch(name="Scout", task="Review the token cache."))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which branch?"})]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("launch\r")
+            tty.wait("Which branch?")
+            # The first live heading can be replaced while the parent processes
+            # the question. Use the resting row beside the waiting agent.
+            tty.wait("waiting for reply")
+            tty.wait(SWITCH)
+            tty.wait("Live work")
+            tty.send("main draft")
+            tty.wait("main draft")
+            tty.send(click(8, row_of(tty, "Live work", history=True)))
+            tty.send(click(8, row_of(tty, "Quick switch") + 1))
+            tty.wait("Esc switcher")
+            actions = row_of(tty, "Ctrl+R menu")
+            tty.send("drft\x1b[D\x1b[D")
+            tty.wait("drft")
+            # Enter reply is a keyboard hint. Only navigation reacts to touch.
+            tty.send(click(4, actions) + click(32, actions))
+            tty.wait("Actions · Scout")
+            tty.send("\x1b")
+            tty.send(click(17, row_of(tty, "Tab list")))
+            tty.wait("Tab hide list")
+            tty.send(click(32, 1))
+            tty.wait("Tab list")
+            tty.resize(104, 28)
+            tty.wait("Tab hide list")
+            actions = row_of(tty, "Ctrl+R actions")
+            tty.send(click(44, actions))
+            tty.wait("Actions · Scout")
+            tty.send("\x1b")
+            tty.wait("Ctrl+R actions")
+            tty.send(click(15, 1))
+            tty.send(click(17, row_of(tty, "Tab show list")))
+            tty.wait("Tab hide list")
+            tty.send("a")
+            tty.wait("Scout › draft")
+            self.assertEqual(len(self.children), 1)
+            tty.send(click(100, 1))
+            tty.wait("Quick switch")
+            tty.send("i!")
+            tty.wait("main draft!")
+            tty.send("\x15")
+            self.assertFalse(any("Parent reply:" in content(child) for child in self.children))
+
     def test_switcher_yields_to_a_preexisting_navigation_binding(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.navigation": "alt+j"}))
         self.scripts = [start(launch(name="Scout"))]
@@ -1119,7 +1166,7 @@ class Activity(Tree):
             tty.send("\x19")
             tty.wait("NORMAL")
             tty.send("x\x07?")
-            tty.wait("Esc back")
+            tty.wait("Esc close")
             tty.send("i")
             tty.wait("Ctrl+G send")
             self.release.set()

@@ -52,6 +52,49 @@ class PaletteActions(Harness):
                     tty.wait_editor(24)
         self.assertFalse(self.requests)
 
+    def test_expand_only_the_visible_pair_from_the_draft_or_reader(self):
+        from preview_cosmic_reference import fixture
+
+        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w", "app.tools.expand": "ctrl+y"}))
+        log = fixture(self, [
+            ("bash", {"command": "pwd"}, "unrelated result"),
+            ("read", {"path": "first.txt"}, "first result"),
+            ("read", {"path": "second.txt"}, "second result"),
+        ])
+        for width in (38, 104):
+            with self.subTest(width=width), self.terminal("--session", str(log), "--approve", columns=width,
+                                                         rows=28, ready="End of items") as tty:
+                tty.send("drft\x1b[D\x1b[D\x17")
+                tty.wait("Expand 2 reads")
+                tty.send("expand 2")
+                tty.wait("Expand 2 reads")
+                tty.resize(104 if width == 38 else 38, 28)
+                tty.wait("Expand 2 reads")
+                tty.send("\r")
+                tty.wait("first result")
+                tty.wait("second result")
+                self.assertNotIn(b"unrelated result", terminal.CONTROL.sub(b"", tty.log))
+                tty.send("a")
+                tty.wait("draft")
+                tty.send("\x1bn\x17")
+                tty.wait("Collapse 2 reads")
+                tty.send("collapse 2\r")
+                tty.wait("▸ Explored")
+                tty.wait("NORMAL")
+                tty.send("i!\x17")
+                tty.wait("Command palette")
+                tty.send("expand all")
+                tty.wait("Expand all tool details")
+                tty.wait("Ctrl+Y")
+                tty.send("\r")
+                tty.wait("unrelated result")
+                self.assertNotIn(b"hide this guide", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                tty.wait("dra!ft")
+                tty.send("\x03")
+                tty.wait_editor(28)
+        self.assertFalse(self.requests)
+
     def test_visible_actions_preserve_draft_and_respect_remaps(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.navigation": "alt+u"}))
         for columns in (38, 104):
@@ -69,7 +112,7 @@ class PaletteActions(Harness):
                 tty.wait(chord + ("+U→v" if columns == 38 else "+U → v"))
                 tty.send("\r")
                 tty.wait("SELECT")
-                tty.wait("Esc back")
+                tty.wait("Esc draft")
                 tty.wait("i edit")
                 tty.send("kk\r")
                 tty.wait("> Alpha")
@@ -80,7 +123,7 @@ class PaletteActions(Harness):
                 tty.wait("Jump to a visible item")
                 tty.send("\r")
                 tty.wait("Type label")
-                tty.wait("Esc back")
+                tty.wait("Esc draft")
                 tty.wait("i edit")
                 tty.send("qFollow-up")
                 tty.wait("Follow-up")
@@ -97,19 +140,20 @@ class PaletteActions(Harness):
                 tty.wait("Omega")
                 tty.send("drft\x1b[D\x1b[D\x12quote lines\r")
                 tty.wait("SELECT")
-                tty.wait("Esc back")
+                tty.wait("Esc draft")
                 tty.wait("i edit")
                 tty.send("?")
                 tty.wait("? less")
+                tty.wait("Esc close")
                 tty.send("\x1b[27u")
                 tty.wait("? more")
-                tty.wait("Esc back")
+                tty.wait("Esc draft")
                 tty.wait("i edit")
                 tty.send("\x1b[27ua")
                 tty.wait("draft")
                 tty.send("\x12jump file\r")
                 tty.wait("Type label")
-                tty.wait("Esc back")
+                tty.wait("Esc draft")
                 tty.wait("i edit")
                 tty.send("\x1b[27u-")
                 tty.wait("dra-ft")
@@ -121,13 +165,13 @@ class PaletteActions(Harness):
                 tty.wait("Copy or quote lines")
                 tty.send("quote lines\r")
                 tty.wait("SELECT")
-                tty.wait("Esc back")
+                tty.wait("Esc browse")
                 tty.wait("i edit")
                 tty.send("\x1b[27u")
                 tty.wait("NORMAL")
                 tty.send("\x12jump file\r")
                 tty.wait("Type label")
-                tty.wait("Esc back")
+                tty.wait("Esc browse")
                 tty.wait("i edit")
                 tty.send("\x1b[27u")
                 tty.wait("NORMAL")
@@ -215,6 +259,39 @@ class AgentActions(subagents.Tree):
         tty.wait("⡯⢽ › " if narrow else "Scout › ")
         tty.wait("Enter reply")
 
+    def test_agent_inspection_only_opens_the_local_tool_and_keeps_the_reply(self):
+        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
+        self.scripts = [subagents.start(subagents.launch(name="Scout"))]
+
+        def hold(_peer, _request):
+            self.release.wait(10)
+
+        self.child_steps = [("read", {"path": "note.txt"}), hold]
+        with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
+            tty.send("investigate\r")
+            tty.until(lambda: len(self.children) >= 2, "child read complete")
+            tty.send("/subagents\r")
+            tty.wait("Enter chat")
+            tty.send("\r")
+            tty.wait("note.txt")
+            tty.send("drft\x1b[D\x1b[D\x12")
+            tty.wait("Actions · Scout")
+            tty.wait("Expand read")
+            tty.send("expand read\r")
+            tty.wait("a note")
+            tty.send("a")
+            tty.wait("draft")
+            tty.send("\x12")
+            tty.wait("Collapse read")
+            tty.send("collapse read\r")
+            tty.wait("draft")
+            self.assertEqual(len(self.children), 2)
+            tty.send("\x1b[27u")
+            tty.wait("Enter chat")
+            tty.send("q")
+            self.release.set()
+            tty.wait("Done ✓")
+
     def test_agent_actions_keep_the_draft_and_cannot_run_session_commands(self):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             self.chat(tty, narrow=True)
@@ -232,7 +309,7 @@ class AgentActions(subagents.Tree):
             tty.wait("draft")
             tty.send("\x12quote lines\r")
             tty.wait("SELECT")
-            tty.wait("Esc back")
+            tty.wait("Esc draft")
             tty.wait("i edit")
             tty.send("\x1b[27u-")
             tty.wait("dra-ft")

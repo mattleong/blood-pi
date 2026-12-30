@@ -239,24 +239,26 @@ priv fn Menu.search_line(menu: Menu, theme: Theme, width: u64) -> (str, u64, u64
     (move row, limit, clear_width)
 }
 
-/// A slash invites a keypress only on a list that starts in navigation.
-/// With a live caret, typing is already enough. Name the scope when it fits.
+/// A live caret indicates that typing works immediately. On explicit
+/// focus, drop the typing hint and leave the search scope in place.
 priv fn Menu.query_prompt(menu: Menu, theme: Theme, width: u64) -> str {
     if !menu.browsing() {
         let row = query_line(menu.query, width, theme)
-        if !menu.query.text.is_empty() && width > 3 { row = "${theme.paint("accent", "/")}${row[1..]}" }
+        if width > 3 && (menu.search_key == "/" || !menu.query.text.is_empty()) {
+            row = "${theme.paint("accent", "/")}${row[1..]}"
+        }
         if menu.query.text.is_empty() && width >= 10 {
-            let prompt = if menu.key_guide && width >= 34 { "Type to search keys or actions" }
-                else if menu.key_guide { "Type to search keys" }
-                else if menu.palette && !menu.local_actions && width >= 30 { "Type to search all actions" }
-                else if menu.palette { "Type to search actions" }
-                else if menu.model_picker { "Type to search models" }
-                else if menu.session_order.is_some() { "Type to search sessions" }
-                else if menu.quick_count.is_some() { "Type to search settings" }
-                else { "Type to search" }
-            if prompt.len() + 4 > width {
-                prompt = if width >= 18 { "Type to search" } else if width >= 13 { "Type here" } else { "Search" }
-            }
+            let scope = if menu.key_guide && width >= 34 { " keys or actions" }
+                else if menu.key_guide { " keys" }
+                else if menu.palette && !menu.local_actions && width >= 30 { " all actions" }
+                else if menu.palette { " actions" }
+                else if menu.model_picker { " models" }
+                else if menu.session_order.is_some() { " sessions" }
+                else if menu.quick_count.is_some() { " settings" }
+                else { "" }
+            let prompt = if menu.search_active { "Search" } else if width >= 18 { "Type to search" }
+                else if width >= 13 { "Type here" } else { "Search" }
+            if prompt.len() + scope.len() + 4 <= width { prompt.push(scope) }
             row.push(theme.paint("muted", " $prompt"))
         }
         return row
@@ -476,21 +478,49 @@ priv fn Menu.description(menu: Menu, cells: u64) -> (str, str) {
     (choice.help.clone(), "muted")
 }
 
-priv fn Menu.guide(menu: Menu, theme: Theme, cells: u64) -> Vec<str> {
+priv struct GuideRow {
+    text: str,
+    targets: Vec<(u64, u64, MenuTap)> = [],
+}
+
+/// Bounds are relative until we know which footer variant fits and where
+/// its rows land. An overlong key disappears from paint and input together.
+priv fn MenuBar.rows(bar: MenuBar, theme: Theme, cells: u64, balance: bool = false) -> Vec<GuideRow> {
+    let layout = shortcut_layout(bar.labels, cells)
+    if balance && layout.len() > 1 && layout[layout.len() - 1].indices.len() == 1 {
+        layout = shortcut_layout(bar.labels, cells, true)
+    }
+    let rows: Vec<GuideRow> = []
+    for line in layout {
+        let row = GuideRow { text: paint_shortcut_line(line, theme, bar.labels, cells) }
+        let x: u64 = 0
+        for i in line.indices {
+            let end = x + width(bar.labels[i])
+            let tap = bar.taps[i]
+            if tap != .None { row.targets.push((x, end, tap)) }
+            x = end + 3
+        }
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn Menu.guide(menu: Menu, theme: Theme, cells: u64) -> Vec<GuideRow> {
     if menu.hint.is_empty() { return [] }
     if cells == 0 { return [] }
-    if menu.instructions.is_empty() && !menu.palette && menu.searchable {
-        return [theme.paint("muted", end_elide(line(menu.hint), cells))]
+    let rows: Vec<GuideRow> = []
+    if !menu.controls.is_empty() {
+        for bar in menu.controls { rows.append_move(bar.rows(theme, cells, true)) }
+        return rows
     }
-    let rows: Vec<str> = []
+    // Free-form hints have no associated navigation operations.
+    if menu.instructions.is_empty() && !menu.palette && menu.searchable {
+        return [GuideRow { text: theme.paint("muted", end_elide(line(menu.hint), cells)) }]
+    }
     for group in menu.hint.split("\n") {
-        // Keep primary actions together, with return and help alongside
-        // one another. Only rebalance if a single hint was stranded.
-        let lines = theme.shortcut_rows(group, cells)
-        if lines.len() > 1 && !plain(lines[lines.len() - 1]).contains(" · ") {
-            lines = theme.shortcut_rows(group, cells, true)
-        }
-        rows.append_move(move lines)
+        let bar = MenuBar {}
+        for part in line(group).split(" · ") { bar.add(part.trim()) }
+        rows.append_move(bar.rows(theme, cells, true))
     }
     rows
 }
@@ -562,14 +592,14 @@ priv fn palette_edge(theme: Theme, row: str, columns: u64, heading: bool) -> str
 /// Count and paint the same shortcut, including long remapped bindings.
 pub fn Menu.fits_section_hint(menu: Menu, index: u64, cells: u64) -> bool {
     let (shortcut, controls) = menu.section_bar ?? return false
-    width(controls) + 2 <= cells && width(line(menu.group_at(index))) + width(shortcut) + 7 <= cells
+    width(controls.text()) + 2 <= cells && width(line(menu.group_at(index))) + width(shortcut) + 7 <= cells
 }
 
 /// The first group shares the title when the counter leaves room. Keep the
 /// old label row as a non-clickable gap. The second rule can host its own
 /// shortcut, so a compact palette can retain all six common actions.
 priv fn Menu.palette_sections(mut menu: Menu, theme: Theme, cells: u64, mut rows: Vec<str>, hints: u64, top: u64,
-                              compact: bool) -> Option<str> {
+                              compact: bool, inset: u64) -> Option<GuideRow> {
     if menu.headers.is_empty() || menu.headers[0] != menu.list_top { return .None }
     let first = line(menu.group_at(menu.list_first))
     if !menu.title.is_empty() && !first.is_empty() && width(plain(rows[top])) + 3 + width(first) <= cells {
@@ -581,6 +611,8 @@ priv fn Menu.palette_sections(mut menu: Menu, theme: Theme, cells: u64, mut rows
     let next = menu.list_first + y - menu.list_top - 1
     if rows[y].is_empty() || !menu.fits_section_hint(next, cells) { return .None }
     let (shortcut, controls) = menu.section_bar ?? return .None
+    let guide = controls.rows(theme, cells - 2)
+    if guide.len() != 1 { return .None }
     let title = line(menu.group_at(next))
     let used = width(title) + width(shortcut) + 4
     let rule = theme.paint("border", std.text.repeat("─", cells - used))
@@ -591,11 +623,13 @@ priv fn Menu.palette_sections(mut menu: Menu, theme: Theme, cells: u64, mut rows
         y += 1
     }
     rows[y] = "  ${theme.paint("muted", title)} $rule ${theme.shortcuts(shortcut, cells)}"
-    .Some(theme.shortcuts(controls, cells - 2))
+    menu.targets.push(MenuTarget { row: y, left: inset + cells - width(shortcut), end: inset + cells, tap: .Section })
+    .Some(guide[0].clone())
 }
 
 pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     menu.query_field = .None
+    menu.targets.clear()
     let width = size.columns
     let height = size.rows
     if height == 0 || width == 0 { menu.page = 0; return [] }
@@ -641,8 +675,8 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let space = height - std.num.min(height, rows.len() + ending + 1)
     // On a short split, keep the active verb and return destination
     // ahead of secondary shortcuts, even when the guide is open.
-    if help.len() > space && !menu.primary_hint.is_empty() {
-        help = theme.shortcut_rows(menu.primary_hint, key_width)
+    if help.len() > space && !menu.primary_hint.labels.is_empty() {
+        help = menu.primary_hint.rows(theme, key_width)
     }
     let hints = std.num.min(space, help.len())
     let (detail, role) = menu.description(cells)
@@ -688,7 +722,7 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let budget = std.num.min(std.num.max(sheet, base + hints + 1) - base - hints, desired)
     let aside_top = rows.len() - heading
     menu.list(theme, cells, budget, mut rows, false, if compact_frame && share && hints == 2 { .Shared } else { .Separate })
-    if share && menu.palette_sections(theme, cells, mut rows, hints, ending, compact_frame) is .Some(controls) {
+    if share && menu.palette_sections(theme, cells, mut rows, hints, ending, compact_frame, inset) is .Some(controls) {
         help = [move controls]
         hints = 1
     }
@@ -746,7 +780,15 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     // Spare lines go below the controls, outside the clickable list.
     if caption && rows.len() == detail_start + 1 { let _ = rows.insert(detail_start, "") ?? () }
     else if !caption && (after > 0 || share && rows.len() < detail_start + facts) && !detail.is_empty() && menu.continuations.is_empty() { rows.push("") }
-    for i in 0..hints { rows.push("$indent${help[i]}") }
+    for i in 0..hints {
+        // The compact closing rule occupies the same three cells as the
+        // ordinary left inset and indent. The hit area starts at the key.
+        let offset = inset + indent.len()
+        for (left, end, tap) in help[i].targets {
+            menu.targets.push(MenuTarget { row: rows.len(), left: offset + left, end: offset + end, tap })
+        }
+        rows.push("$indent${help[i].text}")
+    }
     for _ in rows.len() + ending..sheet { rows.push("") }
     if inset > 0 {
         for i in ending..rows.len() {
@@ -762,7 +804,7 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     rows
 }
 
-test "menu search distinguishes immediate typing from Vim navigation at both widths" {
+test "menu search shares its slash and marks direct typing, explicit focus and browsing" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     for cells in [36u64, 102] {
         for kind in ["palette", "actions", "models", "keys", "sessions", "settings"] {
@@ -776,8 +818,12 @@ test "menu search distinguishes immediate typing from Vim navigation at both wid
             let subject = if kind == "palette" { if cells == 36 { "actions" } else { "all actions" } } else { kind }
             let (active, _, _) = menu.search_line(theme, cells)
             let text = plain(active)
-            assert text.contains("▏ Type to search $subject") && !text.contains("/")
+            assert text.starts_with("/ ▏ Type to search $subject")
             assert text.ends_with("↑↓ move") && width(text) <= cells
+            menu.search_active = true
+            let (focused, _, _) = menu.search_line(theme, cells)
+            assert plain(focused).starts_with("/ ▏ Search $subject") && width(plain(focused)) <= cells
+            menu.search_active = false
             menu.vi = true
             let (browse, _, _) = menu.search_line(theme, cells)
             assert plain(browse).starts_with("/ search") && !plain(browse).contains("▏")
@@ -971,6 +1017,92 @@ test "searchable sheets respect tiny and split terminals and keep targets on cho
     }
 }
 
+test "menu footer taps follow the exact wrapped and remapped labels on either side of the list" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load(std.json.Value.parse(r#"{"app.menu.help":"ctrl+y","tui.select.cancel":"ctrl+t","tui.input.tab":"ctrl+g"}"#)?)
+    for columns in [38u64, 104] {
+        let menu = Menu.options([Choice.item("a", "One"), Choice.item("b", "Two")], "Settings", "b")
+        menu.show_aside = true
+        menu.instructions = [("tui.select.confirm", "edit this value"), ("tui.input.tab", "section"), ("tui.select.cancel", "done")]
+        menu.shortcuts = [("tui.input.tab", .Sections)]
+        for expanded in [false, true] {
+            menu.more = expanded
+            pi.menu_controls(mut menu, keys, columns)
+            let rows = menu.rows(theme, .{ columns, rows: 23 })
+            let close = if expanded { "Ctrl+T back" } else { "Ctrl+T close" }
+            let help = if expanded { "Ctrl+Y less" } else { "Ctrl+Y more" }
+            for label in [close.clone(), help.clone(), "Ctrl+G section"] {
+                let y = rows.find_index { row => plain(row).contains(label) } ?? fail pi.problem("missing $label")
+                let text = plain(rows[y])
+                let start = text.find(label) ?? fail pi.problem("missing $label")
+                let left = width(text[..start])
+                let end = left + width(label)
+                if columns == 104 && !expanded && label == help { assert end > menu.list_end }
+                assert !menu.hover(y, left)
+                assert menu.point(y, 1, left - 1) is .Pending && menu.more == expanded
+                assert menu.point(y, 2, end) is .Pending && menu.more == expanded
+                for x in [left, end - 1] {
+                    let copy = menu.clone()
+                    let decision = copy.point(y, 3, x)
+                    if label == "Ctrl+G section" { assert decision is .Run { op: .Sections, key: "b", query: "" } }
+                    else if label == close && !expanded { assert decision is .Cancel }
+                    else { assert decision is .Pending && copy.more != expanded }
+                    assert copy.selected == 1
+                }
+            }
+        }
+    }
+}
+
+test "menu footer scope respects the current query and never dispatches a destructive remap" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let menu = Menu.new([Choice.item("a", "Alpha"), Choice.item("b", "Beta")], "Scope")
+    menu.restore("bet", "b")
+    menu.instructions = [("tui.select.confirm", "choose"), ("tui.input.tab", "scope"), ("tui.select.cancel", "back")]
+    pi.menu_controls(mut menu, Bindings.load(), 38)
+    let rows = menu.rows(theme, .{ columns: 38, rows: 23 })
+    let y = rows.find_index { row => plain(row).contains("Tab scope") } ?? fail pi.problem("missing scope")
+    let text = plain(rows[y])
+    let start = text.find("Tab scope") ?? fail pi.problem("missing scope")
+    let x = width(text[..start])
+    for op in [MenuOp.Projects, .Delete] {
+        let copy = menu.clone()
+        copy.shortcuts = [("tui.input.tab", op)]
+        let decision = copy.point(y, 1, x)
+        if op == .Projects { assert decision is .Run { op: .Projects, key: "b", query: "bet" } }
+        else { assert decision is .Pending }
+    }
+    menu.tabs = true
+    assert menu.point(y, 1, x) is .Shortcut("tab")
+}
+
+test "menu footer taps ignore synthetic labels, discarded actions, stale rows and confirmation prompts" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load()
+    let menu = Menu.new([Choice { key: "a", title: "Esc close", verb: "save · Esc close" }], "Profile")
+    menu.instructions = [("tui.select.confirm", "choose"), ("app.models.save", "save"), ("tui.select.cancel", "discard")]
+    pi.menu_controls(mut menu, keys, 38)
+    let rows = menu.rows(theme, .{ columns: 38, rows: 23 })
+    assert rows.any { row => plain(row).contains("Enter save · Esc close") }
+    assert rows.any { row => plain(row).contains("Esc discard") }
+    assert menu.targets.len() == 1 && menu.targets[0].tap == .More
+    let help = menu.targets[0]
+    for y in menu.list_top + menu.page..rows.len() {
+        for x in 0..38 {
+            if y == help.row && x >= help.left && x < help.end { continue }
+            assert menu.point(y, 1, x) is .Pending && !menu.more
+        }
+    }
+    let _ = menu.rows(theme, .{ columns: 38, rows: 4 })
+    assert menu.targets.is_empty() && menu.point(help.row, 2, help.left) is .Pending && !menu.more
+    menu.searchable = false
+    menu.fresh_confirm = true
+    menu.instructions = [("tui.select.confirm", "choose"), ("tui.select.cancel", "back")]
+    pi.menu_controls(mut menu, keys, 38)
+    let _ = menu.rows(theme, .{ columns: 38, rows: 23 })
+    assert menu.targets.is_empty()
+}
+
 test "short palettes keep ten transcript rows, six actions, control targets and wrapped descriptions" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     let keys = Bindings.load()
@@ -1002,6 +1134,9 @@ test "short palettes keep ten transcript rows, six actions, control targets and 
                 let rule = rows.find_index { row => plain(row).contains(second) } ?? fail pi.problem("missing section")
                 assert menu.hit(rule - 1) == .Some(split - 1) && plain(rows[rule]).ends_with("Tab section")
                 assert menu.hit(rule).is_none() && menu.hit(rule + 1) == .Some(split)
+                let tap = menu.clone()
+                assert tap.point(rule, 1, columns - 1) is .Pending && tap.selected == 0
+                assert tap.point(rule, 2, columns - 2) is .Pending && tap.selected == split
                 assert rows[rows.len() - 3].is_empty() && plain(rows[rows.len() - 2]).contains("Open this item")
                 assert rows.any { row => plain(row).contains("Enter select · Esc close · ? more") }
             }

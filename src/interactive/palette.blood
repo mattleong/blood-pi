@@ -78,7 +78,7 @@ priv fn normal_hint(keys: tui.Bindings, browse: tui.Browse, key: str) -> str {
 
 /// Offer the same local actions as the keyboard, only when they have
 /// something to operate on. Never interpret a query as an action.
-priv fn Panel.chat_actions(p: Panel, mut entries: Vec<tui.Choice>) {
+priv fn Panel.chat_actions(mut p: Panel, mut entries: Vec<tui.Choice>) {
     if p.chat.recovery.pending() {
         entries.push(local_action(p.keys.hint("app.recovery.focus"), .{
             key: "error", title: "Review latest error", detail: "Inspect recovery options", tags: "retry fix failed" }))
@@ -93,14 +93,16 @@ priv fn Panel.chat_actions(p: Panel, mut entries: Vec<tui.Choice>) {
         entries.push(local_action(if key.is_empty() { normal_hint(p.keys, p.browse, "a") } else { key }, .{
             key: "agents", title: "Switch agents", detail: "Choose a live conversation", tags: key_aliases("app.agent.switcher") }))
     }
-    transcript_actions(p.keys, p.browse, p.viewport, p.chat, mut entries)
+    transcript_actions(p.keys, p.browse, p.viewport, mut p.chat, mut entries)
 }
 
 /// The same editing and reading operations belong to the visible chat.
 /// Do not import main-session commands into a child conversation.
-pub fn transcript_actions(keys: tui.Bindings, browse: tui.Browse, viewport: tui.Viewport, chat: tui.Chat,
+pub fn transcript_actions(keys: tui.Bindings, browse: tui.Browse, viewport: tui.Viewport, mut chat: tui.Chat,
                           mut entries: Vec<tui.Choice>) {
     if chat.rows.is_empty() { return }
+    let visible = browse.visible_tool(viewport, chat)
+    if chat.pin_tool(visible) is .Some(choice) { entries.push(local_action("", move choice)) }
     entries.push(local_action(keys.hint("tui.altScreen.search"), .{
         key: "find", title: "Find in chat", detail: "Search this conversation", tags: key_aliases("tui.altScreen.search") }))
     entries.push(local_action(normal_hint(keys, browse, "v"), .{
@@ -109,15 +111,29 @@ pub fn transcript_actions(keys: tui.Bindings, browse: tui.Browse, viewport: tui.
         entries.push(local_action(normal_hint(keys, browse, "s"), .{
             key: "jump", title: "Jump to a visible item", detail: "Pick a tool, file or link by letter", tags: key_aliases("s") }))
     }
-    if !chat.tools_hint().is_empty() {
-        entries.push(local_action(keys.hint("app.tools.expand"), .{
-            key: "tools", title: if chat.expanded { "Collapse tool details" } else { "Expand tool details" },
-            detail: "Toggle output in this chat", tags: "inspect output read" }))
-    }
     let edit = browse.active
     entries.push(local_action(if edit { "i" } else { keys.hint("app.navigation") }, .{
         key: if edit { "edit" } else { "read" }, title: if edit { "Return to draft" } else { "Browse chat" },
         detail: if edit { "Continue typing" } else { "Enter Normal mode · i to edit" }, tags: key_aliases("app.navigation") }))
+    if !chat.tools_hint().is_empty() {
+        entries.push(local_action(keys.hint("app.tools.expand"), .{
+            key: "tools", title: if chat.expanded { "Collapse all tool details" } else { "Expand all tool details" },
+            detail: "Toggle all output in this chat", tags: "inspect output read" }))
+    }
+}
+
+/// Keep a stale action in place until dismissed. Never move the cursor
+/// to another operation under a held Enter key or a second pointer click.
+pub fn accept_tool(move menu: tui.Menu, mut viewport: tui.Viewport, mut chat: tui.Chat) -> Option<tui.Menu> {
+    if viewport.toggle_pinned(mut chat) { return .None }
+    if menu.selected < menu.visible.len() {
+        let i = menu.visible[menu.selected]
+        menu.choices[i].title = "Tool changed · reopen actions"
+        menu.choices[i].role = "warning"
+        menu.choices[i].detail = ""
+        menu.choices[i].help = ""
+    }
+    .Some(move menu)
 }
 
 pub fn transcript_action(id: str, mut browse: tui.Browse, mut viewport: tui.Viewport, mut chat: tui.Chat) {
@@ -126,7 +142,7 @@ pub fn transcript_action(id: str, mut browse: tui.Browse, mut viewport: tui.View
         "lines" => viewport.begin_visual(mut browse, chat),
         "jump" => browse.begin_jump(),
         "tools" => chat.toggle_all(),
-        "read" => browse = tui.Browse { active: true },
+        "read" => browse.start(viewport, chat),
         "edit" => browse = tui.Browse {},
         _ => {},
     }
@@ -228,6 +244,11 @@ pub fn Panel.palette_key(mut p: Panel, move menu: tui.Menu, input: tui.Input, bu
     match p.menu_input(mut menu, input) {
         .Pending => p.palette = .Some(move menu),
         .Accept { key, .. } => {
+            // A contextual target must never become a recent action.
+            if key == "chat tool" {
+                p.palette = accept_tool(move menu, mut p.viewport, mut p.chat)
+                return .None
+            }
             let pair = std.text.split_once(key, " ") ?? return .None
             let kind = pair.before
             let value = pair.after

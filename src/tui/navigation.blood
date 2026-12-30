@@ -7,13 +7,20 @@ pub struct Browse {
     pub prefix: bool = false,
     pub more: bool = false,
     pub tool: Option<u64> = .None,
+    /// A single disclosure can offer Enter without taking the reader's
+    /// place. Only explicit tool focus changes where a selection starts.
+    pub offered: Option<(u64, u64)> = .None,
 }
 
 @derive(Copy, Eq)
 pub enum ReaderSurface { Chat, ChatWithAgents, Agent, QuickNote }
 
-/// Name the active tool once. Esc retraces the last step, and i gets
-/// back to the draft from any depth. Give editing a stable right edge.
+/// The same command can start in the composer or while browsing. Name
+/// the actual return destination, including the guide's own close step.
+priv fn reader_exit(from_draft: bool) -> str {
+    if from_draft { "Esc draft" } else { "Esc browse" }
+}
+
 priv struct ReaderPath {
     action: str,
     exit: str,
@@ -21,11 +28,13 @@ priv struct ReaderPath {
     more: bool = false,
 }
 
+/// Keep editing at the right edge. Reserve the exits before placing any
+/// inline actions so a chord and its description always travel together.
 priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath) -> str {
     let left = " ${theme.paint("accent", "$BOLD${path.action}\x1b[22m")}"
     let toggle = if path.more { "? less" } else { "? more" }
     let gap = if columns >= 64 { "   " } else { "  " }
-    let back = if path.exit is "Esc edit" | "i edit" { theme.shortcuts(path.exit, columns) }
+    let back = if path.exit == "i edit" { theme.shortcuts(path.exit, columns) }
         else { "${theme.shortcuts(path.exit, columns)}$gap${theme.shortcuts("i edit", 6)}" }
     let right = "${theme.shortcuts(toggle, 6)}$gap$back"
     let used = width(plain(left)) + width(plain(right))
@@ -33,9 +42,11 @@ priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath) -> str {
         return mode_row(theme, columns, .{ mode: path.action.clone(), primary: path.controls.clone(), exit: path.exit.clone(), middle: toggle })
     }
     let room = columns - used
-    if !path.controls.is_empty() && width(path.controls) + 2 <= room {
-        let pad = if columns >= 64 { gap.clone() } else { " " }
-        left.push("$pad${theme.shortcuts(path.controls, room)}")
+    let pad = if columns >= 64 { gap.clone() } else { " " }
+    if !path.controls.is_empty() && width(path.controls) + pad.len() + 1 <= room {
+        let controls = if path.controls == "Type label" { theme.paint("muted", path.controls) }
+            else { theme.shortcuts(path.controls, room) }
+        left.push("$pad$controls")
         room -= pad.len() + width(path.controls)
     }
     "$left${std.text.repeat(" ", std.num.max(1, room - 1))}$right"
@@ -57,7 +68,7 @@ priv fn mode_row(theme: Theme, columns: u64, row: ModeRow) -> str {
     let exit = row.exit
     let middle = row.middle
     let extra = row.extra
-    let indent = if columns >= 37 { 8u64 } else { width(mode) + 2 }
+    let indent = if columns >= 37 { std.num.max(8, width(mode) + 2) } else { width(mode) + 2 }
     let room = columns - std.num.min(columns, indent)
     let gap: u64 = if columns >= 37 && columns < 64 { 1 } else { 3 }
     if width(primary) + width(exit) + gap > room {
@@ -87,7 +98,7 @@ priv fn mode_row(theme: Theme, columns: u64, row: ModeRow) -> str {
 priv fn normal_strip(theme: Theme, size: Size, first: str, choices: Vec<str>, more: bool) -> Vec<str> {
     let cells = size.columns
     let toggle = if more { "? less" } else { "? more" }
-    let exit = if more { "Esc back" } else { "i edit" }
+    let exit = if more { "Esc close" } else { "i edit" }
     let body = std.text.join(choices, " · ")
     if cells >= 37 && size.rows >= 9 && !more {
         let all = if body.is_empty() { first.clone() } else { "$first · $body" }
@@ -160,21 +171,22 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
         if !palette.is_empty() { choices.push(palette) }
         else if jump { choices.push("s jump") }
         else if search { choices.push("/ find") }
-        let action = if b.tool is .Some(index) && index < chat.items.len() {
+        let target = if b.tool.is_some() { b.tool } else { suggested_tool(b, chat) }
+        let action = if target is .Some(index) && index < chat.items.len() {
             if chat.items[index].toggle ?? chat.expanded { "Enter collapse" } else { "Enter expand" }
         } else { "j/k scroll" }
         return normal_strip(theme, size, action, choices, false)
     }
     let head = if columns >= 37 {
         reader_path(theme, columns, .{ action: "NORMAL", controls: if columns < 45 { "j/k" } else { "j/k scroll" },
-            exit: "Esc back", more: true })
+            exit: "Esc close", more: true })
     } else {
-        mode_row(theme, columns, .{ mode: "NORMAL", primary: "j/k scroll", exit: "Esc back", middle: "? less", extra: "i edit" })
+        mode_row(theme, columns, .{ mode: "NORMAL", primary: "j/k scroll", exit: "Esc close", middle: "? less", extra: "i edit" })
     }
     let rows: Vec<str> = [move head]
     let text: Vec<str> = []
-    if select { text.push(if compare && room < 33 { "v select" } else { "v select/quote" }) }
-    if jump { text.push(if room < 40 { "s jump" } else { "s jump labels" }) }
+    if select { text.push("v select") }
+    if jump { text.push("s jump") }
     if compare { text.push("c compare") }
     guide_group(mut rows, theme, columns, "Text", std.text.join(text, " · "))
     let movement: Vec<str> = []
@@ -206,10 +218,10 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
 priv fn guide_group(mut rows: Vec<str>, theme: Theme, columns: u64, name: str, text: str, strip: bool = false) {
     if text.is_empty() { return }
     let labeled = columns >= 38 || strip && columns >= 37
-    let indent = if labeled { 8u64 } else { std.num.min(1, columns) }
+    let indent = if labeled { std.num.max(8, width(name) + 2) } else { std.num.min(1, columns) }
     let room = columns - indent
-    let title = if name is "NORMAL" | "VISUAL" | "JUMP" | "FILE" | "LINK" | "PATH" | "ERROR" {
-            theme.paint("accent", "${BOLD} ${pad(name, 7)}\x1b[22m")
+    let title = if strip && !name.is_empty() {
+            theme.paint("accent", "${BOLD} ${pad(name, indent - 1)}\x1b[22m")
         }
         else if name.is_empty() { std.text.repeat(" ", indent) }
         else if labeled { " ${theme.paint("uiValue", name)}${std.text.repeat(" ", 7 - name.len())}" }
@@ -264,15 +276,75 @@ pub fn Chat.tool_row(chat: Chat, i: u64) -> Option<u64> {
     .None
 }
 
+pub fn Chat.disclosed(chat: Chat, i: u64) -> bool {
+    chat.disclosures.get(i) ?? false
+}
+
+/// Search the already rendered portion of the transcript. Use the card's
+/// own disclosure decision, never glyphs that might occur in a command.
+priv fn Viewport.disclosure(v: Viewport, chat: Chat, unique: bool) -> Option<u64> {
+    if v.height == 0 || chat.policy.is_none() || v.top + v.height <= v.header.len() { return .None }
+    let i = chat.owner_at(v.top + v.height - 1 - v.header.len()) ?? return .None
+    let found: Option<u64> = .None
+    loop {
+        if chat.disclosed(i) && chat.tool_row(i) is .Some(row) {
+            let y = v.header.len() + row
+            if y < v.top { break }
+            if y < v.top + v.height {
+                if !unique { return .Some(i) }
+                if found.is_some() { return .None }
+                found = .Some(i)
+            }
+        }
+        if i == 0 || v.header.len() + chat.offsets[i] <= v.top { break }
+        i -= 1
+    }
+    found
+}
+
+pub fn Browse.visible_tool(b: Browse, v: Viewport, chat: Chat) -> Option<u64> {
+    if b.tool is .Some(i) && chat.disclosed(i) && chat.tool_row(i) is .Some(row) {
+        let y = v.header.len() + row
+        if y >= v.top && y < v.top + v.height { return .Some(i) }
+    }
+    v.disclosure(chat, false)
+}
+
+pub fn Browse.start(mut b: Browse, v: Viewport, chat: Chat) {
+    b = Browse { active: true }
+    let i = v.disclosure(chat, true) ?? return
+    let line = v.header.len() + (chat.tool_row(i) ?? return)
+    // Do not shift the transcript simply to offer a shortcut. Leave room
+    // for the controls when they replace part of a full page.
+    if v.follow {
+        if line + v.height < v.total + 2 { return }
+    } else if line + 3 >= v.top + v.height { return }
+    b.offered = .Some((i, chat.revision))
+}
+
+/// Never silently apply a shortcut to a replacement at the same index.
+priv fn suggested_tool(b: Browse, chat: Chat) -> Option<u64> {
+    let (i, revision) = b.offered ?? return .None
+    if chat.revision != revision || chat.needs_layout() { .None } else { .Some(i) }
+}
+
+pub fn Browse.clear_tool(mut b: Browse) {
+    b.tool = .None
+    b.offered = .None
+}
+
 /// A Tab that didn't complete a word may inspect a tool already on screen.
 /// Don't scroll to old work or leave the draft if there isn't a visible target.
 pub fn Browse.inspect_visible(mut b: Browse, mut v: Viewport, chat: Chat) {
     if b.active { return }
-    b.move_tool(mut v, chat, true, true)
-    b.active = b.tool.is_some()
+    let i = b.visible_tool(v, chat) ?? return
+    let line = v.header.len() + (chat.tool_row(i) ?? return)
+    b = Browse { active: true, tool: .Some(i) }
+    if v.follow && line < v.top + 2 && v.total + 2 > v.height { v.follow = false }
+    if !v.follow && line + 3 >= v.top + v.height { v.top = line - std.num.min(line, v.height / 3) }
 }
 
-priv fn Browse.move_tool(mut b: Browse, mut v: Viewport, chat: Chat, previous: bool, visible: bool = false) {
+priv fn Browse.move_tool(mut b: Browse, mut v: Viewport, chat: Chat, previous: bool) {
     if chat.policy.is_none() || chat.offsets.is_empty() || v.height == 0 { return }
     let boundary = if previous { v.top + v.height - 1 } else { v.top }
     let row = boundary - std.num.min(boundary, v.header.len())
@@ -284,20 +356,9 @@ priv fn Browse.move_tool(mut b: Browse, mut v: Viewport, chat: Chat, previous: b
     }
     while i < chat.offsets.len() {
         let (start, end) = chat.tool_span(i)
-        if visible && v.header.len() + (chat.offsets.get(end) ?? chat.rows.len()) <= v.top { return }
         if chat.tool_row(start) is .Some(header) {
             let line = v.header.len() + header
-            if visible && (line < v.top || line >= v.top + v.height) { return }
             b.tool = .Some(start)
-            if visible {
-                // The guide can consume two rows, plus the return-to-latest
-                // row when scrolled. Keep the chosen heading reachable.
-                if v.follow && line < v.top + 2 && v.total + 2 > v.height { v.follow = false }
-                if !v.follow && line + 3 >= v.top + v.height {
-                    v.top = line - std.num.min(line, v.height / 3)
-                }
-                return
-            }
             v.follow = false
             if line < v.top || line + 1 >= v.top + v.height {
                 let margin = std.num.min(2, v.height / 4)
@@ -338,14 +399,26 @@ pub fn Browse.toggle_tool(b: Browse, mut v: Viewport, mut chat: Chat) {
     }
 }
 
+priv fn activate_tool(mut b: Browse, mut v: Viewport, mut chat: Chat) {
+    let offered = suggested_tool(b, chat)
+    b.offered = .None
+    if offered.is_some() && offered == v.disclosure(chat, true) { b.tool = offered }
+    b.toggle_tool(mut v, mut chat)
+}
+
 pub fn Browse.handle(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Input, keys: Bindings) -> bool {
     let key = input.name()
     let toggle = keys.matches("app.navigation", key)
     if !b.active && !toggle { return false }
     let prefix = std.mem.take(mut b.prefix)
-    if toggle { b = Browse { active: !b.active }; return true }
+    if toggle {
+        if b.active { b = Browse {} } else { b.start(v, chat) }
+        return true
+    }
     if key == "escape" && input.repeated() { return true }
     if key == "?" || b.more && key == "escape" { b.more = !b.more; return true }
+    if key == "enter" { activate_tool(mut b, mut v, mut chat); return true }
+    b.offered = .None
     if key is "J" | "K" {
         b.move_tool(mut v, chat, key == "K")
         return true
@@ -354,7 +427,6 @@ pub fn Browse.handle(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Inpu
         b.begin_jump()
         return true
     }
-    if key == "enter" { b.toggle_tool(mut v, mut chat); return true }
     let half = std.num.max(1, v.height / 2)
     match key {
         "i" | "q" | "escape" => b = Browse {},
@@ -371,8 +443,8 @@ pub fn Browse.handle(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Inpu
         "G" | "end" => v.bottom(),
         "/" => v.start_search(),
         _ => {
-            // Expanding all also expands the startup header. Anchor to
-            // the focused item so that it cannot disappear under that text.
+            // Expanding earlier output may move the focused item. Anchor
+            // it to the same visible row across the new layout.
             if keys.matches("app.tools.expand", key) || keys.matches("app.thinking.toggle", key) {
                 if b.tool is .Some(i) && chat.tool_row(i) is .Some(row) {
                     v.reading = .Some(.{ top: v.top, item: i, line: row - chat.offsets[i] })
@@ -491,7 +563,7 @@ test "normal mode hints fit, respect remaps and never advertise unavailable cont
             let text = plain(std.text.join(help, "\n"))
             assert !text.contains("errors")
             for command in ["Move", "h/l", "gg/G ends", "Tools", "J/K", "Enter toggle",
-                    "Ctrl+Y all", "Ctrl+R actions", "? less", "Esc back"] {
+                    "Ctrl+Y all", "Ctrl+R actions", "? less", "Esc close", "i edit"] {
                 assert text.contains(command)
             }
         }
@@ -569,12 +641,12 @@ test "normal help fits a live agent, a comparison and quoted text beside remappe
         for row in hints { assert width(plain(row)) <= columns }
         if columns < 38 { continue }
         let text = plain(std.text.join(hints, "\n"))
-        for command in ["a agents", "c compare", "v select", "s jump", "[e ]e errors", "Esc back",
+        for command in ["a agents", "c compare", "v select", "s jump", "[e ]e errors", "Esc close",
                 "j/k", "gg/G ends", "J/K", "Enter toggle", "Ctrl+Y all", "Ctrl+R actions"] {
             std.test.assert_msg(text.contains(command), "Missing $command at $columns: $text")
         }
         let nested = plain(std.text.join(b.hints(theme, size, chat, keys, .Agent), "\n"))
         assert !nested.contains("errors") && !nested.contains("compare") && !nested.contains("agents")
-        assert nested.contains("v select/quote") && nested.contains("s jump")
+        assert nested.contains("v select") && nested.contains("s jump")
     }
 }

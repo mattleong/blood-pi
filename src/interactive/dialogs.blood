@@ -47,11 +47,38 @@ priv fn clear_filter_hint(menu: tui.Menu, keys: tui.Bindings) -> str {
     keys.hint("tui.editor.deleteToLineStart", "clear")
 }
 
+/// Only declared navigation bindings can become pointer targets. A choice's
+/// verb, a custom hint or a copied string that looks like one is inert.
+priv fn control_bar(keys: tui.Bindings, actions: Vec<(str, str)>, guide: bool = false) -> tui.MenuBar {
+    let bar = tui.MenuBar.new()
+    for (action, verb) in actions {
+        let label = match action {
+            "" => verb.clone(),
+            "?" => "? $verb",
+            _ => keys.hint(action, verb),
+        }
+        if label.is_empty() { continue }
+        let tap: tui.MenuTap = match action {
+            "?" | "app.menu.help" if verb == "more" => .More,
+            "?" | "app.menu.help" if verb == "less" => .Less,
+            "tui.select.cancel" if guide && verb == "back" => .Less,
+            "tui.select.cancel" if verb is "browse" | "restore" => .Restore,
+            "tui.select.cancel" if verb is "back" | "close" | "chat" | "palette" => .Back,
+            "tui.input.tab" if verb == "section" => .Section,
+            "tui.input.tab" if verb is "scope" | "switch scope" => .Scope,
+            _ => .None,
+        }
+        for part in tui.line(label).split(" · ") { bar.add(part.trim(), tap) }
+    }
+    bar
+}
+
 /// Keep destructive actions and secondary key bindings out of the short
 /// prompt. The same expanded guide is available while editing a filter.
 pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
     menu.clear_hint = clear_filter_hint(menu, keys)
-    menu.primary_hint = ""
+    menu.primary_hint = tui.MenuBar.new()
+    menu.controls.clear()
     menu.section_bar = .None
     let up = keys.hint("tui.select.up")
     let down = keys.hint("tui.select.down")
@@ -77,7 +104,7 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
     if browse {
         menu.edit_key = if menu.search_available(keys, "i") { "i" } else { keys.hint("app.navigation") }
         menu.search_key = if menu.search_available(keys, "/") { "/" } else { menu.edit_key.clone() }
-    }
+    } else { menu.search_key = if menu.slash_search(keys) { "/" } else { "" } }
     // The query row owns search and movement in browse mode. Only the
     // actions available for the highlighted row belong in the lower bar.
     bar.retain { item => !item.0.is_empty() || !item.1.starts_with("/ ") }
@@ -86,7 +113,7 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
     }
     let help_key = keys.label("app.menu.help")
     let help = if keys.action("tui.select", "?").is_empty() && (help_key == "alt+k" || help_key.is_empty()) {
-        ("", if menu.more { "? less" } else { "? more" })
+        ("?", if menu.more { "less" } else { "more" })
     } else { ("app.menu.help", if menu.more { "less" } else { "more" }) }
     // A toggle already names the result of Enter. Its equivalent h/l
     // shortcut belongs in help. A selector still benefits from both paths.
@@ -113,30 +140,35 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
         }
         // Separate actions, movement and leaving the guide. Keep the
         // action line recognizable when switching in and out of help.
-        let groups: Vec<str> = [binding_hints(keys, bar)]
+        let groups: Vec<tui.MenuBar> = [control_bar(keys, bar, true)]
         let primary: Vec<(str, str)> = []
         for entry in bar { if entry.0 == "tui.select.confirm" { primary.push(entry.clone()) } }
         primary.push(("tui.select.cancel", "back"))
-        menu.primary_hint = binding_hints(keys, primary)
+        menu.primary_hint = control_bar(keys, primary, true)
         if browse {
-            if !empty { groups.push("gg/G first/last · Ctrl+U/D half page") }
+            if !empty { groups.push(control_bar(keys, [("", "gg/G first/last"), ("", "Ctrl+U/D half page")])) }
             let exit: Vec<(str, str)> = []
             if !menu.edit_key.is_empty() { exit.push(("", "${menu.edit_key} edit")) }
             exit.push(("tui.select.cancel", "back"))
             exit.push(help)
-            groups.push(binding_hints(keys, exit))
+            groups.push(control_bar(keys, exit, true))
         } else {
             // Show custom movement keys here too in case they no longer
             // fit beside the query. Default arrows already appear there.
             if !empty && menu.movement != "↑↓" {
-                groups.push(binding_hints(keys, [("tui.select.up", "up"), ("tui.select.down", "down")]))
+                groups.push(control_bar(keys, [("tui.select.up", "up"), ("tui.select.down", "down")]))
             }
-            if !menu.clear_hint.is_empty() { groups.push(menu.clear_hint.clone()) }
-            groups.push(binding_hints(keys, [("app.navigation", "browse"), ("tui.select.cancel", "back"), help]))
+            if !menu.clear_hint.is_empty() { groups.push(control_bar(keys, [("", menu.clear_hint.clone())])) }
+            groups.push(control_bar(keys, [("app.navigation", "browse"), ("tui.select.cancel", "back"), help], true))
         }
         // When a group no longer fits, let its last action share a row
         // with the next group instead of giving a single key its own line.
-        menu.hint = std.text.join(groups, if browse && columns < 40 { " · " } else { "\n" })
+        if browse && columns < 40 {
+            let single = tui.MenuBar.new()
+            for group in move groups { single.extend(move group) }
+            menu.controls = [move single]
+        } else { menu.controls = move groups }
+        menu.hint = std.text.join([group.text() for group in menu.controls], "\n")
         return
     } else if menu.normal {
         // Normal changes movement and editing, never the primary action.
@@ -164,16 +196,18 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
     }
     bar.push(help)
     if empty { bar.retain { item => item.0 != "tui.select.confirm" } }
-    menu.hint = binding_hints(keys, bar)
+    let controls = control_bar(keys, bar)
+    menu.hint = controls.text()
+    menu.controls.push(move controls)
     if columns < 59 && menu.palette && menu.groups == .Headings && menu.query.text.is_empty() {
         let section = keys.hint("tui.input.tab", "section")
         if !section.is_empty() {
             bar.retain { item => item.0 != "tui.input.tab" }
-            menu.section_bar = .Some((section, binding_hints(keys, bar)))
+            menu.section_bar = .Some((section, control_bar(keys, bar)))
         }
     }
     bar.retain { item => item.0 is "tui.select.confirm" | "tui.select.cancel" }
-    menu.primary_hint = binding_hints(keys, bar)
+    menu.primary_hint = control_bar(keys, bar)
 }
 
 test "menu guides follow the focused action and remapped keys in every mode" {
@@ -220,7 +254,7 @@ test "menu guides keep remapped movement and save visible while filtering" {
     menu.search_active = true
     menu.restore("e", "")
     menu_controls(mut menu, keys, 38)
-    assert menu.hint == "Enter choose · Ctrl+Y save · Esc list · ? more"
+    assert menu.hint == "Enter choose · Ctrl+Y save · Esc browse · ? more"
     let rows = menu.rows(tui.Theme.load("cosmic", .TrueColor, false)?, .{ columns: 38, rows: 23 })
     assert rows.any { row => tui.plain(row).contains("Ctrl+P/Ctrl+N move") }
     assert !rows.any { row => tui.plain(row).contains("↑↓ move") }

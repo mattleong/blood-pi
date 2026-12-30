@@ -41,6 +41,15 @@ priv fn Flipbook.button(mut f: Flipbook, mut row: str, y: u64, action: str, labe
     f.targets.push(.{ row: y, left, right: width(plain(row)), action: action.clone() })
 }
 
+// Fit can live beside the zoom keys, on the narrow comparison caption
+// or at the end of the shortcut row. Register only the visible shortcut.
+priv fn Flipbook.fit_link(mut f: Flipbook, row: str, y: u64) {
+    let text = plain(row).trim_end()
+    if f.zoom == 1 || !text.ends_with("0 fit") { return }
+    let right = width(text)
+    f.targets.push(.{ row: y, left: right - 5, right, action: "0" })
+}
+
 priv fn Flipbook.header(mut f: Flipbook, source: Gallery, theme: Theme, columns: u64, dimensions: str) -> str {
     let count = f.sources.len() / 2
     let counter = "${f.index + 1}/$count"
@@ -100,34 +109,59 @@ priv fn Flipbook.flip_hint(f: Flipbook, theme: Theme) -> str {
     }
 }
 
-/// Project the actual pixel crop onto a short track. The arrows use
-/// exact edges, even when a one-pixel move rounds to the same cell.
-priv fn pan_track(theme: Theme, start: u64, end: u64, total: u64, cells: u64, vertical: bool) -> str {
-    let visible = end - start
+/// Keep the end cells for the actual image edges, even when the final
+/// few source pixels would round away on the terminal grid.
+priv fn pan_grip(start: u64, visible: u64, total: u64, cells: u64) -> Span {
     let travel = total - visible
-    let grip = std.num.clamp((visible * cells + total / 2) / total, 1, cells)
-    let at = if travel == 0 { 0 } else { (start * (cells - grip) + travel / 2) / travel }
-    let arrow = if travel == 0 { "·" }
-        else if vertical { if start == 0 { "↓" } else if end == total { "↑" } else { "↕" } }
-        else if start == 0 { "→" } else if end == total { "←" } else { "↔" }
-    let row = theme.paint("muted", arrow)
-    row.push(theme.paint("dim", std.text.repeat("┄", at)))
-    row.push(theme.paint("uiValue", std.text.repeat("━", grip)))
-    row.push(theme.paint("dim", std.text.repeat("┄", cells - at - grip)))
-    row
+    let grip = std.num.clamp((visible * cells + total / 2) / total, 1, cells - 1)
+    let room = cells - grip
+    let at = (start * room + travel / 2) / travel
+    if room > 1 && start > 0 && start < travel { at = std.num.clamp(at, 1, room - 1) }
+    Span { start: at, end: at + grip }
 }
 
-priv fn Flipbook.tracks(f: Flipbook, theme: Theme, room: u64) -> str {
-    if f.zoom == 1 || room < 11 || f.viewport.right == 0 { return "" }
-    let .Some(page) = f.page else { return "" }
-    let area = comparison_area(f, page)
-    let cells = std.num.min(12, (room - 3) / 2)
-    let x = pan_track(theme, area.left, area.right, page.original.w.to_u64(), cells, false)
-    let y = pan_track(theme, area.top, area.bottom, page.original.h.to_u64(), cells, true)
-    "$x $y"
+priv fn pan_region(area: PixelBox, w: u64, h: u64) -> str {
+    let x = w - pixel_width(area)
+    let y = h - pixel_height(area)
+    let left = area.left * 3 < x
+    let right = area.left * 3 > x * 2
+    let side = if left { " left" } else if right { " right" } else { "" }
+    if area.top * 3 < y { return if side.is_empty() { "Top" } else { "Upper$side" } }
+    if area.top * 3 > y * 2 { return if side.is_empty() { "Bottom" } else { "Lower$side" } }
+    if left { "Left" } else if right { "Right" } else { "Center" }
 }
 
-priv fn Flipbook.controls(mut f: Flipbook, theme: Theme, size: Size, changes: str, mut frame: Frame) {
+/// Use only unoccupied margins. The grips and hit areas share the crop
+/// and placement used for the actual raster, including odd source sizes.
+priv fn Flipbook.locator(mut f: Flipbook, area: PixelBox, w: u64, h: u64, theme: Theme, mut frame: Frame) -> str {
+    let box = f.viewport
+    let rows = pixel_height(box)
+    let cols = pixel_width(box)
+    if rows >= 2 && pixel_height(area) < h {
+        let grip = pan_grip(area.top, pixel_height(area), h, rows)
+        let gap = std.text.repeat(" ", box.right)
+        let active = theme.paint("uiValue", "┃")
+        let rail = theme.paint("dim", "┊")
+        for i in 0..rows {
+            let glyph = if i >= grip.start && i < grip.end { active } else { rail }
+            frame.rows[box.top + i] = "$gap$glyph"
+        }
+        f.tracks.push(.{ x: box.right, y: box.top, cells: rows, vertical: true, grip, limit: h - pixel_height(area) })
+    }
+    let bottom = frame.rows.len() - if f.single() { 2 } else { 3 }
+    if cols >= 2 && pixel_width(area) < w && box.bottom < bottom {
+        let grip = pan_grip(area.left, pixel_width(area), w, cols)
+        let row = std.text.repeat(" ", box.left)
+        row.push(theme.paint("dim", std.text.repeat("┄", grip.start)))
+        row.push(theme.paint("uiValue", std.text.repeat("━", grip.end - grip.start)))
+        row.push(theme.paint("dim", std.text.repeat("┄", cols - grip.end)))
+        frame.rows[box.bottom] = move row
+        f.tracks.push(.{ x: box.left, y: box.bottom, cells: cols, vertical: false, grip, limit: w - pixel_width(area) })
+    }
+    if pixel_width(area) == w && pixel_height(area) == h { "" } else { pan_region(area, w, h) }
+}
+
+priv fn Flipbook.controls(mut f: Flipbook, theme: Theme, size: Size, changes: str, location: str, mut frame: Frame) {
     let row = ""
     let y = size.rows - 2
     let single = f.single()
@@ -135,6 +169,7 @@ priv fn Flipbook.controls(mut f: Flipbook, theme: Theme, size: Size, changes: st
     if single {
         let zoom = if f.zoom == 1 || fit_below { "+/− zoom" } else { "+/− zoom · 0 fit" }
         row.push(" ${theme.shortcuts(zoom, size.columns - 10)}")
+        f.fit_link(row, y)
     } else {
         let small = size.columns < 38
         let after = show_after(f)
@@ -150,10 +185,10 @@ priv fn Flipbook.controls(mut f: Flipbook, theme: Theme, size: Size, changes: st
     let inline = !changes.is_empty() && width(changes) + 4 <= middle
     let ink = if f.marks { "warning" } else { "muted" }
     let gap = if inline { width(changes) + 4 } else { 1u64 }
-    let tracks = f.tracks(theme, middle - std.num.min(middle, gap))
+    let here = !location.is_empty() && width("Upper right") + gap + 1 <= middle
     let left = if inline { "  $changes" } else { "" }
-    row.push(theme.paint(ink, pad(left, middle - width(plain(tracks)))))
-    row.push(tracks)
+    row.push(theme.paint(ink, pad(left, if here { middle - width(location) - 1 } else { middle })))
+    if here { row.push("${theme.paint("uiValue", location)} ") }
     // Use the reserved row above the controls for the count on small
     // screens. During a temporary flip, show where release takes you.
     let peek = f.space || f.pointer
@@ -162,16 +197,17 @@ priv fn Flipbook.controls(mut f: Flipbook, theme: Theme, size: Size, changes: st
         let caption = if peek {
             theme.paint("uiValue", if size.columns >= 30 { "Release to return to $pin" } else { "Release → $pin" })
         } else if inline { "" } else { theme.paint(ink, clip(changes, size.columns - 2)) }
-        if !peek && f.zoom > 1 && size.columns >= 34 && tracks.is_empty() {
-            // On a phone, the tabs use the whole control row. Keep the
-            // exact count beside the tracks in the existing caption.
+        if !peek && f.zoom > 1 && size.columns >= 34 && !here {
+            // Keep the location beside the exact count on a phone.
             let reset = if size.columns < 42 { "  ${theme.shortcuts("0 fit", 5)}" } else { "" }
             let room = size.columns - width(plain(reset)) - 2
-            if width(plain(caption)) + 17 > room && f.page is .Some(page) && page.changes > 0 {
+            if width(plain(caption)) + 2 + width("Upper right") > room && f.page is .Some(page) && page.changes > 0 {
                 caption = theme.paint(ink, "Δ ${pi.grouped_count(page.changes)} px")
             }
-            if !caption.is_empty() { caption.push("  ") }
-            caption.push(f.tracks(theme, room - std.num.min(room, width(plain(caption)))))
+            if !location.is_empty() && width(plain(caption)) + 2 + width(location) <= room {
+                if !caption.is_empty() { caption.push("  ") }
+                caption.push(theme.paint("uiValue", location))
+            }
             caption.push(reset)
         } else if !peek && f.zoom > 1 && size.columns < 34 && width(changes) + 10 <= size.columns {
             caption.push(theme.paint(ink, " · 0 fit"))
@@ -179,6 +215,7 @@ priv fn Flipbook.controls(mut f: Flipbook, theme: Theme, size: Size, changes: st
         if !caption.is_empty() {
             let gap = std.text.repeat(" ", (size.columns - width(plain(caption))) / 2)
             frame.rows[y - 1] = "$gap$caption"
+            f.fit_link(frame.rows[y - 1], y - 1)
         }
     }
     if rest >= 6 {
@@ -196,28 +233,36 @@ priv fn Flipbook.controls(mut f: Flipbook, theme: Theme, size: Size, changes: st
         hint.push(theme.paint("dim", " · "))
     }
     f.button(mut hint, y + 1, "escape", theme.shortcuts(back, width(back)))
-    let room = size.columns - width(plain(hint)) - 1
+    let room = size.columns - width(plain(hint))
     if room >= 3 {
-        let help = if fit_below && room >= 26 { "arrows/hjkl pan · 0 fit" }
+        let help = if fit_below && room >= 24 { "hjkl/drag pan · 0 fit" }
             else if fit_below { "hjkl pan · 0 fit" }
             else if single && f.zoom == 1 { "" }
-            else if single { if room >= 18 { "arrows/hjkl pan" } else { "hjkl pan" } }
+            else if single && room >= 25 { "arrows/hjkl pan · drag" }
+            else if single { if room >= 16 { "hjkl/drag pan" } else { "hjkl pan" } }
             else if f.zoom == 1 { "+/− zoom · h/l pin" }
-            else if room < 13 { "HJKL pan · 0 fit" } else { "arrows pan · 0 fit" }
+            else if room >= 28 { "arrows pan · drag · 0 fit" }
+            else if room >= 21 { "arrows pan · 0 fit" }
+            else if room >= 16 { "HJKL/drag pan" } else { "HJKL pan" }
         if f.sources.len() > 2 {
             help = if f.zoom == 1 { "j/k pair · $help" } else { "$help · j/k pair" }
         }
         let more = theme.shortcuts(help, room - 3)
         if !more.is_empty() { hint.push("${theme.paint("dim", " · ")}$more") }
     }
+    f.fit_link(hint, y + 1)
     frame.rows[y + 1] = move hint
 }
 
 pub fn Flipbook.render(mut f: Flipbook, source: Gallery, theme: Theme, size: Size) -> Frame {
     let frame = Frame { rows: Vec.filled(size.rows, ""), report_space: !f.single() }
     f.targets.clear()
+    f.tracks.clear()
+    let previous = f.viewport
     f.viewport = PixelBox { left: 0, top: 0, right: 0, bottom: 0 }
     if size.rows < 5 || size.columns < 16 {
+        f.grab = .None
+        f.pointer = false
         if size.rows > 0 {
             let back = if width(f.back) <= size.columns { f.back.clone() } else { "q back" }
             let row: u64 = if size.rows > 1 { 1 } else { 0 }
@@ -227,6 +272,7 @@ pub fn Flipbook.render(mut f: Flipbook, source: Gallery, theme: Theme, size: Siz
         return frame
     }
     let dimensions = ""
+    let location = ""
     let changes = ""
     let message = f.error.clone()
     if std.mem.take(mut f.page) is .Some(page) {
@@ -243,6 +289,7 @@ pub fn Flipbook.render(mut f: Flipbook, source: Gallery, theme: Theme, size: Siz
             frame.pictures.push(.{ protocol: f.gallery.protocol, index, id, instance: 1,
                 x, y, columns: fit.columns, rows: fit.rows, height: fit.rows })
             f.viewport = PixelBox { left: x, top: y, right: x + fit.columns, bottom: y + fit.rows }
+            if f.zoom > 1 { location = f.locator(area, page.original.w.to_u64(), page.original.h.to_u64(), theme, mut frame) }
         } else { message = if f.single() { "Cannot display image." } else { "Cannot display comparison image." } }
         dimensions = page.dimensions.clone()
         if f.zoom > 1 {
@@ -259,6 +306,7 @@ pub fn Flipbook.render(mut f: Flipbook, source: Gallery, theme: Theme, size: Siz
     }
     if !message.is_empty() { frame.rows[size.rows / 2] = theme.paint("warning", clip(" $message", size.columns)) }
     frame.rows[0] = f.header(source, theme, size.columns, dimensions)
-    f.controls(theme, size, changes, mut frame)
+    if previous != f.viewport { f.grab = .None }
+    f.controls(theme, size, changes, location, mut frame)
     frame
 }

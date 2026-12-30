@@ -27,9 +27,9 @@ In fullscreen, hover over an item to preview it or click to open it. Scroll over
 
 Each profile has a stable two-cell avatar in the sidebar, live activity, updates and the recipient prompt. Kitty graphics show pixel characters. Other terminals use text silhouettes. The primary conversation keeps its plain `›`.
 
-The live rows above your draft show what each agent is doing. **Responding** means the agent is streaming text. Press Alt+J (Option+J on macOS) or click the **Agents** shortcut to switch between live agents. You can also choose **Switch agents** in the command palette or press `a` in Normal mode. Rebind the direct shortcut with `app.agent.switcher`. Existing bindings take priority if there is a conflict.
+The live rows above your draft show what each agent is doing. **Responding** means the agent is streaming text. Press Alt+J (Option+J on macOS) or click the **Agents** shortcut to switch between live agents. On phones, tap anywhere on the **Live work** heading. Tap an agent’s own row to go directly to its chat. You can also choose **Switch agents** in the command palette or press `a` in Normal mode. Rebind the direct shortcut with `app.agent.switcher`. Existing bindings take priority if there is a conflict.
 
-In the quick switcher, move with `j`/`k`, the arrow keys or the wheel. Press Enter or click a row to chat. Press `1` or click **1 Agents** to preview the selected agent in the full list. Esc returns to the switcher while the selected assignment is still live. From the switcher, **Esc back** restores your previous mode, even if you arrived through the command palette. Press `i` to go straight to your draft from either mode. `a` and `q` also go back one step.
+In the quick switcher, move with `j`/`k`, the arrow keys or the wheel. You can also tap the displayed movement keys or tap **move** for the next agent. Press Enter or click a row to chat. Press `1` or click **1 Agents** to preview the selected agent in the full list. Esc returns to the switcher while the selected assignment is still live. From the switcher, **Esc back** restores your previous mode, even if you arrived through the command palette. Press `i` to go straight to your draft from either mode. `a` and `q` also go back one step.
 
 Each row pairs an agent’s name with its current activity. A clock (◷) marks a background task, with its latest output beside the task name. On wider screens, an agent using a different model or provider shows its route when space permits. The switcher adds a role when there is room to separate it from the name and status. On wide terminals it also shows the model, elapsed time and a trace of model and tool events. Each cell represents one second, up to eight seconds, with the latest at the right. A dot means a quiet second.
 
@@ -42,6 +42,8 @@ In fullscreen, click the reminder or press the displayed **Resume** shortcut (Al
 ### Work with a subagent
 
 In either list, Enter opens the selected agent’s chat. Press `l` for the assignment and details or `m` for a quick note that returns to the list after sending. For a temporary look at All work from Agents, the earlier `A` shortcut still returns to Agents on Esc.
+
+In an agent chat, you can tap the list, menu and mode shortcuts shown below the draft. The list opens above the chat on a phone and beside it on a wider screen. Tap the list header to hide it or the displayed Esc destination to go back. Tapping a shortcut never sends a draft or stops an agent.
 
 **Edit/write tools off** disables those two tools. Enabled shell or MCP tools can still change files. On phones, look for **edit/write off** beside the project name and the warning directly above it. **Edit/write allowed** means the role permits those tools. Only enabled tools are available. Check the access note above the agent’s composer before sending a request.
 
@@ -105,7 +107,9 @@ The choice is stored as `footer.layout` in `~/.blood-pi/agent/extensions/pi-cosm
 
 Ask the agent to check with you before making a decision. `ask_user` pauses for one questionnaire. While the form is open it replaces its own pending tool card and the waiting indicator. The final receipt stays in the transcript. A question may accept a single choice, several choices or text. Use the arrows and Enter, or number keys for choices. Space toggles selections on a multiple-choice question. Press `n` to add a note. Move between tabs with Tab and Shift+Tab. Review all answers before confirming a multi-question form.
 
-During text entry use Shift+Enter for a newline and Ctrl+G for an external editor. In fullscreen, clicking an option moves focus without answering. Esc backs out of text entry or closes help first. Outside text entry, `b` hides the form and retains the draft in the session. Reopen it through `/ask-user`. Esc on the main form cancels it. Keep credentials out of answers. The agent receives them and the conversation can be saved.
+In a short, narrow single-choice form, focus an option with `j` or `k` to read its description and any preview. Press `?` to compare all descriptions and see shortcuts. Press `?` again to return. In fullscreen, you can tap an option to focus it or tap **? more** and **? less**. Taps never submit an answer or cancel the request.
+
+During text entry use Shift+Enter for a newline and Ctrl+G for an external editor. Esc backs out of text entry or closes help first. To answer later, press `b` outside text entry or tap **b later**. This keeps the draft in the session. Use **Resume** or `/ask-user` to return. **Esc on the main form cancels the request.** Keep credentials out of answers. The agent receives them and the conversation can be saved.
 
 In the terminal, `ask_user_async` lets the agent work independently until it needs an answer. `ask_user_async_control` checks, awaits or cancels the request. A child can raise a question through its supervisor. Use `m` on that child to reply. The parent can also identify the child with `askedBy` when presenting a form. RPC supports blocking questions through the [UI protocol](sdk.md). Print mode has no questionnaire tools.
 

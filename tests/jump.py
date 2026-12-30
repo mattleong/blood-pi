@@ -42,6 +42,7 @@ class JumpTests(Harness):
             tty.send("s")
             tty.wait("Link destination")
             tty.wait("Enter open")
+            tty.wait("Esc jump")
             self.assertFalse(self.opened.exists())
             tty.send("\r")
             tty.until(self.opened.exists, "explicit browser request")
@@ -60,14 +61,18 @@ class JumpTests(Harness):
             tty.send("review.py:1\r")
             tty.wait("Done ✓")
             tty.send("draft!\x1b[D")
-            for steps, cue, addition in (("", "Type label", "1"), ("a", "Enter view", "2"), ("a\r", "j/k scroll", "3")):
+            for steps, cue, destination, addition in (
+                ("", "Type label", "browse", "1"),
+                ("a", "Enter view", "jump", "2"),
+                ("a\r", "j/k scroll", "preview", "3"),
+            ):
                 tty.send("\x1bns" + steps)
                 tty.wait(cue)
                 tty.wait("? more")
-                tty.wait("Esc back  i edit")
+                tty.wait(f"Esc {destination}  i edit")
                 tty.send("?")
                 tty.wait("? less")
-                tty.wait("Esc back  i edit")
+                tty.wait("Esc close  i edit")
                 tty.send("i\x1b[13;1:2u" + addition)
                 tty.wait("draft" + "123"[:int(addition)] + "!")
                 self.assertEqual(len(self.requests), 1)
@@ -82,21 +87,23 @@ class JumpTests(Harness):
             tty.wait("Done ✓")
             tty.send("keep!\x1b[D\x1bns")
             tty.wait("Type label")
-            tty.wait("Esc back  i edit")
+            tty.wait("Esc browse  i edit")
             tty.send("?")
             tty.wait("a preview")
             # An explicit Escape cannot merge with the label into Alt+A.
             tty.send("\x1b[27ua")
             tty.wait("Enter view")
-            tty.wait("Esc back  i edit")
+            tty.wait("Esc jump  i edit")
             tty.wait("↳ refresh() {")
             tty.send("\r")
             tty.wait("j/k scroll")
-            tty.wait("Esc back  i edit")
+            tty.wait("Esc preview  i edit")
             tty.send("?")
             tty.wait("h/l pan")
+            tty.wait("Esc close  i edit")
             tty.send("\x1b[27u")
-            for marker in ("Enter view", "Type label", "NORMAL"):
+            tty.wait("Esc preview  i edit")
+            for marker in ("Esc jump  i edit", "Esc browse  i edit", "NORMAL"):
                 tty.send("\x1b[27u")
                 tty.wait(marker)
             tty.send("i me")
@@ -203,6 +210,7 @@ class JumpTests(Harness):
             tty.wait("Done ✓")
             tty.send("\x1bnsh")
             tty.wait("Next letter")
+            tty.wait("Esc jump")
             tty.send("\x7f")
             tty.wait("Type label")
             tty.send("hs")

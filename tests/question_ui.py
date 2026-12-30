@@ -35,7 +35,7 @@ class QuestionUI(Tree):
         self.scripts = [("ask_user", request(retry))]
         with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             tty.send("choose\r")
-            tty.wait("j/k move · Enter submit · b hide · Esc cancel · ? more")
+            tty.wait("j/k move · Enter submit · b later · Esc cancel request · ? more")
             first = row_of(tty, "Retry timeouts")
             second = row_of(tty, "Network errors only")
             self.assertEqual(second, first + 2)
@@ -48,7 +48,16 @@ class QuestionUI(Tree):
             tty.send("/ask-user\r")
             tty.wait("› 1. Transient errors")
             tty.resize(38, 24)
-            tty.wait("b hide · Esc cancel · ? more")
+            tty.wait("j/k or tap to focus · Enter submit")
+            guide = row_of(tty, "b later · Esc cancel request · ? more")
+            network = row_of(tty, "2. Network errors only")
+            self.assertEqual(row_of(tty, "3. Never retry"), network + 1)
+            tty.send(click(8, network))
+            tty.wait("› 2. Network errors only")
+            tty.wait("Stop on any HTTP response.")
+            tty.send(click(35, guide))
+            tty.wait("Esc back · ? less")
+            tty.wait("Retry timeouts")
             y = row_of(tty, "caller.")
             self.assertEqual(row_of(tty, "Write a custom answer"), y + 2)
             self.assertEqual(row_of(tty, "[n] Note"), y + 2)
@@ -57,8 +66,12 @@ class QuestionUI(Tree):
             tty.wait("› 3. Never retry")
             self.assertEqual(len(self.roots), 1)
             # A blank separator has no target. Confirm must still use the
-            # answer focused by clicking the wrapped description above it.
-            tty.send(click(8, y + 1) + "\r")
+            # answer focused by tapping the description, even after Esc
+            # closes the guide and folds the other two explanations.
+            tty.send(click(8, y + 1) + "\x1b")
+            tty.wait("b later · Esc cancel request · ? more")
+            self.assertEqual(len(self.roots), 1)
+            tty.send("\r")
             tty.wait("Done ✓")
             self.assertIn("never (Never retry)", content(self.roots[-1]))
 
@@ -74,6 +87,11 @@ class QuestionUI(Tree):
             tty.send("Keep this checkout\r")
             tty.wait("Edit note — Keep this checkout")
             tty.wait("› 1. Main")
+            tty.send(click(5, row_of(tty, "b later")))
+            tty.wait("+O Resume")
+            tty.send("/ask-user\r")
+            tty.wait("Edit note — Keep this checkout")
+            tty.wait("Preview  Main branch")
             self.assertEqual(len(self.roots), 1)
             tty.send("\r")
             tty.wait("Done ✓")
@@ -158,7 +176,7 @@ class QuestionUI(Tree):
             tty.send("\x1b")
             tty.wait("Resume answer")
             tty.send("?")
-            tty.wait("b hide, then /activity for queue")
+            tty.wait("b later, then /activity for queue")
             tty.send("b")
             tty.wait("+O Resume")
             tty.send("/activity\r")

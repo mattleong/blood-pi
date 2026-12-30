@@ -1,0 +1,140 @@
+namespace pi.tui
+
+/// Only the reader's own shortcut rows belong here. Never inspect a
+/// transcript, filename, link or user-supplied command for actions.
+priv struct ReaderBar {
+    first: u64 = 0,
+    left: u64 = 0,
+    rows: Vec<str> = [],
+}
+
+@derive(Copy, Eq)
+priv enum ReaderButton { Back, Edit, Help, Toggle, Select, Jump, Quote, Copy, View, Agents, Actions }
+
+/// Defer measuring the painted controls until a press. This also keeps
+/// hover, drag and streaming redraws independent of the number of actions.
+priv fn over(text: str, cell: u64, label: str) -> bool {
+    if label.is_empty() { return false }
+    if (try std.text.split_once(text, label)) is .Ok(pair) {
+        let start = width(pair.before)
+        return cell >= start && cell < start + width(label)
+    }
+    false
+}
+
+priv fn pressed_reader_button(bar: ReaderBar, x: u64, y: u64, palette: str) -> Option<ReaderButton> {
+    if x < bar.left || y < bar.first || y - bar.first >= bar.rows.len() { return .None }
+    let text = plain(bar.rows[y - bar.first])
+    let cell = x - bar.left
+    if over(text, cell, "? more") || over(text, cell, "? less") { return .Some(.Help) }
+    if over(text, cell, "i edit") { return .Some(.Edit) }
+    if (try std.text.split_once(text, "Esc ")) is .Ok(pair) {
+        let word = pair.after.split(" ")[0]
+        if over(text, cell, "Esc $word") { return .Some(.Back) }
+    }
+    if over(text, cell, "Enter expand") || over(text, cell, "Enter collapse") { return .Some(.Toggle) }
+    if over(text, cell, "Enter view") { return .Some(.View) }
+    if over(text, cell, "v select") || over(text, cell, "v retry") { return .Some(.Select) }
+    if over(text, cell, "s jump") { return .Some(.Jump) }
+    if (try std.text.split_once(text, "Enter quote")) is .Ok(pair) {
+        let label = "Enter quote"
+        let words = std.text.split_whitespace(pair.after)
+        if !words.is_empty() && (words[0] == "line" || (std.num.parse_u64(words[0]) ?? 0) > 0) {
+            label.push(" ${words[0]}")
+            if words.len() > 1 && words[1] == "lines" { label.push(" lines") }
+        }
+        if over(text, cell, label) { return .Some(.Quote) }
+    }
+    if over(text, cell, "y copy") || over(text, cell, "y copy path") { return .Some(.Copy) }
+    if over(text, cell, "a agents") { return .Some(.Agents) }
+    if over(text, cell, palette) { return .Some(.Actions) }
+    .None
+}
+
+pub fn Viewport.reader_bar(mut v: Viewport, first: u64, hints: Vec<str>) {
+    v.controls = ReaderBar { first, rows: hints.clone() }
+}
+
+pub enum ReaderPress { Stay, Copy { text: str }, Quote { text: str }, Agents, Actions }
+
+/// Local actions never pass through editor key bindings. In particular
+/// a tap cannot submit a draft, send a command or interrupt a live turn.
+pub fn Viewport.press_reader(mut v: Viewport, mut b: Browse, mut chat: Chat, x: u64, y: u64,
+                            keys: Bindings) -> Option<ReaderPress> {
+    if !b.active || b.labels.active || v.searching() || y < v.controls.first ||
+            y - v.controls.first >= v.controls.rows.len() { return .None }
+    let button = pressed_reader_button(v.controls, x, y, keys.hint("app.palette", "actions")) ?? return .Some(.Stay)
+    if v.visual() {
+        let action: Input = match button {
+            .Back => Input.Key("escape"), .Help => .Text("?"), .Edit => .Text("i"),
+            .Select => .Text("v"), .Quote => .Key("enter"), .Copy => .Text("y"),
+            _ => return .Some(.Stay),
+        }
+        return .Some(match v.visual_key(mut b, chat, action, keys) {
+            .Quote(text) => .Quote(move text), .Copy(text) => .Copy(move text),
+            _ => .Stay,
+        })
+    }
+    match button {
+        .Back if b.more => b.more = false,
+        .Edit | .Back => b = Browse {},
+        .Help => b.more = !b.more,
+        .Toggle => activate_tool(mut b, mut v, mut chat),
+        .Select => v.begin_visual(mut b, chat),
+        .Jump => b.begin_jump(),
+        .Agents => return .Some(.Agents),
+        .Actions => return .Some(.Actions),
+        _ => {},
+    }
+    .Some(.Stay)
+}
+
+test "reader taps honor the exact painted cells including split gutters and short quote labels" {
+    let bar = ReaderBar { left: 19, first: 7, rows: [
+        " SELECT  ? more   Esc draft   i edit",
+        " Enter quote 12 j/k extend   y copy",
+        " Enter quote 2 lines · y copy",
+    ] }
+    assert pressed_reader_button(bar, 29, 7, "") == .Some(.Help)
+    assert pressed_reader_button(bar, 39, 7, "") == .Some(.Back)
+    assert pressed_reader_button(bar, 50, 7, "") == .Some(.Edit)
+    assert pressed_reader_button(bar, 33, 8, "") == .Some(.Quote)
+    for x in 34..48 { assert pressed_reader_button(bar, x, 8, "").is_none() }
+    assert pressed_reader_button(bar, 50, 8, "") == .Some(.Copy)
+    assert pressed_reader_button(bar, 38, 9, "") == .Some(.Quote)
+    assert pressed_reader_button(bar, 39, 9, "").is_none()
+    assert pressed_reader_button(bar, 18, 8, "").is_none()
+    assert pressed_reader_button(bar, 38, 10, "").is_none()
+}
+
+test "implicit Enter only offers a visible disclosure and never follows a provisional replacement" {
+    if !pi.plugins.Plan.base().supports(.ToolPreviews) { return }
+    let chat = Chat.new()
+    let policy = pi.previews.Policy {}
+    policy.settings.tool_call_timing = false
+    chat.policy = .Some(policy.clone())
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let v = Viewport.new()
+    let b = Browse {}
+    let size = Size { columns: 38, rows: 16 }
+    add_preview(mut chat, "bash", r#"{"command":"pwd"}"#, "▸")?
+    chat.layout(theme, size.columns)
+    let _ = v.render(mut chat, [], theme, size, "never")
+    assert b.visible_tool(v, chat).is_none()
+    policy.settings.tool_call_collapsed_style = "compact"
+    chat.policy = .Some(move policy)
+    let at = chat.items.len()
+    add_preview(mut chat, "read", r#"{"path":"first.txt"}"#, "old")?
+    chat.layout(theme, size.columns)
+    let _ = v.render(mut chat, [], theme, size, "never")
+    b.start(v, chat)
+    assert suggested_tool(b, chat) == .Some(at)
+    chat.streaming = .Some(at)
+    chat.preview("")
+    add_preview(mut chat, "read", r#"{"path":"second.txt"}"#, "new")?
+    chat.layout(theme, size.columns)
+    let _ = v.render(mut chat, [], theme, size, "never")
+    assert suggested_tool(b, chat).is_none()
+    assert b.handle(mut v, mut chat, .Key("enter"), Bindings.load())
+    assert !chat.items.any { item => item.toggle.is_some() }
+}
