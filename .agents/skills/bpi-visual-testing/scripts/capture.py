@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
@@ -27,7 +28,11 @@ from scenarios import SCENARIOS, prepare, run_scenario
 REX = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
 THEMES = ("system", "light", "dark", "blood", "cosmic", "minimal")
 LAYOUTS = ("rounded", "columns", "side", "single")
-SIZES = {"narrow": (38, 24), "standard": (80, 24), "ultrawide": (180, 48)}
+SIZES = {"narrow": (38, 24), "portrait": (38, 44), "standard": (80, 24),
+         "desktop": (104, 28), "ultrawide": (180, 48)}
+# Stable names for the paired captures shared in chat. Preserve 'narrow'
+# for existing manifests and avoid duplicating the 38×24 case in all.
+SIZES["mobile"] = SIZES["narrow"]
 
 
 def cases(args):
@@ -40,16 +45,39 @@ def cases(args):
             yield "overview", theme, "rounded", "standard"
         for layout in LAYOUTS[1:]:
             yield "overview", "system", layout, "standard"
-        for size in ("narrow", "ultrawide"):
-            yield "overview", "system", "rounded", size
+        for size in SIZES:
+            if size not in ("standard", "mobile"):
+                yield "overview", "system", "rounded", size
     else:
+        if args.size == "pair":
+            sizes = ("mobile", "desktop")
+        elif args.size == "all":
+            sizes = [size for size in SIZES if size != "mobile"]
+        else:
+            sizes = (args.size,)
         yield from itertools.product(selected(args.scenario, SCENARIOS),
                                      selected(args.theme, THEMES), selected(args.layout, LAYOUTS),
-                                     selected(args.size, SIZES))
+                                     sizes)
 
 
 def colors(theme):
     return ("#232734", "#fafbfd") if theme == "light" else ("#e0e5ef", "#11151e")
+
+
+def align_wide_text(source):
+    """Keep wide text in its two Rex cells when WebKit falls back to a narrower font."""
+    def align(match):
+        raw = match.group()
+        if raw.startswith("<"):
+            return raw  # Preserve markup, including links and their attributes.
+        glyph = html.unescape(raw)
+        # Leave joined emoji and combining marks to the text shaper.
+        if (len(glyph) == 1 and unicodedata.category(glyph)[0] in "LNP" and
+                unicodedata.east_asian_width(glyph) in ("W", "F")):
+            return f'<span class="wide">{raw}</span>'
+        return raw
+
+    return re.sub(r"<[^>]*>|&#(?:[0-9]+|[xX][0-9A-Fa-f]+);|[^\x00-\x7f]", align, source)
 
 
 def document(source, theme, images=""):
@@ -61,8 +89,9 @@ body {{margin:20px 24px;background:{bg};color:{fg}}}
 div {{font-family:'OpenMono Nerd',Menlo,monospace!important;font-size:20px;
      line-height:24px;font-variant-ligatures:none}}
 a {{color:inherit}}
+.wide {{display:inline-block;width:24px;text-align:center}}
 img {{position:absolute;object-fit:contain}}
-</style>{source}{images}"""
+</style>{align_wide_text(source)}{images}"""
 
 
 def kitty_images(transcript, expected):
@@ -123,7 +152,8 @@ class Terminal:
         env = {k: h.env[k] for k in ("HOME", "PI_CODING_AGENT_DIR", "PI_OFFLINE", "TMPDIR")}
         env.update(PATH="/usr/bin:/bin", TERM="xterm-256color", COLORTERM="truecolor",
                    LANG="en_US.UTF-8", TERM_PROGRAM="Rex")
-        command = [binary, "--model", "lab/demo", "--no-session", "--offline", "--approve"]
+        session = ["--session", h.directory / "Review retry logic.jsonl"] if self.scenario == "drafts" else ["--no-session"]
+        command = [binary, "--model", "lab/demo", *session, "--offline", "--approve"]
         if self.scenario == "attachments":
             env["PI_IMAGE_PROTOCOL"] = "kitty"
             self.transcript = h.dir / "terminal.log"
@@ -201,7 +231,7 @@ def arguments():
     parser.add_argument("--scenario", default="chat", choices=(*SCENARIOS, "all", "gallery"))
     parser.add_argument("--theme", default="system", choices=(*THEMES, "all"))
     parser.add_argument("--layout", default="rounded", choices=(*LAYOUTS, "all"))
-    parser.add_argument("--size", default="standard", choices=(*SIZES, "all"))
+    parser.add_argument("--size", default="standard", choices=(*SIZES, "pair", "all"))
     parser.add_argument("--binary", type=Path, default=ROOT / "bpi")
     parser.add_argument("--rex", default=shutil.which("rex") or REX)
     parser.add_argument("--out", type=Path, help="new or empty directory for this run")

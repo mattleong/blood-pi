@@ -13,7 +13,9 @@ Choose the build deliberately. For source changes, build the checkout with `make
 
 ```sh
 visual=.agents/skills/bpi-visual-testing/scripts
-python3 "$visual/capture.py" --scenario chat --theme cosmic
+python3 "$visual/capture.py" --scenario chat --theme cosmic --size pair
+python3 "$visual/capture.py" --scenario all --theme cosmic --size pair --binary ./build/.optimized/bpi
+python3 "$visual/capture.py" --scenario long --size portrait
 python3 "$visual/capture.py" --scenario agents --size all
 python3 "$visual/capture.py" --scenario gallery
 ```
@@ -21,17 +23,24 @@ python3 "$visual/capture.py" --scenario gallery
 | Scenario | What to inspect |
 | --- | --- |
 | `overview` | Two real file reads, syntax colors, assistant reply, draft and footer |
-| `chat` (default) | Streaming and completed text, tool hover, Ctrl+R palette, restart notice and preserved draft |
+| `chat` (default) | Streaming and completed text, tool hover, Ctrl+R palette, restart notice, preserved draft and Normal mode help |
 | `agents` | Two live subagents, selected conversation, Tab toggling the sidebar or narrow list |
 | `dialog` | A blocking questionnaire with the second choice highlighted, followed by submission |
 | `recovery` | Simulated HTTP 429, Vim-style action selection and successful retry with draft intact |
-| `attachments` | A screenshot from this run dropped into the editor, thumbnail, hover and dismissal |
-| `gallery` | Eleven overview cases varying one setting at a time across every theme, footer and width |
-| `all` | All six interaction scenarios at the selected settings |
+| `attachments` | A screenshot from this run dropped into the editor, thumbnail, hover, dismissal and keyboard inspection |
+| `home`, `empty` | Startup, expanded shortcuts, quiet editor and slash menu |
+| `long`, `suggest` | Multi-turn replies, inline code, fences, command, model and file completion |
+| `inspect`, `activity` | Context estimates, concurrent streaming and Activity inspector |
+| `settings`, `profiles` | Search, shortcuts, inline changes, receipt, palette and profile model |
+| `pickers`, `decisions` | Model, Resume, folder scope, rename and delete confirmation. All prompts are cancelled. |
+| `drafts` | Leave a draft in a saved session, open a second session, find the pencil in Resume and restore the original draft |
+| `style`, `syntax` | Live footer and code preview, applied value and filter |
+| `gallery` | Thirteen overview cases varying one setting at a time across every theme, footer and grid |
+| `all` | All 19 interaction scenarios at the selected settings |
 
 - `--theme` accepts `system` (default), `dark`, `light`, `blood`, `cosmic`, `minimal` or `all`.
 - `--layout` accepts `rounded` (default), `columns`, `side`, `single` or `all`.
-- `--size` accepts `narrow` (38×24), `standard` (80×24, default), `ultrawide` (180×48) or `all`.
+- `--size` accepts `narrow` or `mobile` (38×24), `portrait` (38×44), `standard` (80×24, default), `desktop` (104×28), `ultrawide` (180×48), `pair` (mobile and desktop) or `all` (five distinct sizes). Use the pair for comparisons in chat. Check portrait separately for whitespace and reading flow with the phone keyboard closed.
 - Use `--list` to preview combinations. Multiple `all` flags multiply the work. Gallery has a fixed matrix.
 
 The runner prints absolute PNG paths and an offline index. Each run uses a fresh directory under `build/visual-testing/` or a new or empty `--out` directory. Keep artifacts out of Git. Each frame includes styled HTML and plain text. Check `manifest.json` for the binary SHA-256 and completion status. A timeout or incomplete manifest is a failed run. Inspect the last screen before changing a check.
@@ -47,9 +56,12 @@ python3 "$visual/capture.py" --scenario overview --size all --out "$run/before"
 # Apply the requested change and rebuild here.
 python3 "$visual/capture.py" --scenario overview --size all --out "$run/after"
 python3 "$visual/compare.py" "$run/before" "$run/after"
+python3 "$visual/metrics.py" "$run/before" "$run/after" --anchor "Esc close" --json > "$run/metrics.json"
 ```
 
 Open `after/comparison.html` for matched frames, missing states and expandable text diffs. Keep the directories together. PNG byte differences can reflect timers, agent IDs, terminal fonts or display scale. Inspect the actual images. If the previous build is unavailable, label the results as current only.
+
+Run `metrics.py` on a single capture for draft visibility, provider and model labels, repeated shortcuts, estimated overflow and contrast. Pass `--anchor` repeatedly to track the row and column of specific labels. These diagnostics help find frames to review. A missed label can be intentional, such as a hidden editor beneath a dialog. Verify visual clipping, contrast and focus using the PNGs. For script checks, run `python3 -B -m unittest discover -s "$visual" -p 'test_*.py'`.
 
 ## Review and share
 

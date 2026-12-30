@@ -4,10 +4,14 @@ import json
 import shutil
 
 from interaction import drop, hover
+from picker import Selector
 from questionnaires import question, request
 from subagents import Tree, launch, start, tools
 
-SCENARIOS = ("overview", "chat", "agents", "dialog", "recovery", "attachments")
+SCENARIOS = (
+    "overview", "home", "empty", "chat", "long", "suggest", "attachments", "dialog", "recovery",
+    "inspect", "settings", "profiles", "pickers", "drafts", "decisions", "style", "syntax", "agents", "activity",
+)
 PROMPT = "Check the session refresh logic."
 DRAFT = "Add a test for a timeout."
 ANSWER = "Refresh retries **twice** on server errors. A 401 ends the session immediately."
@@ -30,7 +34,7 @@ def serve(h, scenario, peer, req):
     peer.end_headers()
     peer.chunk({"role": "assistant", "content": ""})
     action = None
-    if scenario == "agents":
+    if scenario in ("agents", "activity"):
         if child:
             peer.chunk({"content": "Checking the refresh path.\n\nThe token cache is shared across requests."})
             h.release.wait(60)
@@ -43,6 +47,14 @@ def serve(h, scenario, peer, req):
         peer.chunk({"content": "Review complete."})
     elif step <= 2:
         action = "read", {"path": "session.ts" if step == 1 else "retry.ts"}
+    elif scenario == "long":
+        replies = {
+            3: "The client retries **twice** on server errors.\n\n- `401` stops immediately.\n- `500` retries with backoff.",
+            4: "The refresh promise is shared. In `session.ts` the token is cleared **before** refresh finishes.",
+            5: ("I’d keep the existing token until the replacement arrives.\n\n"
+                "```ts\nconst next = await refresh(token);\ncache.set(next);\n```\n\nThe retry policy stays unchanged."),
+        }
+        peer.chunk({"content": replies[step]})
     else:
         first, rest = ANSWER.split(". ", 1)
         peer.chunk({"content": first + "."})
@@ -55,8 +67,9 @@ def serve(h, scenario, peer, req):
         peer.chunk({"tool_calls": [{"index": 0, "id": f"call{step}", "type": "function",
                                     "function": {"name": name, "arguments": json.dumps(args)}}]})
     peer.chunk({}, "tool_calls" if action else "stop")
+    usage = (8271, 169, 8440) if scenario == "long" and step > 2 else (1054, 76, 1130)
     peer.event({"id": "chatcmpl-1", "created": 123, "object": "chat.completion.chunk", "model": "demo",
-                "choices": [], "usage": {"prompt_tokens": 1054, "completion_tokens": 76, "total_tokens": 1130}})
+                "choices": [], "usage": {"prompt_tokens": usage[0], "completion_tokens": usage[1], "total_tokens": usage[2]}})
     peer.wfile.write(b"data: [DONE]\r\n\r\n")
 
 
@@ -65,7 +78,7 @@ def prepare(scenario, theme, layout):
     h = Tree()
     try:
         h.setUp()
-        h.settings({"theme": theme, "terminal": {"trueColor": True}, "quietStartup": True,
+        h.settings({"theme": theme, "terminal": {"trueColor": True}, "quietStartup": scenario != "home",
                     "tuiMode": "fullscreen", "reducedMotion": True, "retry": {"enabled": False}})
         h.configure("cosmic-ui", {"footer": {"layout": layout}})
         (h.cwd / "session.ts").write_text("export const retryLimit = 2;\n")
@@ -81,6 +94,18 @@ def prepare(scenario, theme, layout):
         if scenario == "attachments":
             h.provider(dict(baseUrl=h.url, apiKey="test-fixture", api="openai-completions",
                             models=[dict(id="demo", input=["text", "image"])]))
+        if scenario in ("pickers", "decisions", "drafts"):
+            h.provider(dict(baseUrl=h.url, apiKey="test-fixture", api="openai-completions", models=[
+                dict(id="demo", name="Demo", reasoning=True),
+                dict(id="demo-coder", name="Code Review", label="preview"),
+                dict(id="demo-reasoning", name="Reasoning", reasoning=True),
+                dict(id="demo-small", name="Small"),
+            ]))
+            h.directory = h.agent / "sessions" / ("--" + str(h.cwd).strip("/").replace("/", "-") + "--")
+            h.directory.mkdir(parents=True, exist_ok=True)
+            names = ["Review retry logic", "Fix token refresh", "Update test fixtures", "Investigate a timeout"]
+            for i, name in enumerate(names, 1):
+                Selector.add(h, name, i * 3700)
         yield h
     finally:
         h.doCleanups()
@@ -108,6 +133,10 @@ def recovery(t):
     t.send("\x1bn]e")
     vertical = t.cols < 48
     t.snap("error", "j/k" if vertical else "h/l")
+    t.send("?")
+    t.snap("more", "y copy")
+    t.send("?")
+    t.wait("y copy", absent=True)
     t.send("j" if vertical else "l")
     t.snap("alternative", "› Switch model")
     t.send("k\r" if vertical else "h\r")
@@ -129,15 +158,174 @@ def attachments(t, h):
     t.send(hover(1, 1))
     t.wait("▼", absent=True)
     t.snap("dismissed", "Review this screenshot.", pictures=1)
+    t.send("\x1ba")
+    t.snap("keyboard", "▼", pictures=1)
+    t.key("escape")
+    t.wait("▼", absent=True)
+
+
+def send_line(t, text):
+    t.send(text)
+    t.key("enter")
+
+
+def settings(t):
+    send_line(t, "/settings")
+    t.snap("settings", "Auto-compact")
+    t.send("?")
+    t.snap("help", "gg/G")
+    t.send("?")
+    t.wait("gg/G", absent=True)
+    t.send("l")
+    t.snap("saved", "Auto-compact disabled")
+    t.send("h")
+    t.wait("Auto-compact enabled")
+    t.wait("Auto-compact enabled", absent=True)
+    t.send("/image")
+    t.snap("matches", "Auto-resize")
+    t.key("escape")
+    t.wait("Auto-compact")
+    t.key("escape")
+    t.wait("Settings · All", absent=True)
+    t.send("\x12")
+    t.wait("Command palette")
+    t.send("theme")
+    t.snap("palette", "Theme")
+
+
+def profiles(t):
+    send_line(t, "/subagents profiles")
+    t.snap("roles", "explorer")
+    t.key("escape")
+    t.wait("explorer", absent=True)
+    send_line(t, "/subagents profiles explorer")
+    t.snap("primary", "OpenAI tier")
+    send_line(t, "/Model")
+    t.snap("choices", "Parent model")
+
+
+def style(t):
+    send_line(t, "/cosmic-ui settings")
+    t.snap("main", "Footer layout")
+    send_line(t, "jj")
+    t.snap("layouts", "Three columns")
+    t.send("j")
+    t.snap("preview", "Footer preview")
+    t.key("escape")
+    t.wait("Footer density")
+    t.send("/visible:git")
+    t.snap("filter", "Git changes")
+
+
+def decisions(t):
+    send_line(t, "/trust")
+    t.snap("trust", "Trust parent folder")
+    t.send("j")
+    t.snap("parent", "› Trust parent folder")
+    t.key("escape")
+    t.wait("Trust parent folder", absent=True)
+    send_line(t, "/resume")
+    t.wait("Review retry logic")
+    t.send("\x12")
+    t.snap("rename", "Rename session")
+    t.key("escape")
+    t.wait("Rename session", absent=True)
+    t.send("\x04")
+    t.snap("delete", "Delete session?")
+    t.key("escape")
+    t.wait("Delete session?", absent=True)
+
+
+def suggestions(t, h):
+    t.send("/")
+    t.snap("commands", "/palette")
+    t.send("se")
+    t.snap("results", "/settings")
+    t.send("\x03")
+    t.wait("/settings", absent=True)
+    t.send("/model dem")
+    t.snap("models", "demo-alpha")
+    t.send("\x03")
+    t.wait("demo-alpha", absent=True)
+    (h.cwd / "src").mkdir(exist_ok=True)
+    (h.cwd / "src" / "session.ts").write_text("export {}")
+    t.send("Check 界 @se")
+    t.snap("paths", "src/session.ts")
 
 
 def run_scenario(t, h):
-    t.send(PROMPT)
-    t.key("enter")
+    if t.scenario == "home":
+        t.snap("welcome", "0.0.1")
+        t.send("\x0f")
+        t.snap("shortcuts", "/hotkeys")
+        return
+    if t.scenario == "empty":
+        t.snap("idle", "demo")
+        t.send("/")
+        t.snap("slash", "/model")
+        return
+    if t.scenario == "settings":
+        return settings(t)
+    if t.scenario == "profiles":
+        return profiles(t)
+    if t.scenario == "style":
+        return style(t)
+    if t.scenario == "decisions":
+        return decisions(t)
+    if t.scenario == "syntax":
+        send_line(t, "/settings")
+        t.wait("Auto-compact")
+        send_line(t, "/syntax theme")
+        t.snap("choose", "src/main.blood")
+        t.send("/dracula")
+        t.snap("sample", "/ dracula")
+        return
+    if t.scenario == "drafts":
+        t.wait("question Review retry logic")
+        t.send(DRAFT)
+        t.wait(DRAFT)
+        t.send("\x12resume")
+        t.wait("› /resume")
+        t.key("enter")
+        t.wait("Resume session")
+        send_line(t, "Fix token")
+        t.wait("question Fix token refresh")
+        send_line(t, "/resume")
+        t.snap("parked", "✎ Review retry logic")
+        send_line(t, "Review retry")
+        t.snap("restored", DRAFT)
+        return
+    if t.scenario == "pickers":
+        send_line(t, "/model")
+        t.wait("demo-small")
+        t.key("down")
+        t.snap("model", "›   lab/demo-coder" if t.cols < 59 else "›   demo-coder")
+        t.key("escape")
+        t.wait("demo-small", absent=True)
+        send_line(t, "/resume")
+        t.snap("resume", "Review retry logic")
+        return
+    if t.scenario == "long":
+        send_line(t, "How does session refresh handle HTTP errors?")
+        t.wait("backoff")
+        send_line(t, "Could concurrent requests lose their token?")
+        t.wait("finishes")
+        send_line(t, "Show me the smallest safe change.")
+        t.wait("unchanged")
+        t.send("Add tests for both cases.")
+        t.snap("turns", "both cases.")
+        return
+    send_line(t, PROMPT)
+    if t.scenario == "activity":
+        t.wait("underway")
+        t.snap("busy", "Token audit")
+        send_line(t, "/activity")
+        t.snap("inspect", "Checking the refresh")
+        return
     if t.scenario == "dialog":
         t.wait("Which failures")
         t.key("down")
-        t.snap("question", "› ( ) 2.")
+        t.snap("question", "› 2. Network errors only")
         t.send("1")
         t.wait("Done")
         return
@@ -151,6 +339,12 @@ def run_scenario(t, h):
         t.snap("streaming", "errors.")
         h.release.set()
     t.wait("immediately")
+    if t.scenario == "suggest":
+        return suggestions(t, h)
+    if t.scenario == "inspect":
+        send_line(t, "/context")
+        t.snap("usage", "Context inspector")
+        return
     t.send(DRAFT)
     t.snap("tools", "timeout.")
     if t.scenario == "overview":
@@ -171,3 +365,10 @@ def run_scenario(t, h):
     t.palette()
     t.wait("timeout.")
     t.snap("notification", "Session restored")
+    t.send("\x1bn")
+    t.snap("navigation", "NORMAL")
+    t.send("?")
+    t.snap("more", "gg/G")
+    t.send("i")
+    t.wait("NORMAL", absent=True)
+    t.wait("timeout.")
