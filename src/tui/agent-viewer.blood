@@ -1,6 +1,6 @@
 namespace pi.agents
 
-pub enum ViewAction { Close, Hide, Continue, Send { text: str }, Interrupt }
+pub enum ViewAction { Close, Hide, Continue, Send { text: str }, Copy { text: str }, Interrupt }
 
 pub struct Viewer {
     pub destination: Option<Address> = .None,
@@ -25,7 +25,40 @@ pub struct Viewer {
     pub editor_left: u64 = 0,
     pub editor_right: u64 = 0,
     pub style: pi.chrome.Settings = pi.chrome.Settings {},
+    pub pulse: pi.chrome.Pulse = pi.chrome.Pulse.new(),
+    pub feedback: pi.Feedback = pi.Feedback.new(),
     pub repository: pi.chrome.Repository = pi.chrome.Repository {},
+}
+
+/// Clipboard writes stay in the user's terminal process, including a
+/// detached agent pane. Never deliver a selection to the model as input.
+pub fn Viewer.copy_text(mut view: Viewer, text: str, reduced: bool)
+    needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    view.info = match try pi.clipboard.copy(text) {
+        .Ok(_) => {
+            if !reduced && view.viewport.visual() {
+                view.feedback.mark_copy(view.viewport.copy_target(view.chat), std.sys.Clock.now())
+            }
+            "Copied"
+        },
+        .Err(err) => err.message,
+    }
+    view.viewport.clear_selection()
+    view.dirty = true
+}
+
+pub fn Viewer.deadline(view: Viewer) -> u64 {
+    std.num.min(view.pulse.deadline(), view.feedback.deadline())
+}
+
+pub fn Viewer.tick(mut view: Viewer, pulse: bool) needs { std.sys.Clock } {
+    if view.deadline() == std.u64.MAX { return }
+    let now = std.sys.Clock.now()
+    if view.pulse.tick(now, pulse) { view.dirty = true }
+    if view.feedback.expire(now) {
+        if view.info == "Copied" { view.info = "" }
+        view.dirty = true
+    }
 }
 
 pub fn Viewer.configure(mut view: Viewer, config: pi.TerminalSettings, markdown: pi.MarkdownSettings, hide: bool, pad: u64)
@@ -50,10 +83,16 @@ pub fn Viewer.update(mut view: Viewer, move page: Page) needs { std.sys.Fs } {
     if view.received < page.first { view.chat.note("Earlier messages omitted.", "warning") }
     view.received = page.first + page.messages.len()
     let paths = pi.Paths { cwd: page.card.cwd.clone(), home: view.home.clone(), agent: "" }
+    if view.card.address.epoch != page.card.address.epoch { view.pulse = pi.chrome.Pulse.new() }
     for message in page.messages {
+        view.pulse.message(message)
         view.chat.format.index(paths, message)
         view.chat.message(message)
     }
+    view.pulse.text(page.stream)
+    // The initial page may contain the entire saved conversation. Opening
+    // or revisiting it is not a new response.
+    if view.size.rows == 0 { view.pulse.cancel() }
     view.chat.preview(page.stream)
     view.card = page.card
     // A first response may still be streaming. Omit the meter until
@@ -121,16 +160,17 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         footer.read_only = false
         footer.composer(view.style, pi.chrome.Repository {}, theme, size, view.chat.format.links, focus)
     } else { card.footer.composer(view.style, view.repository, theme, size, view.chat.format.links, focus) }
-    let area = composer.area(0, name)
+    let area = composer.area(0, name, card.profile)
     view.editor_width = area.cells
     view.editor_left = area.left
     view.editor_right = width - composer.side
     let hide_cursor = hardware || view.browse.active || view.viewport.searching()
-    let hints: Vec<str> = if view.browse.active { view.browse.hints(theme, size, view.chat, keys, false) }
+    let hints: Vec<str> = if view.viewport.visual() { view.viewport.visual_hints(theme, size) }
+        else if view.browse.active { view.browse.hints(theme, size, view.chat, keys, false) }
         else if width > 1 { [" ${view.hints(theme, keys, width - 1, dashboard)}"] } else { [""] }
     let height = std.num.max(hints.len() + 3, size.rows) - hints.len() - 2
     let field = view.editor.prompt(area.cells, height, hide_cursor)
-    let prompt = composer.draw(theme, area, field, height)
+    let prompt = composer.draw(theme, area, field, height, false, view.pulse)
     let rows: Vec<str> = []
     if size.rows > 3 {
         let header = theme.paint("accent", pi.tui.clip(pi.tui.line(title), width))
@@ -156,8 +196,11 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     if room > 0 {
         let lines = view.viewport.render(mut view.chat, [], theme, .{ columns: width, rows: room }, "auto")
         view.browse.mark(view.viewport, view.chat, theme, mut lines)
+        if view.feedback.copied_target() is .Some(target) {
+            view.chat.highlight_copy(target, theme, mut lines, 0, view.viewport.top, .{ start: 0, end: view.viewport.height })
+        }
         rows.append_move(move lines)
-    }
+    } else { view.viewport.height = 0 }
     if size.rows >= 2 && show_status {
         let text = pi.tui.line(instruction)
         if view.confirming.is_some() {
@@ -186,21 +229,28 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     cursor.x += area.left
     cursor.y += view.editor_top
     rows.append_move(move prompt.rows)
+    view.browse.labels.hint_row = rows.len()
     if rows.len() < size.rows {
         hints.truncate(std.num.min(hints.len(), size.rows - rows.len()))
         rows.append_move(move hints)
     }
     let pictures = view.chat.gallery.visible(view.viewport.top, std.num.min(room, view.viewport.height), start)
+    if area.avatar_x is .Some(x) { pictures.push(pi.tui.avatar_placement(card.profile, x, view.editor_top)) }
     view.size = size
     view.dirty = false
     if view.browse.active { cursor.hardware = false }
     let frame = pi.tui.Frame { rows, cursor, pictures }
     view.viewport.overlay(theme, mut frame)
+    if !dashboard && view.browse.labels.active {
+        let map = pi.tui.JumpTargets.chat(view.viewport, view.chat, 0, start)
+        view.browse.labels.paint(move map, theme, mut frame, size, start + view.viewport.height)
+    }
     frame
 }
 
 /// The dashboard passes local coordinates, excluding the sidebar.
 pub fn Viewer.point(mut view: Viewer, x: u64, y: u64) {
+    view.viewport.clear_selection()
     if y >= view.editor_top && y < view.editor_top + view.editor_height && view.size.columns >= 6 && view.size.rows >= 6 {
         if x >= view.editor_right { return }
         view.browse = pi.tui.Browse {}
@@ -211,7 +261,13 @@ pub fn Viewer.point(mut view: Viewer, x: u64, y: u64) {
     view.dirty = true
 }
 
-pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Bindings) -> ViewAction needs { pi.tui.Dictionary } {
+pub fn Viewer.jump(mut view: Viewer, input: pi.tui.Input) -> pi.tui.JumpAction needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    view.dirty = true
+    let paths = pi.Paths { cwd: view.card.cwd.clone(), home: view.home.clone(), agent: "" }
+    view.browse.jump_key(mut view.viewport, mut view.chat, input, paths)
+}
+
+pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Bindings) -> ViewAction needs { pi.tui.Dictionary, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if view.editor.text.is_empty() { view.destination = .None }
     let key = input.name()
     if input.repeated() && keys.matches("tui.input.submit", key) { return .Continue }
@@ -219,13 +275,28 @@ pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Binding
     view.info = ""
     view.resumed = false
     view.dirty = true
+    if view.browse.labels.active && key != "eof" {
+        if view.jump(input) is .Copy(text) { return .Copy(move text) }
+        return .Continue
+    }
     if input is .Mouse(event) {
         view.browse.tool = .None
+        if event.button is .Up | .Down | .Left { view.viewport.clear_selection() }
         if event.button == .Up { view.viewport.scroll(true, 3) }
         if event.button == .Down { view.viewport.scroll(false, 3) }
         return .Continue
     }
     if key == "eof" { return .Close }
+    match view.viewport.visual_key(mut view.browse, view.chat, input, keys) {
+        .Pass => {},
+        .Handled => return .Continue,
+        .Copy(text) => return .Copy(text),
+        .Quote(text) => {
+            view.editor.quote(text)
+            if view.destination.is_none() { view.destination = .Some(view.card.address) }
+            return .Continue
+        },
+    }
     if view.viewport.handle(input, keys) || view.browse.handle(mut view.viewport, mut view.chat, input, keys) { return .Continue }
     if key != "ctrl+c" && keys.matches("tui.select.cancel", key) {
         return if view.external { .Hide } else { .Close }

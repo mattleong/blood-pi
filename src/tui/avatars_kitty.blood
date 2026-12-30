@@ -1,0 +1,116 @@
+namespace pi.tui
+
+// Transcript IDs stop below these 36 sprites. Drafts occupy the upper half.
+priv const AVATAR_FIRST: u64 = 2147483648 - 36
+
+pub fn avatar_placement(profile: str, x: u64, y: u64) -> Placement {
+    let key = avatar_key(profile)
+    Placement {
+        avatar: true, protocol: .Kitty, index: key, id: AVATAR_FIRST + key, instance: 0,
+        x, y, columns: 2, rows: 1, height: 1,
+    }
+}
+
+// Check the reserved cells after clipping, pane offsets and dialog overlays.
+// Substituting spaces preserves the row's focus background under the PNG.
+priv fn clear_avatar(mut row: str, key: u64, x: u64) -> bool {
+    let mask = avatar_mask(key)
+    let start: u64 = 0
+    loop {
+        let at = std.text.find_from(row, mask, start) ?? return false
+        let column = width(plain(row[..at]))
+        if column > x { return false }
+        start = at + mask.len()
+        if column == x {
+            row = "${row[..at]}  ${row[start..]}"
+            return true
+        }
+    }
+}
+
+priv fn prepare_avatars(mut frame: Frame, size: Size, enabled: bool) {
+    if !frame.pictures.any({ box => box.avatar }) { return }
+    for box in mut frame.pictures {
+        if !box.avatar { continue }
+        box.instance = 0
+        if !enabled || box.y >= frame.rows.len() || box.y >= size.rows || box.x + 2 > size.columns { continue }
+        if box.x >= 65535 || box.y >= 65535 { continue }
+        if clear_avatar(mut frame.rows[box.y], box.index, box.x) {
+            // Same profile can occupy two places on the same row.
+            box.instance = (box.y << 16) + box.x + 1
+        }
+    }
+    frame.pictures.retain { box => !box.avatar || box.instance != 0 }
+}
+
+// The silhouettes are designed on a twelve-pixel grid. A threefold nearest
+// neighbour enlargement keeps the square edges intact on high-DPI screens.
+priv fn avatar_pixels(key: u64) -> image.Image {
+    let art: Vec<str> = match key % 6 {
+        0 => [
+            ".....hh.....", ".....ss.....", "..hhhhhhhh..", ".hbbbbbbbbs.",
+            ".bdddddddds.", "sbddwddwddbs", "sbddwddwddbs", ".sbbbbbbbbs.",
+            "..sshhhhss..", "..bsbbbbss..", "..bs....bs..", ".sss....sss.",
+        ],
+        1 => [
+            "..hh....hh..", "..hb....hb..", "..hb....bs..", "..hbhhhhbs..",
+            ".hbbbbbbbbs.", ".hbbdbbdbbs.", ".hbbdbbdbbs.", ".sbbbhhbbbs.",
+            "..ssbbbbss..", "...bhwwbs...", "..hbbssbbs..", "..sss..sss..",
+        ],
+        2 => [
+            "....hhhh....", "..hbbhhbbs..", ".hbbbssbbbs.", ".hbbbbbbbbs.",
+            "bbbbbbbbbbbs", ".sdddddddds.", ".sddhddhdds.", ".sbbbbbbbbs.",
+            "..sshhhhss..", ".sbshbbhsbs.", "..ssbbbbss..", "...ss..ss...",
+        ],
+        3 => [
+            ".h........h.", ".hh......hs.", ".hbhhhhhbbs.", ".bbbbsbbbbb.",
+            "shwwwsswwwhs", "sbwdwbbwdwbs", "sbwwwaawwwbs", "ssbbbaabbbss",
+            ".sbbhhhhbbs.", ".ssbbhhbbss.", "..ssssssss..", "...aa..aa...",
+        ],
+        4 => [
+            ".....hh.....", "....hbbh....", "...hbaabb...", "..hbbbbbbs..",
+            ".hbddddddbs.", ".sbdwwwwdbs.", ".sbdwddwdbs.", ".sbdwwwwdbs.",
+            "..sbbbbbbs..", "...sbaabs...", "..bsbbbbss..", ".ssssssssss.",
+        ],
+        _ => [
+            "............", "..h......h..", "...h....h...", "..hhhhhhhh..",
+            ".hbbbbbbbbs.", "hbbddbbddbbs", "hbbddbbddbbs", "bsbbbbbbbbsb",
+            "bs.sshhss.sb", ".s.bs..bs.s.", "...s....s...", "............",
+        ],
+    }
+    let (light, body, shade): (u32, u32, u32) = match key / 6 {
+        0 => (0xbaf8c7, 0x54dba6, 0x258d80),
+        1 => (0xbbebff, 0x62b6ff, 0x426fc4),
+        2 => (0xffeb99, 0xffc253, 0xd27c35),
+        3 => (0xeadbff, 0xb19aff, 0x7863c7),
+        4 => (0xffcdda, 0xf787aa, 0xb14d80),
+        _ => (0xc4f5ff, 0x68dcef, 0x3699be),
+    }
+    let pixels: Vec<u8> = []
+    pixels.reserve(36 * 36 * 4)
+    for y in 0..36 {
+        for x in 0..36 {
+            let dot = art[y / 3].byte(x / 3)
+            let color: u32 = match dot {
+                'h' => light, 'b' => body, 's' => shade, 'd' => 0x182138,
+                'a' => 0xffbc51, 'w' => 0xf6fbff, _ => 0,
+            }
+            pixels.push((color >> 16).to_u8())
+            pixels.push(((color >> 8) & 255).to_u8())
+            pixels.push((color & 255).to_u8())
+            pixels.push(if dot == '.' { 0 } else { 255 })
+        }
+    }
+    image.Image { w: 36, h: 36, pixels }
+}
+
+priv fn paint_avatar(mut out: str, box: Placement, send: bool) {
+    let pic = Picture { id: box.id, width: 36, height: 36, label: "", base64: "", length: 0 }
+    if send {
+        let bytes = image.png_encode(avatar_pixels(box.index)) ?? return
+        pic.base64 = std.enc.base64_str(bytes.view_of(), .Standard)
+        transmit_kitty(mut out, pic)
+    }
+    out.push("\x1b[${box.y + 1};${box.x + 1}H")
+    place_kitty(mut out, pic, box)
+}

@@ -17,9 +17,11 @@ pub service Display {
     fn login_info(text: str) fails { Problem }
     fn login_reply() -> Option<str> fails { Problem }
     fn next(busy: bool) -> UserAction fails { Problem }
+    fn copied_reply(text: str)
     fn pulse(a: Agent)
     fn palette(move entries: Vec<tui.Choice>, query: str)
     fn inspect(move view: ContextView)
+    fn compare(args: str)
     fn open_tree(a: Agent, target: str, initial: str)
     fn tree(mut a: Agent, wait: u64) -> TreeStep fails { Problem }
     fn preview_writes() -> pi.previews.WritePolicy
@@ -99,7 +101,7 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
     fn restart_delay(automatic: bool) -> str {
         ui.with { mut p =>
             if p.paste_ticket != 0 { "Reading clipboard" }
-            else if p.tree.is_some() || p.palette.is_some() || p.popup.is_some() || p.inspector.is_some() { "Close the open panel" }
+            else if p.tree.is_some() || p.palette.is_some() || p.popup.is_some() || p.inspector.is_some() || p.flip.is_some() { "Close the open panel" }
             else if !p.after_turn.is_empty() || p.resume_input.is_some() { "Waiting for queued input" }
             else if p.index < p.pending.len() || p.exiting || automatic && std.sys.Clock.now() < p.last_edit + 1_500_000_000 {
                 "Waiting for a pause in typing"
@@ -212,6 +214,9 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
     fn inspect(move view: ContextView) {
         ui.with { mut p => p.inspector = .Some(move view); p.dirty = true }
     }
+    fn compare(args: str) {
+        ui.with { mut p => p.compare(args) }
+    }
     fn open_tree(a: Agent, target: str, initial: str) {
         let opened = ui.with { mut p =>
             if p.tree.is_some() { return false }
@@ -227,14 +232,20 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
     }
     fn next(busy: bool) -> UserAction fails { Problem } {
         let action = ui.with { mut p => p.next(busy)? }
-        if action is .Copy(text) {
+        if action is .Copy { text, target } {
             match try copy_to_clipboard(text) {
-                .Ok(_) => ui.with { mut p => p.confirm("Copied") },
+                .Ok(_) => ui.with { mut p => p.copied(target) },
                 .Err(e) => ui.with { mut p => p.chat.note(e.message, "error"); p.dirty = true },
             }
             return .None
         }
         action
+    }
+    fn copied_reply(text: str) {
+        ui.with { mut p =>
+            let target: Option<tui.CopyTarget> = if p.settings.reduced_motion { .None } else { p.chat.copy_reply(text) }
+            p.copied(target)
+        }
     }
     fn models(agent: Agent) {
         ui.with { mut p => model_completions(agent, mut p.source) }
@@ -269,6 +280,7 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
         ui.with { mut p =>
             p.footer_width = 0
             p.settings = agent.config.effective.clone()
+            if p.settings.reduced_motion { p.feedback = Feedback {} }
             check_subscription(mut p, agent)
             update_theme(mut p, agent)?
             p.hardware = p.settings.show_hardware_cursor
@@ -301,6 +313,7 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
         ui.with { mut p =>
             if p.exiting { return ask.Action.Exit }
             if !p.presenting_form {
+                p.release_compare()
                 p.working.pause(std.sys.Clock.now())
                 let title = if view.request.questions.is_empty() { "Question" } else { view.request.questions[0].title.clone() }
                 p.tty.program.block(.Question, title)
@@ -349,7 +362,9 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
             if p.exiting { return activity.ConversationInput.Navigate(.Close) }
             let (size, cells) = p.tty.geometry()
             let reflow = view.chat.update_cells(cells)
-            if view.dirty || manager.chat_size(size) != view.size || reflow || manager.dashboard && paint {
+            let pane = manager.chat_size(size)
+            view.tick(p.cosmic && p.style.pulses(p.theme, pane, p.settings.reduced_motion))
+            if view.dirty || pane != view.size || reflow || manager.dashboard && paint {
                 view.style = p.style.clone()
                 if !p.cosmic { view.style.enabled = false }
                 if view.card.cwd == p.repo.probe.cwd { view.repository = p.repo.probe.repo.clone() }
@@ -357,13 +372,14 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
                 p.tty.draw(move frame, size, view.chat.gallery)?
                 p.dirty = true
             }
-            let input = p.read(wait)? ?? return activity.ConversationInput.Edit(.Continue)
+            let input = p.read(chrome.frame_wait(wait, view.deadline()))? ?? return activity.ConversationInput.Edit(.Continue)
             manager.chat_key(mut view, input, p.keys)
         }
     }
     fn show_activity(visible: bool) {
         let changed = ui.with { mut p =>
             if p.presenting_activity == visible { return false }
+            if visible { p.release_compare() }
             p.presenting_activity = visible
             p.dirty = true
             true
@@ -377,7 +393,7 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
             if paint {
                 let frame = view.frame(p.theme, size, milliseconds(), p.keys)
                 frame.pointer = p.full && !view.details && !view.filtering && view.sessions.composing.is_empty()
-                p.tty.draw(move frame, size)?
+                p.tty.draw(move frame, size, p.chat.gallery)?
             }
             let key = p.read(wait, true)? ?? return activity.Decision.Continue
             if !(key is .Mouse(tui.Mouse { button: .Hover, .. })) { view.refresh_at = 0 }
@@ -572,6 +588,7 @@ pub layer Interaction.Terminal: Interaction needs { Display, Runtime } {
             .Command("context") => Display.inspect(inspect_context(agent)?),
             .Command("tree") => tree_menu(agent, "")?,
             .OpenAgent(id) => manage_activity(mut agent, .Some(.Agent), id)?,
+            .AgentQuestion { id, later } => open_question_preview(mut agent, id, later)?,
             .Command("toggle-thinking") => agent.config.effective.hide_thinking_block = Display.hidden(),
             .None => {},
             other => Display.later(move other),

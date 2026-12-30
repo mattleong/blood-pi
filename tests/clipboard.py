@@ -147,6 +147,37 @@ return absent & linefeed & pix & linefeed & conv & linefeed & found
                 encoded = base64.b64encode("Done ✓".encode())
                 self.assertEqual(b"\x1b]52;c;" + encoded + b"\x07" in tty.log, remote)
 
+    def test_copy_highlights_only_a_successful_write_then_restores_the_reply(self):
+        emphasis = b"\x1b[0;1m\x1b[48;"
+        for reduced, fail in ((False, False), (True, False), (False, True)):
+            with self.subTest(reduced=reduced, fail=fail):
+                self.settings({"theme": "cosmic", "terminal": {"trueColor": True}, "reducedMotion": reduced})
+                if fail:
+                    for writer in ("pbcopy", "wl-copy"):
+                        self.executable(writer, "exit 1")
+                with self.terminal("--no-session", "--no-approve") as tty:
+                    tty.send("test\r")
+                    tty.wait("Done ✓")
+                    tty.send("\x18")
+                    tty.wait("Clipboard unavailable" if fail else "Copied")
+                    if reduced or fail:
+                        self.assertNotIn(emphasis, tty.log[tty.start:])
+                        continue
+
+                    # A synchronized paint may span several PTY reads. Wait
+                    # for the clean repaint without sending another key.
+                    def restored():
+                        seen = False
+                        for frame in tty.log[tty.start:].split(b"\x1b[?2026l")[:-1]:
+                            if b"Done" in frame:
+                                if emphasis in frame:
+                                    seen = True
+                                elif seen:
+                                    return True
+                        return False
+
+                    tty.until(restored, "copy feedback to clear")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

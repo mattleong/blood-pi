@@ -1,8 +1,8 @@
 namespace pi.tui
 
 /// Keep Vim commands out of the editor and out of transcript search.
-@derive(Copy)
 pub struct Browse {
+    pub labels: Jump = Jump {},
     pub active: bool = false,
     pub prefix: bool = false,
     pub more: bool = false,
@@ -11,36 +11,47 @@ pub struct Browse {
 
 /// Reserve room for help even if an unusually long binding crowds the line.
 /// Expand in place on request, with whole actions and space for the draft.
-pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindings, errors: bool = true) -> Vec<str> {
+pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindings, primary: bool = true, lane_key: str = "") -> Vec<str> {
+    if b.labels.active { return [""] }
     let columns = size.columns
     let label = theme.paint("accent", "$BOLD${clip(" NORMAL ", columns)}\x1b[22m")
     let room = columns - std.num.min(columns, 8)
     let tools = chat.policy.is_some() && chat.items.any({ item => item.card is .Some(card) && card.native.is_some() })
     let all = if !tools && chat.tools.is_empty() { "" } else { keys.hint("app.tools.expand", if columns >= 64 { "all tools" } else { "all" }) }
     if !b.more || size.rows < 8 {
-        let help = if room < 28 || b.tool.is_some() && room < 33 { "?" } else if b.more { "? less" } else { "? help" }
+        let help = if room < 28 || (!lane_key.is_empty() || b.tool.is_some()) && room < 33 { "?" } else if b.more { "? less" } else { "? help" }
         let available = room - std.num.min(room, width(help) + 3)
-        let text = if b.more { if errors { "h/l · [e ]e · gg/G" } else { "h/l prompts · gg/G ends" } }
+        let text = if b.more { if primary { "h/l · [e ]e · gg/G" } else { "h/l prompts · gg/G ends" } }
             else if b.tool.is_some() { "Enter toggle · J/K tools · i edit" }
             else if available >= 28 { "j/k scroll · / find · i edit" }
             else if available >= 19 { "j/k scroll · i edit" } else { "i edit" }
+        if !lane_key.is_empty() {
+            if available < 40 && b.tool.is_none() { text = "i edit · $lane_key lanes · j/k" }
+            else { text.push(" · $lane_key lanes") }
+        }
         if tools && b.tool.is_none() { text.push(" · J/K tools") }
+        if !chat.rows.is_empty() { text.push(" · v select · s jump") }
+        if primary && chat.has_pair() { text.push(" · c compare") }
         if !all.is_empty() { text.push(" · $all") }
         let row = theme.shortcuts(text, available)
         let gap = if row.is_empty() { "" } else { theme.paint("dim", " · ") }
         return ["$label$row$gap${theme.shortcuts(help, room)}"]
     }
     let wide = columns >= 68
-    let head = if wide { "/ find · i edit · Esc close" } else { "i edit · Esc close" }
+    let head = if wide { "/ find · i edit · v select · s jump · Esc close" } else { "i edit · s jump · Esc close" }
+    if !lane_key.is_empty() { head.push(" · $lane_key lanes") }
     let rows: Vec<str> = ["$label${theme.shortcuts(head, room)}"]
     let indent = if wide { "        " } else { " " }
     // Keep related shortcuts on the same line and the guide above the
     // draft. Page keys can share the movement row on wider terminals.
     let pages = "Ctrl+U/D half page · Ctrl+B/F page"
     let groups: Vec<str> = []
+    if primary && chat.has_pair() { groups.push("c compare images") }
     if wide { groups.push("j/k scroll · gg/G ends · $pages") }
     else { groups.append_move(["j/k scroll · / find · gg/G ends", pages]) }
-    groups.push(if errors { "h/l prompts · [e ]e errors" } else { "h/l prompts" })
+    let prompts = if primary { "h/l prompts · [e ]e errors" } else { "h/l prompts" }
+    if !wide { prompts.push(" · v select") }
+    groups.push(move prompts)
     let cards = if tools { "J/K tools · Enter toggle" } else { "" }
     if !all.is_empty() { cards.push(if tools { " · $all" } else { all }) }
     if !cards.is_empty() { groups.push(move cards) }
@@ -56,14 +67,14 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
 
 /// A folded run stays a single target when expanded, just as on a click.
 /// Do not walk individual children of a large group on every keystroke.
-priv fn Chat.tool_span(chat: Chat, i: u64) -> (u64, u64) {
+pub fn Chat.tool_span(chat: Chat, i: u64) -> (u64, u64) {
     let start = chat.group_start(i)
     let end = chat.group_end(i)
     if chat.grouped(start, end) { (start, end) } else { (i, i + 1) }
 }
 
 /// Offsets include inter-item spacing and may coincide for hidden cards.
-priv fn Chat.tool_row(chat: Chat, i: u64) -> Option<u64> {
+pub fn Chat.tool_row(chat: Chat, i: u64) -> Option<u64> {
     if i >= chat.offsets.len() || !(chat.items[i].card is .Some(card) && card.native.is_some()) { return .None }
     let end = chat.offsets.get(i + 1) ?? chat.shells.start ?? chat.rows.len()
     for row in chat.offsets[i]..end {
@@ -118,6 +129,16 @@ pub fn Browse.mark(b: Browse, v: Viewport, chat: Chat, theme: Theme, mut rows: V
     }
 }
 
+pub fn Browse.toggle_tool(b: Browse, mut v: Viewport, mut chat: Chat) {
+    if b.tool is .Some(i) && chat.tool_row(i) is .Some(row) {
+        let line = v.header.len() + row
+        if line >= v.top && line < v.top + v.height && chat.toggle_at(row) {
+            v.follow = false
+            if line - v.top > v.height / 2 { v.top = line - v.height / 3 }
+        }
+    }
+}
+
 pub fn Browse.handle(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Input, keys: Bindings) -> bool {
     let key = input.name()
     let toggle = keys.matches("app.navigation", key)
@@ -129,16 +150,12 @@ pub fn Browse.handle(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Inpu
         b.move_tool(mut v, chat, key == "K")
         return true
     }
-    if key == "enter" {
-        if b.tool is .Some(i) && chat.tool_row(i) is .Some(row) {
-            let line = v.header.len() + row
-            if line >= v.top && line < v.top + v.height && chat.toggle_at(row) {
-                v.follow = false
-                if line - v.top > v.height / 2 { v.top = line - v.height / 3 }
-            }
-        }
+    if key == "s" {
+        b.more = false
+        b.labels = Jump { active: true }
         return true
     }
+    if key == "enter" { b.toggle_tool(mut v, mut chat); return true }
     let half = std.num.max(1, v.height / 2)
     match key {
         "i" | "q" | "escape" => b = Browse {},

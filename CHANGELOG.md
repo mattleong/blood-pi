@@ -13,6 +13,10 @@
 ### Native features
 
 - Preview Rounded frame (default), Three columns, Side inspector or Single line in `/cosmic-ui settings`. Choose a theme in `/settings`.
+- The first reply text sends a single pulse around the Rounded frame. Copies, model switches and saved settings give brief feedback. Use **Reduce motion** for steady indicators.
+- In Normal mode, `s` labels actions, `v` selects transcript rows for copying or quoting, and `a` shows live agent activity lanes.
+- Compare screenshot pairs with `/compare`, Alt+A then `c` on attachments, or a click on a paired result. Both versions share the same zoom and position.
+- Recognize subagent profiles by their pixel avatars. Open an update with Alt+O or dismiss it with Alt+X. Deferred questions stay in Activity.
 - Ctrl+R finds settings and profiles. Ctrl+S saves a route. `/context` shows usage.
 - Paste images with Ctrl+V. Press Alt+A to inspect attachments above the draft, use h/l to move and Esc to return to editing. On macOS, use Option for Alt.
 - Use Alt+N for Normal mode, Alt+K for picker shortcuts and Alt+R to review an updated build. No default action requires a function key.

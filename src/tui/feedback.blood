@@ -1,0 +1,151 @@
+namespace pi.tui
+
+/// Keep the text, grapheme boundaries and links intact, including when the
+/// source already contains a selection or a tool card's own background.
+pub fn illuminate(mut row: str, theme: Theme, start: u64, end: u64) {
+    let text = plain(row)
+    let right = std.num.min(end, width(text.trim_end()))
+    if start >= right { return }
+    let bg = theme.bg.get("selectedBg") ?? ""
+    let ink = if bg.is_empty() { "\x1b[1;4m" } else { "\x1b[0;1m$bg${theme.color("text")}" }
+    let area = Range { start: .{ row: 0, column: start }, end: .{ row: 0, column: right } }
+    mark_range(mut row, 0, area, width(text), ink)
+}
+
+/// Selection coordinates belong to one layout. A completed assistant reply
+/// is instead anchored to its bubbles and survives wrapping at a new width.
+@derive(Copy)
+pub enum CopyTarget {
+    Cells { area: Range, revision: u64, header: u64 },
+    Reply { first: u64, last: u64 },
+}
+
+pub fn Viewport.copy_target(v: Viewport, chat: Chat) -> Option<CopyTarget> {
+    let area = v.selection.selected ?? return .None
+    .Some(.Cells { area, revision: chat.revision, header: v.header.len() })
+}
+
+pub fn Viewport.copy_line(v: Viewport, chat: Chat, row: u64, span: Span) -> Option<CopyTarget> {
+    if span.start >= span.end { return .None }
+    let area = Range { start: .{ row, column: span.start }, end: .{ row, column: span.end } }
+    .Some(.Cells { area, revision: chat.revision, header: v.header.len() })
+}
+
+/// /copy uses the last committed answer, even if another is streaming.
+/// Match its text blocks, leaving interleaved thinking and tools untouched.
+pub fn Chat.copy_reply(chat: Chat, text: str) -> Option<CopyTarget> {
+    let i = chat.streaming ?? chat.items.len()
+    let last = i
+    let end = text.len()
+    while i > 0 && end > 0 {
+        i -= 1
+        let item = chat.items[i]
+        if item.kind == .User && end != text.len() { break }
+        if item.kind != .Assistant { continue }
+        let block = item.body.trim()
+        if block.is_empty() { continue }
+        if !text[..end].ends_with(block) { break }
+        end = text[..end - block.len()].trim_end().len()
+        if end == 0 { return .Some(.Reply { first: i, last }) }
+    }
+    .None
+}
+
+pub fn Chat.highlight_copy(chat: Chat, target: CopyTarget, theme: Theme, mut rows: Vec<str>,
+                          header: u64, top: u64, visible: Span) {
+    for i in visible.start..visible.end {
+        let row = top + i
+        match target {
+            .Cells { area, revision, header: original } => {
+                if chat.revision != revision || original != header { return }
+                if row < area.start.row || row > area.end.row { continue }
+                let from = if row == area.start.row { area.start.column } else { 0 }
+                let to = if row == area.end.row { area.end.column } else { chat.columns }
+                illuminate(mut rows[i], theme, from, to)
+            },
+            .Reply { first: start, last } => {
+                if row < header { continue }
+                let line = row - header
+                if line >= chat.rows.len() || chat.shells.start is .Some(pending) && line >= pending { break }
+                let item = chat.owner_at(line) ?? continue
+                if item >= start && item < last && chat.items[item].kind == .Assistant {
+                    illuminate(mut rows[i], theme, chat.inset(chat.columns), chat.columns)
+                }
+            },
+        }
+    }
+}
+
+test "feedback follows copied cells across scrolling and never marks a stale layout" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let chat = Chat.new()
+    chat.note("a猫b")
+    chat.layout(theme, 32)
+    let view = Viewport.new()
+    let size = Size { columns: 32, rows: 5 }
+    let _ = view.render(mut chat, ["title"], theme, size, "never")
+    let row = view.header.len() + chat.rows.len() - 1
+    view.selection.selected = .Some(.{ start: .{ row, column: 2 }, end: .{ row, column: 4 } })
+    assert view.selection(chat) == .Some("猫")
+    let target = view.copy_target(chat) ?? fail pi.problem("missing selection")
+    view.clear_selection()
+    let original = view.row(chat, row)
+    let rows: Vec<str> = [original.clone(), "next"]
+    chat.highlight_copy(target, theme, mut rows, 1, row, .{ start: 0, end: 2 })
+    assert plain(rows[0]) == plain(original) && rows[0] != original && rows[1] == "next"
+    assert rows[0].contains("猫$RESET") && !rows[0].contains("猫b")
+    chat.layout(theme, 21)
+    let stale: Vec<str> = [original.clone()]
+    chat.highlight_copy(target, theme, mut stale, 1, row, .{ start: 0, end: 1 })
+    assert stale[0] == original
+}
+
+test "feedback preserves a hyperlink label, URL and adjacent colored text" {
+    let theme = Theme.load("dark", .None, false)?
+    let row = "a\x1b]8;;https://example.org\x1b\\猫x\x1b]8;;\x1b\\${BOLD}b$RESET"
+    let (link, span) = link_span(row, 2)
+    assert link == "https://example.org" && span == Span { start: 1, end: 4 }
+    illuminate(mut row, theme, span.start, span.end)
+    assert plain(row) == "a猫xb" && row.contains("\x1b[1;4m")
+    assert link_at(row, 1) == link && link_at(row, 4).is_empty()
+    assert row.contains("${BOLD}b") && !row.contains("\x1b[48;")
+}
+
+test "feedback for a copied reply follows committed text blocks only" {
+    let theme = Theme.load("light", .TrueColor, true)?
+    let chat = Chat.new()
+    chat.items = [
+        Bubble { kind: .Assistant, body: "First " }, Bubble { kind: .Thinking, body: "Private" },
+        Bubble { kind: .Assistant, body: "second" }, Bubble { kind: .User, body: "next" },
+        Bubble { kind: .Assistant, body: "pending" },
+    ]
+    chat.streaming = .Some(4)
+    assert chat.copy_reply("pending").is_none()
+    let target = chat.copy_reply("First second") ?? fail pi.problem("missing reply")
+    chat.layout(theme, 23)
+    let rows = chat.rows.clone()
+    chat.highlight_copy(target, theme, mut rows, 0, 0, .{ start: 0, end: chat.rows.len() })
+    for i in 0..rows.len() {
+        let text = plain(rows[i])
+        assert text == plain(chat.rows[i])
+        assert (rows[i] != chat.rows[i]) == (text.contains("First") || text.contains("second"))
+    }
+}
+
+test "feedback places the saved mark beside its value without moving it or following focus" {
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let menu = Menu.new([Choice.item("first", "First", "On"), Choice.item("second", "Second", "Off")])
+    menu.quick_count = .Some(2)
+    menu.settings = true
+    menu.selected = 1
+    let before = menu.items(theme, 36, 2)
+    menu.saved_key = "first"
+    assert !menu.tick_saved(1, false)
+    let after = menu.items(theme, 36, 2)
+    assert plain(after[0]).ends_with("✓ On") && plain(after[0]).replace("✓", " ") == plain(before[0])
+    assert after[1] == before[1]
+    assert menu.tick_saved(1_000_000_000, false) && !menu.tick_saved(1_000_000_001, false)
+    assert menu.items(theme, 36, 2) == before
+    menu.saved_key = "second"
+    assert menu.tick_saved(1, true) && menu.items(theme, 36, 2) == before
+}

@@ -1,4 +1,5 @@
 """Live native Activity uses the same worker pool as RPC."""
+import base64
 import json
 import re
 import threading
@@ -13,6 +14,95 @@ from subagents import Tree, content, launch, start, tools
 class Activity(Tree):
     terminal = terminal.TerminalTests.terminal
 
+    def test_agent_lanes_keyboard_reflow_and_click_keep_the_main_draft(self):
+        def ask(_peer, req):
+            branch = "alpha" if "first task" in content(req) else "beta"
+            return "agent_contact_parent", {"kind": "question", "message": f"Continue {branch}?"}
+
+        self.scripts = [start(launch(name="Alpha", task="first task"), launch(name="Beta", task="second task"))]
+        self.child_steps = [ask, ask]
+        with self.terminal("--no-session", "--approve", columns=104) as tty:
+            tty.send("launch both\r")
+            tty.wait("Continue alpha?")
+            tty.wait("Continue beta?")
+            tty.wait("waiting for reply")
+            tty.send("main draft\x1bn")
+            tty.wait("a lanes")
+            tty.send("a")
+            tty.wait("Agents  1/2")
+            tty.wait("Enter open")
+            tty.send("j")
+            tty.wait("Agents  2/2")
+            tty.resize(38, 24)
+            tty.wait("▾ 2/2")
+            tty.wait("Esc back")
+            tty.resize(104, 28)
+            tty.wait("Agents  2/2")
+            tty.send("\r")
+            tty.wait("Main › Beta")
+            tty.wait("Enter reply")
+            tty.send(click(6, 2))
+            tty.wait("main draft")
+            tty.send("i")
+            tty.wait("▸ lanes")
+            tty.send(click(102, row_of(tty, "▸ lanes", history=True)))
+            header = row_of(tty, "Agents  1/2")
+            tty.send(click(6, header + 1))
+            tty.wait("Main › Alpha")
+            tty.send(click(6, 2))
+            tty.wait("main draft")
+            tty.send("\x15")
+            self.assertFalse(any("Parent reply:" in content(child) for child in self.children))
+
+    def test_agent_lanes_phone_disclosure_and_remapped_back_restore_editing(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({
+            "tui.select.confirm": "ctrl+y", "tui.select.cancel": "ctrl+t",
+        }))
+        self.scripts = [start(launch(name="Scout"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which file?"})]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("start\r")
+            tty.wait("Which file?")
+            tty.wait("waiting for reply")
+            tty.send("hold")
+            tty.wait("hold")
+            tty.send(click(38, row_of(tty, "▸", history=True)))
+            tty.wait("Ctrl+Y open")
+            tty.wait("Ctrl+T back")
+            tty.wait("needs reply")
+            tty.send("\r\x14")
+            tty.wait("▸")
+            tty.send(" again")
+            tty.wait("hold again")
+            tty.send("\x15")
+
+    def test_agent_lanes_working_row_toggles_and_a_finished_assignment_cannot_submit(self):
+        def watch(_peer, request):
+            run = re.search(r"agent-[0-9a-z]{10}", content(request))[0]
+            return "agent_await", {"runIds": [run], "timeoutSeconds": 6}
+
+        self.wait_children = True
+        self.scripts = [start(launch(name="Waiter")), watch]
+        with self.terminal("--no-session", "--approve", columns=104) as tty:
+            tty.send("launch\r")
+            tty.wait("Waiter · Thinking")
+            self.assertTrue(self.arrived.wait(2))
+            tty.send("main draft")
+            tty.wait("main draft")
+            tty.send(click(3, row_of(tty, "▸ lanes", history=True)))
+            tty.wait("Agents  1/1")
+            tty.wait("▾ lanes")
+            tty.send("\x1b")
+            tty.wait("▸ lanes")
+            tty.send(click(3, row_of(tty, "▸ lanes", history=True)))
+            tty.wait("Agents  1/1")
+            self.release.set()
+            tty.wait("NORMAL")
+            tty.wait("Done ✓")
+            tty.send("\ri kept")
+            tty.wait("main draft kept")
+            tty.send("\x15")
+
     def test_click_live_agent_opens_its_conversation_without_consuming_main_draft(self):
         self.scripts = [start(launch(name="Editor"))]
         self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which file?"}), None]
@@ -20,11 +110,12 @@ class Activity(Tree):
             tty.send("launch\r")
             tty.wait("Editor asks: Which file?")
             tty.wait("waiting for reply")
+            tty.wait("⡯⢽ ? Editor")
             tty.send("main draft")
             tty.wait("main draft")
             tty.send(click(4, row_of(tty, "waiting for reply", history=True)))
             tty.wait("Main › Editor")
-            tty.wait("Editor › ")
+            tty.wait("⡯⢽ Editor › ")
             tty.wait("demo via lab")
             tty.wait("Enter reply")
             tty.send("note.txt\r")
@@ -33,6 +124,39 @@ class Activity(Tree):
             tty.send(click(5, 2))
             tty.wait("main draft")
             tty.send("\x15")  # Leave an empty prompt so Ctrl+D can exit.
+
+    def test_kitty_avatar_follows_the_recipient_and_releases_on_return_to_main(self):
+        self.env["TERM_PROGRAM"] = "Rex"
+        self.scripts = [start(launch(name="Scout"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Branch?"}), None]
+        with self.terminal("--no-session", "--approve", columns=98) as tty:
+            self.assertNotIn(b"\x1b_Ga=t,", tty.log)
+            tty.send("inspect\r")
+            tty.wait("Scout asks: Branch?")
+            tty.wait("c=2,r=1;")
+            match = re.search(rb"\x1b_Ga=t,f=100,q=2,i=(\d+),m=0;([a-zA-Z0-9+/=]+)\x1b\\", tty.log)
+            self.assertIsNotNone(match)
+            image_id = match[1].decode()
+            data = base64.b64decode(match[2], validate=True)
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+            self.assertEqual(data[16:24], b"\0\0\0$\0\0\0$")
+            tty.send("/subagents\r")
+            tty.wait("Main › Scout")
+            tty.wait(f"a=p,i={image_id},")
+            tty.send("\r")
+            tty.wait("Enter reply")
+            tty.wait(f"a=p,i={image_id},")
+            tty.resize(38, 24)
+            tty.wait("Scout › ")
+            tty.wait(f"a=p,i={image_id},")
+            self.assertNotIn(b"a=t,", tty.log[tty.start:])
+            tty.send("trunk\r")
+            tty.wait("completed")
+            tty.send("\x1b")
+            tty.wait("◆ Main")
+            tty.send("q")
+            tty.wait(f"d=I,i={image_id},")
+            self.assertIn("Parent reply: trunk", content(self.children[-1]))
 
     def test_dashboard_switches_live_recipients_and_preserves_each_draft(self):
         def ask(_peer, req):
@@ -103,7 +227,7 @@ class Activity(Tree):
             tty.wait("Enter reply")
             tty.send("trnk")
             tty.wait("trnk")
-            tty.send(click(39, row_of(tty, "trnk", history=True)) + "u")
+            tty.send(click(42, row_of(tty, "trnk", history=True)) + "u")
             tty.wait("trunk")
             tty.resize(48, 19)
             tty.wait("› Agents")
@@ -180,7 +304,7 @@ class Activity(Tree):
             tty.send(click(23, 1))
             tty.wait("› Agents")
             tty.send(click(3, 1))
-            tty.wait("› ✓ Scout")
+            tty.wait("› ⡯⢽ ✓ Scout")
             tty.wait("quietly check the tests")
             tty.send("\r")
             tty.wait("Agent changed")

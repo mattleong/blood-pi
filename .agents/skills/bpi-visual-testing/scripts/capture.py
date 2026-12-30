@@ -122,7 +122,8 @@ def kitty_images(transcript, expected):
             placements.pop(key, None)
         elif action == "d" and fields.get("d") == "I":
             placements = {k: v for k, v in placements.items() if k[0] != image}
-    if transfer or len(placements) != expected:
+    complete = bool(placements) if expected is None else len(placements) == expected
+    if transfer or not complete:
         raise RuntimeError(f"Expected {expected} complete Kitty placements, found {len(placements)}")
     tags = []
     for (image, _), (x, y, width, height) in placements.items():
@@ -152,9 +153,17 @@ class Terminal:
         env = {k: h.env[k] for k in ("HOME", "PI_CODING_AGENT_DIR", "PI_OFFLINE", "TMPDIR")}
         env.update(PATH="/usr/bin:/bin", TERM="xterm-256color", COLORTERM="truecolor",
                    LANG="en_US.UTF-8", TERM_PROGRAM="Rex")
+        if self.scenario == "feedback":
+            clipboard = h.dir / "clipboard"
+            clipboard.mkdir()
+            for name in ("pbcopy", "wl-copy"):
+                stub = clipboard / name
+                stub.write_text('#!/bin/sh\n/bin/cat > "$HOME/copied"\n')
+                stub.chmod(0o700)
+            env.update(PATH=f"{clipboard}:/bin", WAYLAND_DISPLAY="fixture", PI_CLIPBOARD_OSC52="0")
         session = ["--session", h.directory / "Review retry logic.jsonl"] if self.scenario == "drafts" else ["--no-session"]
         command = [binary, "--model", "lab/demo", *session, "--offline", "--approve"]
-        if self.scenario == "attachments":
+        if self.scenario in ("attachments", "agents", "activity", "compare", "lanes", "bubbles"):
             env["PI_IMAGE_PROTOCOL"] = "kitty"
             self.transcript = h.dir / "terminal.log"
             # Set the nested PTY's grid AND pixel dimensions. Updating just
@@ -208,16 +217,69 @@ class Terminal:
     def row(self, marker):
         return next(i for i, line in enumerate(self.wait(marker).splitlines(), 1) if marker in line)
 
+    def update_picture(self, key):
+        # Toggling change outlines can leave the *text* of the toolbar
+        # identical. Wait for the next completed image placement instead.
+        start = self.transcript.stat().st_size
+        self.send(key)
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            with self.transcript.open("rb") as stream:
+                stream.seek(start)
+                data = stream.read()
+            if data.rfind(b"\x1b[?2026l") > data.rfind(b"\x1b_Ga=p,") >= 0:
+                return
+            time.sleep(.025)
+        raise RuntimeError(f"{self.prefix} did not finish updating the picture")
+
+    def motion(self, marker):
+        # Cache first, render afterwards. Snapshotting in WebKit while a lap
+        # is in progress would lose frames on the short vertical edges.
+        started = time.monotonic()
+        captures = []
+        while time.monotonic() - started < 2:
+            source = self.call("capture", "-b", self.block, "--format=html")
+            now = time.monotonic()
+            if marker not in html.unescape(re.sub(r"<[^>]*>", "", source)):
+                continue
+            if not captures or source != captures[-1][1]:
+                captures.append((now, source))
+            if now - captures[0][0] > 1.05:
+                break
+        if not captures or (len(captures) < 3 and "-rounded-" in self.prefix):
+            raise RuntimeError("Did not observe the composer moving")
+        for i, (when, source) in enumerate(captures):
+            self.save(f"{i:02}-{round((when-captures[0][0])*1000):04}", marker, source, 0)
+
     def snap(self, label, marker, *, pictures=0):
         self.wait(marker)
-        stem = self.output / f"{self.prefix}-{label}"
         source = self.call("capture", "-b", self.block, "--format=html")
+        return self.save(label, marker, source, pictures)
+
+    def save(self, label, marker, source, pictures):
+        stem = self.output / f"{self.prefix}-{label}"
         # Derive the text from this same frame, even when a live clock is changing.
         text = html.unescape(re.sub(r"<[^>]*>", "", source))
         screen = "\n".join(line.rstrip() for line in text.splitlines()).rstrip() + "\n"
         if marker not in screen:
             raise RuntimeError(f"{marker!r} disappeared during capture")
-        images = kitty_images(self.transcript.read_bytes(), pictures) if pictures else ""
+        images = ""
+        if pictures != 0:
+            # A synchronized terminal paint can exceed the PTY buffer many
+            # times over. Wait for the matching end marker before replay.
+            end = time.monotonic() + 5
+            while True:
+                transcript = self.transcript.read_bytes()
+                if transcript.rfind(b"\x1b[?2026l") > transcript.rfind(b"\x1b[?2026h"):
+                    try:
+                        images = kitty_images(transcript, pictures)
+                        break
+                    except RuntimeError:
+                        if time.monotonic() > end:
+                            raise
+                if time.monotonic() > end:
+                    raise RuntimeError("Incomplete terminal paint")
+                time.sleep(.025)
         stem.with_suffix(".txt").write_text(screen)
         stem.with_suffix(".html").write_text(document(source, self.theme, images))
         subprocess.run([self.renderer, stem, str(self.cols), str(self.rows)], check=True, timeout=15)

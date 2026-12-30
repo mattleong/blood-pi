@@ -883,6 +883,9 @@ class TerminalTests(Harness):
             tty.wait("Public custom extensions are deferred")
             tty.send("\x1b[5~")
             tty.wait("Native features")
+            # The release notes can span another page above this section.
+            if b"What's New" not in tty.log[tty.start:]:
+                tty.send("\x1b[5~")
             tty.wait("What's New")
         debug = self.agent / "bpi-debug.log"
         self.assertEqual(debug.stat().st_mode & 0o777, 0o600)

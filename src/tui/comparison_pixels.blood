@@ -1,0 +1,133 @@
+namespace pi.tui
+
+// One aligned pair at a time. Bound the union too, since a thin panorama
+// and a tall portrait could otherwise allocate a huge empty canvas.
+priv const COMPARE_PIXELS: u64 = 16_777_216
+
+@derive(Copy, Eq)
+priv struct PixelBox {
+    left: u64, top: u64, right: u64, bottom: u64,
+}
+
+priv fn pixel_width(r: PixelBox) -> u64 { r.right - r.left }
+priv fn pixel_height(r: PixelBox) -> u64 { r.bottom - r.top }
+
+priv fn canvas(move raw: image.Image, w: u64, h: u64) -> image.Image {
+    if raw.w.to_u64() == w && raw.h.to_u64() == h { return raw }
+    let out = std.bytes.Bytes.with_capacity(4 * w * h)
+    let blank = Vec.filled(w * 4, 0u8)
+    let stride = 4 * raw.w.to_u64()
+    for y in 0..h {
+        if y < raw.h.to_u64() {
+            out.push_bytes(raw.pixels.view_of()[y * stride..(y + 1) * stride])
+            out.push_bytes(blank.view_of()[stride..])
+        } else { out.push_bytes(blank.view_of()) }
+    }
+    image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out.into_vec() }
+}
+
+priv fn crop_pixels(source: image.Image, area: PixelBox) -> image.Image {
+    let out = std.bytes.Bytes.with_capacity(pixel_width(area) * pixel_height(area) * 4)
+    for y in area.top..area.bottom {
+        let x = y * source.w.to_u64()
+        out.push_bytes(source.pixels.view_of()[(x + area.left) * 4..(x + area.right) * 4])
+    }
+    image.Image { w: pixel_width(area).to_u32(), h: pixel_height(area).to_u32(), pixels: out.into_vec() }
+}
+
+priv fn changed_tile(a: [u8], b: [u8], w: u64, area: PixelBox) -> bool {
+    for y in area.top..area.bottom {
+        let first = (y * w + area.left) * 4
+        let last = (y * w + area.right) * 4
+        if !a[first..last].eq(b[first..last]) { return true }
+    }
+    false
+}
+
+/// A changed paragraph should have a single outline, even if a line break
+/// splits it into several runs. Merge every neighbor the growing box meets
+/// so no outlines end up crossing the changed content.
+priv fn join_region(mut groups: Vec<PixelBox>, box: PixelBox, gap: u64) {
+    let next = box
+    let i: u64 = 0
+    while i < groups.len() {
+        let other = groups[i]
+        if other.bottom + gap < next.top || next.bottom + gap < other.top ||
+           other.right + gap * 2 < next.left || next.right + gap * 2 < other.left {
+            i += 1
+            continue
+        }
+        let _ = groups.remove(i) ?? return
+        next = PixelBox { top: std.num.min(next.top, other.top), bottom: std.num.max(next.bottom, other.bottom),
+            left: std.num.min(next.left, other.left), right: std.num.max(next.right, other.right) }
+        i = 0
+    }
+    groups.push(next)
+}
+
+/// Quantize only the outlines. The pixel count uses the exact source
+/// comparison. A long unchanged gap stays visible between two edits.
+priv fn regions(a: image.Image, b: image.Image) -> Vec<PixelBox> {
+    let w = a.w.to_u64()
+    let h = a.h.to_u64()
+    let step = std.num.max(4, (std.num.max(w, h) + 79) / 80)
+    let boxes: Vec<PixelBox> = []
+    let top: u64 = 0
+    while top < h {
+        let bottom = std.num.min(top + step, h)
+        let left: u64 = 0
+        while left < w {
+            let box = PixelBox { left, top, right: std.num.min(w, left + step), bottom }
+            left = box.right
+            if !changed_tile(a.pixels.view_of(), b.pixels.view_of(), w, box) { continue }
+            if !boxes.is_empty() && boxes[boxes.len() - 1].top == top && boxes[boxes.len() - 1].right == box.left {
+                let i = boxes.len() - 1
+                boxes[i].right = box.right
+            } else { boxes.push(box) }
+        }
+        top = bottom
+    }
+    let groups: Vec<PixelBox> = []
+    for box in boxes { join_region(mut groups, box, step) }
+    let pad = step / 3
+    for group in mut groups {
+        group.left -= std.num.min(group.left, pad)
+        group.top -= std.num.min(group.top, pad)
+        group.right = std.num.min(w, group.right + pad)
+        group.bottom = std.num.min(h, group.bottom + pad)
+    }
+    groups
+}
+
+priv fn mark_pixels(mut data: Vec<u8>, start: u64, count: u64, color: Rgb) {
+    for p in start..start + count {
+        data[p * 4] = color.r
+        data[p * 4 + 1] = color.g
+        data[p * 4 + 2] = color.b
+        data[p * 4 + 3] = 255
+    }
+}
+
+/// Paint only the edges of the original rectangles that intersect the
+/// viewport. Panning through a large change must not create a false edge.
+priv fn outline(mut raster: image.Image, area: PixelBox, boxes: Vec<PixelBox>, ink: Rgb) {
+    let w = pixel_width(area)
+    let thickness = std.num.max(1, std.num.max(pixel_width(area), pixel_height(area)) / 360)
+    for box in boxes {
+        let left = std.num.max(area.left, box.left)
+        let right = std.num.min(area.right, box.right)
+        let top = std.num.max(area.top, box.top)
+        let bottom = std.num.min(area.bottom, box.bottom)
+        if left >= right || top >= bottom { continue }
+        for y in top..bottom {
+            let row = (y - area.top) * w
+            if y - box.top < thickness || box.bottom - y <= thickness {
+                mark_pixels(mut raster.pixels, row + left - area.left, right - left, ink)
+            } else {
+                let n = std.num.min(thickness, right - left)
+                if left == box.left { mark_pixels(mut raster.pixels, row + left - area.left, n, ink) }
+                if right == box.right { mark_pixels(mut raster.pixels, row + right - area.left - n, n, ink) }
+            }
+        }
+    }
+}

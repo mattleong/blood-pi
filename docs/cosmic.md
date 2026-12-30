@@ -23,6 +23,18 @@ A row's available actions depend on its state. Read the confirmation before stop
 
 In fullscreen, click a row to focus it. Scroll over the list to move between items or over the detail pane to read more. Esc closes the current help, filter or detail view before leaving Activity.
 
+### Live agent updates
+
+Each profile has a stable two-cell avatar beside the agent's name in the sidebar, live activity, updates and the recipient prompt. Kitty graphics show pixel characters. Other terminals use text silhouettes. The primary conversation keeps its plain `›`.
+
+In fullscreen, click the disclosure on the working row or on the first live agent. From the editor, press Alt+N then `a`. Each lane shows the current work and, when space permits, the model, elapsed time and recent activity. The trace reads from left to right. Each cell represents one second of model and tool events, up to eight seconds on a wide terminal or five on a phone. A dot means a quiet second. The bars measure activity, never an estimated percentage complete.
+
+Use `j`/`k` or the wheel to move. Press Enter or click a lane to open that agent. Press `a`, Esc or `q` to collapse the lanes, or `i` to edit your draft.
+
+A subagent's explicit progress note or message to the primary agent can appear above the editor. Ordinary reads, tool calls and streaming text stay in the activity display. Updates appear one at a time, with room for up to 32 queued notices. Click the update or press Alt+O to open its conversation. Alt+X dismisses it. Findings disappear after five visible seconds. Hover pauses the timer. You can review recent progress in Activity or reopen the conversation.
+
+A locally routed questionnaire from a named subagent takes priority and stays visible. Choose **Answer** or Alt+O to open the form. Choose **Later** or Alt+X to leave it pending in Activity. Deferring a blocking question keeps the caller waiting. Use `/ask-user` to return to the form. Your draft stays in the composer. Rebind these shortcuts with `app.agent.openUpdate` and `app.agent.dismissUpdate`.
+
 ### Work with a subagent
 
 Open `/subagents` for the agent tree and inspector. A single line shows each agent’s name, status and nesting. A question mark marks a questionnaire or an agent waiting on its parent. The inspector identifies who needs to answer. The dashboard includes questionnaires attached to agents. Use `/activity` for the full list of questions and background tasks.

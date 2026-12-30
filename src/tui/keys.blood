@@ -114,8 +114,8 @@ priv fn numeric(code: str) -> str {
 }
 
 /// Accept both xterm modifyOtherKeys and the progressively enhanced Kitty
-/// keyboard protocol. Ignore releases and terminal capability reports.
-priv fn sequence(body: str, last: u8) -> Input {
+/// keyboard protocol. Only a focused comparison needs a key release.
+priv fn sequence(body: str, last: u8, report_space: bool) -> Input {
     if body.starts_with("<") && (last == 'M' || last == 'm') { return mouse(body[1..], last == 'm') }
     if last == 'n' && (body == "?997;1" || body == "?997;2") { return .Color(.Scheme(body == "?997;2")) }
     if body.starts_with("?") || body.starts_with(">") { return .Ignored }
@@ -123,6 +123,11 @@ priv fn sequence(body: str, last: u8) -> Input {
     let code = fields.get(0) ?? ""
     let hints = (fields.get(1) ?? "1").split(":")
     let event = hints.get(1) ?? ""
+    if report_space && last == 'u' && (code == "32" || code.starts_with("32:")) {
+        if event == "3" { return .Key("space:release") }
+        if event == "2" { return .Ignored }
+        return .Key("space:press")
+    }
     if event == "3" { return .Ignored }
     let mods = (std.num.max(1, std.num.parse_u64(hints.get(0) ?? "1") ?? 1) - 1) & 15
     let input = keyboard(code, fields, body.is_empty(), last, mods)
@@ -165,7 +170,7 @@ priv fn codepoint(data: [u8], offset: u64, alt: bool) -> Option<(Input, u64)> {
     .Some((character(code, if alt { 2 } else { 0 }), offset + n))
 }
 
-priv fn decode_one(data: [u8], flush: bool) -> Option<(Input, u64)> {
+priv fn decode_one(data: [u8], flush: bool, report_space: bool) -> Option<(Input, u64)> {
     if data.is_empty() { return .None }
     if data[0] != 27 { return codepoint(data, 0, false) }
     if data.len() == 1 || data[1] == 27 {
@@ -191,7 +196,7 @@ priv fn decode_one(data: [u8], flush: bool) -> Option<(Input, u64)> {
     for i in 2..data.len() {
         if data[i] >= 64 && data[i] < 127 {
             let body = std.text.from_utf8_lossy(data[2..i])
-            return .Some((sequence(body, data[i]), i + 1))
+            return .Some((sequence(body, data[i], report_space), i + 1))
         }
     }
     if data.len() > 128 || flush { return .Some((.Ignored, data.len())) }
@@ -199,6 +204,7 @@ priv fn decode_one(data: [u8], flush: bool) -> Option<(Input, u64)> {
 }
 
 pub struct Decoder {
+    priv report_space: bool = false,
     priv data: std.bytes.Bytes = std.bytes.Bytes.new(),
     priv pasted: bool = false,
     priv discard: bool = false,
@@ -245,7 +251,7 @@ pub fn Decoder.feed(mut d: Decoder, bytes: [u8], flush: bool = false) -> Vec<Inp
             d.pasted = true
             at += PASTE_START.len()
         } else {
-            let (event, n) = decode_one(data, flush) ?? break
+            let (event, n) = decode_one(data, flush, d.report_space) ?? break
             if !d.discard && !(event is .Ignored) { events.push(move event) }
             d.discard = false
             at += n

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import json
 import shutil
+import time
 
 from interaction import drop, hover
 from picker import Selector
@@ -11,6 +12,7 @@ from subagents import Tree, launch, start, tools
 SCENARIOS = (
     "overview", "home", "empty", "chat", "long", "suggest", "attachments", "dialog", "recovery",
     "inspect", "settings", "profiles", "pickers", "drafts", "decisions", "style", "syntax", "agents", "activity",
+    "navigation", "lanes", "bubbles", "compare", "pulse", "feedback",
 )
 PROMPT = "Check the session refresh logic."
 DRAFT = "Add a test for a timeout."
@@ -34,17 +36,30 @@ def serve(h, scenario, peer, req):
     peer.end_headers()
     peer.chunk({"role": "assistant", "content": ""})
     action = None
-    if scenario in ("agents", "activity"):
+    if scenario in ("agents", "activity", "lanes"):
         if child:
-            peer.chunk({"content": "Checking the refresh path.\n\nThe token cache is shared across requests."})
+            if scenario == "lanes":
+                audit = "Review the token cache." in json.dumps(req)
+                text = ("Checking the refresh path. The token cache is shared across requests."
+                        if audit else "Reading concurrent requests. Two callers can enter the same refresh path.")
+                for word in text.split():
+                    peer.chunk({"content": word + " "})
+                    if h.release.wait(0.15 if audit else 0.33):
+                        break
+            else:
+                peer.chunk({"content": "Checking the refresh path.\n\nThe token cache is shared across requests."})
             h.release.wait(60)
         elif step == 1:
             action = start(launch(name="Token audit", task="Review the token cache."),
-                           launch(name="Race review", task="Check for races."))
+                           launch(name="Race review", profile="reviewer", task="Check for races."))
         else:
             peer.chunk({"content": "Both reviews are underway."})
+    elif scenario == "pulse":
+        peer.chunk({"content": "Refresh retries **twice**. A 401 ends the session immediately."})
     elif scenario == "recovery":
         peer.chunk({"content": "Review complete."})
+    elif scenario == "navigation" and step > 2:
+        peer.chunk({"content": "Refresh retries **twice**.\n\n- `401` ends the session.\n- `500` retries with backoff.\n\nSee `session.ts:1` and `retry.ts:1`."})
     elif step <= 2:
         action = "read", {"path": "session.ts" if step == 1 else "retry.ts"}
     elif scenario == "long":
@@ -79,11 +94,33 @@ def prepare(scenario, theme, layout):
     try:
         h.setUp()
         h.settings({"theme": theme, "terminal": {"trueColor": True}, "quietStartup": scenario != "home",
-                    "tuiMode": "fullscreen", "reducedMotion": True, "retry": {"enabled": False}})
+                    "tuiMode": "fullscreen", "reducedMotion": scenario not in ("pulse", "feedback"),
+                    "retry": {"enabled": False}})
         h.configure("cosmic-ui", {"footer": {"layout": layout}})
         (h.cwd / "session.ts").write_text("export const retryLimit = 2;\n")
         (h.cwd / "retry.ts").write_text("export const shouldRetry = (status: number) => status >= 500;\n")
-        if scenario == "dialog":
+        if scenario == "navigation":
+            (h.cwd / "session.ts").write_text("""export const retryLimit = 2;
+
+export async function refresh() {
+  let attempts = 0;
+  while (true) {
+    const res = await request();
+    if (res.ok) return res;
+    if (res.status === 401) {
+      return endSession();
+    }
+    if (!shouldRetry(res.status)
+      || attempts >= retryLimit)
+      throw new Error("Refresh");
+    await backoff(++attempts);
+  }
+}
+""")
+        if scenario == "bubbles":
+            h.scripts = [start(launch(name="Scout", task="Review the refresh path."))]
+            h.child_steps = [("agent_contact_parent", {"kind": "progress", "message": "Two requests can refresh the same token."})]
+        elif scenario == "dialog":
             policy = question(title="Retry policy", prompt="Which failures should we retry?", choices=[
                 dict(value="transient", label="Transient errors", description="Retry timeouts and 5xx responses."),
                 dict(value="network", label="Network errors only", description="Stop on any HTTP response."),
@@ -94,7 +131,7 @@ def prepare(scenario, theme, layout):
         if scenario == "attachments":
             h.provider(dict(baseUrl=h.url, apiKey="test-fixture", api="openai-completions",
                             models=[dict(id="demo", input=["text", "image"])]))
-        if scenario in ("pickers", "decisions", "drafts"):
+        if scenario in ("pickers", "decisions", "drafts", "feedback"):
             h.provider(dict(baseUrl=h.url, apiKey="test-fixture", api="openai-completions", models=[
                 dict(id="demo", name="Demo", reasoning=True),
                 dict(id="demo-coder", name="Code Review", label="preview"),
@@ -113,17 +150,18 @@ def prepare(scenario, theme, layout):
 
 def agents(t):
     t.wait("underway")
+    t.snap("live", "Token audit", pictures=None)
     t.send("/subagents")
     t.key("enter")
-    t.snap("dashboard", "◆ Main")
+    t.snap("dashboard", "◆ Main", pictures=None)
     t.key("enter")
-    t.snap("conversation", "Checking the refresh")
+    t.snap("conversation", "Checking the refresh", pictures=None)
     t.key("tab")
     if t.cols < 60:
-        t.snap("sidebar", "◆ Main")
+        t.snap("sidebar", "◆ Main", pictures=None)
     else:
         t.wait("Race review", absent=True)
-        t.snap("collapsed", "Checking the refresh")
+        t.snap("collapsed", "Checking the refresh", pictures=None)
 
 
 def recovery(t):
@@ -316,11 +354,88 @@ def run_scenario(t, h):
         t.snap("turns", "both cases.")
         return
     send_line(t, PROMPT)
+    if t.scenario == "pulse":
+        t.motion("immediately")
+        return
+    if t.scenario == "feedback":
+        t.wait("immediately")
+        time.sleep(1)
+        t.send("\x18")
+        t.snap("copy", "Copied")
+        if "immediately" not in (h.home / "copied").read_text():
+            raise RuntimeError("The copy did not reach the local clipboard stub")
+        t.wait("Copied", absent=True)
+        t.send("\x10")
+        t.snap("model", "demo-coder")
+        send_line(t, "/settings")
+        t.wait("Auto-compact")
+        t.send("l")
+        t.snap("saved", "Auto-compact disabled")
+        return
+    if t.scenario == "lanes":
+        t.wait("underway")
+        t.send(DRAFT)
+        t.wait("timeout.")
+        t.send("\x1bna")
+        t.wait("Enter open")
+        time.sleep(1.6)
+        t.snap("live", "Enter open", pictures=None)
+        t.send("j")
+        t.snap("move", "2/2", pictures=None)
+        t.key("enter")
+        t.snap("enter", "Reading concurrent", pictures=None)
+        return
+    if t.scenario == "bubbles":
+        t.snap("finding", "Scout · Finding", pictures=None)
+        t.send("\x1bx")
+        t.wait("Scout · Finding", absent=True)
+        h.scripts = [("ask_user", request(question(title="Refresh", prompt="Should we share a single retry?"), askedBy="Scout"))]
+        send_line(t, "Confirm the retry policy.")
+        t.wait("Needs input")
+        t.send(DRAFT)
+        t.snap("question", "timeout.", pictures=None)
+        return
+    if t.scenario == "compare":
+        before = t.snap("original", "immediately")
+        t.send("\x0f")
+        after = t.snap("expanded", "read session.ts")
+        shutil.copyfile(before, h.cwd / "before.png")
+        shutil.copyfile(after, h.cwd / "after.png")
+        send_line(t, "/compare before.png after.png")
+        t.snap("after", "Compare  after.png", pictures=1)
+        t.send("\x1b[32;1:1u")
+        t.snap("before", "Compare  before.png", pictures=1)
+        t.update_picture("\x1b[32;1:3u")
+        t.wait("Compare  after.png")
+        t.update_picture("d")
+        t.snap("changes", "pixels changed", pictures=1)
+        t.send("q")
+        t.wait("read session.ts")
+        return
     if t.scenario == "activity":
         t.wait("underway")
-        t.snap("busy", "Token audit")
+        t.snap("busy", "Token audit", pictures=None)
         send_line(t, "/activity")
+        # The shared Activity tree uses branch glyphs. Only the live
+        # roster and the dedicated agent dashboard place portraits.
         t.snap("inspect", "Checking the refresh")
+        return
+    if t.scenario == "navigation":
+        t.wait("backoff.")
+        t.send(DRAFT)
+        t.wait("timeout.")
+        t.send("\x1bns")
+        t.snap("jump", "Type label")
+        t.send("s")
+        t.snap("source", "Enter view")
+        t.key("enter")
+        t.snap("reader", "j/k scroll")
+        t.send("q")
+        t.wait("Type label")
+        t.send("qvkkk")
+        t.snap("visual", "VISUAL")
+        t.key("enter")
+        t.snap("quote", "> - 500")
         return
     if t.scenario == "dialog":
         t.wait("Which failures")

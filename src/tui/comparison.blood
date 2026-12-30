@@ -1,0 +1,271 @@
+namespace pi.tui
+
+/// A local comparison owns one decoded pair. Refer back to the gallery for
+/// everything else. Neither tool output nor unsent attachments are rewritten.
+priv enum ComparisonSource {
+    File(str),
+    Draft(u64),
+    Transcript(u64),
+}
+
+priv fn decode_comparison(bytes: [u8]) -> image.Image fails { pi.Problem } {
+    let caps = image.Caps { max_pixels: COMPARE_PIXELS }
+    image.decode(bytes, caps) catch {
+        image.Error.PixelLimit { .. } => fail pi.problem("Image exceeds the 16 megapixel comparison limit."),
+        _ => fail pi.problem("Unable to decode this image for comparison."),
+    }
+}
+
+priv fn decode_base64(data: str) -> image.Image fails { pi.Problem } {
+    if data.len() > 45_000_000 { fail pi.problem("Image is too large to compare.") }
+    let raw = std.enc.base64_decode_vec(data, .Standard) ?? fail pi.problem("Invalid comparison image.")
+    decode_comparison(raw.view_of())?
+}
+
+priv fn ComparisonSource.load(source: ComparisonSource, gallery: Gallery) -> image.Image needs { std.sys.Fs } fails { pi.Problem } {
+    match source {
+        .File(path) => {
+            let bytes = std.sys.Fs.read_regular_bounded(path, 33_554_432) catch {
+                e => fail pi.problem("Cannot read comparison image: ${e.kind.message()}"),
+            }
+            decode_comparison(bytes.view_of())?
+        },
+        .Draft(i) => {
+            if i >= gallery.drafts.len() { fail pi.problem("Attachment is no longer available.") }
+            let .Image { data, .. } = gallery.drafts[i].block else { fail pi.problem("Missing draft image.") }
+            decode_base64(data)?
+        },
+        .Transcript(i) => {
+            if i >= gallery.pictures.len() { fail pi.problem("Image is no longer available.") }
+            decode_base64(gallery.pictures[i].base64)?
+        },
+    }
+}
+
+priv fn source_name(source: ComparisonSource, gallery: Gallery) -> str {
+    match source {
+        .File(path) => line(pi.plugins.redact(std.path.file_name(path) ?? "")),
+        .Draft(i) if i < gallery.drafts.len() && !gallery.drafts[i].filename.is_empty() => gallery.drafts[i].filename.clone(),
+        .Draft(i) => "Image ${i + 1}",
+        .Transcript(i) => "Result ${i + 1}",
+    }
+}
+
+priv struct ComparisonPair {
+    before: image.Image,
+    after: image.Image,
+    dimensions: str,
+    resized: bool,
+    changes: u64,
+    boxes: Option<Vec<PixelBox>> = .None,
+}
+
+priv fn align_pair(move a: image.Image, move b: image.Image) -> ComparisonPair fails { pi.Problem } {
+    let w = std.num.max(a.w, b.w).to_u64()
+    let h = std.num.max(a.h, b.h).to_u64()
+    if w == 0 || h == 0 || w * h > COMPARE_PIXELS {
+        fail pi.problem("Combined image dimensions exceed the 16 megapixel comparison limit.")
+    }
+    let resized = a.w != b.w || a.h != b.h
+    let dimensions = if resized { "${a.w}×${a.h} → ${b.w}×${b.h}" } else { "$w×$h" }
+    let before = canvas(move a, w, h)
+    let after = canvas(move b, w, h)
+    let report = image.diff(before, after, image.DiffOptions.exact()) ?? fail pi.problem("Cannot compare these images.")
+    ComparisonPair { before, after, dimensions, resized, changes: report.mismatched }
+}
+
+priv struct ComparisonTarget {
+    row: u64,
+    left: u64,
+    right: u64,
+    action: str,
+}
+
+pub struct Flipbook {
+    priv sources: Vec<ComparisonSource>,
+    priv index: u64,
+    priv pair: Option<ComparisonPair> = .None,
+    priv error: str = "",
+    priv after: bool = true,
+    priv marks: bool = false,
+    priv pointer: bool = false,
+    priv space: bool = false,
+    priv zoom: u64 = 1,
+    priv x: u64 = 0,
+    priv y: u64 = 0,
+    priv targets: Vec<ComparisonTarget> = [],
+    priv viewport: PixelBox = .{ left: 0, top: 0, right: 0, bottom: 0 },
+    priv slots: Vec<Option<u64>> = [.None, .None],
+    pub gallery: Gallery = Gallery {},
+}
+
+priv fn Flipbook.flush(mut f: Flipbook) {
+    f.gallery.pictures.clear()
+    f.gallery.hashes = Map.new()
+    f.slots = [.None, .None]
+}
+
+priv fn Flipbook.select(mut f: Flipbook, gallery: Gallery, index: u64) needs { std.sys.Fs } fails { pi.Problem } {
+    f.index = index
+    f.flush()
+    f.pair = .None
+    f.error = ""
+    f.zoom = 1
+    f.x = 0
+    f.y = 0
+    let a = f.sources[index * 2].load(gallery)?
+    let b = f.sources[index * 2 + 1].load(gallery)?
+    f.pair = .Some(align_pair(move a, move b)?)
+}
+
+pub fn Gallery.can_compare(g: Gallery) -> bool {
+    g.enabled && g.protocol != .None && g.drafts.len() >= 2 && g.drafts.len() % 2 == 0
+}
+
+pub fn Chat.has_pair(chat: Chat) -> bool {
+    if !chat.gallery.drafts.is_empty() { return chat.gallery.can_compare() }
+    if !chat.gallery.enabled || chat.gallery.protocol == .None || chat.gallery.pictures.is_empty() { return false }
+    let count: u64 = 0
+    for item in chat.items {
+        count += item.images.len()
+        if count >= 2 { return true }
+    }
+    false
+}
+
+/// Resolve a tap on a displayed tool image by occurrence. Two identical
+/// screenshots can have the same Kitty ID but belong to different pairs.
+pub fn Viewport.clicked_pair(v: Viewport, chat: Chat, event: Mouse) -> Option<u64> {
+    if chat.gallery.positions.is_empty() || v.searching() { return .None }
+    let row = clicked_row(v, event) ?? return .None
+    let top = v.top - std.num.min(v.top, v.header.len())
+    let end = v.top + v.height - v.header.len()
+    let item = chat.owner_at(row) ?? return .None
+    if item >= chat.items.len() || chat.items[item].images.is_empty() { return .None }
+    let occurrence: u64 = 0
+    for box in chat.gallery.positions {
+        if box.y < chat.offsets[item] { continue }
+        if box.y > row { return .None }
+        if box.y + box.rows <= row { occurrence += 1; continue }
+        if event.x < box.x || event.x >= box.x + box.columns { return .None }
+        if box.protocol == .Iterm && (box.y < top || box.y + box.rows > end) { return .None }
+        let total: u64 = 0
+        for i in 0..chat.items.len() {
+            if i == item { occurrence += total }
+            total += chat.items[i].images.len()
+        }
+        if total < 2 || occurrence < total % 2 || occurrence >= total { return .None }
+        return .Some((occurrence - total % 2) / 2)
+    }
+    .None
+}
+
+pub fn Chat.compare(chat: Chat, move files: Vec<str>, focus: Option<u64>, result: Option<u64>) -> Flipbook needs { std.sys.Fs } fails { pi.Problem } {
+    if !chat.gallery.enabled { fail pi.problem("Turn on Show images to compare screenshots.") }
+    if chat.gallery.protocol == .None { fail pi.problem("Compare needs a terminal with Kitty or iTerm image support.") }
+    let sources: Vec<ComparisonSource> = []
+    let index: u64 = 0
+    if !files.is_empty() {
+        for path in move files { sources.push(.File(move path)) }
+    } else if result.is_none() && !chat.gallery.drafts.is_empty() {
+        for i in 0..chat.gallery.drafts.len() { sources.push(.Draft(i)) }
+        if focus is .Some(i) { index = i / 2 }
+    } else {
+        // Use occurrences in conversation order, even when two screenshots
+        // have identical content and share a single cached picture.
+        for item in chat.items {
+            for id in item.images { sources.push(.Transcript(id)) }
+        }
+        if sources.len() >= 2 {
+            if sources.len() % 2 == 1 { let _ = sources.remove(0) ?? fail pi.problem("Missing comparison image.") }
+            index = result ?? (sources.len() / 2 - 1)
+        }
+    }
+    if sources.len() < 2 || sources.len() % 2 != 0 {
+        fail pi.problem("Choose pairs of images, or use /compare before.png after.png.")
+    }
+    let flip = Flipbook { sources, index: 0, gallery: Gallery { protocol: chat.gallery.protocol } }
+    flip.select(chat.gallery, std.num.min(index, flip.sources.len() / 2 - 1))?
+    flip
+}
+
+priv fn comparison_area(f: Flipbook, pair: ComparisonPair) -> PixelBox {
+    let w = pair.before.w.to_u64()
+    let h = pair.before.h.to_u64()
+    let dx = (w + f.zoom - 1) / f.zoom
+    let dy = (h + f.zoom - 1) / f.zoom
+    let left = std.num.min(f.x, w - dx)
+    let top = std.num.min(f.y, h - dy)
+    PixelBox { left, top, right: left + dx, bottom: top + dy }
+}
+
+priv fn Flipbook.pan(mut f: Flipbook, key: str) {
+    let .Some(pair) = f.pair else { return }
+    let w = pair.before.w.to_u64()
+    let h = pair.before.h.to_u64()
+    let area: PixelBox = comparison_area(f, pair)
+    let step_x = std.num.max(1, pixel_width(area) / 5)
+    let step_y = std.num.max(1, pixel_height(area) / 5)
+    let zoom = f.zoom
+    match key {
+        "=" | "+" => zoom = std.num.min(8, zoom * 2),
+        "-" => zoom = std.num.max(1, zoom / 2),
+        "0" => zoom = 1,
+        "left" | "H" => f.x -= std.num.min(step_x, f.x),
+        "right" | "L" => f.x = std.num.min(w - pixel_width(area), f.x + step_x),
+        "up" | "K" => f.y -= std.num.min(step_y, f.y),
+        "down" | "J" => f.y = std.num.min(h - pixel_height(area), f.y + step_y),
+        _ => return,
+    }
+    if zoom != f.zoom {
+        f.zoom = zoom
+        let dx = (w + zoom - 1) / zoom
+        let dy = (h + zoom - 1) / zoom
+        let center_x = area.left + pixel_width(area) / 2
+        let center_y = area.top + pixel_height(area) / 2
+        f.x = std.num.min(w - dx, center_x - std.num.min(center_x, dx / 2))
+        f.y = std.num.min(h - dy, center_y - std.num.min(center_y, dy / 2))
+    }
+    if comparison_area(f, pair) != area { f.flush() }
+}
+
+pub fn Flipbook.release(mut f: Flipbook) {
+    f.space = false
+    f.pointer = false
+}
+
+priv fn show_after(f: Flipbook) -> bool { f.after != (f.space || f.pointer) }
+
+/// Report whether the viewer should remain open. Unknown keys, paste and
+/// repeat events never escape into the editor behind it.
+pub fn Flipbook.handle(mut f: Flipbook, input: Input, gallery: Gallery) -> bool needs { std.sys.Fs } {
+    let key = input.name()
+    if input is .Mouse(m) {
+        if m.button == .Release { f.pointer = false; return true }
+        if m.button != .Left { return true }
+        if m.y >= f.viewport.top && m.y < f.viewport.bottom && m.x >= f.viewport.left && m.x < f.viewport.right {
+            f.pointer = true
+            return true
+        }
+        let i = f.targets.find_index { t => t.row == m.y && m.x >= t.left && m.x < t.right } ?? return true
+        key = f.targets[i].action.clone()
+    }
+    if input.repeated() && !(key is "up" | "down" | "left" | "right" | "H" | "J" | "K" | "L") { return true }
+    match key {
+        "q" | "escape" | "ctrl+c" => return false,
+        "space:press" => f.space = true,
+        "space:release" => f.space = false,
+        "space" => f.after = !f.after,
+        "l" | "h" => { f.release(); f.after = key == "l" },
+        "d" => { f.marks = !f.marks; f.flush() },
+        "j" | "k" => {
+            let count = f.sources.len() / 2
+            if count <= 1 { return true }
+            f.release()
+            let index = (f.index + if key == "k" { count - 1 } else { 1 }) % count
+            f.select(gallery, index) catch { e => f.error = e.message }
+        },
+        _ => f.pan(key),
+    }
+    true
+}

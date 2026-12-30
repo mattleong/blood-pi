@@ -1,0 +1,215 @@
+"""Normal-mode jumps use only a private clipboard, browser stub and loopback model."""
+import unittest
+
+import clipboard
+import terminal
+from cli import Harness
+from interaction import click
+from preview_cosmic_reference import fixture
+from subagents import Tree, content, launch, start
+
+
+class JumpTests(Harness):
+    terminal = terminal.TerminalTests.terminal
+    executable = clipboard.PasteTests.executable
+
+    def setUp(self):
+        super().setUp()
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        self.env.update(PATH=f"{self.bin}:/usr/bin:/bin", WAYLAND_DISPLAY="fixture", TERM_PROGRAM="Rex")
+        self.copied = self.home / "copied"
+        self.opened = self.home / "opened"
+        for command in ("pbcopy", "wl-copy"):
+            self.executable(command, 'cat > "$HOME/copied"')
+        for command in ("open", "xdg-open"):
+            self.executable(command, 'printf "%s" "$1" > "$HOME/opened"')
+
+    def test_path_preview_copy_and_link_open_require_explicit_keys(self):
+        (self.cwd / "probe.py").write_text("at_start = 0\nvisible_at_line_two = 1\n")
+        url = "https://example.com/destination"
+        with self.terminal("--no-session") as tty:
+            tty.send(f"inspect probe.py:2 and {url}\r")
+            tty.wait("Done ✓")
+            tty.send("kept draft\x1b[D\x1bns")
+            tty.wait("Type label")
+            tty.send("a")
+            tty.wait("visible_at_line_two")
+            tty.wait("y copy")
+            self.assertFalse(self.copied.exists())
+            tty.send("q")
+            tty.wait("Type label")
+            tty.send("s")
+            tty.wait("Link destination")
+            tty.wait("Enter open")
+            self.assertFalse(self.opened.exists())
+            tty.send("\r")
+            tty.until(self.opened.exists, "explicit browser request")
+            tty.wait("NORMAL")
+            self.assertEqual(self.opened.read_text(), url)
+            tty.send("say")
+            tty.wait("Copied")
+            self.assertEqual(self.copied.read_text(), "probe.py:2")
+            tty.send("i!\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.requests[-1][2]["messages"][-1]["content"][0]["text"], "kept draf!t")
+
+    def test_tool_group_jump_toggles_without_consuming_draft(self):
+        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
+        log = fixture(self, [("read", {"path": f"file-{i}.txt"}, f"hidden body {i}") for i in range(3)])
+        with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="End of items") as tty:
+            tty.send("draft\x1bnsa")
+            tty.wait("hidden body 2")
+            tty.send("\r")
+            tty.wait("▸ Explored")
+            tty.send("i\x15")
+        self.assertFalse(self.requests)
+
+    def test_read_only_file_jump_uses_one_snapshot_and_returns_to_the_same_draft(self):
+        path = self.cwd / "review.py"
+        lines = [f"answer_{n} = {n}" for n in range(1, 81)]
+        lines[8] = "password=must_stay_private"
+        lines[9] = "\x1b]0;private title\x07safe_value = 1"
+        path.write_text("\n".join(lines))
+        with self.terminal("--no-session", rows=24, columns=38) as tty:
+            tty.send("read review.py:8\r")
+            tty.wait("Done ✓")
+            tty.send("draft!\x1b[D\x1bnsa")
+            tty.wait("Enter view")
+            tty.wait("answer_8")
+            path.write_text("replaced_after_preview")
+            tty.send("\r")
+            tty.wait("j/k scroll")
+            tty.wait("answer_13")
+            tty.wait("[REDACTED]")
+            tty.wait("safe_value")
+            self.assertNotIn(b"must_stay_private", tty.log)
+            self.assertNotIn(b"private title", tty.log)
+            tty.send("G")
+            tty.wait("answer_80")
+            tty.resize(104, 28)
+            tty.wait("answer_80")
+            tty.send("gg")
+            tty.wait("answer_1 = 1")
+            self.assertNotIn(b"replaced_after_preview", tty.log)
+            tty.send("q")
+            tty.wait("Type label")
+            tty.send("qi check\r")
+            tty.wait("Done ✓")
+        self.assertFalse(self.opened.exists())
+        self.assertFalse(self.copied.exists())
+        self.assertEqual(self.requests[-1][2]["messages"][-1]["content"][0]["text"], "draft check!")
+
+    def test_pair_prefix_reset_and_hidden_file_preview(self):
+        (self.cwd / ".private.py").write_text("private_body_must_not_be_visible = 1")
+        files = " ".join(f"x{i}.py" for i in range(9)) + " .private.py"
+        with self.terminal("--no-session", columns=100) as tty:
+            tty.send(f"inspect {files}\r")
+            tty.wait("Done ✓")
+            tty.send("\x1bnsh")
+            tty.wait("Next letter")
+            tty.send("\x7f")
+            tty.wait("Type label")
+            tty.send("hs")
+            tty.wait("File path")
+            self.assertNotIn(b"private_body_must_not_be_visible", tty.log)
+            tty.send("y")
+            tty.wait("Copied")
+            self.assertEqual(self.copied.read_text(), ".private.py")
+            tty.send("i")
+
+    def test_blocked_link_cannot_be_opened_with_enter(self):
+        with self.terminal("--no-session") as tty:
+            tty.send("inspect http://example.org/insecure\r")
+            tty.wait("Done ✓")
+            tty.send("\x1bnsa")
+            tty.wait("Link destination")
+            tty.wait("y copy")
+            self.assertNotIn(b"Enter open", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("\rq")
+            tty.wait("Type label")
+            tty.send("qi")
+        self.assertFalse(self.opened.exists())
+        self.assertFalse(self.copied.exists())
+
+    def test_streaming_cannot_reassign_a_label_or_abort_on_escape(self):
+        def stream(response, _):
+            response.send_response(200)
+            response.send_header("Content-Type", "text/event-stream")
+            response.end_headers()
+            response.chunk({"role": "assistant", "content": "Read alpha.py first"})
+            self.release.wait(8)
+            response.chunk({"content": "\n\n" + "new row\n\n" * 32 + "Read beta.py next"})
+            response.chunk({}, "stop")
+            response.wfile.write(b"data: [DONE]\r\n\r\n")
+
+        self.serve_model = stream
+        with self.terminal("--no-session") as tty:
+            tty.send("review\r")
+            tty.wait("Read alpha.py")
+            tty.send("\x1bns")
+            tty.wait("Type label")
+            tty.send("\x1b")
+            tty.wait("NORMAL")
+            tty.send("s")
+            tty.wait("Type label")
+            self.release.set()
+            tty.wait("Read beta.py")
+            tty.wait("No visible targets")
+            tty.send("ayq")
+            tty.wait("NORMAL")
+            tty.send("i")
+        self.assertFalse(self.copied.exists())
+
+
+class AgentJumps(Tree):
+    terminal = terminal.TerminalTests.terminal
+
+    def test_jump_to_live_agent_uses_the_visible_assignment(self):
+        self.scripts = [start(launch(name="Editor"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which file?"}), None]
+        with self.terminal("--no-session", "--approve", columns=108) as tty:
+            tty.send("launch\r")
+            tty.wait("Editor asks: Which file?")
+            tty.wait("waiting for reply")
+            tty.send("main draft\x1bns")
+            tty.wait("Type label")
+            tty.send("d")
+            tty.wait("Main › Editor")
+            tty.wait("Enter reply")
+            tty.send("note.txt\r")
+            tty.wait("completed")
+            self.assertIn("Parent reply: note.txt", content(self.children[-1]))
+            tty.send(click(5, 2))
+            tty.wait("main draft")
+            tty.send("i\x15")
+
+    def test_sidebar_keeps_each_draft_when_jumping(self):
+        def question(_peer, request):
+            name = "Alpha" if "first task" in content(request) else "Beta"
+            return "agent_contact_parent", {"kind": "question", "message": f"Continue {name}?"}
+
+        self.scripts = [start(launch(name="Alpha", task="first task"), launch(name="Beta", task="second task"))]
+        self.child_steps = [question, question]
+        with self.terminal("--no-session", "--approve", columns=104, rows=32) as tty:
+            tty.send("launch both\r")
+            tty.wait("Continue Alpha?")
+            tty.wait("Continue Beta?")
+            tty.send("/subagents\r")
+            tty.wait("Main › Alpha")
+            tty.send("\r")
+            tty.wait("Enter reply")
+            tty.send("first draft\x1bns")
+            tty.wait("Type label")
+            tty.send("s")
+            tty.wait("Main › Beta")
+            tty.send("isecond draft\x1bnss")
+            tty.wait("Main › Alpha")
+            tty.wait("first draft")
+            self.assertFalse(any("Parent reply:" in content(child) for child in self.children))
+            tty.send(click(6, 2))
+            tty.wait("Done ✓")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

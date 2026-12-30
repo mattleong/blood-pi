@@ -1,0 +1,225 @@
+namespace pi
+
+priv const UPDATE_TIME: u64 = 5_000_000_000
+
+@derive(Copy, Eq)
+priv enum UpdateHit { Outside, Open, Dismiss }
+
+/// A modal or a question can interrupt an update. Only visible, unhovered
+/// time counts towards its five seconds. The queue never owns a draft.
+pub struct Bubbles {
+    pending: Vec<agents.Update> = [],
+    question: Option<agents.Update> = .None,
+    remaining: u64 = UPDATE_TIME,
+    deadline: u64 = 0,
+    hover: UpdateHit = .Outside,
+    first: u64 = 0,
+    end: u64 = 0,
+    left: u64 = 0,
+    right: u64 = 0,
+    dismiss: u64 = 0,
+}
+
+pub fn Bubbles.enqueue(mut b: Bubbles, move update: agents.Update) {
+    // Protect the visible item during a burst. Activity retains the history.
+    if b.pending.len() >= agents.UPDATE_LIMIT { let _ = b.pending.remove(1) ?? return }
+    b.pending.push(move update)
+}
+
+priv fn Bubbles.pause(mut b: Bubbles, now: u64) {
+    if b.deadline == 0 { return }
+    b.remaining = b.deadline - std.num.min(b.deadline, now)
+    b.deadline = 0
+}
+
+priv fn Bubbles.tick(mut b: Bubbles, now: u64) {
+    if b.deadline == 0 && b.question.is_none() && !b.pending.is_empty() && b.end != 0 && b.hover == .Outside {
+        b.deadline = now + b.remaining
+    }
+}
+
+pub fn Bubbles.suspend(mut b: Bubbles, now: u64) {
+    b.pause(now)
+    b.end = 0
+    b.hover = .Outside
+}
+
+priv fn Bubbles.activate(mut b: Bubbles, later: bool) -> UserAction {
+    b.end = 0
+    b.hover = .Outside
+    if std.mem.take(mut b.question) is .Some(question) { return .AgentQuestion { id: question.id, later } }
+    b.deadline = 0
+    b.remaining = UPDATE_TIME
+    let update = b.pending.remove(0) ?? return .None
+    if later { .None } else { .OpenAgent(update.id) }
+}
+
+pub fn Bubbles.expire(mut b: Bubbles, now: u64) -> bool {
+    if b.deadline == 0 || now < b.deadline { return false }
+    let _ = b.activate(true)
+    true
+}
+
+priv fn Bubbles.hit(b: Bubbles, row: Option<u64>, column: u64) -> UpdateHit {
+    let y = row ?? return .Outside
+    if y < b.first || y >= b.end || column < b.left || column >= b.right { return .Outside }
+    if y + 1 == b.end && column >= b.dismiss { .Dismiss } else { .Open }
+}
+
+pub fn Bubbles.point(mut b: Bubbles, hit: UpdateHit, now: u64) -> bool {
+    if b.hover == hit { return false }
+    b.hover = hit
+    if hit == .Outside { b.tick(now) } else { b.pause(now) }
+    true
+}
+
+priv fn bubble_key(mut p: Panel, input: tui.Input, now: u64) -> Option<UserAction> {
+    if p.bubbles.end == 0 || !has_prompt(p) { return .None }
+    let later = false
+    if input is .Mouse(event) {
+        let hit = p.bubbles.hit(p.local_row(event.y), event.x)
+        if event.button == .Hover {
+            if p.bubbles.point(hit, now) { p.dirty = true }
+            return .None
+        }
+        if hit == .Outside { return .None }
+        if event.button != .Left { return .Some(.None) }
+        later = hit == .Dismiss
+    } else {
+        let key = input.name()
+        later = p.keys.matches("app.agent.dismissUpdate", key)
+        if !later && !p.keys.matches("app.agent.openUpdate", key) { return .None }
+        if input.repeated() { return .Some(.None) }
+    }
+    p.dirty = true
+    .Some(p.bubbles.activate(later))
+}
+
+priv fn update_action(theme: tui.Theme, key: str, label: str, primary: bool, focused: bool) -> str {
+    let text = if key.is_empty() { "" } else { theme.paint("dim", "$key ") }
+    text.push(theme.paint(if primary { "accent" } else { "muted" }, label))
+    if focused { theme.focused(text) } else { move text }
+}
+
+pub fn Bubbles.avatar(b: Bubbles) -> Option<tui.Placement> {
+    if b.end <= b.first + 1 { return .None }
+    let update = if b.question is .Some(q) { q } else { b.pending.get(0) ?? return .None }
+    .Some(tui.avatar_placement(update.profile, b.left + 3, b.first))
+}
+
+pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size: tui.Size, now: u64, mut rows: Vec<str>) {
+    if b.question.is_none() && b.pending.is_empty() { return }
+    let question = b.question.is_some()
+    let update = if b.question is .Some(q) { q } else { b.pending[0] }
+    let tone = if question { "warning" } else { "accent" }
+    let kind = if question { "Needs input" } else if update.message { "Message" } else { "Finding" }
+    b.first = rows.len()
+    b.left = if size.columns > 38 { 1 } else { 0 }
+    let width = std.num.min(size.columns - b.left, std.num.clamp(tui.width(update.text) + 4, 46, 60))
+    b.right = b.left + width
+    if width < 21 || size.rows < 9 {
+        let dismiss = if width < 5 { "" } else if question && width >= 18 { " Later" } else { " ×" }
+        let room = width - tui.width(dismiss)
+        let line = tui.pad("${update.name} · ${update.text}", room)
+        rows.push("${theme.paint(tone, line)}${theme.paint("muted", dismiss)}")
+        b.left = 0
+        b.right = width
+        b.dismiss = room
+        b.end = rows.len()
+        b.tick(now)
+        return
+    }
+    let indent = std.text.repeat(" ", b.left)
+    let suffix = if width < 28 { if question { " · ?" } else { "" } } else { " · $kind" }
+    let name = tui.end_elide(update.name, width - 8 - tui.width(suffix))
+    let head = "${tui.avatar(theme, update.profile)} ${theme.paint(tone, name)}${theme.paint("muted", suffix)}"
+    let rule = std.text.repeat("─", width - 8 - tui.width(name) - tui.width(suffix))
+    let border = if question { "warning" } else { "borderMuted" }
+    rows.push("$indent${theme.paint(border, "╭─ ")}$head${theme.paint(border, " $rule╮")}")
+    let cells = width - 4
+    let side = theme.paint(border, "│")
+    let lines = tui.wrap_ranges(update.text, cells)
+    let count = std.num.min(lines.len(), if size.rows >= 15 { 2u64 } else { 1u64 })
+    for i in 0..count {
+        let span = lines[i]
+        let end = if i + 1 == count { update.text.len() } else { span.end }
+        let text = update.text[span.start..end].trim_end()
+        let line = tui.end_elide(text, cells)
+        rows.push("$indent$side ${theme.paint("text", tui.pad(line, cells))} $side")
+    }
+    let open = if question { "Answer" } else { "Open" }
+    let dismiss = if question { "Later" } else { "Dismiss" }
+    let primary = tui.line(keys.hint("app.agent.openUpdate"))
+    let secondary = tui.line(keys.hint("app.agent.dismissUpdate"))
+    let room = width - 8 - tui.width(open) - tui.width(dismiss)
+    if tui.width(primary) + tui.width(secondary) + 2 > room {
+        primary = primary.replace("Option+", "⌥")
+        secondary = secondary.replace("Option+", "⌥")
+    }
+    if tui.width(primary) + tui.width(secondary) + 2 > room { secondary = "" }
+    if tui.width(primary) + 1 > room { primary = "" }
+    if !question && tui.width(primary) + tui.width(secondary) + tui.width(name) + 5 <= room { open = "Open $name ›" }
+    let left = update_action(theme, primary, open, true, b.hover == .Open)
+    let right = update_action(theme, secondary, dismiss, false, b.hover == .Dismiss)
+    let gap = width - 8 - tui.width(tui.plain(left)) - tui.width(tui.plain(right))
+    let join = theme.paint(border, " ${std.text.repeat("─", gap)} ")
+    rows.push("$indent${theme.paint(border, "╰─ ")}$left$join$right${theme.paint(border, " ─╯")}")
+    b.dismiss = b.right - 4 - tui.width(tui.plain(right))
+    b.end = rows.len()
+    b.tick(now)
+}
+
+test "an update counts only painted time and a hover or modal pauses it" {
+    let b = Bubbles {}
+    let theme = tui.Theme.load("dark", .TrueColor, false)?
+    let keys = tui.Bindings.load()
+    let size = tui.Size { columns: 80, rows: 24 }
+    b.enqueue(agents.Update { id: "first", name: "Scout", profile: "explorer", text: "Two writes race." })
+    b.enqueue(agents.Update { id: "second", name: "Reviewer", profile: "reviewer", text: "Next up." })
+    let rows: Vec<str> = ["another row"]
+    assert !b.expire(UPDATE_TIME)
+    b.render(theme, keys, size, UPDATE_TIME, mut rows)
+    assert rows.len() == 4 && b.deadline == 2 * UPDATE_TIME
+    assert b.hit(.Some(0), 4) == .Outside && b.hit(.Some(2), b.right) == .Outside
+    assert b.hit(.Some(2), 4) == .Open && b.hit(.Some(3), b.dismiss) == .Dismiss
+    assert b.point(.Open, UPDATE_TIME + 500)
+    assert !b.expire(3 * UPDATE_TIME)
+    assert b.point(.Outside, 3 * UPDATE_TIME)
+    assert b.deadline == 4 * UPDATE_TIME - 500
+    b.suspend(3 * UPDATE_TIME + 500)
+    assert b.hit(.Some(2), 4) == .Outside
+    assert !b.expire(5 * UPDATE_TIME)
+    rows.clear()
+    b.render(theme, keys, size, 5 * UPDATE_TIME, mut rows)
+    assert !b.expire(6 * UPDATE_TIME - 1001)
+    assert b.expire(6 * UPDATE_TIME - 1000)
+    assert b.pending.len() == 1 && b.deadline == 0
+    rows.clear()
+    b.render(theme, keys, size, 8 * UPDATE_TIME, mut rows)
+    assert b.deadline == 9 * UPDATE_TIME
+    assert b.activate(false) is .OpenAgent("second")
+    assert b.pending.is_empty() && b.end == 0
+}
+
+test "the agent update bubble wraps at terminal cells and never times out a question" {
+    let theme = tui.Theme.load("dark", .TrueColor, false)?
+    let keys = tui.Bindings.load()
+    let update = agents.Update {
+        id: "request", name: "作業者 with an unusually long name", profile: "worker",
+        text: std.text.repeat("優先順位 👩‍💻 ", 8),
+    }
+    for question in [false, true] {
+        for columns in [1u64, 19, 20, 21, 22, 27, 28, 32, 38, 39, 45, 57, 80, 142] {
+            let b = Bubbles {}
+            if question { b.question = .Some(update.clone()) } else { b.enqueue(update.clone()) }
+            let rows: Vec<str> = []
+            b.render(theme, keys, .{ columns, rows: 22 }, 1, mut rows)
+            assert !rows.is_empty() && rows.len() <= 4
+            for row in rows { assert tui.width(tui.plain(row)) <= columns }
+            if question {
+                assert !b.expire(UPDATE_TIME * 100)
+                assert b.activate(true) is .AgentQuestion { id: "request", later: true }
+            }
+        }
+    }
+}

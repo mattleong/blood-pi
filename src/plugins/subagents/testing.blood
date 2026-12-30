@@ -71,6 +71,22 @@ test "idle activity snapshots track claims, removal and revision changes" {
     assert !table.matches_panel("test", [])
 }
 
+test "lane traces preserve tool activity between refreshes, even without a new preview revision" {
+    let table = Table {}
+    defer table.dispose()
+    let _ = fixture(mut table, Caller { root: "test" }, "worker")?
+    table.runs[0].observe(.ToolExecutionStart { tool_call_id: "tool", tool_name: "read", args: .Null }, 2300)
+    let row = table.runs[0].item(true)
+    let pulse = pi.activity.Pulse.new()
+    pulse.record(2300)
+    assert row.work() == "Running read" && row.pulse == .Some(pulse)
+    assert table.runs[0].item(false).pulse.is_none()
+    let displayed: Vec<pi.activity.Item> = [row]
+    assert table.matches_panel("test", displayed)
+    table.runs[0].card.progress.pulse.record(3000)
+    assert !table.matches_panel("test", displayed)
+}
+
 test "a root mailbox records recipient state without accepting messages after retirement" {
     let t = Table {}
     defer t.dispose()
@@ -88,6 +104,33 @@ test "a root mailbox records recipient state without accepting messages after re
     assert t.letters[0].serial != t.letters[1].serial
     let _ = t.retire(root.root, 0)
     assert (try t.send(child, note.clone(), Limits {}, 0)) is .Err(_)
+}
+
+test "live agent updates exclude peer traffic and never consume the owner's letters" {
+    let t = Table {}
+    defer t.dispose()
+    let root = Caller { root: "session" }
+    let sender = fixture(mut t, root, "child")?
+    let _ = fixture(mut t, root, "peer")?
+    let note = Letter { from: "spoof", root: "", to: "main", text: "hello\n\x1b[31mthere" }
+    t.parents.insert(root.root.clone(), Parent {})
+    let _ = t.send(sender, note.clone(), Limits {}, 0)?
+    assert t.take_updates(root.root).is_empty()
+    let parent = t.parents.remove(root.root) ?? fail failure("missing", "Parent missing.")
+    parent.show_updates = true
+    t.parents.insert(root.root.clone(), move parent)
+    let _ = t.send(sender, Letter { to: "peer", ..note.clone() }, Limits {}, 0)?
+    assert t.take_updates(root.root).is_empty()
+    let _ = t.send(sender, note.clone(), Limits {}, 0)?
+    assert t.take_updates("other").is_empty()
+    let updates = t.take_updates(root.root)
+    assert updates.len() == 1 && updates[0].message && updates[0].id == sender.id
+    assert updates[0].text == "hello there"
+    assert t.take_updates(root.root).is_empty()
+    let _ = t.send(sender, Letter { text: "Authorization: Bearer secret", ..note.clone() }, Limits {}, 0)?
+    assert t.take_updates(root.root)[0].text == "[REDACTED]"
+    let delivered = t.drain(root, false)
+    assert delivered.messages.len() == 3 && delivered.messages[2].text == "Authorization: Bearer secret"
 }
 
 test "an ended wait leaves a racing report and question for the next parent delivery" {

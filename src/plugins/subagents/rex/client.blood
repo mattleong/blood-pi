@@ -7,6 +7,7 @@ priv struct Screen {
     keys: pi.tui.Bindings,
     hardware: bool,
     progress: bool,
+    reduced_motion: bool,
     pending: str = "",
     dialog: str = "",
     form: Option<pi.ask.Form> = .None,
@@ -29,7 +30,8 @@ priv fn Screen.open(move config: Settings, move page: pi.agents.Page) -> Screen
         view.chat.policy = .Some(pi.previews.Policy { plan: p.plan, aliases: p.aliases, settings: p.settings })
     }
     view.update(move page)
-    Screen { view, keys, theme, themes: config.themes, hardware: config.hardware, progress: config.terminal.show_terminal_progress }
+    Screen { view, keys, theme, themes: config.themes, hardware: config.hardware,
+        progress: config.terminal.show_terminal_progress, reduced_motion: config.reduced_motion }
 }
 
 priv fn Screen.report(s: Screen, mut tty: pi.tui.Terminal, question: str = "") needs { std.sys.Stdio, std.sys.Clock } {
@@ -47,7 +49,7 @@ priv fn Screen.report(s: Screen, mut tty: pi.tui.Terminal, question: str = "") n
 }
 
 priv fn Screen.input(mut s: Screen, key: pi.tui.Input, fd: std.os.Fd) -> bool
-    needs { pi.tui.Dictionary, std.sys.Net, std.sys.Clock } fails { pi.Problem } {
+    needs { pi.tui.Dictionary, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { pi.Problem } {
     match s.view.handle(key, s.keys) {
         .Close => { transmit(fd, Request.Close, MAX_REQUEST)?; return false },
         .Hide => {
@@ -55,6 +57,7 @@ priv fn Screen.input(mut s: Screen, key: pi.tui.Input, fd: std.os.Fd) -> bool
             transmit(fd, Request.Hide, MAX_REQUEST)?
         },
         .Interrupt => transmit(fd, Request.Interrupt, MAX_REQUEST)?,
+        .Copy(text) => s.view.copy_text(text, s.reduced_motion),
         .Send(text) => {
             if !s.pending.is_empty() { s.view.info = "Waiting for delivery"; return true }
             if text.len() > MAX_REQUEST - 128 { s.view.info = "Message too long"; return true }
@@ -141,7 +144,7 @@ priv fn read_packet(mut data: std.bytes.Bytes, fd: std.os.Fd, until: u64) -> Res
     fail pane_error("Parent did not respond.")
 }
 
-priv fn display(fd: std.os.Fd) needs { pi.tui.Console, std.sys.Env, std.sys.Net } fails { pi.Problem } {
+priv fn display(fd: std.os.Fd) needs { pi.tui.Console, std.sys.Env, std.sys.Net, std.sys.Process } fails { pi.Problem } {
     let data = std.bytes.Bytes.new()
     let until = std.sys.Clock.now() + 8_000_000_000
     let .Ready(config) = read_packet(mut data, fd, until)? else { fail pane_error("Missing greeting.") }
@@ -153,6 +156,7 @@ priv fn display(fd: std.os.Fd) needs { pi.tui.Console, std.sys.Env, std.sys.Net 
     let s = Screen.open(move config, move page)?
     loop {
         let (size, cells) = tty.geometry()
+        s.view.tick(s.form.is_none() && s.view.style.pulses(s.theme, size, s.reduced_motion))
         if move std.mem.take(mut s.form) is .Some(form) {
             if form.dirty || form.size != size || s.view.dirty {
                 s.report(mut tty, form.request.questions[0].title)
@@ -165,7 +169,7 @@ priv fn display(fd: std.os.Fd) needs { pi.tui.Console, std.sys.Env, std.sys.Net 
             let frame = s.view.frame(s.theme, size, s.hardware, s.keys)
             tty.draw(move frame, size, s.view.chat.gallery)?
         }
-        let keys = tty.read(250)?
+        let keys = tty.read(pi.chrome.frame_wait(250, s.view.deadline()))?
         if tty.colors_changed() && s.themes.adaptive() {
             s.theme = s.themes.render(s.theme.depth, tty.colors)?
             s.view.chat.invalidate()
@@ -175,6 +179,12 @@ priv fn display(fd: std.os.Fd) needs { pi.tui.Console, std.sys.Env, std.sys.Net 
             if !s.answer(move keys, fd)? { return }
         } else {
             for key in move keys {
+                // Jump letters are bound to the last rendered frame, even
+                // when a whole navigation sequence arrives in one read.
+                if s.view.browse.labels.active && s.view.dirty {
+                    let frame = s.view.frame(s.theme, size, s.hardware, s.keys)
+                    tty.draw(move frame, size, s.view.chat.gallery)?
+                }
                 if !s.input(key, fd)? { return }
             }
         }

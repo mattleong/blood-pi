@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 import unittest
 
-from capture import LAYOUTS, SCENARIOS, SIZES, THEMES, align_wide_text, cases
+from capture import LAYOUTS, SCENARIOS, SIZES, THEMES, align_wide_text, cases, kitty_images
 
 
 def plan(scenario="all", size="pair", theme="cosmic", layout="rounded"):
@@ -10,6 +10,22 @@ def plan(scenario="all", size="pair", theme="cosmic", layout="rounded"):
 
 
 class MatrixTest(unittest.TestCase):
+    def test_graphics_replay_retains_the_standby_upload_but_only_draws_live_placements(self):
+        def packet(s):
+            return b"\x1b_G" + s + b"\x1b\\"
+
+        first = b"\x1b[1;2H" + packet(b"a=t,i=1,m=0;YWJj") + packet(b"a=p,i=1,p=1,c=2,r=1;")
+        again = b"\x1b[2;5H" + packet(b"a=p,i=1,p=2,c=2,r=1;")
+        self.assertEqual(kitty_images(first + again, None).count("<img "), 2)
+        hidden = first + again + packet(b"a=d,d=i,i=1,p=1;") + packet(b"a=d,d=i,i=1,p=2;")
+        self.assertEqual(kitty_images(hidden, 0), "")
+        with self.assertRaises(RuntimeError):
+            kitty_images(hidden, None)
+        restored = kitty_images(hidden + again, 1)
+        self.assertIn("base64,YWJj", restored)
+        self.assertIn("left:72px;top:44px", restored)
+        self.assertEqual(kitty_images(hidden + again + packet(b"a=d,d=I,i=1;"), 0), "")
+
     def test_wide_text_keeps_two_cells_without_interpreting_markup_as_text(self):
         link = '<a href="file:///src/界/&#30028;">'
         for glyph in ("界", "&#30028;", "&#x754C;"):

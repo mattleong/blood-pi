@@ -1,0 +1,155 @@
+namespace pi.tui
+
+/// Scale the shared pixel rectangle once. Cell proportions, not the shape of
+/// the terminal, determine the fitted size. Both pictures use the same box.
+priv fn comparison_size(area: PixelBox, room: Size, cells: CellSize) -> Size {
+    let w = pixel_width(area).to_f64() / cells.width.to_f64()
+    let h = pixel_height(area).to_f64() / cells.height.to_f64()
+    let scale = std.num.min(room.columns.to_f64() / w, room.rows.to_f64() / h)
+    Size {
+        columns: std.num.clamp((w * scale + 0.5).to_u64(), 1, room.columns),
+        rows: std.num.clamp((h * scale + 0.5).to_u64(), 1, room.rows),
+    }
+}
+
+priv fn Flipbook.picture_index(mut f: Flipbook, mut pair: ComparisonPair, area: PixelBox, theme: Theme) -> Option<u64> {
+    let side: u64 = if show_after(f) { 1 } else { 0 }
+    if f.slots[side] is .Some(index) { return .Some(index) }
+    let raster = if side == 1 { crop_pixels(pair.after, area) } else { crop_pixels(pair.before, area) }
+    if f.marks && pair.changes > 0 {
+        if pair.boxes.is_none() { pair.boxes = .Some(regions(pair.before, pair.after)) }
+        let ink = role_ink(theme, "warning") ?? Rgb { r: 255, g: 196, b: 110 }
+        if pair.boxes is .Some(boxes) { outline(mut raster, area, boxes, ink) }
+    }
+    // Restrict terminal transfer, never the diff or the image used for zoom.
+    let longest = std.num.max(pixel_width(area), pixel_height(area))
+    if longest > 2560 {
+        let w = std.num.max(1, pixel_width(area) * 2560 / longest)
+        let h = std.num.max(1, pixel_height(area) * 2560 / longest)
+        raster = image.resize(raster, w.to_u32(), h.to_u32()) ?? return .None
+    }
+    let bytes = image.png_encode(raster) ?? return .None
+    let index = remember(mut f.gallery, std.enc.base64_str(bytes.view_of(), .Standard)) ?? return .None
+    f.slots[side] = .Some(index)
+    .Some(index)
+}
+
+priv fn Flipbook.button(mut f: Flipbook, mut row: str, y: u64, action: str, label: str) {
+    let left = width(plain(row))
+    row.push(label)
+    f.targets.push(.{ row: y, left, right: width(plain(row)), action: action.clone() })
+}
+
+priv fn Flipbook.header(mut f: Flipbook, source: Gallery, theme: Theme, columns: u64, dimensions: str) -> str {
+    let count = f.sources.len() / 2
+    let counter = "${f.index + 1}/$count"
+    let pages = count > 1 && width(counter) + 20 <= columns
+    let suffix = if pages { width(counter) + 10 } else { 4u64 }
+    let row = theme.paint("accent", " Compare")
+    let available = columns - suffix - 10
+    let idx = f.index * 2 + if show_after(f) { 1 } else { 0 }
+    let name = line(source_name(f.sources[idx], source))
+    let tag = !dimensions.is_empty() && available >= width(dimensions) + 14
+    let room = if tag { available - width(dimensions) - 3 } else { available }
+    if room > 1 {
+        row.push("  ${theme.paint("text", clip(name, room))}")
+        if tag { row.push(theme.paint("uiValue", "   $dimensions")) }
+    }
+    row.push(std.text.repeat(" ", columns - width(plain(row)) - suffix))
+    if pages {
+        f.button(mut row, 0, "k", theme.paint("accent", " ‹ "))
+        row.push(theme.paint("muted", counter))
+        f.button(mut row, 0, "j", theme.paint("accent", " › "))
+    }
+    f.button(mut row, 0, "q", theme.paint("muted", "  × "))
+    row
+}
+
+priv fn compare_tab(theme: Theme, key: str, title: str, active: bool, compact: bool) -> str {
+    let role = if key == "d" { "warning" } else { "accent" }
+    let prefix = if compact { "" } else { "${theme.paint(role, key)} " }
+    let text = theme.paint(if active { role } else { "muted" }, title)
+    let label = " $prefix$text "
+    if !active { return label }
+    if (theme.bg.get("selectedBg") ?? "").is_empty() { return "\x1b[1;4m$label\x1b[22;24m" }
+    theme.focused(label)
+}
+
+priv fn Flipbook.controls(mut f: Flipbook, theme: Theme, size: Size, changes: str) -> str {
+    let row = ""
+    let y = size.rows - 2
+    let small = size.columns < 30
+    let after = show_after(f)
+    f.button(mut row, y, "h", compare_tab(theme, "h", "Before", !after, small))
+    f.button(mut row, y, "l", compare_tab(theme, "l", "After", after, small))
+    if size.columns >= 24 {
+        f.button(mut row, y, "d", compare_tab(theme, "d", "Changes", f.marks, small))
+    }
+    let rest = size.columns - width(plain(row))
+    let zoom = if f.zoom == 1 { "Fit" } else { "${f.zoom}×" }
+    if rest >= 6 && rest < 9 {
+        row.push(std.text.repeat(" ", rest - 6))
+        f.button(mut row, y, "-", theme.paint("accent", " −"))
+        f.button(mut row, y, "0", theme.paint("uiValue", "${f.zoom}×"))
+        f.button(mut row, y, "+", theme.paint("accent", "+ "))
+        return row
+    }
+    let zoom_width = width(zoom) + 6
+    if rest >= zoom_width {
+        let middle = rest - zoom_width
+        if !changes.is_empty() && width(changes) + 4 <= middle {
+            row.push(theme.paint(if f.marks { "warning" } else { "muted" }, pad("  $changes", middle)))
+        } else { row.push(std.text.repeat(" ", middle)) }
+        f.button(mut row, y, "-", theme.paint("accent", " − "))
+        f.button(mut row, y, "0", theme.paint("uiValue", zoom))
+        f.button(mut row, y, "+", theme.paint("accent", " + "))
+    }
+    row
+}
+
+pub fn Flipbook.render(mut f: Flipbook, source: Gallery, theme: Theme, size: Size) -> Frame {
+    let frame = Frame { rows: Vec.filled(size.rows, ""), report_space: true }
+    f.targets.clear()
+    f.viewport = PixelBox { left: 0, top: 0, right: 0, bottom: 0 }
+    if size.rows < 5 || size.columns < 16 {
+        if size.rows > 0 { frame.rows[0] = theme.paint("muted", clip("Resize · q back", size.columns)) }
+        return frame
+    }
+    let dimensions = ""
+    let changes = ""
+    let message = f.error.clone()
+    if std.mem.take(mut f.pair) is .Some(pair) {
+        let area = comparison_area(f, pair)
+        let room = Size { columns: size.columns - 2, rows: size.rows - 4 }
+        let fit = comparison_size(area, room, source.cells)
+        let x = (size.columns - fit.columns) / 2
+        let y = 1 + (size.rows - 3 - fit.rows) / 2
+        if f.picture_index(mut pair, area, theme) is .Some(index) {
+            let id = f.gallery.pictures[index].id
+            if f.gallery.protocol == .Kitty && f.gallery.pictures.len() == 2 {
+                frame.standby = .Some(f.gallery.pictures[1 - index].id)
+            }
+            frame.pictures.push(.{ protocol: f.gallery.protocol, index, id, instance: 1,
+                x, y, columns: fit.columns, rows: fit.rows, height: fit.rows })
+            f.viewport = PixelBox { left: x, top: y, right: x + fit.columns, bottom: y + fit.rows }
+        } else { message = "Cannot display comparison image." }
+        dimensions = pair.dimensions.clone()
+        if f.zoom > 1 {
+            let origin = "x ${area.left}  y ${area.top}"
+            if size.columns < 64 { dimensions = origin } else { dimensions.push("   $origin") }
+        }
+        changes = match pair.changes {
+            0 if pair.resized => "Size changed",
+            0 => "Identical", 1 => "1 pixel changed", n => "${pi.grouped_count(n)} pixels changed",
+        }
+        f.pair = .Some(move pair)
+    }
+    if !message.is_empty() { frame.rows[size.rows / 2] = theme.paint("warning", clip(" $message", size.columns)) }
+    frame.rows[0] = f.header(source, theme, size.columns, dimensions)
+    frame.rows[size.rows - 2] = f.controls(theme, size, changes)
+    let pairs = if f.sources.len() > 2 { " · j/k pair" } else { "" }
+    let help = if f.zoom == 1 { "+/− zoom" } else { "arrows pan · 0 fit" }
+    let note = if f.marks && size.columns < 60 && !changes.is_empty() { "$changes · " } else { "" }
+    frame.rows[size.rows - 1] = " ${theme.shortcuts("${note}Space flip$pairs · Esc back · $help", size.columns - 2)}"
+    frame
+}

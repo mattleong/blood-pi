@@ -1,0 +1,278 @@
+namespace pi.chrome
+
+/// One lap per reply. A fast provider can finish between two paints, so
+/// start the clock on the first visible frame and let it outlive AgentEnd.
+priv const STEP_NS: u64 = 18_000_000
+priv const LAP: u64 = 40
+priv const ECHO: u64 = 8
+
+@derive(Copy)
+pub struct Pulse {
+    priv fired: bool = false,
+    priv began: u64 = 0,
+    priv due: u64 = std.u64.MAX,
+    priv step: u64 = 0,
+}
+
+pub fn Pulse.new() -> Pulse { Pulse {} }
+
+pub fn Pulse.deadline(p: Pulse) -> u64 { p.due }
+
+pub fn Pulse.cancel(mut p: Pulse) { p.due = std.u64.MAX }
+
+pub fn Pulse.text(mut p: Pulse, value: str) {
+    if p.fired || value.trim().is_empty() { return }
+    p.fired = true
+    p.due = 0
+}
+
+pub fn Pulse.message(mut p: Pulse, message: pi.ai.Message) {
+    if message is .User { .. } { p.fired = false }
+    if !p.fired && message is .Assistant(answer) {
+        for block in answer.content {
+            if block is .Text { text, .. } { p.text(text); if p.fired { break } }
+        }
+    }
+}
+
+pub fn Pulse.observe(mut p: Pulse, event: pi.Event) {
+    match event {
+        .AgentStart => p.fired = false,
+        .MessageUpdate { assistant_message_event: .TextDelta { delta, .. }, .. } => p.text(delta),
+        .MessageEnd(message) => p.message(message),
+        _ => {},
+    }
+}
+
+/// Advance by elapsed time, not by the number of provider updates. After
+/// the echo exits, request one final clean frame and release the deadline.
+pub fn Pulse.tick(mut p: Pulse, now: u64, enabled: bool) -> bool {
+    if p.due == std.u64.MAX { return false }
+    if !enabled { let clear = p.due != 0; p.cancel(); return clear }
+    if now < p.due { return false }
+    if p.due == 0 { p.began = now }
+    p.step = (now - p.began) / STEP_NS
+    p.due = if p.step > LAP + ECHO { std.u64.MAX } else { p.began + (p.step + 1) * STEP_NS }
+    true
+}
+
+pub fn Settings.pulses(s: Settings, theme: pi.tui.Theme, size: pi.tui.Size, reduced: bool) -> bool {
+    s.enabled && s.layout == "rounded" && !reduced && theme.depth != .None && size.columns >= 24 && size.rows >= 4
+}
+
+/// Shorten the existing input wait only while a transient frame is due.
+pub fn frame_wait(limit: u64, deadline: u64) -> u64 needs { std.sys.Clock } {
+    if limit == 0 || deadline == std.u64.MAX { return limit }
+    let now = std.sys.Clock.now()
+    if now >= deadline { return 0 }
+    std.num.min(limit, 1 + (deadline - now - 1) / 1_000_000)
+}
+
+/// The labels interrupt the horizontal rules. Skip those cells entirely
+/// so the pulse stays visible even on a phone with a long model name.
+priv struct Rail {
+    left: str,
+    right: str,
+    gap: u64,
+}
+
+// Distance between corners, excluding labels and their padding.
+priv fn Rail.span(r: Rail) -> u64 {
+    let ends = (if r.left.is_empty() { 1u64 } else { 0u64 }) + (if r.right.is_empty() { 1 } else { 0 })
+    3 + ends + if r.gap > 2 { r.gap - 2 + ends } else { 0 }
+}
+
+@derive(Copy)
+priv struct Sweep {
+    phase: u64 = 0,
+    top: u64 = 0,
+    pitch: u64 = 0,
+    lower: u64 = 0,
+    perimeter: u64 = 0,
+}
+
+priv fn pulse_sweep(p: Pulse, rails: Vec<Rail>, rows: u64) -> Sweep {
+    if p.due == std.u64.MAX || p.due == 0 || rails.len() != 2 { return Sweep {} }
+    // Count each corner once. Terminal cells are taller than they are
+    // wide. Give the short vertical edges time to register on wide panes.
+    let top = rails[0].span()
+    let bottom = rails[1].span()
+    let pitch = std.num.max(2, (top + bottom) / (10 * (rows + 1)))
+    let side = pitch * (rows + 1)
+    let lower = top + side + bottom
+    Sweep { phase: p.step, top, pitch, lower, perimeter: lower + side }
+}
+
+@derive(Copy, Eq)
+priv enum Ink { Base, Tip, Glow, Tail, Echo }
+
+priv fn Sweep.ink(s: Sweep, at: u64) -> Ink {
+    let time = if at == 0 && s.phase >= LAP { LAP } else { at * LAP / s.perimeter }
+    if time > s.phase { return .Base }
+    // On short rails the tip may need to hold a cell for several frames.
+    let vertical = at >= s.lower || at >= s.top && at < s.top + (s.perimeter - s.lower)
+    let next = at + if vertical { s.pitch } else { 1 }
+    let age = s.phase - time
+    if age < 2 || s.phase < next * LAP / s.perimeter { .Tip } else if age < 4 { .Glow } else if age < 6 { .Tail }
+    else if age == ECHO { .Echo } else { .Base }
+}
+
+priv fn Ink.paint(ink: Ink, theme: pi.tui.Theme, base: str, text: str) -> str from {} {
+    match ink {
+        .Tip => theme.paint("text", "${pi.tui.BOLD}$text\x1b[22m"),
+        .Glow => theme.paint("uiValue", text),
+        .Tail => theme.paint("accent", text),
+        .Echo => theme.paint("muted", text),
+        .Base => theme.paint(base, text),
+    }
+}
+
+/// Coalesce like-colored runs. Only raw rail glyphs enter this function,
+/// never a label, editor text, terminal escape or hyperlink.
+priv fn Sweep.rule(s: Sweep, theme: pi.tui.Theme, base: str, text: str, top: bool, mut index: u64) -> str {
+    if s.perimeter == 0 { return theme.paint(base, text) }
+    let result = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    let ink = Ink.Base
+    while i < text.len() {
+        if text.byte(i) == 32 { i += 1; continue }
+        let next = s.ink(if top { index } else { s.lower - index })
+        if next != ink {
+            if i > start { result.push(ink.paint(theme, base, text[start..i].clone())) }
+            ink = next
+            start = i
+        }
+        index += 1
+        i += std.text.scalar_len(text.byte(i))
+    }
+    result.push(ink.paint(theme, base, text[start..].clone()))
+    result
+}
+
+priv fn rail_row(rail: Rail, theme: pi.tui.Theme, base: str, top: bool, sweep: Sweep = Sweep {}) -> str {
+    let a = if top { "╭─" } else { "╰─" }
+    let b = if top { "─╮" } else { "─╯" }
+    let l = if rail.left.is_empty() { "─" } else { " " }
+    let r = if rail.right.is_empty() { "─" } else { " " }
+    let rule = if rail.gap > 2 { "$l${std.text.repeat("─", rail.gap - 2)}$r" } else { std.text.repeat(" ", rail.gap) }
+    let offset: u64 = 0
+    let before = sweep.rule(theme, base, "$a$l", top, mut offset)
+    let between = sweep.rule(theme, base, rule, top, mut offset)
+    let after = sweep.rule(theme, base, "$r$b", top, mut offset)
+    "$before${rail.left}$between${rail.right}$after"
+}
+
+priv fn pulse_side(s: Sweep, theme: pi.tui.Theme, role: str, distance: u64, glyph: str) -> str {
+    s.ink(distance).paint(theme, role, glyph)
+}
+
+test "composer pulse ignores thinking, empty text and tools, and survives a fast completion" {
+    let p = Pulse.new()
+    p.observe(.AgentStart)
+    p.observe(.MessageUpdate { usage: pi.ai.Usage {}, assistant_message_event: .ThinkingDelta { content_index: 0, delta: "busy" } })
+    p.observe(.MessageUpdate { usage: pi.ai.Usage {}, assistant_message_event: .TextDelta { content_index: 1, delta: " \n" } })
+    p.observe(.MessageUpdate { usage: pi.ai.Usage {}, assistant_message_event: .ToolcallDelta { content_index: 2, delta: "{}" } })
+    assert p.deadline() == std.u64.MAX
+    let first = pi.Event.MessageUpdate { usage: pi.ai.Usage {}, assistant_message_event: .TextDelta { content_index: 1, delta: "Hi" } }
+    p.observe(first)
+    let answer = pi.ai.Assistant { timestamp: 0, model: "demo", provider: "lab", api: "mock", content: [.Text { text: "Hi" }] }
+    p.observe(.MessageEnd(.Assistant(answer.clone())))
+    p.observe(.AgentEnd { messages: [], will_retry: false })
+    p.observe(.AgentSettled { aborted: false })
+    assert p.deadline() == 0 && p.tick(99, true)
+    assert !p.tick(100, true) && p.deadline() == 99 + STEP_NS
+    p.observe(first)
+    assert p.tick(99 + STEP_NS * 5, true) && p.step == 5
+    assert p.tick(99 + STEP_NS * (LAP + ECHO + 1), true) && p.deadline() == std.u64.MAX
+    p.observe(.TurnStart)
+    p.observe(first)
+    assert p.deadline() == std.u64.MAX
+    p.observe(.AgentStart)
+    p.observe(.MessageEnd(.Assistant(answer)))
+    assert p.deadline() == 0
+    assert !p.tick(100, false) && p.deadline() == std.u64.MAX
+}
+
+test "composer pulse follows the four corners clockwise without shifting labels, cursor rows or controls" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let s = Settings {}
+    let size = pi.tui.Size { columns: 38, rows: 24 }
+    assert s.pulses(theme, size, false) && !s.pulses(theme, size, true)
+    assert !s.pulses(pi.tui.Theme.load("cosmic", .None, false)?, size, false)
+    assert !(Settings { layout: "single" }).pulses(theme, size, false)
+    let editor = pi.tui.Editor.new()
+    editor.reset("One\n界 two")
+    for width in [38u64, 104u64, 180u64] {
+        let left = theme.paint("accent", " my-界-project")
+        let right = theme.paint("warning", "ctx 99%")
+        let gap = width - 6 - pi.tui.width(pi.tui.plain(left)) - pi.tui.width(pi.tui.plain(right))
+        let c = Composer { shape: .Rounded, width, compact: width < 72 }
+        for top in [true, false] {
+            let rail = Rail { left: left.clone(), right: right.clone(), gap }
+            c.content.rows.push(rail_row(rail, theme, c.focus.rail(), top))
+            c.content.rails.push(move rail)
+        }
+        let area = c.area(1, "Reader")
+        let field = editor.prompt(area.cells, 24)
+        let still = c.draw(theme, area, field, 24)
+        let p = Pulse.new()
+        p.text("answer")
+        let corners: Vec<str> = []
+        let right_side = false
+        let left_side = false
+        let echo = false
+        for frame in 0..LAP + ECHO + 1 {
+            assert p.tick(frame * STEP_NS, true)
+            let now = c.draw(theme, area, field, 24, false, p)
+            assert now.positions == still.positions && now.top == still.top
+            assert now.rows.len() == still.rows.len()
+            for i in 0..now.rows.len() {
+                let row = now.rows[i]
+                assert pi.tui.plain(row) == pi.tui.plain(still.rows[i])
+                if now.positions.contains(i) { assert row.contains(left) && row.contains(right) }
+            }
+            let path = pulse_sweep(p, c.content.rails, now.rows.len() - 2)
+            for (corner, at) in [("╭", 0u64), ("╮", path.top), ("╯", path.top + (now.rows.len() - 1) * path.pitch), ("╰", path.lower)] {
+                if path.ink(at) == .Tip && (corners.is_empty() || corners[corners.len() - 1] != corner) { corners.push(corner.clone()) }
+            }
+            let tip = Ink.Tip.paint(theme, "border", "│")
+            right_side = right_side || now.rows[1].ends_with(tip)
+            left_side = left_side || now.rows[1].starts_with(tip)
+            echo = echo || now.rows[1].starts_with(Ink.Echo.paint(theme, "border", "│"))
+        }
+        assert corners == ["╭", "╮", "╯", "╰", "╭"] && right_side && left_side && echo
+        assert p.tick((LAP + ECHO + 1) * STEP_NS, true)
+        assert c.draw(theme, area, field, 24, false, p).rows == still.rows
+    }
+}
+
+test "composer pulse stays on visible cells across close labels and scrolled draft markers" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let c = Composer { shape: .Rounded, width: 24, compact: true }
+    for top in [true, false] {
+        let rail = Rail { left: "long label", right: "ctx 2%", gap: 2 }
+        c.content.rows.push(rail_row(rail, theme, c.focus.rail(), top))
+        c.content.rails.push(move rail)
+    }
+    let area = c.area(0)
+    let field = pi.tui.EditorWindow { frame: pi.tui.Frame { rows: ["draft"] }, above: 1, below: 2 }
+    let still = c.draw(theme, area, field, 10)
+    let p = Pulse.new()
+    p.text("answer")
+    let marker = Ink.Tip.paint(theme, "border", "─")
+    let hits: Set<u64> = Set.new()
+    for frame in 0..LAP {
+        assert p.tick(frame * STEP_NS, true)
+        let now = c.draw(theme, area, field, 10, false, p)
+        assert now.rows.any { row => row.contains(pi.tui.BOLD) }
+        for i in 0..now.rows.len() {
+            assert pi.tui.plain(now.rows[i]) == pi.tui.plain(still.rows[i])
+            if i == 1 || i == 3 {
+                if now.rows[i].starts_with(marker) { hits.insert(i * 2) }
+                if now.rows[i].ends_with(marker) { hits.insert(i * 2 + 1) }
+            }
+        }
+    }
+    assert hits.len() == 4
+}

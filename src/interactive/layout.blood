@@ -42,13 +42,14 @@ priv fn widgets(p: Panel, above: bool, columns: u64, mut rows: Vec<str>) {
 }
 
 priv fn has_prompt(p: Panel) -> bool {
-    p.popup.is_none() && p.palette.is_none() && p.inspector.is_none()
+    p.popup.is_none() && p.palette.is_none() && p.inspector.is_none() && p.flip.is_none()
 }
 
-priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs { std.sys.Clock } {
+priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = true) -> tui.Frame needs { std.sys.Clock } {
     let width = size.columns
     p.strip = tui.Strip {}
     p.prompt_rows.clear()
+    if !has_prompt(p) || !updates { p.bubbles.suspend(now) }
     if std.mem.take(mut p.popup) is .Some(popup) {
         let rows = popup.menu.rows(p.theme, size)
         p.popup = .Some(move popup)
@@ -68,12 +69,25 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
         return tui.Frame { rows, cursor: .{ y: 0 } }
     }
     let rows: Vec<str> = []
+    let pictures: Vec<tui.Placement> = []
     if p.cosmic && (!p.activity.live.is_empty() || !p.activity.failures.is_empty()) {
-        rows.append_move(p.activity_rows.render(p.activity, p.theme, size, milliseconds()))
+        rows.append_move(p.live_rows(size, milliseconds()))
+        if p.full && p.chat.gallery.enabled && p.chat.gallery.protocol == .Kitty {
+            if p.lanes.expanded() {
+                for (profile, x, y) in p.lanes.avatars() { pictures.push(tui.avatar_placement(profile, x, y)) }
+            } else { pictures = p.activity_rows.avatars() }
+        }
+    } else {
+        p.lanes.clear_mark()
     }
     if p.cosmic {
         let attention = p.activity.attention(p.theme, width, p.unread_messages, p.delivery_alerts)
         if !attention.is_empty() { rows.push(move attention) }
+        if updates && !p.finished {
+            p.bubbles.render(p.theme, p.keys, size, now, mut rows)
+            if p.full && p.chat.gallery.enabled && p.chat.gallery.protocol == .Kitty &&
+                    p.bubbles.avatar() is .Some(pic) { pictures.push(move pic) }
+        }
     }
     // In fullscreen, status changes consume transcript space above the
     // prompt. The cursor stays on the same line as providers come and go.
@@ -84,8 +98,16 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
         let ticks = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
         let icon = if p.settings.reduced_motion { "◆" } else { ticks[(now / 85_000_000) % ticks.len()] }
         let duration = (now - std.num.min(p.started, now)) / 1_000_000_000
-        let interrupt = p.keys.hint("app.interrupt", "interrupt")
+        let interrupt = if p.lanes.expanded() { "" } else { p.keys.hint("app.interrupt", "interrupt") }
         let label = if p.busy == "Working…" { p.working.label(now) } else if duration == 0 { tui.line(p.busy) } else { "${tui.line(p.busy)} · ${duration}s" }
+        if p.can_expand() {
+            p.lanes.mark(rows.len())
+            let space = tui.width(label) + tui.width(interrupt) + 4
+            let disclosure = if p.lanes.expanded() { "▾" } else { "▸" }
+            if space + 9 <= width { label.push("  $disclosure lanes") }
+            else if space + 2 <= width { label.push(" $disclosure") }
+            else { icon = disclosure }
+        }
         let used = tui.width(label) + tui.width(interrupt) + 3
         let hint = if !interrupt.is_empty() && used < width { "${std.text.repeat(" ", width - used - 1)}$interrupt" } else { "" }
         let role = if label.starts_with("Retry ") || label.starts_with("Waiting for input") { "warning" } else { "accent" }
@@ -118,8 +140,13 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
         if !p.full { rows.append_move(p.chat.recovery_summary(p.theme, size)) }
         rows.append_move(p.chat.recovery_hints(p.theme, size, p.keys))
     }
-    else if p.browse.active { rows.append_move(p.browse.hints(p.theme, size, p.chat, p.keys)) }
-    let prompt = p.composer.draw(p.theme, area, window, size.rows, p.editor.text.starts_with("!"))
+    else if p.viewport.visual() { rows.append_move(p.viewport.visual_hints(p.theme, size)) }
+    else if p.browse.active && !p.lanes.expanded() {
+        p.browse.labels.hint_row = rows.len()
+        rows.append_move(p.browse.hints(p.theme, size, p.chat, p.keys, true, if p.can_expand() { "a" } else { "" }))
+    }
+    let prompt = p.composer.draw(p.theme, area, window, size.rows, p.editor.text.starts_with("!"), p.pulse)
+    if p.feedback.model_until != std.u64.MAX { prompt.highlight_model(p.composer.content, p.theme) }
     let limit = std.num.clamp(p.settings.autocomplete_max_visible, 3, 20)
     if p.full && !p.completion.menu.visible.is_empty() {
         // Grow toward the transcript. The editor, caret and attachment
@@ -130,13 +157,16 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
         let height = std.num.min(room, size.rows / 3 + 1)
         p.completion.list(p.theme, p.keys, .{ columns: width, rows: height }, limit, mut rows)
     }
-    let pictures: Vec<tui.Placement> = []
     if !p.chat.gallery.drafts.is_empty() {
         let reserved = rows.len() + prompt.rows.len() + bottom_rows(p, width, true).len()
         let room = std.num.max(size.rows, reserved + 1) - reserved
         let area = tui.Size { columns: width, rows: std.num.min(room, std.num.max(2, size.rows / 3)) }
         let hint = if p.image_focus.is_some() {
-            let controls = if p.chat.gallery.drafts.len() < 2 { "x remove" }
+            let compare = p.full && p.chat.gallery.can_compare()
+            let controls = if compare && width < 38 { "c compare · x" }
+                else if compare && width < 54 { "c compare · x remove" }
+                else if compare { "c compare · h/l move · x remove" }
+                else if p.chat.gallery.drafts.len() < 2 { "x remove" }
                 else if width < 40 { "h/l · x remove" } else { "h/l move · x remove" }
             let back = p.keys.hint("tui.select.cancel", "edit")
             if back.is_empty() { "$controls · i edit" } else { "$controls · $back" }
@@ -178,6 +208,12 @@ priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame, prompt: boo
         move header
     }
     if p.full && prompt { p.browse.mark(p.viewport, p.chat, p.theme, mut rows) }
+    if prompt && p.feedback.copied is .Some(target) {
+        let top = if p.full { p.viewport.top } else { 0 }
+        let visible = if p.full { tui.Span { start: 0, end: p.viewport.height } }
+            else { tui.Span { start: rows.len() - std.num.min(rows.len(), space), end: rows.len() } }
+        p.chat.highlight_copy(target, p.theme, mut rows, offset, top, visible)
+    }
     let cursor = block.cursor
     p.block_start = rows.len()
     p.block_cut = 0
@@ -208,7 +244,7 @@ priv fn panel_frame(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs {
     let width = inspector_width(size)
     if p.full && width > 0 && std.mem.take(mut p.inspector) is .Some(view) {
         let left = tui.Size { columns: size.columns - width - 1, rows: size.rows }
-        let block = editor_block(mut p, left, now)
+        let block = editor_block(mut p, left, now, false)
         let frame = compose(mut p, left, move block, true)
         let right = view.rows(p.theme, .{ columns: width, rows: size.rows }, p.keys)
         p.inspector = .Some(move view)
@@ -230,7 +266,9 @@ priv fn panel_frame(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs {
 pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails { Problem } {
     let now = std.sys.Clock.now()
     p.tty.progress(p.settings.terminal.show_terminal_progress && !p.busy.is_empty(), now)
-    if p.presenting_form || p.presenting_activity || p.tree.is_some() { return }
+    if p.presenting_form || p.presenting_activity || p.tree.is_some() { p.pulse.cancel(); p.bubbles.suspend(now); return }
+    if p.flip.is_some() { p.bubbles.suspend(now) }
+    if p.bubbles.expire(now) { p.dirty = true }
     let (size, cells) = p.tty.geometry()
     if p.activity_rows.due != std.u64.MAX || !p.activity.failures.is_empty() {
         let stamp = milliseconds()
@@ -244,17 +282,32 @@ pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails
         p.dirty = true
     }
     if p.viewport.tick(now) { p.dirty = true }
+    let settled = p.feedback.expire(now)
+    if settled { p.dirty = true }
     let reflow = p.chat.update_cells(cells)
-    if reflow || size != p.size { p.image_hover = .None; p.hover = .None }
+    if reflow || size != p.size { p.image_hover = .None; p.hover = .None; p.bubbles.suspend(now) }
     let reveal = p.image_hover is .Some(hover) && hover.due != 0 && now >= hover.due
     if p.hover is .Some(text) && text.due != 0 && now >= text.due { reveal = true }
-    if !force && !reveal && !reflow && size == p.size {
+    let pulse = p.pulse.deadline() != std.u64.MAX && p.pulse.tick(now,
+        p.cosmic && p.style.pulses(p.theme, size, p.settings.reduced_motion) &&
+        (has_prompt(p) || p.full && p.inspector.is_some() && inspector_width(size) > 0))
+    if !force && !pulse && !settled && !reveal && !reflow && size == p.size {
         let elapsed = now - p.painted
         if p.dirty && elapsed < 16_000_000 { return }
         if !p.dirty && (p.busy.is_empty() || elapsed < 85_000_000) { return }
     }
+    if std.mem.take(mut p.flip) is .Some(flip) {
+        let frame = flip.render(p.chat.gallery, p.theme, size)
+        p.tty.draw(move frame, size, flip.gallery)?
+        p.flip = .Some(move flip)
+        p.size = size
+        p.painted = now
+        p.dirty = false
+        return
+    }
     p.chat.tick(now)
     let frame = panel_frame(mut p, size, now)
+    if p.browse.labels.active && has_prompt(p) { p.mark_jumps(mut frame, size) }
     frame.pointer = p.full && p.inspector.is_none() && !p.viewport.searching()
     if has_prompt(p) { p.preview_image(mut frame, now, size.columns) }
     p.preview_text(mut frame, now)
@@ -271,6 +324,8 @@ pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails
 /// The frame and its cached size must come from the same measurement.
 /// A resize during layout will then trigger a fresh render on the next tick.
 pub fn Panel.modal(mut p: Panel, size: tui.Size, move block: tui.Frame, preview: bool = false) needs { tui.Console } fails { Problem } {
+    p.bubbles.suspend(std.sys.Clock.now())
+    p.release_compare()
     p.hover = .None
     p.image_hover = .None
     let frame = compose(mut p, size, move block, preview)
@@ -296,6 +351,8 @@ pub fn Panel.read(mut p: Panel, wait: u64, hover: bool = false) -> Option<tui.In
     while p.index < p.pending.len() {
         match p.pending[p.index] {
             .Focus(false) => {
+                p.release_compare()
+                if p.bubbles.point(.Outside, std.sys.Clock.now()) { p.dirty = true }
                 if p.hover.is_some() || p.image_hover.is_some() {
                     p.hover = .None
                     p.image_hover = .None

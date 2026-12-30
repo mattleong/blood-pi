@@ -1,0 +1,107 @@
+namespace pi.tui
+
+/// Open the exact snapshot the user previewed. No editor process, network
+/// lookup or second read, even if the source changes while the agent works.
+priv struct PreviewSource {
+    name: str,
+    lang: str,
+    lines: Vec<str>,
+    start: u64,
+    top: u64,
+    page: u64 = 1,
+    column: u64 = 0,
+    right: u64 = 0,
+    expanded: bool = false,
+    prefix: bool = false,
+}
+
+priv fn safe_source_line(file: PreviewSource, i: u64) -> str {
+    pi.plugins.redact(cut_line(file.lines[i], 512))
+}
+
+priv fn navigate_source(mut file: PreviewSource, input: Input) {
+    let key = input.name()
+    if input is .Mouse(mouse) {
+        if mouse.button == .Up { key = "up" }
+        if mouse.button == .Down { key = "down" }
+    }
+    let half = std.num.max(1, file.page / 2)
+    let prefix = std.mem.take(mut file.prefix)
+    let last = file.lines.len() - std.num.min(file.page, file.lines.len())
+    match key {
+        "enter" if !input.repeated() => file.expanded = !file.expanded,
+        "g" if !prefix => file.prefix = true,
+        "g" | "home" => file.top = 0,
+        "G" | "end" => file.top = last,
+        "j" | "down" => file.top = std.num.min(last, file.top + 1),
+        "k" | "up" => file.top -= std.num.min(1, file.top),
+        "ctrl+d" => file.top = std.num.min(last, file.top + half),
+        "ctrl+u" => file.top -= std.num.min(half, file.top),
+        "ctrl+f" | "pagedown" => file.top = std.num.min(last, file.top + file.page),
+        "ctrl+b" | "pageup" => file.top -= std.num.min(file.page, file.top),
+        "h" | "left" => file.column -= std.num.min(file.column, 8),
+        "l" | "right" => file.column = std.num.min(file.right, file.column + 8),
+        "0" => file.column = 0,
+        _ => {},
+    }
+}
+
+/// Replace just the visible transcript. The dashboard sidebar, draft and
+/// footer stay in place. Number and highlight the referenced source line.
+priv fn show_source(mut file: PreviewSource, theme: Theme, mut frame: Frame, size: Size, left: u64, available: u64) {
+    let height = std.num.min(frame.rows.len(), available)
+    if height < 2 || size.columns < left + 12 { return }
+    file.page = height - 1
+    file.top = std.num.min(file.top, file.lines.len() - std.num.min(file.page, file.lines.len()))
+    let end = std.num.min(file.top + file.page, file.lines.len())
+    let columns = size.columns - left
+    let place = "${file.top + 1}–$end/${file.lines.len()}"
+    let suffix = if width(place) + 10 <= columns { "  $place " } else { "" }
+    let heading = pad(" ${end_elide(file.name, columns - width(suffix) - 2)}", columns - width(suffix))
+    let title = "${theme.paint("accent", heading)}${theme.paint("muted", suffix)}"
+    let digits = "${file.lines.len()}".len()
+    let room = columns - digits - 4
+    let painter = Highlighter.new(file.lang)
+    let widest: u64 = 0
+    let rows: Vec<str> = [theme.background("userMessageBg", title)]
+    for i in file.top..end {
+        let selected = i == file.start
+        let marker = if selected { "›" } else { " " }
+        let n = "${i + 1}"
+        let label = "$marker ${std.text.repeat(" ", digits - n.len())}$n  "
+        let gutter = theme.paint(if selected { "accent" } else { "dim" }, label)
+        let text = painter.line(safe_source_line(file, i))
+        let length = width(text.text)
+        widest = std.num.max(widest, length)
+        let line = if file.column == 0 { text.clipped(theme, room) }
+            else { styled_cells(text.clipped(theme, file.column + room), file.column, file.column + room) }
+        rows.push("$gutter$line")
+    }
+    file.right = widest - std.num.min(widest, room)
+    for y in 0..height {
+        let prefix = if left == 0 { "" } else { styled_cells(frame.rows[y], 0, left) }
+        if y < rows.len() { prefix.push(rows[y]) }
+        frame.rows[y] = move prefix
+    }
+    frame.pictures.retain { box => box.y >= height || box.x + box.columns <= left }
+}
+
+test "file jumps page through a snapshot, redact secrets and keep the sidebar and editor intact" {
+    let file = PreviewSource { name: "app.ts", lang: "ts", lines: ["a", "doThing()", "password=hidden", "last"],
+        top: 1, start: 1, expanded: true }
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let frame = Frame { rows: ["  1", "  2", "  3", "  4", "draft"] }
+    for columns in 12..90 {
+        show_source(mut file, theme, mut frame, .{ columns, rows: 5 }, 3, 4)
+        for row in frame.rows { assert width(plain(row)) <= columns }
+    }
+    assert plain(frame.rows[1]).starts_with("  2› 2  doThing()")
+    assert plain(frame.rows[2]).contains("[REDACTED]") && frame.rows[4] == "draft"
+    navigate_source(mut file, .Key("ctrl+u"))
+    assert file.top == 0
+    navigate_source(mut file, .Text("G"))
+    assert file.top == 1
+    navigate_source(mut file, .Text("g"))
+    navigate_source(mut file, .Text("g"))
+    assert file.top == 0
+}

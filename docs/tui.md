@@ -47,6 +47,7 @@ Type `/` to browse commands. Use Tab to complete the selection. Type `@` followe
 | Ctrl+− | Undo |
 | Ctrl+V | Paste from the system clipboard |
 | Alt+A | Move between the editor and attached images |
+| Alt+O / Alt+X | Open or dismiss an [agent update](cosmic.md#live-agent-updates), or answer a question now or later |
 | Ctrl+X | Copy the latest assistant message |
 | Ctrl+R | Search commands, settings and models |
 | Ctrl+O | Expand or collapse tool results |
@@ -78,7 +79,29 @@ In fullscreen, hover over a thumbnail to see a larger preview above its card. Th
 - Click **×** to remove a picture in fullscreen. Click the card or press Alt+A (`app.attachments`) to focus it. Backspace at the beginning of the draft focuses the last card.
 - Move with `h` and `l`, Left and Right, or Shift+Tab and Tab. Press `x`, Delete or Backspace to remove the focused image. Press `i`, Esc or Enter to return to the editor.
 - Press Enter in the editor to send with or without text. For a model that accepts images, bpi submits the original through the usual image resizing and validation steps. For text-only models, choose **Choose compatible model** to keep your draft and attachments or **Remove images** to keep just the text. Enter in the editor still sends paths when the strip says **Sends as file path**. Blood pi creates owner-only temporary files only on submission.
-- Remove attachments before running slash or shell commands. Ctrl+C in the editor clears the whole draft, including attachments.
+- `/compare` and `/restart` keep attachments. Remove them before running other slash commands or shell commands. Ctrl+C in the editor clears the whole draft, including attachments.
+
+### Compare screenshots
+
+The fullscreen viewer compares images locally. It requires **Show images** and Kitty or iTerm image support. Opening or closing a comparison keeps your unsent images and text in the editor.
+
+- Drop or paste images in before/after order. Press Alt+A then `c`, or click **c compare** on the focused strip. With several pairs, focus either member of the pair you want.
+- For tool results in the primary conversation, click a screenshot to open its pair. Press Alt+N then `c` or run `/compare` to start at the latest pair. Draft images take priority for the keyboard command. Result images pair backward from the newest, skipping an unmatched oldest image. This works in restored sessions too.
+- For files, run `/compare "before shot.png" "after shot.png"`. Supply more pairs in the same command to move through a review. Quote paths with spaces. The command reads the files on the machine running bpi.
+
+| In the viewer | Action |
+| --- | --- |
+| Hold Space or press and hold the image | Peek at the other version. Release to return to the pinned version |
+| `h` / `l` or click Before / After | Pin a version. After is the default |
+| `j` / `k` | Next / previous pair |
+| `d` | Toggle outlines around changed regions |
+| `+` / `-` / `0` | Zoom in, zoom out or fit both images |
+| Arrows or `H` `J` `K` `L` | Pan both versions together |
+| Esc or `q` | Close the viewer |
+
+Space toggles on terminals that send only a plain space. The viewer requests key releases using the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) and restores the normal keyboard mode on exit.
+
+The viewer aligns the top left corners and pads different sizes with transparent pixels. The count compares full-resolution RGBA pixels. Nearby changes share an outline so text edits are easier to see. Local files are limited to 32 MiB each and the aligned canvas to 16,777,216 pixels. Only the active pair is decoded for comparison. Zoom and position stay fixed when switching sides.
 
 ### Clipboard and queued input
 
@@ -129,11 +152,21 @@ In fullscreen chat or a subagent conversation, press Alt+N (`app.navigation`) to
 | `gg` / `G` | Jump to the beginning / latest message |
 | `h` / `l` | Jump to the previous / next prompt |
 | `J` / `K` | Focus the next / previous tool or group |
+| `s` | Label visible tools, paths, links and agents |
+| `v` | Start a Visual selection for copying or quoting |
+| `a` | Show live agent lanes in the primary conversation |
+| `c` | [Compare screenshot pairs](#compare-screenshots) in the primary conversation |
 | Enter | Expand or collapse the focused tool or group |
 | `?` | Show or hide shortcuts |
 | `[e` / `]e` | Jump to the previous / next active error in the primary conversation |
 | `/` | Find in the transcript. Esc closes search first |
 | `i`, Esc or `q` | Return to editing |
+
+**Jump to an item.** Press `s` and type the one or two letters shown. A tool toggles in place. An agent opens its conversation. A path or link shows its destination. Press `y` to copy the reference, Backspace to reset a partial label or Esc to go back. Labels stay tied to their original targets through streaming updates. Press Esc then `s` for a fresh set.
+
+For a source preview, Enter opens a read-only snapshot at the referenced line. Use `j`/`k`, page keys, `gg`/`G` or the mouse wheel to scroll. Use `h`/`l` to pan and `0` to return to the left edge. The reader shares the [hover preview](#inspect-a-hover-preview) file restrictions and limits each line to 512 bytes. Links open in the browser only when you press Enter with **Enter open** visible. The destination must fit in the preview and pass the URL checks.
+
+**Select and ask.** Press `v` on a focused tool or on the current page. Extend the selection with `j`/`k`, half-page or page keys, or `gg`/`G`. Press `y` to copy, or Enter to insert a Markdown quote at the draft cursor for review. The quote is one undoable edit and works in a subagent reply too. Esc cancels the selection. If the selected text changes during streaming or reflow, press `v` to reselect it.
 
 In the command palette and searchable lists, Alt+N switches between typing and navigation without clearing the filter. In navigation, use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `i` to edit the filter, Enter to select and `q` to go back. In Settings, `/` starts a fresh filter and `h` and `l` adjust values where indicated. In other lists, `l` selects and `h` goes back. A confirmation still requires the confirm key. In the tree and session picker, leave navigation before using editing shortcuts such as Ctrl+D to delete a session.
 
@@ -162,7 +195,9 @@ The source bars are shares of the local token estimate. Provider accounting can 
 
 ## Follow work
 
-The working row starts with the current operation. Elapsed time and a streaming rate can appear after the first second. A tilde marks a smoothed live estimate. The rate after a response uses reported output tokens. Retry delays count down. File operations show a basename and shell commands keep arguments private. Select **Reduce motion** in `/settings` for a steady marker.
+The working row starts with the current operation. Elapsed time and a streaming rate can appear after the first second. A tilde marks a smoothed live estimate. The rate after a response uses reported output tokens. Retry delays count down. File operations show a basename and shell commands keep arguments private.
+
+On the first response text, a single pulse travels clockwise around all four edges of the colored Rounded frame. It settles in under a second. A successful copy briefly highlights the source text when visible, a model switch highlights the new route, and a saved setting shows a check beside the value. Select **Reduce motion** in `/settings` for a steady working marker and text confirmations without these effects.
 
 With code previews enabled, three or more consecutive successful inspections, file changes with diffs, matching MCP results or routine CodeMode runs can fold into a single row. A pair of consecutive successful reads also folds once the answer starts. Both filenames appear when space permits. MCP results indicate receipt. Successful agent and background task reports share a summary when they arrive in one batch or in consecutive notices at most one second apart. A reply or other intervening message keeps the reports separate. Errors, warnings, images and incomplete results stay separate. Press Ctrl+O to expand all results, or click a group in fullscreen. Hover over a group or enter Normal mode to see the shortcut when space permits. Turn off **Group tool calls** in `/settings` to show individual calls. Grouping only changes the display.
 

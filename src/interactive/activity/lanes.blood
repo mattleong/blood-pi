@@ -1,0 +1,302 @@
+namespace pi.activity
+
+/// Eight one-second buckets, oldest at the left. Three bits per bucket
+/// saturate at seven real model/tool events. A quiet second stays empty.
+@derive(Copy, Eq, std.Json)
+pub struct Pulse {
+    priv second: u64 = 0,
+    priv samples: u64 = 0,
+}
+
+pub fn Pulse.new() -> Pulse { Pulse {} }
+
+priv fn Pulse.history(p: Pulse, now: u64) -> u64 {
+    let second = now / 1000
+    if second < p.second || second - p.second >= 8 { return 0 }
+    (p.samples << ((second - p.second) * 3)) & 0xffffff
+}
+
+pub fn Pulse.record(mut p: Pulse, now: u64) {
+    p.samples = p.history(now)
+    p.second = now / 1000
+    if (p.samples & 7) != 7 { p.samples += 1 }
+}
+
+priv fn Pulse.trace(p: Pulse, now: u64, cells: u64) -> str {
+    let history = p.history(now)
+    let result = ""
+    let levels = ["·", "▁", "▂", "▃", "▄", "▅", "▆", "▇"]
+    for i in 0..cells { result.push(levels[(history >> ((cells - i - 1) * 3)) & 7]) }
+    result
+}
+
+priv struct Assignment {
+    id: str,
+    owner: str,
+    epoch: u64,
+}
+
+priv fn Item.key(item: Item) -> Assignment {
+    Assignment { id: item.id.clone(), owner: item.owner.clone(), epoch: item.assignment }
+}
+
+priv fn Assignment.matches(address: Assignment, item: Item) -> bool {
+    item.kind == .Agent && item.state.live() && address.id == item.id &&
+        address.epoch == item.assignment && address.owner == item.owner
+}
+
+/// The widget owns the snapshot. Keep only selected and painted addresses
+/// here so a new assignment can never inherit a previous click or Enter.
+pub struct Lanes {
+    priv focus: Option<Assignment> = .None,
+    priv toggle: Option<(u64, u64)> = .None,
+    priv first: u64 = 0,
+    priv targets: Vec<Assignment> = [],
+    priv icons: Vec<(str, u64, u64)> = [],
+    pub from_editor: bool = false,
+}
+
+pub fn Lanes.new() -> Lanes { Lanes {} }
+pub fn Lanes.expanded(lanes: Lanes) -> bool { lanes.focus.is_some() }
+pub fn Lanes.avatars(lanes: Lanes) -> Vec<(str, u64, u64)> { lanes.icons.clone() }
+
+pub fn Widget.has_agents(w: Widget) -> bool {
+    w.agents > 0 && w.live.any({ item => item.kind == .Agent && item.state.live() })
+}
+
+priv fn Widget.agents_in_order(w: Widget) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for group in w.groups {
+        for row in group.members {
+            let item = w.live[row.index]
+            if item.kind == .Agent && item.state.live() { order.push(row.index) }
+        }
+    }
+    order
+}
+
+pub fn Lanes.selected(lanes: Lanes, w: Widget) -> Option<str> {
+    let focus = lanes.focus ?? return .None
+    if w.live.any({ item => focus.matches(item) }) { .Some(focus.id.clone()) } else { .None }
+}
+
+pub fn Lanes.open(mut lanes: Lanes, w: Widget, from_editor: bool) -> bool {
+    let first = w.agents_in_order().get(0) ?? return false
+    lanes = Lanes { focus: .Some(w.live[first].key()), from_editor }
+    true
+}
+
+@derive(Copy)
+pub enum LaneMove { Previous, Next, First, Last }
+
+pub fn Lanes.step(mut lanes: Lanes, w: Widget, direction: LaneMove) {
+    let focus = lanes.focus ?? return
+    let order = w.agents_in_order()
+    let old = order.find_index { i => focus.matches(w.live[i]) } ?? return
+    let next = match direction {
+        .First => 0, .Last => order.len() - 1,
+        .Previous => remaining(old, 1), .Next => std.num.min(order.len() - 1, old + 1),
+    }
+    lanes.focus = .Some(w.live[order[next]].key())
+}
+
+pub fn Lanes.mark(mut lanes: Lanes, row: u64, x: u64 = 0) { lanes.toggle = .Some((row, x)) }
+pub fn Lanes.clear_mark(mut lanes: Lanes) { lanes.toggle = .None }
+
+pub fn Lanes.control(lanes: Lanes, row: u64, x: u64) -> bool {
+    if lanes.expanded() && row == lanes.first { return true }
+    let (line, column) = lanes.toggle ?? return false
+    row == line && x >= column
+}
+
+pub fn Lanes.agent_at(lanes: Lanes, w: Widget, row: u64) -> Option<str> {
+    if row <= lanes.first { return .None }
+    let target = lanes.targets.get_view(row - lanes.first - 1) ?? return .None
+    if w.live.any({ item => target.matches(item) }) { .Some(target.id.clone()) } else { .None }
+}
+
+priv fn lane_header(theme: pi.tui.Theme, keys: pi.tui.Bindings, columns: u64, index: u64, total: u64) -> str {
+    let number = "${index + 1}/$total"
+    let label = if columns >= 44 { " ▾ Agents  $number" } else { " ▾ $number" }
+    let room = remaining(columns, pi.tui.width(label) + 2)
+    let open = keys.hint("tui.select.confirm", "open")
+    let close = keys.hint("tui.select.cancel", "back")
+    let move_hint = if columns < 54 { "j/k" } else { "j/k move" }
+    let actions: Vec<str> = [open, close, move_hint]
+    actions.retain { key => !key.is_empty() }
+    let hints = theme.shortcuts(std.text.join(actions, " · "), room)
+    let gap = remaining(columns, pi.tui.width(label) + pi.tui.width(pi.tui.plain(hints)) + 1)
+    "${theme.paint("accent", pi.tui.clip(label, columns))}${std.text.repeat(" ", gap)}$hints"
+}
+
+priv fn Item.lane(item: Item, theme: pi.tui.Theme, columns: u64, now: u64, selected: bool) -> str {
+    let prefix = if selected { "› " } else { "  " }
+    if columns < 18 { return theme.paint("text", pi.tui.clip("$prefix${pi.tui.line(item.title)}", columns)) }
+    let row = "${theme.paint("accent", prefix)}${pi.tui.avatar(theme, item.profile)} "
+    let time: u64 = if columns >= 52 { 10 } else { 0 }
+    let trace: u64 = if columns >= 52 { 8 } else if columns >= 32 { 5 } else { 0 }
+    let route: u64 = if columns >= 78 { std.num.min(32, columns / 3) } else { 0 }
+    let cells = columns - 5 - time - route - (if trace == 0 { 0 } else { trace + 2 })
+    let name = std.num.min(26, cells / 2)
+    let room = cells - name - 1
+    let work = item.work()
+    let label = if !work.is_empty() { brief_work(work, room) }
+        else if item.state == .Parent && room < 17 { "needs reply" }
+        else if item.state == .User && room < 16 { "needs input" }
+        else { item.state.label() }
+    row.push(theme.paint("text", pi.tui.pad(item.caption(name), name)))
+    let activity = pi.tui.pad(pi.tui.clip(label, room), room)
+    row.push(theme.paint(if item.stalled { "warning" } else { item.state.role() }, " $activity"))
+    if route > 0 {
+        let model = pi.tui.clip(pi.tui.line(item.route), route - 2)
+        row.push(theme.paint("muted", "  ${pi.tui.pad(model, route - 2)}"))
+    }
+    if trace > 0 {
+        let pulse = item.pulse ?? Pulse {}
+        row.push(theme.paint("muted", "  ${pulse.trace(now, trace)}"))
+    }
+    if time > 0 {
+        let elapsed = pi.tui.clip(item.elapsed(now), time - 1)
+        row.push(theme.paint("muted", "${std.text.repeat(" ", time - pi.tui.width(elapsed))}$elapsed"))
+    }
+    if selected { theme.focused(row) } else { row }
+}
+
+/// Keep task and input notices even when their agent scrolls out of the
+/// lane window. A detached child carries its owner's label in plain text.
+priv fn Widget.rest(w: Widget) -> Widget {
+    let items: Vec<Item> = []
+    for item in w.live {
+        if item.kind == .Agent && item.state.live() { continue }
+        let row = item.clone()
+        if !item.parent.is_empty() && w.live.find_index({ other => other.id == item.parent && other.kind == .Agent && other.state.live() }) is .Some(i) {
+            row.title = "${w.live[i].title} › ${item.title}"
+            row.parent = ""
+        }
+        items.push(move row)
+    }
+    // A failed owner retained by a live child may become a separate
+    // failure here. Preserve it alongside the existing unexpired notices.
+    let rest = Widget.collect(move items, Set.new(), 0)
+    rest.failures.append_move(w.failures.clone())
+    rest
+}
+
+pub fn Lanes.render(mut lanes: Lanes, w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64,
+                    keys: pi.tui.Bindings, mut due: u64) -> Vec<str> {
+    let focus = lanes.focus ?? return []
+    let order = w.agents_in_order()
+    let current = order.find_index { i => focus.matches(w.live[i]) } ?? return []
+    let rest = w.rest()
+    let area = pi.tui.Size { columns: size.columns, rows: remaining(size.rows, 4) }
+    let rows = rest.rows(theme, area, now)
+    due = rest.redraw_at(area, now)
+    lanes.first = rows.len()
+    lanes.targets.clear()
+    lanes.icons.clear()
+    let limit = std.num.max(1, remaining(std.num.min(9, size.rows / 2), rows.len() + 1))
+    let offset = std.num.min(remaining(order.len(), limit), remaining(current, limit / 2))
+    let width = std.num.min(size.columns, 100)
+    rows.push(lane_header(theme, keys, width, current, order.len()))
+    for i in offset..std.num.min(order.len(), offset + limit) {
+        let item = w.live[order[i]]
+        lanes.targets.push(item.key())
+        if width >= 18 { lanes.icons.push((item.profile.clone(), 2, rows.len())) }
+        rows.push(item.lane(theme, width, now, current == i))
+        // No animation loop. Refresh only when a visible sample will age
+        // out or an elapsed-time value must change.
+        let mask: u64 = if width >= 52 { 0xffffff } else { 0x7fff }
+        if width >= 32 && item.pulse is .Some(pulse) && pulse.history(now) & mask != 0 {
+            due = std.num.min(due, now + 1000 - now % 1000)
+        }
+        if width >= 52 && item.started > 0 && item.started <= now && item.ended == 0 && now - item.started <= 604800000 {
+            let elapsed = now - item.started
+            let unit: u64 = if elapsed < 3600000 { 1000 } else if elapsed < 86400000 { 60000 } else { 3600000 }
+            due = std.num.min(due, now + unit - elapsed % unit)
+        }
+    }
+    rows
+}
+
+test "lane activity records real bursts and quiet seconds without looping or replaying old samples" {
+    let pulse = Pulse {}
+    assert pulse.trace(4000, 5) == "·····"
+    for _ in 0..10 { pulse.record(4000) }
+    pulse.record(6123)
+    pulse.record(6999)
+    assert pulse.trace(6999, 5) == "··▇·▂"
+    assert pulse.trace(9999, 5) == "·▂···" && pulse.trace(9999, 8) == "··▇·▂···"
+    assert pulse.trace(14000, 8) == "········"
+    assert pulse.trace(5000, 5) == "·····"
+    pulse.record(5000)
+    assert pulse.trace(5000, 5) == "····▁"
+}
+
+test "live lanes keep their recipients through reordering and discard replaced assignments" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let keys = pi.tui.Bindings.load()
+        let workers: Vec<Item> = []
+        for i in 0..14 { workers.push(example("agent-$i", .Agent, .Running)) }
+        let widget = Widget.collect(move workers, Set.new(), 1000)
+        let lanes = Lanes.new()
+        assert lanes.open(widget, false)
+        lanes.step(widget, .Last)
+        assert lanes.selected(widget) == .Some("agent-13")
+        let due = std.u64.MAX
+        let rows = lanes.render(widget, theme, .{ columns: 38, rows: 18 }, 1000, keys, mut due)
+        assert rows.len() == 9 && lanes.agent_at(widget, 8) == .Some("agent-13")
+        assert lanes.agent_at(widget, 9).is_none() && lanes.agent_at(widget, 0).is_none()
+        assert lanes.avatars().len() == 8 && lanes.avatars()[7] == ("", 2, 8)
+        assert lanes.control(0, 1) && !lanes.control(1, 1)
+        let next = Widget.collect([widget.live[13].clone(), widget.live[0].clone()], Set.new(), 1000)
+        next.live[0].title = "Renamed"
+        next.live[0].revision += 1
+        assert lanes.selected(next) == .Some("agent-13") && lanes.agent_at(next, 8) == .Some("agent-13")
+        assert lanes.agent_at(next, 7).is_none()
+        next.live[0].assignment += 1
+        assert lanes.selected(next).is_none() && lanes.agent_at(next, 8).is_none()
+    }
+}
+
+test "agent lanes fit desktop and phone, retain questions and failures and wake only for visible changes" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let keys = pi.tui.Bindings.load()
+        let agent = example("Scout", .Agent, .Running)
+        agent.task = "Review a change"
+        agent.summary = "Running codemode"
+        agent.route = "explorer → demo"
+        agent.profile = "explorer"
+        let pulse = Pulse.new()
+        pulse.record(2123)
+        agent.pulse = .Some(pulse)
+        let widget = Widget.collect([agent.clone()], Set.new(), 2222)
+        let lanes = Lanes.new()
+        assert lanes.open(widget, true)
+        let due = std.u64.MAX
+        for columns in 1..110 {
+            let rows = lanes.render(widget, theme, .{ columns, rows: 24 }, 2222, keys, mut due)
+            assert rows.len() == 2
+            for row in rows { assert pi.tui.width(pi.tui.plain(row)) <= columns }
+            if columns == 38 || columns == 104 {
+                let line = pi.tui.plain(rows[1])
+                assert line.contains("Scout") && line.contains("codemode") && line.contains("····▁")
+            }
+            if columns < 32 { assert due == std.u64.MAX } else { assert due == 3000 }
+        }
+        let narrow = pi.tui.Size { columns: 38, rows: 24 }
+        let _ = lanes.render(widget, theme, narrow, 7000, keys, mut due)
+        assert due == std.u64.MAX
+        let all = Widget.collect([agent, example("Approve", .Question, .User, "Scout"),
+            example("Build", .Task, .Running), example("Audit", .Agent, .Failed)], Set.new(), 2222)
+        let rows = lanes.render(all, theme, narrow, 2222, keys, mut due)
+        let text = pi.tui.plain(std.text.join(rows, "\n"))
+        assert text.contains("Approve") && text.contains("Build") && text.contains("Audit")
+        assert lanes.avatars() == [("explorer", 2, rows.len() - 1)]
+        assert lanes.agent_at(all, rows.len() - 1) == .Some("Scout") && lanes.agent_at(all, 0).is_none()
+        let branch = Widget.collect([example("Failed owner", .Agent, .Failed),
+            example("Child", .Agent, .Running, "Failed owner"), example("Other", .Agent, .Failed)], Set.new(), 2222)
+        assert branch.rest().failures.len() == 2
+    }
+}

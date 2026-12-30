@@ -10,17 +10,23 @@ pub enum UserAction {
     Pick { kind: str, value: str },
     Suspend,
     External,
-    Copy { text: str },
+    Copy { text: str, target: Option<tui.CopyTarget> = .None },
     RestoreQueue,
     ResumeInput { steering: bool },
     Navigate { selection: TreeSelection },
     OpenAgent { id: str },
+    AgentQuestion { id: str, later: bool },
     Recover { session: str, request: tui.RecoveryRequest },
 }
 
 priv fn submit_input(mut p: Panel, follow: bool) -> UserAction needs { std.sys.Fs, std.sys.Random } {
     let draft = p.editor.text.trim()
     if draft.is_empty() && p.chat.gallery.drafts.is_empty() { return .None }
+    if draft == "/compare" || draft.starts_with("/compare ") {
+        let command = p.editor.take().trim()
+        p.compare(command["/compare".len()..].trim())
+        return .None
+    }
     if draft == "/restart" {
         let _ = p.editor.take()
         p.completion.close()
@@ -60,8 +66,11 @@ priv fn clear_editor(mut p: Panel) {
     p.image_focus = .None
 }
 
-pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs { tui.Dictionary, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, clipboard.Reader } {
+pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs { tui.Dictionary, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, clipboard.Reader } {
     let now = std.sys.Clock.now()
+    if p.flip.is_some() { return p.compare_key(input) }
+    if p.browse.labels.active && input.name() != "eof" && has_prompt(p) { return p.jump_key(input) }
+    if p.bubbles.end != 0 && bubble_key(mut p, input, now) is .Some(action) { return action }
     if input is .Mouse(event) {
         if event.button == .Hover {
             if p.local_row(event.y) is .Some(row) {
@@ -111,12 +120,21 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
         return .None
     }
     if p.build.notice != .Hidden && build_key(mut p, input) is .Some(action) { return action }
+    if p.lane_input(input) is .Some(action) { return action }
     if input is .Mouse(event) {
         if !p.full { return .None }
-        if event.button is .Left | .Up | .Down { p.browse.tool = .None }
+        if event.button is .Left | .Up | .Down {
+            p.browse.tool = .None
+            if p.viewport.visual() { p.viewport.clear_selection() }
+        }
         if event.button == .Left {
             if p.chat.point_issue(p.viewport, event.x, event.y) { return activate_issue(mut p) }
             p.chat.unfocus()
+        }
+        if event.y >= p.block_start && event.button == .Left &&
+                p.strip.compare_hit(event.x, event.y - p.block_start + p.block_cut) {
+            p.compare("")
+            return .None
         }
         if event.y >= p.block_start && event.button is .Left | .Right &&
                 p.strip.hit(event.x, event.y - p.block_start + p.block_cut) is .Some((index, remove)) {
@@ -131,6 +149,7 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
         if event.button == .Right {
             if p.local_row(event.y) is .Some(row) && row >= p.editor_row && row < p.editor_row + p.editor_rows {
                 p.browse = tui.Browse {}
+                p.viewport.clear_selection()
                 start_paste(mut p, .All)
             } else if !p.transcript_menu(event) && !p.browse.active { start_paste(mut p, .TextOnly) }
             return .None
@@ -151,17 +170,30 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
                 return .None
             }
         }
+        if p.viewport.clicked_pair(p.chat, event) is .Some(pair) {
+            p.viewport.clear_selection()
+            p.compare("", .Some(pair))
+            return .None
+        }
         if p.viewport.toggle_tool(mut p.chat, event) { return .None }
-        if p.viewport.mouse(event, p.chat, p.settings, now) is .Some(text) { return .Copy(text) }
+        if p.viewport.mouse(event, p.chat, p.settings, now) is .Some(text) { return p.copy_selection(move text, true) }
         return .None
     }
     let key = input.name()
+    if key == "eof" { return .Quit }
+    if input.repeated() && key == "enter" { return .None }
+    if p.full && p.browse.active {
+        match p.viewport.visual_key(mut p.browse, p.chat, input, p.keys) {
+            .Pass => {},
+            .Handled => return .None,
+            .Copy(text) => return p.copy_selection(move text),
+            .Quote(text) => { p.completion.close(); p.editor.quote(text); return .None },
+        }
+    }
     if p.keys.matches("tui.input.copy", key) && p.viewport.selection(p.chat) is .Some(text) {
-        p.viewport.clear_selection()
-        return .Copy(text)
+        return p.copy_selection(move text)
     }
     if input is .Key(_) | .Text(_) | .RepeatKey(_) | .RepeatText(_) | .Paste(_) { p.viewport.clear_selection() }
-    if key == "eof" { return .Quit }
     if p.full && p.viewport.handle(input, p.keys) { return .None }
     if issue_key(mut p, input) is .Some(action) { return action }
     if !p.full && p.keys.matches("app.navigation", key) {
@@ -173,6 +205,10 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
     }
     if p.browse.active && busy && p.keys.matches("app.interrupt", key) && !(p.browse.more && key == "escape") {
         return .Abort
+    }
+    if key == "c" && (p.browse.active || p.image_focus.is_some()) {
+        if !input.repeated() { p.compare("") }
+        return .None
     }
     if p.full && p.browse.handle(mut p.viewport, mut p.chat, input, p.keys) {
         p.last_escape = 0
@@ -299,6 +335,7 @@ priv fn editor_wait(p: Panel, busy: bool) -> u64 needs { std.sys.Clock } {
             p.activity_rows.due != std.u64.MAX || !p.activity.failures.is_empty() { return 200 }
     let due = plugin_meter_deadline(p.quota_meter)
     if p.expires != 0 { due = std.num.min(due, p.expires) }
+    if p.bubbles.deadline != 0 { due = std.num.min(due, p.bubbles.deadline) }
     if p.development || p.build.notice is .Waiting(_) { due = std.num.min(due, std.sys.Clock.now() + 400_000_000) }
     if p.cosmic && p.repo.active() && p.repo.ticket == 0 { due = std.num.min(due, p.repo.due) }
     let now = std.sys.Clock.now()
@@ -306,7 +343,7 @@ priv fn editor_wait(p: Panel, busy: bool) -> u64 needs { std.sys.Clock } {
     std.num.min(5000, 1 + (due - now - 1) / 1_000_000)
 }
 
-pub fn Panel.next(mut p: Panel, busy: bool) -> UserAction needs { tui.Console, std.sys.Env, std.sys.Random, clipboard.Reader, kernel.Services } fails { Problem } {
+pub fn Panel.next(mut p: Panel, busy: bool) -> UserAction needs { tui.Console, std.sys.Env, std.sys.Random, std.sys.Process, clipboard.Reader, kernel.Services } fails { Problem } {
     // A selected navigation is a barrier. Cancellation may still be
     // draining provider events. Leave subsequent input in order for the
     // restored editor, including a clear or paste sent in the same batch.
@@ -322,12 +359,12 @@ pub fn Panel.next(mut p: Panel, busy: bool) -> UserAction needs { tui.Console, s
         // wait behind a streaming token's rate limit.
         // A busy read is nonblocking. Include a ready key in this frame
         // instead of first painting the previous editor beneath a token.
-        let read_first = busy && !edited && p.paste_ticket == 0
+        let read_first = busy && !edited && p.paste_ticket == 0 && !p.browse.labels.active
         // A disclosure invalidates all later card positions. A following
         // J/K in the same input batch needs the new positions immediately.
-        let reflow = p.browse.active && p.chat.needs_layout()
+        let reflow = p.browse.active && p.chat.needs_layout() || p.browse.labels.active && p.dirty
         if !read_first { p.draw(reflow || p.dirty && p.index >= p.pending.len() && (edited || !busy))? }
-        let delay = editor_wait(p, busy)
+        let delay = chrome.frame_wait(editor_wait(p, busy), std.num.min(p.pulse.deadline(), p.feedback.deadline()))
         if p.paste_ticket != 0 {
             if !poll_paste(mut p, busy)? { return .None }
             edited = true

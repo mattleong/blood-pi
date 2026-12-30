@@ -1,0 +1,144 @@
+namespace pi.tui
+
+priv fn blank_shot(w: u32, h: u32) -> image.Image {
+    image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8) }
+}
+
+priv fn sample_flipbook() -> Flipbook fails { pi.Problem } {
+    let a = blank_shot(64, 32)
+    let b = blank_shot(64, 32)
+    b.pixels[3] = 255
+    b.pixels[4] = 1
+    b.pixels[5] = 1
+    b.pixels[4 * 64 * 32 - 1] = 255
+    let pair = align_pair(move a, move b)?
+    Flipbook { index: 0, sources: [.File("before.png"), .File("after.png")],
+        gallery: Gallery { protocol: .Kitty }, pair: .Some(move pair) }
+}
+
+test "comparison counts each changed RGBA pixel once and clusters nearby edits without mutating the originals" {
+    let f = sample_flipbook()?
+    let pair = f.pair ?? fail pi.problem("missing pair")
+    assert pair.changes == 3
+    let areas = regions(pair.before, pair.after)
+    assert areas.len() == 2
+    assert areas[0].left == 0 && areas[0].top == 0 && areas[0].right < 32
+    assert areas[1].bottom == 32 && areas[1].right == 64
+    let full = comparison_area(f, pair)
+    let pixels = crop_pixels(pair.after, full)
+    outline(mut pixels, full, areas, Rgb { r: 222, g: 111, b: 0 })
+    assert pixels.pixels[0] == 222 && pixels.pixels[1] == 111
+    assert pixels.pixels != pair.after.pixels && pair.after.pixels[0] == 0
+    assert regions(pair.before, pair.before).is_empty()
+}
+
+test "comparison aligns different dimensions to the top left with transparent padding and bounds their union" {
+    let a = blank_shot(3, 1)
+    let b = blank_shot(1, 4)
+    a.pixels[3] = 255
+    b.pixels[3] = 255
+    b.pixels[15] = 126
+    let pair = align_pair(move a, move b)?
+    assert pair.dimensions == "3×1 → 1×4" && pair.changes == 1
+    assert pair.after.pixels[39] == 126 && pair.before.pixels.len() == 48
+    let partial = crop_pixels(pair.after, .{ left: 0, top: 2, right: 2, bottom: 4 })
+    assert partial.w == 2 && partial.h == 2 && partial.pixels[11] == 126
+    assert (try align_pair(blank_shot(5000, 1), blank_shot(1, 5000))) is .Err(_)
+}
+
+test "a transparent size change stays visible and a monochrome terminal distinguishes the active tab" {
+    let f = sample_flipbook()?
+    f.pair = .Some(align_pair(blank_shot(4, 1), blank_shot(1, 4))?)
+    let theme = Theme.load("system", .None, false)?
+    let frame = f.render(Gallery { protocol: .Kitty }, theme, .{ columns: 92, rows: 20 })
+    assert plain(frame.rows[18]).contains("Size changed")
+    assert frame.rows[18].contains("\x1b[1;4m l After ")
+    assert !frame.rows[18].contains("\x1b[1;4m h Before ")
+}
+
+test "comparison outlines clip at the actual change edge and never invent an edge along the viewport" {
+    let area = PixelBox { left: 20, top: 15, right: 40, bottom: 35 }
+    let raster = blank_shot(20, 20)
+    let ink = Rgb { r: 120, g: 144, b: 30 }
+    outline(mut raster, area, [PixelBox { left: 0, top: 0, right: 50, bottom: 50 }], ink)
+    assert raster.pixels == blank_shot(20, 20).pixels
+    outline(mut raster, area, [PixelBox { left: 0, top: 0, right: 26, bottom: 50 }], ink)
+    assert raster.pixels[0] == 0 && raster.pixels[20] == 120 && raster.pixels[24] == 0
+}
+
+test "flipbook aligns both sides at every grid size, preserves focus and never overflows a narrow viewport" {
+    let f = sample_flipbook()?
+    let g = Gallery { protocol: .Kitty }
+    let t = Theme.load("cosmic", .TrueColor, false)?
+    for cols in 0..121 {
+        let size = Size { columns: cols, rows: 24 }
+        let after = f.render(g, t, size)
+        for row in after.rows { assert width(plain(row)) <= cols }
+        f.space = true
+        let before = f.render(g, t, size)
+        f.release()
+        if cols < 16 {
+            assert after.pictures.is_empty() && before.pictures.is_empty()
+            continue
+        }
+        let a = after.pictures[0]
+        let b = before.pictures[0]
+        assert a.id != b.id && a.x == b.x && a.y == b.y && a.columns == b.columns && a.rows == b.rows
+        assert a.x + a.columns <= cols && a.y + a.rows <= size.rows - 2
+        assert f.targets.all { key => key.right <= cols && key.left < key.right }
+    }
+    assert f.gallery.pictures.len() == 2
+    for rows in 0..9 {
+        let small = f.render(g, t, .{ columns: 38, rows })
+        assert small.rows.len() == rows
+    }
+    f.zoom = 4
+    f.x = 48
+    f.y = 24
+    let pair = f.pair ?? fail pi.problem("missing pair")
+    let area = comparison_area(f, pair)
+    assert area.left == 48 && area.top == 24 && area.right == 64 && area.bottom == 32
+}
+
+test "Kitty flipbook reuses uploads, releases both pictures on exit and recovers after a modal" {
+    let f = sample_flipbook()?
+    let r = Renderer { fullscreen: true }
+    let g = Gallery { protocol: .Kitty }
+    let theme = Theme.load("light", .TrueColor, true)?
+    let size = Size { columns: 104, rows: 28 }
+    let first = f.render(g, theme, size)
+    let text = r.draw(move first, size, f.gallery)
+    assert text.contains("\x1b[>11u") && text.contains("a=t,") && text.contains("after.png")
+    f.pointer = true
+    let prior = f.render(g, theme, size)
+    let peek = r.draw(move prior, size, f.gallery)
+    assert peek.contains("a=t,") && peek.contains("before.png") && peek.contains("d=i,")
+    f.release()
+    let next = f.render(g, theme, size)
+    let restored = r.draw(move next, size, f.gallery)
+    assert !restored.contains("a=t,") && restored.contains("a=p,") && restored.contains("after.png")
+    assert r.end().split("d=I,").len() == 3
+    let dismiss = r.draw(Frame { rows: ["Question"] }, size)
+    assert dismiss.contains("\x1b[<u") && dismiss.split("d=I,").len() == 3
+    let again = f.render(g, theme, size)
+    assert r.draw(move again, size, f.gallery).contains("a=t,")
+    f.space = true
+    let other = f.render(g, theme, size)
+    assert r.draw(move other, size, f.gallery).contains("a=t,")
+}
+
+test "Space down and up are scoped to comparison and split input does not leak releases into drafts" {
+    let raw = "\x1b[32;1:1u\x1b[32;1:2u\x1b[32;1:3u\x1b[107;1:3u "
+    let bytes = std.bytes.of_str(raw)
+    let data = bytes.view_of()
+    for i in 0..data.len() + 1 {
+        let decoder = Decoder { report_space: true }
+        let keys = decoder.feed(data[..i])
+        keys.append_move(decoder.feed(data[i..], true))
+        let expected: Vec<Input> = [.Key("space:press"), .Key("space:release"), .Text(" ")]
+        assert keys == expected
+    }
+    let decoder = Decoder.new()
+    let ordinary: Vec<Input> = [.Text(" "), .RepeatText(" "), .Text(" ")]
+    assert decoder.feed(data, true) == ordinary
+}

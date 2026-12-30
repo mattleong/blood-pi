@@ -1,0 +1,328 @@
+namespace pi.tui
+
+// Single keys first. Split only as many letters into pairs as needed,
+// so there is never a timeout or a key that's also a longer prefix.
+priv const JUMP_KEYS: str = "asdfjklgh"
+
+priv fn jump_label(i: u64, total: u64) -> str {
+    let n = JUMP_KEYS.len()
+    let pairs = (std.num.max(n, total) - n + n - 2) / (n - 1)
+    let singles = n - pairs
+    if i < singles { return JUMP_KEYS[i..i + 1].clone() }
+    let first = singles + (i - singles) / n
+    let second = (i - singles) % n
+    "${JUMP_KEYS[first..first + 1]}${JUMP_KEYS[second..second + 1]}"
+}
+
+@derive(Eq)
+priv enum Destination {
+    Tool { item: u64, title: str },
+    Reference { value: str },
+    Agent { owner: str, id: str, assignment: u64 },
+}
+
+priv struct Tag {
+    target: Destination,
+    x: u64,
+    y: u64,
+    label: str = "",
+}
+
+pub struct JumpTargets {
+    priv visible: Vec<Tag> = [],
+}
+
+priv fn JumpTargets.add(mut map: JumpTargets, x: u64, y: u64, move target: Destination) {
+    if map.visible.len() >= JUMP_KEYS.len() * JUMP_KEYS.len() { return }
+    for t in map.visible {
+        if t.target == target || t.y == y && t.x < x + 2 && x < t.x + 2 { return }
+    }
+    map.visible.push(Tag { target, x, y })
+}
+
+pub fn JumpTargets.agent(mut map: JumpTargets, row: u64, owner: str, id: str, assignment: u64) {
+    map.add(0, row, .Agent { owner: owner.clone(), id: id.clone(), assignment })
+}
+
+// Inspect rendered links and plain references only. No disk or network
+// access while scanning. An OSC link takes precedence over its caption.
+priv fn jump_reference(word: str, link: str, format: MarkdownStyle) -> str from {} {
+    if link.starts_with("file:///") {
+        // Keep line numbers only for captions resolved by this session.
+        // A Markdown author can label an unrelated file with any name.
+        if format.files.get_view(word) is .Some(actual) && actual == link { return word.clone() }
+        let path = ""
+        std.enc.push_percent_decode(mut path, link[7..]) ?? return ""
+        return path
+    }
+    let value = if link.is_empty() { word } else { link }
+    if value.starts_with("https://") || value.starts_with("http://") {
+        let url = std.url.parse(value) ?? return ""
+        if url.host.is_empty() || !url.userinfo.is_empty() || value.contains("…") { return "" }
+        return value.clone()
+    }
+    if !link.is_empty() || !path_candidate(word) || word.contains("…") { return "" }
+    let file = file_part(word)
+    if file.contains(".") && (!source_language(file).is_empty() || file.ends_with(".txt")) ||
+        file.contains("/") && file.len() > 3 && !file.ends_with("/") && !file.contains("=") && !file.contains(":") {
+        return word.clone()
+    }
+    ""
+}
+
+priv fn JumpTargets.references(mut map: JumpTargets, row: str, left: u64, y: u64, columns: u64, format: MarkdownStyle) {
+    let links = row.contains("\x1b]8;;")
+    if !links && !row.contains("/") && !row.contains(".") { return }
+    let text = plain(row)
+    let at: u64 = 0
+    while at < text.len() && map.visible.len() < JUMP_KEYS.len() * JUMP_KEYS.len() {
+        if text.byte(at) <= 32 || text.byte(at) is 39 | '"' | '(' | '[' | '<' | 96 | '|' | '*' { at += 1; continue }
+        let end = reference_end(text, at)
+        if end == at { at += 1; continue }
+        let word = text[at..end].clone()
+        let x = std.text.str_width_range(text, 0, at)
+        if x + 2 > columns { break }
+        let value = jump_reference(word, if links { link_at(row, x) } else { "" }, format)
+        if !value.is_empty() && value.len() <= 4096 && line(value) == value && pi.plugins.redact(value) == value {
+            let pad: u64 = if at > 0 && text.byte(at - 1) == ' ' && x > 0 { 1 } else { 0 }
+            map.add(left + x - pad, y, .Reference(move value))
+        }
+        at = end
+    }
+}
+
+pub fn JumpTargets.chat(v: Viewport, chat: Chat, left: u64 = 0, top: u64 = 0) -> JumpTargets {
+    let map = JumpTargets {}
+    if v.columns < 2 { return map }
+    for y in 0..v.height {
+        if !v.in_chat(y) { continue }
+        let row = v.top + y - v.header.len()
+        if row >= chat.rows.len() { break }
+        if chat.policy.is_some() && chat.owner_at(row) is .Some(i) && chat.tool_row(i) == .Some(row) {
+            let (start, _) = chat.tool_span(i)
+            if start == i { map.add(left, top + y, .Tool { item: start, title: plain(chat.rows[row]).trim() }) }
+        }
+        map.references(chat.rows[row], left, top + y, v.columns, chat.format)
+    }
+    map
+}
+
+priv struct Peek {
+    value: str,
+    file: Option<PreviewSource>,
+    web: bool,
+    open: bool = false,
+    failed: bool = false,
+}
+
+pub struct Jump {
+    pub active: bool = false,
+    pub hint_row: u64 = 0,
+    priv painted: bool = false,
+    priv prefix: str = "",
+    priv tags: Vec<Tag> = [],
+    priv detail: Option<Peek> = .None,
+}
+
+pub enum JumpAction { None, Copy { text: str }, Agent { owner: str, id: str, assignment: u64 } }
+
+priv fn Jump.hint(j: Jump, theme: Theme, cells: u64) -> str {
+    let badge = if j.detail is .Some(d) { if d.web { " LINK " } else if d.file.is_some() { " FILE " } else { " PATH " } }
+        else if j.prefix.is_empty() { " JUMP " } else { " JUMP ${j.prefix} " }
+    let controls = if j.detail is .Some(d) {
+        if d.file is .Some(file) && file.expanded { "j/k scroll · Esc back · h/l pan · y copy path · gg/G ends" }
+        else if d.file.is_some() { "Enter view · y copy · Esc back" }
+        else if d.failed { "Open failed · y copy · Esc back" }
+        else if d.open { "y copy · Enter open · Esc back" } else { "y copy · Esc back" }
+    } else if j.tags.is_empty() { "No visible targets · Esc back" }
+    else if !j.prefix.is_empty() {
+        if j.tags.any({ t => t.label.starts_with(j.prefix) }) { "Next letter · ⌫ reset · Esc cancel" }
+        else { "Targets changed · ⌫ reset · Esc cancel" }
+    } else {
+        let actions = "Type label · Esc cancel"
+        if j.tags.any({ t => t.target is .Tool { .. } }) { actions.push(" · Toggle tool") }
+        if j.tags.any({ t => t.target is .Reference(_) }) { actions.push(" · Inspect link/path") }
+        if j.tags.any({ t => t.target is .Agent { .. } }) { actions.push(" · Open agent") }
+        actions
+    }
+    let room = cells - std.num.min(cells, width(badge))
+    let label = theme.paint("accent", "$BOLD${clip(badge, cells)}\x1b[22m")
+    "$label${theme.shortcuts(controls, room)}"
+}
+
+priv fn Peek.show(mut detail: Peek, theme: Theme, mut frame: Frame, columns: u64, room: u64, tag: Tag) {
+    let pointer = Mouse { button: .Hover, x: tag.x, y: tag.y }
+    detail.open = false
+    if detail.file is .Some(file) {
+        let _ = frame.tooltip(source_tooltip(file), theme, columns, pointer, room)
+        return
+    }
+    if columns < 16 { return }
+    let cells = std.num.min(58, columns - 6)
+    let tip = Tooltip { title: if detail.web { "Link destination" } else { "File path" } }
+    for span in wrap_ranges(detail.value, cells, false, .Cells) {
+        tip.field("", detail.value[span.start..span.end])
+    }
+    let shown = frame.tooltip(tip, theme, columns, pointer, room)
+    let above = std.num.min(room, pointer.y)
+    let below = room - std.num.min(room, pointer.y + 1)
+    // Never act on a URL too long to inspect, or an invisible Enter hint.
+    detail.open = detail.web && !detail.failed && columns >= 38 && shown.is_some() &&
+        tip.fields.len() + 2 <= std.num.max(above, below) && pi.jump_url_allowed(detail.value)
+}
+
+/// Explicit colors keep the single-cell label legible in terminals that
+/// invert foreground RGB without exchanging the default background.
+priv fn jump_badge(theme: Theme, label: str) -> str {
+    if !theme.bg.contains("accent") { return theme.paint("accent", "$BOLD$REVERSE$label\x1b[27;22m") }
+    let bg = role_ink(theme, "accent") ?? return "$BOLD$REVERSE$label\x1b[27;22m"
+    let ink = if contrast(bg, BLACK) > contrast(bg, WHITE) { BLACK } else { WHITE }
+    let foreground = ansi(.True(ink), theme.depth, false)
+    theme.background("accent", "$foreground$BOLD$label$RESET")
+}
+
+/// Bind letters once to identities. A redraw can move or retire a label,
+/// but a replacement at the same screen location can never inherit it.
+pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: Frame, size: Size,
+                  room: u64, left: u64 = 0) {
+    let tags: Vec<Tag> = []
+    let count = map.visible.len()
+    for t in move map.visible {
+        if j.painted {
+            let prior = j.tags.find_index { old => old.target == t.target } ?? continue
+            t.label = j.tags[prior].label.clone()
+        } else { t.label = jump_label(tags.len(), count) }
+        tags.push(move t)
+    }
+    j.tags = move tags
+    j.painted = true
+    if std.mem.take(mut j.detail) is .Some(detail) {
+        if detail.file is .Some(file) && file.expanded {
+            let opened = std.mem.take(mut detail.file) ?? return
+            show_source(mut opened, theme, mut frame, size, left, room)
+            detail.file = .Some(move opened)
+            j.detail = .Some(move detail)
+        } else if j.tags.find_index({ t => t.target is .Reference(value) && value == detail.value }) is .Some(index) {
+            detail.show(theme, mut frame, size.columns, room, j.tags[index])
+            if j.hint_row >= frame.rows.len() || size.columns < left + 38 { detail.open = false }
+            j.detail = .Some(move detail)
+        }
+    }
+    if j.detail.is_none() {
+        for t in j.tags {
+            if !t.label.starts_with(j.prefix) || t.y >= frame.rows.len() { continue }
+            let label = t.label[j.prefix.len()..]
+            let badge = jump_badge(theme, label)
+            stamp(mut frame.rows[t.y], size.columns, t.x, badge)
+        }
+    }
+    if j.hint_row < frame.rows.len() && left < size.columns {
+        stamp(mut frame.rows[j.hint_row], size.columns, left, j.hint(theme, size.columns - left))
+    }
+}
+
+pub fn Browse.jump_key(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Input, paths: pi.Paths)
+    -> JumpAction needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let key = input.name()
+    if b.labels.detail is .Some(peek) && peek.file is .Some(file) && (key == "enter" ||
+        file.expanded && !(key is "y" | "escape" | "q" | "backspace" | "ctrl+c")) {
+        let detail = std.mem.take(mut b.labels.detail) ?? return .None
+        let opened = std.mem.take(mut detail.file) ?? return .None
+        navigate_source(mut opened, input)
+        detail.file = .Some(move opened)
+        b.labels.detail = .Some(move detail)
+        return .None
+    }
+    if input.repeated() || input is .Mouse(Mouse { button: .Hover, .. }) { return .None }
+    if b.labels.detail is .Some(detail) {
+        if key == "y" {
+            let text = detail.value.clone()
+            b.labels = Jump {}
+            return .Copy(move text)
+        }
+        if key == "enter" && detail.open {
+            if pi.open_jump_url(detail.value) { b.labels = Jump {} }
+            else if std.mem.take(mut b.labels.detail) is .Some(peek) {
+                peek.failed = true
+                peek.open = false
+                b.labels.detail = .Some(move peek)
+            }
+        } else if key is "escape" | "q" | "backspace" | "ctrl+c" { b.labels.detail = .None }
+        return .None
+    }
+    if key is "escape" | "q" | "ctrl+c" || input is .Mouse(_) { b.labels = Jump {}; return .None }
+    if key == "backspace" { b.labels.prefix = ""; return .None }
+    if key.len() != 1 || !JUMP_KEYS.contains(key) { return .None }
+    let wanted = "${b.labels.prefix}$key"
+    let index = b.labels.tags.find_index { t => t.label.starts_with(wanted) } ?? return .None
+    if b.labels.tags[index].label != wanted { b.labels.prefix = wanted; return .None }
+    b.labels.prefix = ""
+    match b.labels.tags[index].target {
+        .Reference(text) => {
+            let web = text.starts_with("https://") || text.starts_with("http://")
+            let file: Option<PreviewSource> = if web { .None } else { preview_source(paths, text) }
+            b.labels.detail = .Some(Peek { value: text.clone(), file, web })
+        },
+        .Agent { owner, id, assignment } => {
+            let action = JumpAction.Agent { owner: owner.clone(), id: id.clone(), assignment }
+            b.labels = Jump {}
+            return move action
+        },
+        .Tool { item, title } => {
+            let row = chat.tool_row(item) ?? return .None
+            if title != plain(chat.rows[row]).trim() { return .None }
+            b.tool = .Some(item)
+            b.labels = Jump {}
+            b.toggle_tool(mut v, mut chat)
+        },
+    }
+    .None
+}
+
+test "jump labels are prefix free for every supported target count" {
+    for count in 1..82 {
+        let labels: Vec<str> = []
+        for i in 0..count {
+            let label = jump_label(i, count)
+            assert label.len() == 1 || label.len() == 2 && count > JUMP_KEYS.len()
+            for old in labels { assert !label.starts_with(old) && !old.starts_with(label) }
+            labels.push(move label)
+        }
+    }
+}
+
+test "jump labels follow identity through scrolling without transferring keys to replacements" {
+    let j = Jump { active: true, hint_row: 4 }
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let size = Size { columns: 45, rows: 5 }
+    let frame = Frame { rows: ["", "", "", "", ""] }
+    let before = JumpTargets {}
+    before.agent(0, "root", "alpha", 1)
+    before.agent(1, "root", "beta", 1)
+    j.paint(move before, theme, mut frame, size, 4)
+    assert j.tags.len() == 2 && j.tags[0].label == "a" && j.tags[1].label == "s"
+    let after = JumpTargets {}
+    after.agent(0, "root", "beta", 1)
+    after.agent(1, "root", "alpha", 2)
+    after.agent(2, "root", "gamma", 1)
+    j.paint(move after, theme, mut frame, size, 4)
+    assert j.tags.len() == 1 && j.tags[0].label == "s" && j.tags[0].y == 0
+}
+
+test "jump labels inspect the real hyperlink and keep unsafe destinations out of the launcher" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let format = MarkdownStyle { links: true }
+    let map = JumpTargets {}
+    let url = "https://example.org/docs"
+    let rows = markdown("🐈 [file.py]($url) · src/猫.ts:4", theme, 44, format)
+    map.references(rows[0], 0, 2, 44, format)
+    assert map.visible.len() == 2
+    assert map.visible[0].target == .Reference(url.clone()) && map.visible[0].x == 2
+    assert map.visible[1].target == .Reference("src/猫.ts:4")
+    assert jump_reference("file.py", "file:///other/file.py", format) == "/other/file.py"
+    for blocked in ["http://example.org", "https://name@example.org", "file:///bin/sh",
+        "https://example.org/?token=test", "https://example.org/\n", "javascript:invalid"] {
+        assert !pi.jump_url_allowed(blocked)
+    }
+    assert pi.jump_url_allowed(url)
+}

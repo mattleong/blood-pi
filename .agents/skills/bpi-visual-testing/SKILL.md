@@ -25,6 +25,11 @@ python3 "$visual/capture.py" --scenario gallery
 | `overview` | Two real file reads, syntax colors, assistant reply, draft and footer |
 | `chat` (default) | Streaming and completed text, tool hover, Ctrl+R palette, restart notice, preserved draft and Normal mode help |
 | `agents` | Two live subagents, selected conversation, Tab toggling the sidebar or narrow list |
+| `lanes`, `bubbles` | Activity traces from simultaneous streams, selection, direct entry, a finding and a deferred-input prompt |
+| `navigation` | Jump labels, file preview, read-only source view, Visual selection and quoted draft |
+| `compare` | Two captures from this run, the pinned after view, a Space-down peek and changed-region outlines |
+| `pulse` | Timed samples of the first response on the composer border. Use Rounded for motion. The frame suffix gives elapsed milliseconds. |
+| `feedback` | Copied text, switched model and checked setting. The clipboard writers are private test stubs. |
 | `dialog` | A blocking questionnaire with the second choice highlighted, followed by submission |
 | `recovery` | Simulated HTTP 429, Vim-style action selection and successful retry with draft intact |
 | `attachments` | A screenshot from this run dropped into the editor, thumbnail, hover, dismissal and keyboard inspection |
@@ -36,7 +41,7 @@ python3 "$visual/capture.py" --scenario gallery
 | `drafts` | Leave a draft in a saved session, open a second session, find the pencil in Resume and restore the original draft |
 | `style`, `syntax` | Live footer and code preview, applied value and filter |
 | `gallery` | Thirteen overview cases varying one setting at a time across every theme, footer and grid |
-| `all` | All 19 interaction scenarios at the selected settings |
+| `all` | All 25 interaction scenarios at the selected settings |
 
 - `--theme` accepts `system` (default), `dark`, `light`, `blood`, `cosmic`, `minimal` or `all`.
 - `--layout` accepts `rounded` (default), `columns`, `side`, `single` or `all`.
@@ -61,6 +66,8 @@ python3 "$visual/metrics.py" "$run/before" "$run/after" --anchor "Esc close" --j
 
 Open `after/comparison.html` for matched frames, missing states and expandable text diffs. Keep the directories together. PNG byte differences can reflect timers, agent IDs, terminal fonts or display scale. Inspect the actual images. If the previous build is unavailable, label the results as current only.
 
+For a review inside bpi, use `/compare "before.png" "after.png"` with the actual screenshot paths. You can pass several pairs in sequence. If the user wants the comparison in the conversation, return the two images in before/after order using the image-capable read tool. Keep each pair adjacent. Click either result or use Alt+N then `c` to open the viewer. Never send a screenshot containing private user data to a provider without authorization.
+
 Run `metrics.py` on a single capture for draft visibility, provider and model labels, repeated shortcuts, estimated overflow and contrast. Pass `--anchor` repeatedly to track the row and column of specific labels. These diagnostics help find frames to review. A missed label can be intentional, such as a hidden editor beneath a dialog. Verify visual clipping, contrast and focus using the PNGs. For script checks, run `python3 -B -m unittest discover -s "$visual" -p 'test_*.py'`.
 
 ## Review and share
@@ -73,4 +80,4 @@ Share representative screenshots inline as work progresses using `![description]
 
 Each case uses an isolated temporary home, agent directory and project, a loopback mock provider and its own Rex session. Keep `--approve` confined to these fixed fixtures. Never point the runner at live user data or send input to an existing pane. Only close the session returned by this run.
 
-The PNGs are WebKit renderings of Rex's terminal HTML. The renderer uses OpenMono Nerd with a Menlo fallback. Attachment checks replay the actual Kitty PNG packets and placements that Rex omits from HTML. They simulate a terminal path drop and mouse motion. They cannot verify Finder delivery, the system clipboard, physical pointer handling or the native Rex compositor. Report those separately when directly tested.
+The PNGs are WebKit renderings of Rex's terminal HTML. The renderer uses OpenMono Nerd with a Menlo fallback. Attachment, avatar and comparison checks replay the actual Kitty PNG packets and placements that Rex omits from HTML. Input is simulated, including path drops, pointer events and Space press and release. These checks cannot verify Finder delivery, the system clipboard, physical pointer handling or the native Rex compositor. Report those separately when directly tested.

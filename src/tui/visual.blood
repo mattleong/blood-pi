@@ -1,0 +1,259 @@
+namespace pi.tui
+
+/// Visual positions count transcript rows, excluding the startup header.
+/// Snapshot only the selected rows, starting at the anchor. A streaming
+/// update must never silently substitute new text for the highlighted text.
+priv struct Visual {
+    anchor: u64,
+    head: u64,
+    follow: bool,
+    rows: Vec<str> = [],
+}
+
+pub enum VisualAction { Pass, Handled, Copy { text: str }, Quote { text: str } }
+
+pub fn Viewport.visual(v: Viewport) -> bool { v.selection.visual.is_some() }
+
+pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> {
+    let label = theme.paint("accent", "$BOLD${clip(" VISUAL ", size.columns)}\x1b[22m")
+    let room = size.columns - std.num.min(size.columns, 8)
+    if v.selection.selected.is_none() {
+        let text = if room >= 35 { "Text changed · v retry · Esc cancel" } else { "Text changed · v retry · Esc" }
+        return ["$label${theme.shortcuts(text, room)}"]
+    }
+    let actions = "y copy · Enter quote"
+    let movement = "j/k extend · Esc cancel"
+    if room >= width(actions) + width(movement) + 3 {
+        return ["$label${theme.shortcuts("j/k extend · $actions · Esc cancel", room)}"]
+    }
+    let rows: Vec<str> = ["$label${theme.shortcuts(actions, room)}"]
+    if size.rows >= 8 && room >= width(movement) {
+        rows.push("        ${theme.shortcuts(movement, room)}")
+    }
+    rows
+}
+
+priv fn Visual.range(s: Visual, v: Viewport) -> Range {
+    let top = v.header.len() + std.num.min(s.anchor, s.head)
+    let bottom = v.header.len() + std.num.max(s.anchor, s.head)
+    Range { start: .{ row: top, column: 0 }, end: .{ row: bottom, column: v.columns } }
+}
+
+priv fn Visual.index(s: Visual, distance: u64) -> u64 {
+    if s.head < s.anchor { s.anchor - distance } else { s.anchor + distance }
+}
+
+/// Ordinary repaints only compare existing strings. A theme change can
+/// repaint the same words with different escape sequences.
+priv fn visual_matches(s: Visual, chat: Chat) -> bool {
+    if std.num.max(s.anchor, s.head) >= chat.rows.len() { return false }
+    for i in 0..s.rows.len() {
+        let row = chat.rows[s.index(i)]
+        if row != s.rows[i] && plain(row).trim_end() != plain(s.rows[i]).trim_end() { return false }
+    }
+    true
+}
+
+priv fn Viewport.show_row(mut v: Viewport, index: u64) {
+    if v.height == 0 { return }
+    let row = v.header.len() + index
+    if row < v.top { v.top = row }
+    else if row >= v.top + v.height { v.top = row + 1 - v.height }
+    v.follow = false
+}
+
+/// Header and status changes can move a selection without changing its
+/// contents. Rebase the range, but never confirm different rendered text.
+pub fn Viewport.sync_visual(mut v: Viewport, chat: Chat) {
+    if v.selection.selected.is_none() { return }
+    let s = v.selection.visual ?? return
+    if !visual_matches(s, chat) {
+        v.selection.selected = .None
+        return
+    }
+    v.selection.selected = .Some(s.range(v))
+    v.show_row(s.head)
+}
+
+priv fn Viewport.select_rows(mut v: Viewport, chat: Chat, move s: Visual, head: u64) {
+    if (s.head < s.anchor) != (head < s.anchor) { s.rows.truncate(1) }
+    s.head = head
+    let range = s.range(v)
+    let count = range.end.row - range.start.row + 1
+    s.rows.truncate(count)
+    for i in s.rows.len()..count {
+        let row = s.index(i)
+        s.rows.push(chat.rows[row].clone())
+    }
+    v.show_row(s.head)
+    v.selection = Selection { selected: .Some(range), visual: .Some(move s) }
+}
+
+/// Start from a focused tool, the latest visible line while following the
+/// stream, or the first visible line after scrolling back.
+priv fn Viewport.begin_visual(mut v: Viewport, mut b: Browse, chat: Chat) {
+    let first = v.top - std.num.min(v.header.len(), v.top)
+    let bottom = v.top + v.height
+    let last = std.num.min(chat.rows.len(), bottom - std.num.min(bottom, v.header.len()))
+    if v.height == 0 || first >= chat.rows.len() { return }
+    let focus: Option<u64> = if b.tool is .Some(i) { chat.tool_row(i) } else { .None }
+    let selected = if focus is .Some(row) && row >= first && row < last { row } else {
+        // At gg the startup header can occupy the whole viewport. Reveal
+        // the nearest transcript row if no text is visible on this page.
+        let count = if v.follow { last } else { chat.rows.len() - first }
+        for i in 0..count {
+            let row = if v.follow { last - 1 - i } else { first + i }
+            if !plain(chat.rows[row]).trim().is_empty() { break row }
+        } else { return }
+    }
+    b = Browse { active: true }
+    v.select_rows(chat, Visual { anchor: selected, head: selected, follow: v.follow }, selected)
+}
+
+pub fn Viewport.visual_key(mut v: Viewport, mut b: Browse, chat: Chat, input: Input, keys: Bindings) -> VisualAction {
+    if !b.active || v.searching() { return .Pass }
+    let key = input.name()
+    if !v.visual() {
+        if key != "v" || keys.matches("app.navigation", key) { return .Pass }
+        v.begin_visual(mut b, chat)
+        return .Handled
+    }
+    let prefix = std.mem.take(mut b.prefix)
+    if key is "escape" | "q" || keys.matches("app.navigation", key) {
+        v.clear_selection()
+        return .Handled
+    }
+    v.sync_visual(chat)
+    if v.selection.selected.is_none() {
+        if key == "v" { v.clear_selection(); v.begin_visual(mut b, chat) }
+        return .Handled
+    }
+    if key == "v" { v.clear_selection(); return .Handled }
+    if key is "y" | "enter" || keys.matches("tui.input.copy", key) {
+        let text = v.selection(chat) ?? return .Handled
+        if text.trim().is_empty() { return .Handled }
+        if key != "enter" { return .Copy(text) }
+        v.clear_selection()
+        b = Browse {}
+        return .Quote(text)
+    }
+    let s = std.mem.take(mut v.selection.visual) ?? return .Handled
+    let half = std.num.max(1, v.height / 2)
+    let page = std.num.max(1, v.height)
+    let end = chat.rows.len() - 1
+    let head = match key {
+        "k" | "up" => s.head - std.num.min(1, s.head),
+        "j" | "down" => std.num.min(end, s.head + 1),
+        "ctrl+u" => s.head - std.num.min(half, s.head),
+        "ctrl+d" => std.num.min(end, s.head + half),
+        "ctrl+b" | "pageup" => s.head - std.num.min(page, s.head),
+        "ctrl+f" | "pagedown" => std.num.min(end, s.head + page),
+        "g" if !prefix => { b.prefix = true; s.head },
+        "gg" | "g" | "home" => 0,
+        "G" | "end" => end,
+        _ => { v.selection.visual = .Some(move s); return .Handled },
+    }
+    v.select_rows(chat, move s, head)
+    .Handled
+}
+
+/// The mouse menu and keyboard use the same single, undoable insertion.
+pub fn Editor.quote(mut e: Editor, text: str) {
+    let gap = if e.at == 0 || e.text.byte(e.at - 1) == '\n' { "" } else { "\n" }
+    e.insert("$gap> ${text.replace("\n", "\n> ")}\n")
+}
+
+test "visual mode selects whole rendered rows and rebases a stable selection as the stream grows" {
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let keys = Bindings.load()
+    let chat = Chat.new()
+    chat.rows = ["", " \x1b[31mfirst\x1b[0m", "   indent", " \x1b]8;;https://example.org\x1b\\猫👩‍💻\x1b]8;;\x1b\\", ""]
+    let v = Viewport.new()
+    let b = Browse { active: true }
+    let area = Size { columns: 38, rows: 9 }
+    let _ = v.render(mut chat, ["Title"], theme, area, "never")
+    assert v.visual_key(mut b, chat, .Text("v"), keys) is .Handled
+    assert v.visual_key(mut b, chat, .Key("up"), keys) is .Handled
+    assert v.visual_key(mut b, chat, .Text("k"), keys) is .Handled
+    chat.rows.push(" arriving")
+    let rows = v.render(mut chat, ["Title", "Notice"], theme, area, "never")
+    let selected = theme.bg.get("selectedBg") ?? fail pi.problem("missing selection color")
+    assert !rows[1].contains(selected) && rows[3].contains(selected) && rows[5].contains(selected)
+    assert !rows[5].contains(REVERSE) && rows[5].contains("\x1b]8;;https://example.org")
+    assert plain(rows[5]).trim() == "猫👩‍💻"
+    assert v.selection(chat) == .Some("first\n  indent\n猫👩‍💻")
+    assert v.visual_key(mut b, chat, .Key("down"), keys) is .Handled
+    assert v.selection(chat) == .Some("  indent\n猫👩‍💻")
+    chat.rows[3] = " changed"
+    assert v.selection(chat).is_none()
+    assert v.visual_key(mut b, chat, .Key("enter"), keys) is .Handled
+    assert v.visual() && v.selection.selected.is_none()
+    assert v.visual_key(mut b, chat, .Key("escape"), keys) is .Handled
+    assert b.active && !v.visual()
+}
+
+test "visual mode extends offscreen in both directions and never selects the startup header" {
+    let theme = Theme.load("dark", .TrueColor, false)?
+    let keys = Bindings.load()
+    let chat = Chat.new()
+    for i in 0..20 { chat.rows.push(" row $i") }
+    let v = Viewport.new()
+    let b = Browse { active: true }
+    let area = Size { columns: 38, rows: 4 }
+    let _ = v.render(mut chat, ["Title"], theme, area, "never")
+    for key in ["v", "ctrl+u", "pageup", "k"] {
+        assert v.visual_key(mut b, chat, .Key(key.clone()), keys) is .Handled
+    }
+    assert v.top == 13
+    assert v.selection(chat) == .Some("row 12\nrow 13\nrow 14\nrow 15\nrow 16\nrow 17\nrow 18\nrow 19")
+    for key in ["g", "g", "escape", "v", "j", "j", "j", "j"] {
+        assert v.visual_key(mut b, chat, .Key(key.clone()), keys) is .Handled
+    }
+    assert v.top == 2
+    assert v.selection(chat) == .Some("row 0\nrow 1\nrow 2\nrow 3\nrow 4")
+    assert v.visual_key(mut b, chat, .Key("G"), keys) is .Handled
+    let text = v.selection(chat) ?? fail pi.problem("no rows selected")
+    assert text.starts_with("row 0\n") && text.ends_with("\nrow 19") && !text.contains("Title")
+    assert v.visual_key(mut b, chat, .Key("enter"), keys) is .Quote(_)
+    assert !v.visual() && !b.active
+}
+
+test "visual mode quote at the caret is one undoable insertion" {
+    provide { SystemDictionary } {
+        let editor = Editor.new()
+        let keys = Bindings.load()
+        editor.insert("begin猫")
+        assert editor.handle(.Key("left"), keys, 40)
+        editor.quote("one\n\ntwo")
+        assert editor.value() == "begin\n> one\n> \n> two\n猫"
+        assert editor.handle(.Key("ctrl+-"), keys, 40)
+        assert editor.value() == "begin猫" && editor.at == 5
+    }
+}
+
+test "visual mode crosses the anchor and shows the first message below a tall header" {
+    let theme = Theme.load("light", .Indexed, false)?
+    let keys = Bindings.load()
+    let chat = Chat.new()
+    chat.rows = [" zero", " one", " two", " three", " four"]
+    let v = Viewport.new()
+    let b = Browse { active: true }
+    let _ = v.render(mut chat, ["A", "B", "C", "D"], theme, .{ columns: 38, rows: 3 }, "never")
+    v.scroll(true, v.top)
+    assert v.visual_key(mut b, chat, .Text("v"), keys) is .Handled
+    assert v.top == 2 && v.selection(chat) == .Some("zero")
+    v.clear_selection()
+    v.scroll(false, 4)
+    assert v.top == 6
+    for key in ["v", "j", "pageup"] {
+        assert v.visual_key(mut b, chat, .Key(key.clone()), keys) is .Handled
+    }
+    assert v.selection(chat) == .Some("zero\none\ntwo")
+    for columns in 1..110 {
+        let hints = v.visual_hints(theme, .{ columns, rows: 24 })
+        for row in hints { assert width(plain(row)) <= columns }
+    }
+    chat.rows.clear()
+    assert v.visual_key(mut b, chat, .Key("y"), keys) is .Handled
+    assert v.selection(chat).is_none()
+}

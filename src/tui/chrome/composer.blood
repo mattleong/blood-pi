@@ -23,12 +23,14 @@ pub struct Composer {
 pub struct InputArea {
     pub cells: u64,
     pub left: u64,
+    pub avatar_x: Option<u64> = .None,
+    priv profile: str = "",
     priv name: str,
 }
 
 /// Leave one cell for a caret at an exact wrap boundary. The same left
 /// edge is used by the renderer, mouse positioning and vertical editing.
-pub fn Composer.area(c: Composer, padding: u64, agent: str = "") -> InputArea {
+pub fn Composer.area(c: Composer, padding: u64, agent: str = "", profile: str = "") -> InputArea {
     let width = c.width - c.side
     if c.standalone {
         let pad = std.num.min(3, std.num.min(padding, width / 4))
@@ -39,9 +41,11 @@ pub fn Composer.area(c: Composer, padding: u64, agent: str = "") -> InputArea {
     let pad = std.num.min(margin + std.num.min(padding, 3), width / 5)
     let name = if agent.is_empty() || width < 10 { "" } else { "${pi.tui.clip(pi.tui.line(agent), width / 3)} " }
     let arrow = if width >= 4 { 2u64 } else { 0u64 }
+    let avatar_x: Option<u64> = if !name.is_empty() && width >= 20 { .Some(pad) } else { .None }
     let left = pad + pi.tui.width(name) + arrow
+    if avatar_x.is_some() { left += 3 }
     let cells = std.num.max(1, room_after(width, left + std.num.max(1, pad)))
-    InputArea { cells, left, name }
+    InputArea { cells, left, name, avatar_x, profile: profile.clone() }
 }
 
 pub struct Prompt {
@@ -55,14 +59,31 @@ priv fn Prompt.add(mut result: Prompt, c: Composer) {
     result.rows.push(c.content.rows[result.positions.len() - 1].clone())
 }
 
-priv fn edge_row(theme: pi.tui.Theme, width: u64, text: str, focus: pi.tui.EditorFocus) -> str {
-    let rail = theme.paint(focus.rail(), "│")
-    let fill = std.text.repeat(" ", room_after(width - 2, pi.tui.width(pi.tui.plain(text))))
-    "$rail$text$fill$rail"
+priv fn Prompt.edge(mut prompt: Prompt, c: Composer, theme: pi.tui.Theme, text: str, sweep: Sweep, glyph: str = "│") {
+    let role = c.focus.rail()
+    let fill = std.text.repeat(" ", room_after(c.width - 2, pi.tui.width(pi.tui.plain(text))))
+    if sweep.perimeter == 0 {
+        let rail = theme.paint(role, "│")
+        prompt.rows.push("$rail$text$fill$rail")
+    } else {
+        let dy = prompt.rows.len() * sweep.pitch
+        let left = pulse_side(sweep, theme, role, sweep.perimeter - dy, glyph)
+        let right = pulse_side(sweep, theme, role, sweep.top + dy, glyph)
+        prompt.rows.push("$left$text$fill$right")
+    }
+}
+
+priv fn Prompt.marker(mut prompt: Prompt, c: Composer, theme: pi.tui.Theme, hidden: u64, top: bool, sweep: Sweep) {
+    let line = pi.tui.prompt_border(c.width, hidden, top)
+    if sweep.perimeter != 0 && line.starts_with("─") && line.ends_with("─") {
+        let edge = "─".len()
+        let middle = theme.paint(c.focus.rail(), line[edge..line.len() - edge].clone())
+        prompt.edge(c, theme, middle, sweep, "─")
+    } else { prompt.rows.push(theme.paint(c.focus.rail(), line)) }
 }
 
 pub fn Composer.draw(c: Composer, theme: pi.tui.Theme, area: InputArea, window: pi.tui.EditorWindow,
-                     height: u64, shell: bool = false) -> Prompt {
+                     height: u64, shell: bool = false, pulse: Pulse = Pulse {}) -> Prompt {
     let result = Prompt {}
     let n = window.frame.rows.len()
     let round = c.shape == .Rounded
@@ -71,12 +92,16 @@ pub fn Composer.draw(c: Composer, theme: pi.tui.Theme, area: InputArea, window: 
     let role = if shell { "bashMode" } else if area.name.is_empty() { "accent" } else { "uiValue" }
     let leader = if !c.standalone && c.width >= 4 { "${area.name}› " } else { "" }
     let left = area.left - (if round { 1 } else { 0 })
-    let prefix = "${std.text.repeat(" ", left - pi.tui.width(leader))}${theme.paint(role, leader)}"
+    let prefix = std.text.repeat(" ", left - pi.tui.width(leader) - if area.avatar_x.is_some() { 3 } else { 0 })
+    if area.avatar_x.is_some() { prefix.push("${pi.tui.avatar(theme, area.profile)} ") }
+    prefix.push(theme.paint(role, leader))
+    let sides = n + (if padding { 2 } else { 0 }) + (if window.above > 0 { 1 } else { 0 }) + (if window.below > 0 { 1 } else { 0 })
+    let sweep = pulse_sweep(pulse, c.content.rails, sides)
     if round { result.add(c) }
     if window.above > 0 || c.shape == .Bare {
-        result.rows.push(theme.paint(c.focus.rail(), pi.tui.prompt_border(c.width, window.above, true)))
+        result.marker(c, theme, window.above, true, sweep)
     }
-    if padding { result.rows.push(edge_row(theme, c.width, "", c.focus)) }
+    if padding { result.edge(c, theme, "", sweep) }
     let before = if side && n == 1 { 1u64 } else { 0u64 }
     result.top = result.rows.len() + before
     let count = if side { std.num.max(3, n) } else { n }
@@ -89,13 +114,19 @@ pub fn Composer.draw(c: Composer, theme: pi.tui.Theme, area: InputArea, window: 
             let gap = std.text.repeat(" ", room_after(c.width - c.side, pi.tui.width(pi.tui.plain(row))))
             row.push("$gap${c.content.rows[i]}")
         }
-        result.rows.push(if round { edge_row(theme, c.width, row, c.focus) } else { move row })
+        if round { result.edge(c, theme, row, sweep) }
+        else { result.rows.push(move row) }
     }
-    if padding { result.rows.push(edge_row(theme, c.width, "", c.focus)) }
+    if padding { result.edge(c, theme, "", sweep) }
     if window.below > 0 || c.shape == .Bare || side {
-        result.rows.push(theme.paint(c.focus.rail(), pi.tui.prompt_border(c.width, window.below, false)))
+        result.marker(c, theme, window.below, false, sweep)
     } else if c.shape is .Columns | .Single && !c.compact && height >= n + 3 { result.rows.push("") }
     while result.positions.len() < c.content.rows.len() { result.add(c) }
+    if sweep.perimeter != 0 {
+        for i in 0..2 {
+            result.rows[result.positions[i]] = rail_row(c.content.rails[i], theme, c.focus.rail(), i == 0, sweep)
+        }
+    }
     result
 }
 
@@ -115,6 +146,27 @@ test "standalone editor positions its footer after the draft and both borders" {
         assert prompt.positions[0] == field.frame.rows.len() + 2
         for i in 0..prompt.positions.len() {
             assert prompt.rows[prompt.positions[i]] == c.content.rows[i]
+        }
+    }
+}
+
+test "recipient avatar reserves its exact cells while the main prompt stays unchanged" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    for width in [12u64, 20, 34, 57, 120] {
+        let c = Composer { width }
+        let editor = pi.tui.Editor.new()
+        editor.reset("X")
+        for name in ["", "Scout 助手"] {
+            let area = c.area(0, name, "worker")
+            let prompt = c.draw(theme, area, editor.prompt(area.cells, 12), 12)
+            let label = pi.tui.plain(prompt.rows[prompt.top])
+            let start = label.find("X") ?? fail pi.problem("missing input")
+            assert pi.tui.width(label[..start]) == area.left && pi.tui.width(label) <= width
+            assert area.avatar_x.is_some() == (!name.is_empty() && width >= 20)
+            if area.avatar_x is .Some(x) {
+                assert pi.tui.width(label[..label.find("⣞⣳") ?? fail pi.problem("missing avatar")]) == x
+            }
+            if name.is_empty() { assert label.trim() == "› X" }
         }
     }
 }
