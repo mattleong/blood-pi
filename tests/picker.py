@@ -307,6 +307,51 @@ class Selector(Harness):
             tty.send("\x1b[27u")
         self.assertFalse(path.exists())
 
+    def test_empty_workspace_centers_delete_and_rebuilds_its_click_bounds_on_resize(self):
+        self.settings({"quietStartup": True})
+        path = self.add("Review retry logic", 1)
+        original = path.read_bytes()
+        trash = self.dir / "trash"
+        trash.write_text('#!/bin/sh\ntouch "$HOME/tried-trash"\nexit 1\n')
+        trash.chmod(0o700)
+        self.env["PATH"] = str(self.dir) + os.pathsep + "/bin:/usr/bin"
+        (self.agent / "keybindings.json").write_text(json.dumps({"tui.select.confirm": "ctrl+y"}))
+        with self.terminal(*self.scope, columns=104, rows=28, ready="Ctrl+R actions") as tty:
+            tty.send("/resume\r")
+            tty.wait("› Review retry logic")
+            tty.send("retry\x04")
+            for i, (columns, rows) in enumerate(((104, 28), (38, 24), (104, 28))):
+                if i:
+                    tty.resize(columns, rows)
+                tty.wait_frame("Ctrl+Y keep session")
+                self.assertIn("Review retry logic · project", tty.painted_rows())
+                self.assertIn("› Cancel", tty.painted_rows())
+                x, target = interaction.label_cell(tty, "Move to Trash", history=True)
+                move, cue = interaction.label_cell(tty, "↑↓ j/k move", history=True)
+                self.assertEqual(move, x)
+                self.assertEqual(cue + 1, interaction.row_of(tty, "› Cancel", history=True))
+                if columns == 104:
+                    left, top = interaction.label_cell(tty, "╭──◆ Delete session?", history=True)
+                    right, bottom = interaction.label_cell(tty, "╯", history=True)
+                    self.assertGreater(left, 12)
+                    self.assertEqual(left - 1, columns - right)
+                    self.assertLessEqual(abs((top - 1) - (rows - 1 - bottom)), 1)
+                    self.assertEqual(interaction.label_cell(tty, "Ctrl+Y keep session", history=True)[0], x)
+                tty.send(interaction.click(x, target) * 2)
+                tty.wait_frame("Ctrl+Y move to Trash")
+                self.assertIn("› Move to Trash", tty.painted_rows())
+                tty.send("k")
+                tty.wait_frame("Ctrl+Y keep session")
+            # Outside the centered frame two clicks cannot change the
+            # default. Confirming Cancel returns to the original filter.
+            tty.send(interaction.click(2, target) * 2 + "\x19")
+            tty.wait_frame("› Review retry logic")
+            self.assertIn("/ retry", tty.painted_rows())
+            tty.send("\x1b[27u")
+            tty.wait_editor()
+        self.assertFalse((self.home / "tried-trash").exists())
+        self.assertEqual(path.read_bytes(), original)
+
     def test_trash_names_target_and_needs_confirmation_even_after_pointer_selection(self):
         path = self.add("Review retry logic", 1)
         original = path.read_bytes()

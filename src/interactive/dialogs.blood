@@ -48,13 +48,14 @@ priv fn clear_filter_hint(menu: tui.Menu, keys: tui.Bindings) -> str {
 
 /// Only declared navigation bindings can become pointer targets. A choice's
 /// verb, a custom hint or a copied string that looks like one is inert.
-priv fn control_bar(keys: tui.Bindings, actions: Vec<(str, str)>, guide: bool = false) -> tui.MenuBar {
+priv fn control_bar(keys: tui.Bindings, actions: Vec<(str, str)>, guide: bool = false, save_key: str = "") -> tui.MenuBar {
     let bar = tui.MenuBar.new()
     for (action, verb) in actions {
         let label = match action {
             "" => verb.clone(),
             "?" => "? $verb",
             "i" => "i $verb",
+            "app.models.save" if !save_key.is_empty() => "$save_key $verb",
             _ => keys.hint(action, verb),
         }
         if label.is_empty() { continue }
@@ -96,16 +97,19 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
         menu.instructions.push(("tui.select.cancel", "back"))
     }
     let bar = menu.instructions.clone()
+    let save_choice = menu.shortcuts.any({ pair => pair.1 == .SaveChoice })
+    let role = save_choice || !menu.save_row.is_empty()
+    let save_key = if role { menu.profile_save_hint(keys) } else { "" }
+    if role && save_key.is_empty() { bar.retain { pair => pair.0 != "app.models.save" } }
     // The Save row and the keyboard shortcut are the same action. Pair
     // them there when possible. Keep the full hint in filtered views
     // without that row, in the guide and on very narrow terminals.
     if !menu.save_row.is_empty() &&
         menu.choices.find_index({ choice => choice.key == menu.save_row }) is .Some(i) {
-        let key = keys.hint("app.models.save")
         let available = menu.list_width(columns - std.num.min(columns, 2))
-        let inline = !menu.more && menu.visible.contains(i) && !key.is_empty() &&
-            tui.width(menu.choices[i].title) + tui.width(key) + 3 <= available
-        menu.choices[i].detail = if inline { key } else { "" }
+        let inline = !menu.more && menu.visible.contains(i) && !save_key.is_empty() &&
+            tui.width(menu.choices[i].title) + tui.width(save_key) + 3 <= available
+        menu.choices[i].detail = if inline { save_key.clone() } else { "" }
         if inline { bar.retain { item => item.0 != "app.models.save" } }
     }
     if menu.current() is .Some(choice) && !choice.verb.is_empty() &&
@@ -120,6 +124,15 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
     }
     let browse = menu.browsing()
     let empty = menu.visible.is_empty()
+    // A direct save accepts the highlighted choice. A filter with no
+    // matches has nothing to accept, even if the role already has edits.
+    if save_choice {
+        if empty { bar.retain { pair => pair.0 != "app.models.save" } }
+        else if menu.current() is .Some(item) && !item.save_verb.is_empty() &&
+            bar.find_index({ pair => pair.0 == "app.models.save" }) is .Some(i) {
+            bar[i] = ("app.models.save", item.save_verb.clone())
+        }
+    }
     if browse {
         menu.edit_key = if menu.search_available(keys, "i") { "i" } else { keys.hint("app.navigation") }
         menu.search_key = if menu.search_available(keys, "/") { "/" } else { menu.edit_key.clone() }
@@ -141,7 +154,7 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
             else if menu.change_key(keys, "left") && menu.change_key(keys, "right") { "←/→" } else { "" }
         if !step.is_empty() {
             if menu.more { let _ = bar.insert(1, ("", "$step change")) ?? () }
-            else if row.draft_step && row.key == "model" { menu.step_hint = "$step change" }
+            else if !row.step_title.is_empty() && row.key == "model" { menu.step_hint = "$step cycle" }
         }
     }
     if (menu.palette || menu.key_guide) && menu.query.text.is_empty() && menu.groups == .Headings {
@@ -168,7 +181,7 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
         menu.primary_hint = control_bar(keys, primary, true)
         let pinned = menu.picker_controls() || menu.palette
         if pinned { bar.retain { item => item.0 != "tui.select.confirm" } }
-        let groups: Vec<tui.MenuBar> = [control_bar(keys, bar, true)]
+        let groups: Vec<tui.MenuBar> = [control_bar(keys, bar, true, save_key)]
         let exit: Vec<(str, str)> = []
         if browse {
             if !empty { groups.push(control_bar(keys, [("", "gg/G first/last"), ("", "Ctrl+U/D half page")])) }
@@ -235,7 +248,7 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
     }
     bar.push(help)
     if empty { bar.retain { item => item.0 != "tui.select.confirm" } }
-    let controls = control_bar(keys, bar)
+    let controls = control_bar(keys, bar, false, save_key)
     menu.hint = controls.text()
     if menu.picker_controls() {
         // A visible save or scope shortcut belongs above the action line
@@ -246,8 +259,16 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
             if pair.0 is "tui.select.confirm" | "tui.select.cancel" | "?" | "app.menu.help" { action.push(pair.clone()) }
             else { extra.push(pair.clone()) }
         }
-        if !extra.is_empty() { menu.controls.push(control_bar(keys, extra)) }
-        menu.controls.push(control_bar(keys, action))
+        let last = control_bar(keys, action)
+        if !extra.is_empty() {
+            let first = control_bar(keys, extra, false, save_key)
+            if save_choice && !first.text().is_empty() {
+                first.emphasize_first = .Some(true)
+                last.emphasize_first = .Some(false)
+            }
+            menu.controls.push(move first)
+        }
+        menu.controls.push(move last)
     } else { menu.controls.push(move controls) }
     // Resolve the full footer first. The renderer may move one contextual
     // shortcut to a title or section rule if both labels fit in full.
@@ -269,7 +290,7 @@ pub fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
         let candidate = if scope.is_some() { scope } else { save }
         if candidate is .Some(i) {
             let (binding, verb) = bar[i].clone()
-            let label = keys.hint(binding, verb)
+            let label = if binding == "app.models.save" && role { "$save_key $verb" } else { keys.hint(binding, verb) }
             if !label.is_empty() {
                 let tap: tui.MenuTap = if binding == "tui.input.tab" { .Scope } else { .None }
                 bar.retain { item => item.0 != binding }

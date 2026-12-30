@@ -215,17 +215,19 @@ def agents(t):
     t.send("\x03")
     t.wait("guard.", absent=True)
     t.key("tab")
+    t.wait("Enter open")
     if t.cols < 60:
         t.snap("sidebar", "← Back to chat", pictures=None)
     else:
+        t.key("tab")
         t.wait("Race review", absent=True)
         t.snap("collapsed", "Checking the refresh", pictures=None)
         t.key("tab")
     if t.cols in (38, 104):
-        t.snap("roster", "Enter open", pictures=None)
+        t.snap("roster", "Enter open Token audit", pictures=None)
         t.send("j")
-        t.wait("Race review")
-        t.snap("candidate", "Enter open", pictures=None)
+        t.wait("Enter open Race review")
+        t.snap("candidate", "To Token audit", pictures=None)
         t.key("enter")
         t.snap("recipient", "Check for races.", pictures=None)
 
@@ -526,10 +528,10 @@ def run_scenario(t, h):
         t.wait("Enter open")
         time.sleep(1.6)
         t.snap("live", "Enter open", pictures=None)
-        t.send("?")
-        t.snap("events", "? less" if t.cols < 52 else "? tasks", pictures=None)
-        t.send("?")
-        t.wait("? times")
+        t.send("t")
+        t.snap("events", "t tasks", pictures=None)
+        t.send("t")
+        t.wait("t times")
         t.send("j")
         # The narrow switcher keeps room for the open and back keys.
         # Verify the actual cursor beside the second agent in that layout.

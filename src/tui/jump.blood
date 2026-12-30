@@ -16,7 +16,7 @@ priv fn jump_label(i: u64, total: u64) -> str {
 
 @derive(Eq)
 priv enum Destination {
-    Tool { item: u64, title: str },
+    Tool { item: u64, end: u64, first: u64, last: u64, expanded: bool },
     Reference { value: str },
     Agent { owner: str, id: str, assignment: u64 },
 }
@@ -32,11 +32,15 @@ priv struct Tag {
     y: u64,
     label: str = "",
     hit: Option<JumpHit> = .None,
+    /// The visible caption can be shorter than its OSC destination.
+    caption: Option<JumpHit> = .None,
 }
 
 pub struct JumpTargets {
     priv visible: Vec<Tag> = [],
     priv window: Option<ChatWindow> = .None,
+    /// The agent header and its controls can sit above the transcript.
+    priv top: u64 = 0,
 }
 
 @derive(Copy)
@@ -44,12 +48,12 @@ priv struct ChatWindow { revision: u64, start: u64, end: u64 }
 
 pub fn JumpTargets.is_empty(map: JumpTargets) -> bool { map.visible.is_empty() }
 
-priv fn JumpTargets.add(mut map: JumpTargets, x: u64, y: u64, move target: Destination) {
+priv fn JumpTargets.add(mut map: JumpTargets, x: u64, y: u64, move target: Destination, caption: Option<JumpHit> = .None) {
     if map.visible.len() >= JUMP_KEYS.len() * JUMP_KEYS.len() { return }
     for t in map.visible {
         if t.target == target || t.y == y && t.x < x + 2 && x < t.x + 2 { return }
     }
-    map.visible.push(Tag { target, x, y })
+    map.visible.push(Tag { target, x, y, caption })
 }
 
 pub fn JumpTargets.agent(mut map: JumpTargets, row: u64, owner: str, id: str, assignment: u64) {
@@ -97,14 +101,28 @@ pub fn JumpTargets.references(mut map: JumpTargets, row: str, left: u64, y: u64,
         let value = jump_reference(word, if links { link_at(row, x) } else { "" }, format)
         if !value.is_empty() && value.len() <= 4096 && line(value) == value && pi.plugins.redact(value) == value {
             let pad: u64 = if at > 0 && text.byte(at - 1) == ' ' && x > 0 { 1 } else { 0 }
-            map.add(left + x - pad, y, .Reference(move value))
+            let stop = std.num.min(columns, x + width(word))
+            map.add(left + x - pad, y, .Reference(move value), .Some(.{ x: left + x, end: left + stop, y }))
         }
         at = end
     }
 }
 
+/// A tool group's caption changes with the terminal width, timing and
+/// clipping. Pin the span and its cards, including the disclosure state.
+/// A replacement reusing a slot or a changed group must lose the old key.
+priv fn Chat.jump_tool(chat: Chat, item: u64) -> Option<Destination> {
+    if item >= chat.items.len() || chat.needs_layout() { return .None }
+    let (start, end) = chat.tool_span(item)
+    if start != item { return .None }
+    let first = chat.items[start].card ?? return .None
+    let last = chat.items[end - 1].card ?? return .None
+    let expanded = chat.items[start].toggle ?? chat.expanded
+    .Some(.Tool { item, end, first: first.born, last: last.born, expanded })
+}
+
 pub fn JumpTargets.chat(v: Viewport, chat: Chat, left: u64 = 0, top: u64 = 0) -> JumpTargets {
-    let map = JumpTargets {}
+    let map = JumpTargets { top }
     if v.columns < 2 { return map }
     if v.search.is_none() && v.top + v.height > v.header.len() && !chat.needs_layout() {
         map.window = .Some(ChatWindow { revision: chat.revision, start: v.top - std.num.min(v.top, v.header.len()),
@@ -114,9 +132,9 @@ pub fn JumpTargets.chat(v: Viewport, chat: Chat, left: u64 = 0, top: u64 = 0) ->
         if !v.in_chat(y) { continue }
         let row = v.top + y - v.header.len()
         if row >= chat.rows.len() { break }
-        if chat.policy.is_some() && chat.owner_at(row) is .Some(i) && chat.tool_row(i) == .Some(row) {
-            let (start, _) = chat.tool_span(i)
-            if start == i { map.add(left, top + y, .Tool { item: start, title: plain(chat.rows[row]).trim() }) }
+        if chat.policy.is_some() && chat.owner_at(row) is .Some(i) && chat.tool_row(i) == .Some(row) &&
+            chat.jump_tool(i) is .Some(target) {
+            map.add(left, top + y, move target)
         }
         map.references(chat.rows[row], left, top + y, v.columns, chat.format)
     }
@@ -172,6 +190,17 @@ priv fn Jump.can_relabel(j: Jump) -> bool {
     !j.direct && !j.tags.is_empty()
 }
 
+/// Describe the actual target, never the apparent name of a hyperlink.
+/// The project path and its contents are still checked on activation.
+priv fn jump_caption(tag: Tag) -> str {
+    match tag.target {
+        .Tool { expanded, .. } => if expanded { "Collapse" } else { "Expand" },
+        .Agent { .. } => "Agent",
+        .Reference(value) => if value.starts_with("https://") || value.starts_with("http://") { "Link" }
+            else if project_source(file_part(value)) { "Read" } else { "Path" },
+    }
+}
+
 /// Explain targets with their actual labels. Reserve the other keys for
 /// the guide, so no action is listed on both rows of the same strip.
 priv fn jump_keys(j: Jump, compact: bool = false) -> str {
@@ -186,10 +215,12 @@ priv fn jump_keys(j: Jump, compact: bool = false) -> str {
         let kinds: Vec<str> = []
         for tag in j.tags {
             if !tag.label.starts_with(j.prefix) { continue }
-            let action = match tag.target {
-                .Tool { .. } => if compact { "tool" } else { "toggle tool" },
-                .Reference(_) => "inspect",
-                .Agent { .. } => "agent",
+            let kind = jump_caption(tag)
+            let action = if compact { std.text.lower(kind) } else {
+                match kind {
+                    "Expand" => "expand tool", "Collapse" => "collapse tool", "Read" => "read from disk",
+                    "Link" => "preview link", "Path" => "inspect path", _ => "open agent",
+                }
             }
             if kinds.contains(action) { continue }
             hints.push("${tag.label} $action")
@@ -322,11 +353,10 @@ priv fn Jump.path(j: Jump, theme: Theme, cells: u64) -> (str, str) {
         }
         // State the file destination once. Repeating it at every label
         // obscures the tool and the references a user needs to compare.
-        let files = !j.more && j.tags.any { tag =>
-            tag.target is .Reference(value) && project_source(file_part(value))
+        if !j.more && j.tags.any({ tag => jump_caption(tag) == "Read" }) {
+            route.note = if cells >= 88 { "Read files from disk" } else { "Read from disk" }
         }
-        if files { route.note = if cells >= 88 { "Files open from disk" } else { "Files on disk" } }
-        route.shorter = "Tap or type"
+        route.shorter = "Tap or type key"
         route.controls = "Type or tap label"
     }
     if !j.more { return reader_path(theme, cells, route) }
@@ -442,8 +472,8 @@ priv struct JumpMark {
     reference: bool = false,
 }
 
-/// Prefer the blank line beside a group. The arrow points at the first
-/// cell of its reference, leaving both the link and its word gaps intact.
+/// Look for spare cells beside a group. Leave both the link and its
+/// surrounding word gaps intact, even on rows with mixed content.
 priv fn jump_margin(frame: Frame, marks: Vec<Vec<JumpMark>>, x: u64, y: u64, n: u64, left: u64, right: u64) -> bool {
     if x < left || x + n > right || y >= frame.rows.len() { return false }
     if marks[y].any({ m => m.x < x + n + 1 && x < m.x + width(plain(m.text)) + 1 }) { return false }
@@ -462,7 +492,8 @@ priv fn jump_margin(frame: Frame, marks: Vec<Vec<JumpMark>>, x: u64, y: u64, n: 
 /// Slice the original row once per label, never a previously stamped row.
 /// Recursively replaying its ANSI and OSC state grows very quickly on a
 /// single line containing many links.
-priv fn paint_jumps(mut j: Jump, theme: Theme, mut frame: Frame, columns: u64, left: u64, room: u64) -> Vec<str> {
+priv fn paint_jumps(mut j: Jump, theme: Theme, mut frame: Frame, columns: u64,
+                    left: u64, top: u64, room: u64) -> Vec<str> {
     let marks: Vec<Vec<JumpMark>> = [[] for _ in 0..frame.rows.len()]
     let legend: Vec<str> = []
     for index in 0..j.tags.len() {
@@ -473,7 +504,22 @@ priv fn paint_jumps(mut j: Jump, theme: Theme, mut frame: Frame, columns: u64, l
         let badge = jump_badge(theme, label)
         if !(t.target is .Agent { .. }) {
             let x = if n == 2 && t.x > left { t.x - 1 } else { t.x }
-            if t.y > 0 && jump_margin(frame, marks, x, t.y - 1, n + 1, left, columns) {
+            // A labeled key sits over the target it acts on. Never let
+            // its verb overhang the next target on a crowded line.
+            let caption = "[$label] ${jump_caption(t)}"
+            let size = caption.len()
+            let clear = !j.tags.any({ other => other.y == t.y && other.x > t.x &&
+                other.x <= x + size && other.label.starts_with(j.prefix) })
+            if clear && t.y > top && jump_margin(frame, marks, x, t.y - 1, size, left, columns) {
+                marks[t.y - 1].push(.{ index, x, text: theme.shortcuts(caption, size, true) })
+                continue
+            }
+            if clear && t.y + 1 < room && jump_margin(frame, marks, x, t.y + 1, size + 2, left, columns) {
+                let text = "${theme.shortcuts(caption, size, true)}${theme.paint("accent", " ↑")}"
+                marks[t.y + 1].push(.{ index, x, text })
+                continue
+            }
+            if t.y > top && jump_margin(frame, marks, x, t.y - 1, n + 1, left, columns) {
                 marks[t.y - 1].push(.{ index, x, text: "$badge${theme.paint("accent", "↓")}" })
                 continue
             }
@@ -518,7 +564,15 @@ priv fn paint_jumps(mut j: Jump, theme: Theme, mut frame: Frame, columns: u64, l
             if mark.reference {
                 row.push(" ")
                 start = mark.x
-                shift += end - mark.x + 1
+                let advance = end - mark.x + 1
+                // Inserting a key moves visible words, including those
+                // whose own label is on an adjacent row.
+                for tag in mut j.tags {
+                    if tag.caption is .Some(c) && c.y == y && c.x >= x {
+                        tag.caption = .Some(.{ x: c.x + advance, end: c.end + advance, y })
+                    }
+                }
+                shift += advance
             } else { start = end }
         }
         row.push(styled_cells(original, start, if inline { columns - extra } else { columns }))
@@ -532,6 +586,7 @@ priv fn paint_jumps(mut j: Jump, theme: Theme, mut frame: Frame, columns: u64, l
 pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: Frame, size: Size,
                   room: u64, left: u64 = 0) {
     let window = map.window
+    let top = map.top
     // The source guide borrows transcript rows. Retain their identities
     // until the guide closes, then revalidate against the full viewport.
     if !j.more || !reading_file(j) {
@@ -558,7 +613,7 @@ pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: F
             j.detail = .Some(move detail)
         }
     }
-    let legend = if j.detail.is_none() { paint_jumps(mut j, theme, mut frame, size.columns, left, room) } else { [] }
+    let legend = if j.detail.is_none() { paint_jumps(mut j, theme, mut frame, size.columns, left, top, room) } else { [] }
     j.controls = ReaderBar { first: j.hint_row, left }
     if j.hint_row < frame.rows.len() && left < size.columns {
         let cells = size.columns - left
@@ -626,10 +681,11 @@ priv fn Jump.guide_key(j: Jump, event: Mouse) -> str {
 priv fn Jump.badge_key(j: Jump, event: Mouse) -> str {
     if j.detail.is_some() { return "" }
     for tag in j.tags {
-        if tag.hit is .Some(hit) && event.y == hit.y && event.x >= hit.x && event.x < hit.end &&
-                tag.label.starts_with(j.prefix) {
-            return tag.label[j.prefix.len()..].clone()
-        }
+        if !tag.label.starts_with(j.prefix) { continue }
+        let hit = tag.hit ?? continue
+        let label = event.y == hit.y && event.x >= hit.x && event.x < hit.end
+        let word = tag.caption is .Some(c) && event.y == c.y && event.x >= c.x && event.x < c.end
+        if label || word { return tag.label[j.prefix.len()..].clone() }
     }
     ""
 }
@@ -745,9 +801,9 @@ priv fn Browse.jump_input(mut b: Browse, mut v: Viewport, mut chat: Chat, input:
             b.finish_jump()
             return move action
         },
-        .Tool { item, title } => {
-            let row = chat.tool_row(item) ?? return .None
-            if title != plain(chat.rows[row]).trim() { return .None }
+        .Tool { item, .. } => {
+            let target = chat.jump_tool(item) ?? return .None
+            if target != b.labels.tags[index].target || chat.tool_row(item).is_none() { return .None }
             b.tool = .Some(item)
             b.toggle_tool(mut v, mut chat)
             b.finish_jump()
@@ -814,7 +870,7 @@ test "a direct source returns to its caller without an intermediate preview or l
 test "jump controls give the actual keys and keep their way back at every reading width" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     let j = Jump { active: true, tags: [
-        .{ x: 0, y: 0, label: "s", target: .Tool { item: 0, title: "Search" } },
+        .{ x: 0, y: 0, label: "s", target: .Tool { item: 0, end: 1, first: 0, last: 0, expanded: false } },
         .{ x: 0, y: 2, label: "f", target: .Reference("session.ts:4") },
     ] }
     for columns in 37u64..129 {
@@ -830,12 +886,12 @@ test "jump controls give the actual keys and keep their way back at every readin
             assert back.ends_with(if more { close } else { "Esc browse   ? more" })
             if columns >= 80 || !more && columns >= 40 { assert back.contains("Type or tap label") }
             if !more {
-                assert back.contains(if columns < 40 { "Tap or type" } else { "Type or tap label" })
-                assert line.contains(if columns >= 88 { "Files open from disk" } else { "Files on disk" })
+                assert back.contains(if columns < 40 { "Tap or type key" } else { "Type or tap label" })
+                assert line.contains(if columns >= 88 { "Read files from disk" } else { "Read from disk" })
             }
-            if more && columns >= 80 { assert text.contains("s toggle tool") && text.contains("f inspect") }
-            else if more { assert text.contains("s tool") && text.contains("f inspect") }
-            else { assert !text.contains("s tool") && !text.contains("f inspect") }
+            if more && columns >= 80 { assert text.contains("s expand tool") && text.contains("f read from disk") }
+            else if more { assert text.contains("s expand") && text.contains("f read") }
+            else { assert !text.contains("s expand") && !text.contains("f read") }
         }
     }
 }
@@ -848,11 +904,11 @@ test "files return to the caller and unavailable paths keep their destination pr
         b.labels.tags = [.{ x: 0, y: 0, target: .Reference("app.ts"), label: "s" }]
         let origin = reader_exit(!active)
         let (prompt, exits) = b.labels.path(theme, 38)
-        assert plain(prompt).contains("Files on disk") && plain(prompt).contains("i edit") == active
-        assert plain(exits).starts_with(" Tap or type ") && plain(exits).ends_with("$origin   ? more")
+        assert plain(prompt).contains("Read from disk") && plain(prompt).contains("i edit") == active
+        assert plain(exits).starts_with(" Tap or type key ") && plain(exits).ends_with("$origin   ? more")
         b.labels.more = true
         let (example, _) = b.labels.path(theme, 38)
-        assert plain(example).contains("s inspect")
+        assert plain(example).contains("s read")
         b.labels.more = false
         for reading in [false, true] {
             let exit = if reading { reader_exit(!active) } else { "Esc jump" }
@@ -1036,13 +1092,42 @@ test "a partial jump keeps Escape visible beside the next letter prompt" {
 test "jump guide taps only use labels that are still on the current page" {
     let j = Jump { active: true, more: true, tags: [
         .{ x: 0, y: 0, label: "ha", target: .Reference("https://example.org") },
-    ], controls: .{ first: 2, left: 7, rows: [" ha inspect"] } }
+    ], controls: .{ first: 2, left: 7, rows: [" ha preview link"] } }
     let tap = Mouse { button: .Left, x: 13, y: 2 }
     assert j.guide_key(tap) == "ha"
     j.prefix = "h"
     assert j.guide_key(tap) == "a"
     j.tags.clear()
     assert j.guide_key(tap).is_empty()
+}
+
+test "tool keys survive reflow but not replacement under the very same caption" {
+    if !pi.plugins.Plan.base().supports(.ToolPreviews) { return }
+    let chat = Chat.new()
+    let policy = pi.previews.Policy {}
+    policy.settings.tool_call_collapsed_style = "compact"
+    chat.policy = .Some(move policy)
+    let theme = Theme.load("dark", .None, false)?
+    for path in ["lib.ts", "session.ts", "retry.ts"] {
+        add_preview(mut chat, "read", "{\"path\":\"$path\"}", "old")?
+    }
+    chat.layout(theme, 38)
+    assert chat.tool_span(0) == (0u64, 3u64)
+    let narrow = chat.jump_tool(0) ?? fail pi.problem("missing group")
+    chat.layout(theme, 104)
+    assert chat.jump_tool(0) == .Some(narrow.clone())
+    let heading = flat(chat)
+    // Replace the final bubble, deliberately reusing its ID and path.
+    chat.invalidate(2)
+    chat.items.truncate(2)
+    add_preview(mut chat, "read", r#"{"path":"retry.ts"}"#, "new")?
+    chat.layout(theme, 104)
+    assert flat(chat) == heading
+    let changed = chat.jump_tool(0) ?? fail pi.problem("missing new group")
+    assert changed != narrow
+    chat.toggle_all()
+    chat.layout(theme, 104)
+    assert chat.jump_tool(0) != .Some(changed)
 }
 
 test "jump labels follow identity through scrolling without transferring keys to replacements" {
@@ -1119,7 +1204,7 @@ test "jump labels use blank rows and preserve the words, links and draft at both
     let paths = " See \x1b]8;;https://example.org/source\x1b\\session.ts:1\x1b]8;;\x1b\\ and retry.ts:1."
     for columns in [38u64, 104] {
         let map = JumpTargets {}
-        map.add(0, 1, .Tool { item: 0, title: tools.clone() })
+        map.add(0, 1, .Tool { item: 0, end: 2, first: 0, last: 0, expanded: false })
         map.references(tools, 0, 1, columns, MarkdownStyle {})
         map.references(paths, 0, 3, columns, MarkdownStyle {})
         let frame = Frame { rows: ["", tools.clone(), "", paths.clone(), "", "draft!"] }
@@ -1127,18 +1212,37 @@ test "jump labels use blank rows and preserve the words, links and draft at both
         j.paint(move map, theme, mut frame, .{ columns, rows: 6 }, 4)
         assert frame.rows[1] == tools && frame.rows[3] == paths && frame.rows[5] == "draft!"
         assert j.tags.len() == 5 && j.tags[3].target == .Reference("https://example.org/source")
-        for mark in ["a↓", "s↓", "d↓"] { assert plain(frame.rows[0]).contains(mark) }
-        for mark in ["f↓", "j↓"] { assert plain(frame.rows[2]).contains(mark) }
+        for mark in ["[a] Expand", "[s] Read", "[d] Read"] { assert plain(frame.rows[0]).contains(mark) }
+        for mark in ["[f] Link", "[j] Read"] { assert plain(frame.rows[2]).contains(mark) }
         let (label, _) = j.path(theme, columns)
-        assert plain(label).contains(if columns >= 80 { "Files open from disk" } else { "Files on disk" })
+        assert plain(label).contains(if columns >= 80 { "Read files from disk" } else { "Read from disk" })
         assert !plain(frame.rows[0]).contains("Current") && !plain(frame.rows[2]).contains("Current")
         assert j.badge_key(.{ button: .Left, x: j.tags[1].x + 1, y: 0 }) == "s"
         assert j.badge_key(.{ button: .Left, x: 0, y: 0 }) == "a"
         assert j.badge_key(.{ button: .Left, x: 1, y: 0 }) == "a"
-        assert j.badge_key(.{ button: .Left, x: 2, y: 0 }).is_empty()
+        assert j.badge_key(.{ button: .Left, x: 9, y: 0 }) == "a"
+        assert j.badge_key(.{ button: .Left, x: 10, y: 0 }).is_empty()
+        assert j.badge_key(.{ button: .Left, x: 14, y: 1 }) == "s"
+        assert j.badge_key(.{ button: .Left, x: 5, y: 3 }) == "f"
+        assert j.badge_key(.{ button: .Left, x: 17, y: 3 }).is_empty()
         assert j.badge_key(.{ button: .Left, x: 0, y: 1 }).is_empty()
         for row in frame.rows { assert width(plain(row)) <= columns }
     }
+}
+
+test "short agent panes never lend header or draft cells to adjacent jump labels" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let map = JumpTargets { top: 1 }
+    map.references("src/app.ts", 5, 1, 38, MarkdownStyle {})
+    let frame = Frame { rows: ["Owner", "list src/app.ts", "Draft", ""] }
+    let j = Jump { active: true, hint_row: 3 }
+    j.paint(move map, theme, mut frame, .{ columns: 43, rows: 4 }, 2, 5)
+    assert frame.rows[0] == "Owner" && frame.rows[2] == "Draft"
+    assert plain(frame.rows[1]).trim() == "list a src/app.ts"
+    assert j.badge_key(.{ button: .Left, x: 5, y: 0 }).is_empty()
+    assert j.badge_key(.{ button: .Left, x: 5, y: 1 }) == "a"
+    assert j.badge_key(.{ button: .Left, x: 16, y: 1 }) == "a"
+    assert j.badge_key(.{ button: .Left, x: 17, y: 1 }).is_empty()
 }
 
 test "jump labels use spare cells on dense rows and never replace a path or wide glyph" {
@@ -1156,6 +1260,9 @@ test "jump labels use spare cells on dense rows and never replace a path or wide
             assert j.badge_key(.{ button: .Left, x: 12, y: 0 }) == "s"
             assert j.badge_key(.{ button: .Left, x: 10, y: 0 }).is_empty()
             assert j.badge_key(.{ button: .Left, x: 13, y: 0 }).is_empty()
+            assert j.badge_key(.{ button: .Left, x: 14, y: 0 }) == "s"
+            assert j.badge_key(.{ button: .Left, x: 17, y: 0 }) == "s"
+            assert j.badge_key(.{ button: .Left, x: 18, y: 0 }).is_empty()
         } else {
             assert plain(frame.rows[0]) == input
             assert plain(frame.rows[1]).contains("a s")

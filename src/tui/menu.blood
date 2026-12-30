@@ -18,8 +18,10 @@ pub struct Choice {
     pub group: str = "",
     /// Verb for Enter when a form mixes actions and editable fields.
     pub verb: str = "",
-    /// A visible value can be stepped without committing a draft.
-    pub draft_step: bool = false,
+    /// A short label opts a draft field into reversible chevrons while browsing.
+    pub step_title: str = "",
+    /// When the selection needs a review or an ID before it can be saved.
+    pub save_verb: str = "",
     pub scope: str = "",
     /// Some decisions change the target itself as the cursor moves.
     pub scope_title: str = "",
@@ -35,7 +37,7 @@ pub fn Choice.item(key: str, title: str, detail: str = "") -> Choice {
 pub enum MenuOp {
     Projects, Paths, Sort, Names, Rename, Delete,
     Search, Copy, Label, Timestamps, Fold, Unfold, Default, NoTools, User, Labeled, All, Next, Previous,
-    EnableAll, Clear, Save, Provider, Earlier, Later, Actions, Sections,
+    EnableAll, Clear, Save, SaveChoice, Provider, Earlier, Later, Actions, Sections,
 }
 
 pub enum Decision {
@@ -60,6 +62,8 @@ pub enum MenuTap { None, More, Less, Back, Restore, Browse, Edit, Clear, Section
 pub struct MenuBar {
     priv labels: Vec<str> = [],
     priv taps: Vec<MenuTap> = [],
+    /// Two alternatives can share one primary key treatment over two rows.
+    pub emphasize_first: Option<bool> = .None,
     /// The return key and help stay at the trailing edge across selections.
     priv return_at: Option<u64> = .None,
 }
@@ -277,7 +281,7 @@ pub fn Menu.balance(mut menu: Menu, area: Size, mut rows: Vec<str>) {
 
 test "remapped profile actions have priority over draft stepping keys" {
     provide { SystemDictionary } {
-        let menu = Menu.options([Choice { key: "model", title: "Primary model", detail: "Parent", draft_step: true }], "Role")
+        let menu = Menu.options([Choice { key: "model", title: "Primary model", detail: "Parent", step_title: "Model" }], "Role")
         menu.adjustable = ["model"]
         menu.shortcuts = [("app.models.save", .Save)]
         let keys = Bindings.load(std.json.Value.parse(r#"{"app.models.save":"l","tui.select.cancel":"left"}"#)?)
@@ -285,12 +289,62 @@ test "remapped profile actions have priority over draft stepping keys" {
         assert menu.step_hint.is_empty()
         let remap = Bindings.load(std.json.Value.parse(r#"{"app.models.save":"l"}"#)?)
         pi.menu_controls(mut menu, remap, 104)
-        assert menu.step_hint == "←/→ change"
+        assert menu.step_hint == "←/→ cycle"
         assert !menu.change_key(keys, "l") && !menu.change_key(keys, "left")
         assert menu.handle(.Text("l"), keys, 38) is .Run { op: .Save, key: "model", .. }
         assert menu.handle(.Key("left"), keys, 38) is .Cancel
         assert menu.handle(.Key("right"), keys, 38) is .Run { op: .Next, key: "model", .. }
         assert menu.handle(.Text("h"), keys, 38) is .Run { op: .Previous, key: "model", .. }
+    }
+}
+
+test "a direct profile save requires a real selection and honors its remapped key" {
+    provide { SystemDictionary } {
+        let menu = Menu.options([
+            Choice.item("lab/demo", "Demo"),
+            Choice { key: "lab/alpha", title: "Alpha", save_verb: "review reset" },
+        ], "Role model")
+        menu.shortcuts = [("app.models.save", .SaveChoice)]
+        menu.instructions = [("tui.select.confirm", "use in draft"), ("app.models.save", "save to session"),
+            ("tui.select.cancel", "back")]
+        let keys = Bindings.load(std.json.Value.parse(r#"{"app.models.save":"ctrl+g"}"#)?)
+        for columns in [38u64, 104] {
+            pi.menu_controls(mut menu, keys, columns)
+            assert menu.hint.contains("Ctrl+G save to session") && menu.controls.len() == 2
+            assert menu.controls[0].emphasize_first == .Some(true) && menu.controls[1].emphasize_first == .Some(false)
+            assert menu.handle(.Key("ctrl+g"), keys, columns) is .Run { op: .SaveChoice, key: "lab/demo", .. }
+            menu.step(1)
+            pi.menu_controls(mut menu, keys, columns)
+            assert menu.hint.contains("Ctrl+G review reset") && !menu.hint.contains("save to session")
+            assert menu.handle(.Key("enter"), keys, columns) is .Accept { key: "lab/alpha", .. }
+            menu.restore("nothing", "")
+            pi.menu_controls(mut menu, keys, columns)
+            assert !menu.hint.contains("Ctrl+G") && !menu.hint.contains("Enter")
+            assert menu.handle(.Key("ctrl+g"), keys, columns) is .Pending && menu.query.text == "nothing"
+            menu.restore("", "lab/demo")
+        }
+    }
+}
+
+test "profile save cannot claim cancel, confirm, a search character or a held key" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load(std.json.Value.parse(r#"{"app.models.save":["escape","enter","s","ctrl+g"]}"#)?)
+        for form in [true, false] {
+            let menu = Menu.options([Choice.item("slow", "Slow"), Choice.item("save", "Save")], "Role")
+            if form {
+                menu.save_row = "save"
+                menu.shortcuts = [("app.models.save", .Save)]
+            } else { menu.shortcuts = [("app.models.save", .SaveChoice)] }
+            assert menu.handle(.Key("escape"), keys, 38) is .Cancel
+            assert menu.handle(.Key("enter"), keys, 38) is .Accept { key: "slow", .. }
+            assert menu.profile_save_hint(keys) == "S"
+            assert menu.handle(.Text("s"), keys, 38) is .Run { .. }
+            assert menu.handle(.Text("/"), keys, 38) is .Pending
+            assert menu.handle(.Text("s"), keys, 38) is .Pending && menu.query.text == "s"
+            assert menu.profile_save_hint(keys) == "Ctrl+G"
+            assert menu.handle(.RepeatKey("ctrl+g"), keys, 38) is .Pending
+            assert menu.handle(.Key("ctrl+g"), keys, 38) is .Run { .. }
+        }
     }
 }
 
@@ -403,6 +457,25 @@ pub fn Menu.change_key(menu: Menu, keys: Bindings, key: str) -> bool {
     keys.action("tui.select", key).is_empty() && !keys.matches("tui.input.tab", key) &&
         !keys.matches("app.navigation", key) && !keys.matches("app.menu.help", key) &&
         !menu.shortcuts.any({ pair => keys.matches(pair.0, key) })
+}
+
+/// Never let a save remap take the field's confirmation, exit or search
+/// input. A printable shortcut can still be used while browsing.
+priv fn Menu.profile_save_key(menu: Menu, keys: Bindings, key: str) -> bool {
+    if !keys.action("tui.select", key).is_empty() || keys.matches("tui.input.tab", key) ||
+        keys.matches("app.navigation", key) || keys.matches("app.menu.help", key) { return false }
+    if menu.browsing() {
+        return !(key is "j" | "k" | "g" | "shift+g" | "ctrl+u" | "ctrl+d" | "q" ||
+            key == "h" && menu.adjustable.is_empty())
+    }
+    key.len() > 1 && key != "space" && !(key.starts_with("shift+") && key.len() == 7) &&
+        keys.action("tui.editor", key).is_empty()
+}
+
+pub fn Menu.profile_save_hint(menu: Menu, keys: Bindings) -> str {
+    let binding = keys.keys.get_view("app.models.save") ?? return ""
+    for key in binding.keys { if menu.profile_save_key(keys, key) { return binding_hint(key) } }
+    ""
 }
 
 priv fn Menu.regex_search(menu: Menu) -> bool {
@@ -522,6 +595,10 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
             if !keys.matches(binding, key) { continue }
             if binding == "app.session.deleteNoninvasive" && !menu.query.text.is_empty() { break }
             let selected = if menu.current() is .Some(item) { item.key.clone() } else { "" }
+            if op == .SaveChoice || op == .Save && !menu.save_row.is_empty() {
+                if !menu.profile_save_key(keys, key) { continue }
+                if input.repeated() || op == .SaveChoice && selected.is_empty() { return .Pending }
+            }
             return .Run { op, key: selected, query: menu.query.text.clone() }
         }
     }
@@ -818,7 +895,7 @@ priv fn Menu.navigate(mut menu: Menu, tap: MenuTap) -> Decision {
         .Edit if menu.browsing() => menu.edit_query(),
         .DraftPrevious | .DraftNext if menu.browsing() && !menu.more => {
             let item = menu.current() ?? return .Pending
-            if !item.draft_step || !menu.adjustable.contains(item.key) { return .Pending }
+            if item.step_title.is_empty() || !menu.adjustable.contains(item.key) { return .Pending }
             let op: MenuOp = if tap == .DraftPrevious { .Previous } else { .Next }
             return .Run { op, key: item.key.clone(), query: menu.query.text.clone() }
         },

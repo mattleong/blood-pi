@@ -27,7 +27,7 @@ priv fn Manager.fold_return(m: Manager, view: pi.agents.Viewer, keys: pi.tui.Bin
         let back = keys.hint("tui.select.cancel", if m.switcher.is_some() { "switcher" } else { "chat" })
         return !back.is_empty() && pi.tui.width(back) + 2 <= columns
     }
-    let hide = keys.hint("tui.input.tab", "hide list")
+    let hide = keys.hint("tui.input.tab", if m.roster.is_none() { "list" } else { "hide list" })
     !hide.is_empty() && pi.tui.width(hide) + pi.tui.width(m.chat_return()) + 4 <= columns
 }
 
@@ -61,6 +61,7 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
         } else { name.clone() }
     let actions = view.actions.is_some()
     let nested = view.browse.active || view.viewport.searching() || view.viewport.visual() || actions
+    m.pointer.focus_list = !nested && !view.quick && !choosing
     let back = if view.quick || nested { "" }
         else if choosing { keys.hint("tui.select.cancel", "draft") }
         else if m.quick_entry { keys.hint("tui.select.cancel", if m.switcher.is_some() { "switcher" } else { "chat" }) }
@@ -85,7 +86,11 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
         for row in m.tree.rows {
             if row.source is .Some(i) && m.tree.items[i].kind == .Agent {
                 total += 1
-                if row.id == view.card.id { position = total }
+                let item = m.tree.items[i]
+                if row.id == view.card.id && item.owner == view.card.root && item.assignment == view.card.address.epoch {
+                    position = total
+                    m.pointer.recipient = .Some(i)
+                }
             }
         }
     }
@@ -109,7 +114,8 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
         m.pointer.back_at = .Some(1)
         m.pointer.back_end = 1 + pi.tui.width(m.chat_return())
         let end = size.columns - 1
-        m.pointer.toggle = .Some((end - pi.tui.width(keys.hint("tui.input.tab", "hide list")), end))
+        let label = if m.pointer.focus_list { "list" } else { "hide list" }
+        m.pointer.toggle = .Some((end - pi.tui.width(keys.hint("tui.input.tab", label)), end))
     }
     // On phones the full header and a matching avatar leave room to type.
     // Keep the inline recipient if the header may be shortened or hidden.
@@ -137,6 +143,9 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     let header = pi.agents.ViewHeader {
         title: move heading, waiting, room: spare, back, list, list_position, compact, named_above, named_beside, switchable, status_above,
         roster: if !choosing { .Chat } else if m.pointer.candidate.is_some() { .Choosing } else { .Unavailable },
+        candidate: if m.pointer.candidate is .Some(row) && m.tree.rows[row].source is .Some(index) {
+            pi.tui.line(m.tree.items[index].title).trim()
+        } else { "" },
     }
     let body = view.frame(theme, pane, hardware, keys, header)
     if width > 0 { m.pointer.toggle = .Some((0, width)) }
@@ -194,6 +203,7 @@ priv fn Manager.move_roster(mut m: Manager, down: bool) {
 
 priv fn Manager.end_roster(mut m: Manager, hide: bool) {
     m.roster = .None
+    m.chat_list = false
     if !m.single { m.selection.sidebar_hidden = hide }
 }
 
@@ -214,7 +224,10 @@ priv fn Manager.roster_input(mut m: Manager, view: pi.agents.Viewer, input: pi.t
     let key = input.name()
     let action = keys.action("tui.select", key)
     if action == "cancel" || hit == .Back || key == "ctrl+c" {
-        m.end_roster(true)
+        // Esc restores the draft and its previous docking preference.
+        // Only a second Tab explicitly folds a docked sidebar.
+        m.roster = .None
+        m.chat_list = false
     } else if action == "confirm" || hit == .Open {
         if !input.repeated() && m.roster is .Some(address) && m.pointer.candidate is .Some(i) &&
                 m.pointer.list.contains(i) && m.roster_row(address) == .Some(i) {
@@ -306,13 +319,12 @@ pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tu
         }
         if toggle {
             if input.repeated() { return .Edit(.Continue) }
-            let opening = if m.single { !m.chat_list } else { m.selection.sidebar_hidden }
             if m.roster.is_some() { m.end_roster(true) }
             else if m.single && (view.size.columns < 20 || view.size.rows + m.pointer.chat_top < 14) {
                 m.selection.sidebar_hidden = false
                 m.details = false
                 return .Navigate(.Continue)
-            } else if opening && !view.quick && !view.browse.active && !view.viewport.searching() && !view.viewport.visual() {
+            } else if !view.quick && !view.browse.active && !view.viewport.searching() && !view.viewport.visual() {
                 m.roster = .Some(Assignment { id: view.card.id.clone(), owner: view.card.root.clone(), epoch: view.card.address.epoch })
             } else if m.single { m.chat_list = !m.chat_list }
             else { m.toggle_sidebar() }
@@ -411,7 +423,14 @@ priv fn Item.rail_state(item: Item) -> str {
 priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u64, y: u64,
                            mut pictures: Vec<pi.tui.Placement>, now: u64) -> str {
     let row = m.tree.rows[i]
-    let selected = if m.roster.is_some() { m.pointer.candidate == .Some(i) } else { i == m.current }
+    // The check belongs to the open assignment. The arrow and tint
+    // belong to the keyboard cursor, even while both share one row.
+    let open = row.source.is_some() && row.source == m.pointer.recipient
+    let selected = if m.roster.is_some() { m.pointer.candidate == .Some(i) }
+        else { i == m.current && !open && !m.pointer.focus_list }
+    let cursor = if open && selected { "${theme.paint("accent", "›")}${theme.paint("success", "✓")}" }
+        else if open { theme.paint("success", "✓ ") }
+        else if selected { theme.paint("accent", "› ") } else { "  " }
     let label = if row.source is .Some(n) {
         let item = m.tree.items[n]
         let mark = item.state.glyph()
@@ -435,7 +454,6 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
                 pi.tui.width(m.dashboard_status(item)) + 8 <= width {
             if i == m.current { m.pointer.named_status = true }
             pictures.push(pi.tui.avatar_placement(item.profile, 2, y))
-            let cursor = if selected { theme.paint("accent", "› ") } else { "  " }
             let (body, _) = item.phone_lane(theme, width, now)
             let line = "$cursor${pi.tui.avatar(theme, item.profile)} $body"
             return if selected { theme.focused(line) } else { line }
@@ -469,7 +487,7 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         // Only the remaining gap is available to the assignment clock.
         let used = if status.is_empty() { 0 } else { pi.tui.width(status) + 1 }
         let name = item.caption(remaining(room, used))
-        let ink = if row.history && !selected { "muted" } else { "text" }
+        let ink = if row.history && !selected && !open { "muted" } else { "text" }
         let text = "${theme.paint("dim", branch)}$lead${theme.paint(ink, name)}${theme.paint(tint, badge)}"
         if !status.is_empty() {
             let gap = remaining(room, pi.tui.width(name) + pi.tui.width(status))
@@ -497,7 +515,6 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         }
         "${theme.paint("accent", label)}${theme.paint("dim", " · ")}$word"
     }
-    let cursor = if selected { theme.paint("accent", "› ") } else { "  " }
     let line = contained("$cursor$label", width)
     if !selected { return line }
     theme.focused(line)
@@ -539,7 +556,7 @@ priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, si
         // current list name and the bound control to fold the list.
         let label = if m.pointer.back_at.is_some() { m.chat_return() } else { m.scope() }
         let scope = theme.paint("accent", " $label")
-        let hide = keys.hint("tui.input.tab", "hide list")
+        let hide = keys.hint("tui.input.tab", if m.pointer.focus_list { "list" } else { "hide list" })
         let hint = if !hide.is_empty() && pi.tui.width(hide) + pi.tui.width(label) + 3 <= cells {
             "${theme.shortcuts(hide, cells)} "
         } else { theme.paint("muted", "‹ ") }

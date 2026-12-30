@@ -252,6 +252,32 @@ priv fn Viewport.remember_reading(mut v: Viewport, chat: Chat) {
 @derive(Copy, Eq)
 pub enum TranscriptEdge { Gap, Divider }
 
+/// The action list owns the keyboard. Recede ordinary prose and code on
+/// the visible rows only. Preserve links, warnings, syntax accents and
+/// the original ink on colored panels. In particular, do not send SGR 2:
+/// the terminal chooses its intensity, often below readable contrast.
+priv fn behind_actions(theme: Theme, mut rows: Vec<str>) {
+    if theme.screen.is_none() || theme.depth == .None { return }
+    let quiet = theme.color("dim")
+    if quiet.is_empty() { return }
+    // Several roles can share one color on a 256-color terminal. In that
+    // case, keep the ink that communicates a warning or a result.
+    let protected: Vec<str> = [theme.color("warning"), theme.color("error"), theme.color("success")]
+    let inks: Vec<str> = []
+    for role in ["text", "muted", "syntaxVariable"] {
+        let ink = theme.color(role)
+        if !ink.is_empty() && ink != quiet && !protected.contains(ink) && !inks.contains(ink) {
+            inks.push(move ink)
+        }
+    }
+    for row in mut rows {
+        if row.is_empty() || row.contains("\x1b[48;") || row.contains(REVERSE) { continue }
+        for ink in inks {
+            if row.contains(ink) { row = row.replace(ink, quiet) }
+        }
+    }
+}
+
 pub fn Viewport.render(mut v: Viewport, mut chat: Chat, move header: Vec<str>, theme: Theme, size: Size, mode: str,
                        reads: bool = false, edge: TranscriptEdge = .Gap) -> Vec<str> {
     v.header = move header
@@ -271,6 +297,7 @@ pub fn Viewport.render(mut v: Viewport, mut chat: Chat, move header: Vec<str>, t
     v.remember_reading(chat)
     let rows: Vec<str> = []
     for i in 0..v.height { rows.push(v.row(chat, v.top + i)) }
+    if edge == .Divider { behind_actions(theme, mut rows) }
     v.show_reads = reads && !v.searching() && !v.visual() && !chat.recovery.focused() && v.height >= 4
     if v.show_reads && !chat.read_headers.is_empty() { mark_reads(v, chat, theme, mut rows) }
     v.mark(mut rows)
@@ -291,6 +318,28 @@ pub fn Viewport.render(mut v: Viewport, mut chat: Chat, move header: Vec<str>, t
         v.jump = .Some(Span { start: center, end: center + width(label) })
     }
     rows
+}
+
+test "action palettes soften the visible transcript without changing links, alerts or the source" {
+    for name in theme_names() {
+        for depth in [Depth.TrueColor, Depth.Indexed, Depth.None] {
+            let theme = Theme.load(name, depth, false, theme_palette(name))?
+            let body = theme.paint("text", "界 review")
+            let url = "\x1b]8;;https://example.org/\x1b\\"
+            let source: Vec<str> = [
+                "$url$body\x1b]8;;\x1b\\", theme.paint("warning", "warning"), theme.paint("error", "error"),
+                theme.paint("success", "success"), theme.background("userMessageBg", body), "$REVERSE$body",
+            ]
+            let rows = source.clone()
+            behind_actions(theme, mut rows)
+            assert plain(rows[0]) == "界 review" && rows[0].starts_with(url) && rows[0].ends_with("\x1b]8;;\x1b\\")
+            if depth == .TrueColor && name != "system" {
+                assert rows[0].contains(theme.paint("dim", "界 review")) && source[0].contains(body)
+            }
+            if depth == .None { assert source == rows }
+            for i in 1..rows.len() { assert rows[i] == source[i] }
+        }
+    }
 }
 
 test "a search never paints over its first result, including a narrow split with a header" {

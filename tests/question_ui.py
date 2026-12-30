@@ -53,8 +53,8 @@ class QuestionUI(Tree):
             tty.resize(38, 24)
             tty.wait_frame("Enter sends #1    Esc cancel   ? more")
             guide = row_of(tty, "Esc cancel   ? more")
-            self.assertEqual(guide, row_of(tty, "1–3 or tap to focus         b later") + 2)
-            self.assertEqual(guide, row_of(tty, "Custom answer") + 3)
+            self.assertEqual(row_of(tty, "1–3 or tap to focus"), row_of(tty, "Retry policy"))
+            self.assertEqual(guide, row_of(tty, "Custom answer   n Note   b later") + 2)
             network = row_of(tty, "2. Network errors only")
             self.assertEqual(network, row_of(tty, "Retry timeouts") + 2)
             self.assertEqual(row_of(tty, "Stop on any HTTP response."), network + 1)
@@ -66,7 +66,8 @@ class QuestionUI(Tree):
             self.assertEqual(row_of(tty, "Esc cancel   ? more"), guide)
             tty.send(click(35, guide))
             tty.wait_frame("Enter sends #2      Esc back   ? less")
-            tty.wait("j/k ↑↓  b later (/ask-user resumes)")
+            tty.wait("1–3 or tap to focus        j ↓  k ↑")
+            tty.wait("/ask-user resumes this question")
             self.assertEqual(row_of(tty, "Retry policy"), row_of(tty, "Shortcuts"))
             self.assertEqual(row_of(tty, "? less"), guide)
             # Help repaints the divider and guide. Reuse the stable answer
@@ -74,13 +75,13 @@ class QuestionUI(Tree):
             self.assertEqual(row_of(tty, "Retry timeouts", history=True), network - 2)
             y = row_of(tty, "caller.", history=True)
             self.assertEqual(row_of(tty, "Custom answer", history=True), y + 2)
-            self.assertEqual(row_of(tty, "[n] Note", history=True), y + 2)
+            self.assertEqual(row_of(tty, "n Note", history=True), y + 2)
             self.assertEqual(row_of(tty, "Never retry", history=True), network + 3)
             tty.send(click(8, y))
             tty.wait("› 3. Never retry")
             tty.wait("Enter sends #3      Esc back   ? less")
             self.assertEqual(len(self.roots), 1)
-            # A blank separator has no target. Confirm must still use the
+            # A movement hint has no target. Confirm must still use the
             # answer focused by tapping the description, even after Esc
             # closes the guide.
             tty.send(click(8, y + 1) + "\x1b")
@@ -95,11 +96,12 @@ class QuestionUI(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("choose\r")
             tty.wait_frame("Enter sends #1    Esc cancel   ? more")
-            tty.wait("1–2 or tap to focus         b later")
+            self.assertEqual(row_of(tty, "1–2 or tap to focus"), row_of(tty, "? Branch"))
             position = row_of(tty, "2. Dev")
             preview = row_of(tty, "#1 Preview only")
             later = label_cell(tty, "b later")
             self.assertEqual(later, (31, row_of(tty, "Enter sends #1") - 2))
+            self.assertEqual(later[1], preview + 2)
             # The blank before confirmation and the outer margin are inert.
             tty.send(click(later[0], later[1] + 1) + click(38, later[1])
                      + click(*label_cell(tty, "2. Dev")))
@@ -127,7 +129,7 @@ class QuestionUI(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("choose\r")
             tty.wait_frame("Ctrl+Y sends #1   Esc cancel   ? more")
-            tty.wait("  1 or tap to focus")
+            tty.wait("1 or tap to focus")
             tty.send("\r2")
             tty.wait_frame("Ctrl+Y sends #2   Esc cancel   ? more")
             tty.wait("› 2. Dev")
@@ -143,8 +145,9 @@ class QuestionUI(Tree):
             tty.wait("Preview only  Main branch")
             self.assertEqual(row_of(tty, "Preview only"), row_of(tty, "Experiment") + 1)
             actions = row_of(tty, "Custom answer")
-            self.assertEqual(row_of(tty, "[n] Note"), actions)
-            tty.send(click(32, actions))
+            self.assertEqual(label_cell(tty, "n Note"), (22, actions))
+            self.assertEqual(label_cell(tty, "b later"), (31, actions))
+            tty.send(click(22, actions))
             tty.wait("Note for Branch")
             tty.send("Keep this checkout\r")
             tty.wait("Edit note — Keep this checkout")
@@ -161,6 +164,31 @@ class QuestionUI(Tree):
             self.assertIn("Note: Keep this checkout", content(self.roots[-1]))
             result = next(m["content"] for m in self.roots[-1]["messages"] if m["role"] == "tool")
             self.assertNotIn("Main branch", result)
+
+    def test_compact_custom_reply_and_note_stay_in_place_in_help(self):
+        self.scripts = [("ask_user", request())]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("choose\r")
+            tty.wait_frame("Enter sends #1    Esc cancel   ? more")
+            actions = row_of(tty, "Custom answer   n Note   b later")
+            tty.send(click(9, actions))
+            tty.wait_frame("Enter write")
+            self.assertEqual(row_of(tty, "› ✎  Custom answer"), actions)
+            tty.send("?")
+            tty.wait_frame("Esc back   ? less")
+            self.assertEqual(row_of(tty, "j ↓  k ↑"), actions - 1)
+            self.assertEqual(row_of(tty, "/ask-user resumes"), actions + 1)
+            tty.send(click(24, actions))
+            tty.wait("Note for Branch")
+            tty.send("Check both branches\r")
+            tty.wait("Edit note — Check both branches")
+            self.assertEqual(len(self.roots), 1)
+            tty.send("\r")
+            tty.wait("Enter send answer")
+            tty.send("Use a worktree\r")
+            tty.wait("Done ✓")
+            self.assertIn("Use a worktree", content(self.roots[-1]))
+            self.assertIn("Note: Check both branches", content(self.roots[-1]))
 
     def test_wide_form_tap_targets_preserve_notes_and_only_the_keyboard_can_send(self):
         self.scripts = [("ask_user", request())]

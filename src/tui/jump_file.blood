@@ -35,20 +35,44 @@ priv fn safe_source_line(file: PreviewSource, i: u64) -> str {
 
 priv fn PreviewSource.wrapped(file: PreviewSource) -> bool { file.wrap && file.column == 0 }
 
+priv fn source_tail(text: str, start: u64, room: u64) -> Vec<Span> {
+    let rows: Vec<Span> = [Span { start: 0, end: start }]
+    for span in wrap_ranges(text[start..], room) {
+        rows.push(.{ start: start + span.start, end: start + span.end })
+    }
+    rows
+}
+
 priv fn source_ranges(text: str, room: u64, wrapped: bool) -> Vec<Span> {
     if !wrapped || width(text) <= room { return [Span { start: 0, end: text.len() }] }
     let rows = wrap_ranges(text, room)
+    if room < 16 || room >= 48 { return rows }
+    // Word wrapping can strand just the indentation beside the line
+    // number when the first identifier is longer than the remaining room.
+    if rows[0].end < room && rows[0].end <= source_indent(text) {
+        let filled = source_tail(text, code_end(text, 0, room, 0), room)
+        if filled.len() <= rows.len() { rows = move filled }
+    }
     // A continuation can borrow the selection column. Reflow only if
     // doing so actually saves a row, keeping the numbered line anchored.
-    if rows.len() > 2 && room >= 16 && room < 48 {
-        let start = rows[0].end
-        let rest = wrap_ranges(text[start..], room + 1)
-        if rest.len() + 1 < rows.len() {
-            rows.truncate(1)
-            for span in rest { rows.push(.{ start: start + span.start, end: start + span.end }) }
-        }
+    if rows.len() > 2 {
+        let tight = source_tail(text, rows[0].end, room + 1)
+        if tight.len() < rows.len() { rows = move tight }
     }
     rows
+}
+
+/// Align all the continuations of this line using only spare cells.
+/// Measure even offscreen ranges so scrolling cannot shift the text.
+priv fn source_hang(text: str, spans: Vec<Span>, room: u64) -> u64 {
+    let inset = source_indent(text)
+    for i in 1..spans.len() {
+        if inset == 0 { break }
+        let used = std.text.str_width_range(text, spans[i].start, spans[i].end)
+        if used >= room { return 0 }
+        inset = std.num.min(inset, room - used)
+    }
+    inset
 }
 
 priv fn PreviewSource.ranges(file: PreviewSource, text: str) -> Vec<Span> {
@@ -193,6 +217,9 @@ priv fn PreviewSource.rows(mut file: PreviewSource, theme: Theme, columns: u64, 
         let text = painter.line(safe_source_line(file, end))
         widest = std.num.max(widest, width(text.text))
         let spans = file.ranges(text.text)
+        let hang = if columns < 48 && spans.len() > 1 && !(painter.lang is .Plain | .Markdown | .Diff) {
+            source_hang(text.text, spans, file.room)
+        } else { 0 }
         let start = if end == top.line && top.byte > 0 { source_part(spans, top.byte) } else { 0 }
         let part: u64 = 0
         for i in start..spans.len() {
@@ -201,11 +228,12 @@ priv fn PreviewSource.rows(mut file: PreviewSource, theme: Theme, columns: u64, 
                 else if file.column == 0 { text.clipped(theme, file.room) }
                 else { styled_cells(text.clipped(theme, file.column + file.room), file.column, file.column + file.room) }
             let tight = i > 0 && std.text.str_width_range(text.text, spans[i].start, spans[i].end) > file.room
+            let inset = if i == 0 || hang == 0 { 0 } else if text.text.byte(spans[i].start) == ' ' { hang - 1 } else { hang }
             let label = if i == 0 || rows.len() == 1 {
                 let join = if i > 0 { "↳" } else { " " }
                 let lead = if tight { "" } else { marker }
-                "$lead$join${std.text.repeat(" ", digits - n.len())}$n$gap"
-            } else { "${std.text.repeat(" ", if tight { digits } else { digits + 1 })}↳$gap" }
+                "$lead$join${std.text.repeat(" ", digits - n.len())}$n$gap${std.text.repeat(" ", inset)}"
+            } else { "${std.text.repeat(" ", if tight { digits } else { digits + 1 + inset })}↳$gap" }
             let gutter = theme.paint(if selected { "accent" } else { "dim" }, label)
             rows.push("$gutter$body")
         }
@@ -316,6 +344,63 @@ test "file reader fits narrow code and wraps longer lines without splitting grap
     assert !file.wrapped() && file.column == 0
     navigate_source(mut file, .Text("w"))
     assert file.wrapped() && file.start == 1
+}
+
+test "phone continuations keep the block inset and source byte when the first row scrolls away" {
+    let head = "    if (!shouldRetry(res.status)"
+    let tail = "|| attempts >= retryLimit)"
+    let code = "$head $tail"
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let size = Size { columns: 38, rows: 5 }
+    for snapshot in [false, true] {
+        let file = PreviewSource { name: "session.ts", lang: "ts", snapshot, lines: [
+            code.clone(), "    next()", "", "", "", "", "", "", "", "end()"
+        ], top: .{ line: 0 }, start: 0 }
+        let frame = Frame { rows: ["", "", "", "", "draft"] }
+        show_source(mut file, theme, mut frame, size, 0, 4)
+        assert plain(frame.rows[1]) == "›  1 $head "
+        assert plain(frame.rows[2]) == "       ↳ $tail"
+        assert plain(frame.rows[3]) == "   2     next()"
+        navigate_source(mut file, .Text("j"))
+        let anchor = SourceRow { line: 0, byte: head.len() + 1 }
+        assert file.top == anchor
+        show_source(mut file, theme, mut frame, size, 0, 4)
+        assert plain(frame.rows[1]) == "›↳ 1     $tail"
+        show_source(mut file, theme, mut frame, .{ columns: 104, rows: 5 }, 0, 4)
+        assert plain(frame.rows[1]).contains(code) && file.top == anchor
+        show_source(mut file, theme, mut frame, size, 0, 4)
+        assert plain(frame.rows[1]) == "›↳ 1     $tail" && frame.rows[4] == "draft"
+        assert file.lines[0] == code
+    }
+}
+
+test "a long first identifier shares its numbered row with the indentation" {
+    let token = std.text.repeat("x", 28)
+    let raw = "\t \x1b[31m${token}猫e\u{301}()\x1b[0m"
+    let file = PreviewSource { name: "app.ts", lang: "ts", snapshot: true, lines: [raw.clone()],
+        top: .{ line: 0 }, start: 0 }
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let frame = Frame { rows: ["", "", "", "draft"] }
+    show_source(mut file, theme, mut frame, .{ columns: 37, rows: 4 }, 0, 3)
+    assert plain(frame.rows[1]) == "› 1     $token"
+    assert plain(frame.rows[2]) == "      ↳ 猫e\u{301}()"
+    assert file.whole && short_source(file, 37, 2) == .Some((2, true))
+    assert file.lines[0] == raw && !frame.rows[1].contains("\x1b[31m") && frame.rows[3] == "draft"
+    for code in [safe_source_line(file, 0), "    ${std.text.repeat("z", 62)}", "    名前を調べる(👩‍💻, 件数) && 更新を確認する(名前)"] {
+        for room in 16..48 {
+            let spans = source_ranges(code, room, true)
+            assert spans.len() <= wrap_ranges(code, room).len()
+            let text = ""
+            for i in 0..spans.len() {
+                let body = code[spans[i].start..spans[i].end]
+                assert width(body) <= room + if i == 0 { 0 } else { 1 }
+                if body.contains("👩") { assert body.contains("👩‍💻") }
+                if body.contains("\u{301}") { assert body.contains("e\u{301}") }
+                text.push(body)
+            }
+            assert text == code
+        }
+    }
 }
 
 test "one wrapped captured line keeps its name and position beside the phone unwrap hint" {

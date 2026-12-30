@@ -36,24 +36,26 @@ priv fn candidate_label(c: agents.Candidate) -> str {
     "${profile_access_label(c.access)} · ${c.model}:$level$speed · ${c.context.name()}"
 }
 
+/// Scope includes the draft status. Target stays constant, including
+/// when the user switches from a list to manual model entry.
+priv struct RolePicker { scope: str, target: str, warn: bool, profile: agents.Profile }
+
 /// Enter only changes the working draft. The existing Save binding also
 /// accepts the highlighted option, using the same whole-role commit below.
-priv fn profile_option(a: Agent, move menu: tui.Menu, scope: str, warn: bool) -> Option<(str, bool)> needs { Display } fails { Problem } {
-    menu.title.push(" · $scope")
-    if warn { menu.note = profile_access_note(a) }
+priv fn profile_option(a: Agent, move menu: tui.Menu, picker: RolePicker) -> Option<(str, bool)> needs { Display } fails { Problem } {
+    menu.title.push(" · ${picker.scope}")
+    if picker.warn { menu.note = profile_access_note(a) }
+    let save = if picker.target == "Session" { "save to session" }
+        else if picker.target.starts_with("project · ") { "save to project set" } else { "save to global set" }
     menu.show_aside = true
-    menu.shortcuts = [("app.models.save", .Save)]
-    menu.instructions = [("tui.select.confirm", "use in draft"), ("app.models.save", "save role"), ("tui.select.cancel", "back")]
+    menu.shortcuts = [("app.models.save", .SaveChoice)]
+    menu.instructions = [("tui.select.confirm", "use in draft"), ("app.models.save", save), ("tui.select.cancel", "back")]
     match Display.choose(move menu)? {
         .Accept { key, .. } => .Some((key.clone(), false)),
-        .Run { op: .Save, key, .. } if !key.is_empty() => .Some((key.clone(), true)),
+        .Run { op: .SaveChoice, key, .. } if !key.is_empty() => .Some((key.clone(), true)),
         _ => .None,
     }
 }
-
-/// Both steps edit the same route. Keep its draft state and save
-/// destination together when switching to manual model entry.
-priv struct ModelPrompt { title: str, scope: str, target: str, warn: bool, profile: agents.Profile }
 
 /// Compare the effort each model would use for this role.
 /// Keep the selector's full provider ID and search aliases intact.
@@ -72,6 +74,7 @@ priv fn profile_model(model: ai.Model, profile: agents.Profile, current: agents.
     } else if reset || tier {
         let field = if reset && tier { "effort and tier" } else if reset { "effort" } else { "tier" }
         item.help = "Resets $field. Review before saving."
+        item.save_verb = "review reset"
     } else if parent { item.help = "Follows parent · ${model_display_name(key)}" }
     else { item.help = "Fixed · ${item.compact_detail}" }
     item.compact_detail = if item.detail == "Unavailable" { "Unavailable · ${item.help}" }
@@ -92,25 +95,28 @@ test "role model comparisons preview launch effort and flag a reset without chan
     role.speed = .Priority
     let alternative = profile_model(plain, .Explorer, role, false)
     assert alternative.detail == "off" && alternative.help.contains("Resets effort and tier")
+    assert alternative.save_verb == "review reset" && fixed.save_verb.is_empty()
     assert role.model == "parent" && role.effort == .Some(.High) && role.speed == .Priority
     let current = profile_model(model, .Explorer, role, true)
     assert current.detail == "Unavailable" && !current.help.contains("Resets")
 }
 
-priv fn select_candidate_model(a: Agent, current: agents.Candidate, prompt: ModelPrompt)
+priv fn select_candidate_model(a: Agent, current: agents.Candidate, title: str, prompt: RolePicker)
     -> Option<(str, bool)> needs { Display } fails { Problem } {
     let parent = if a.selected is .Some(i) && a.registry.available.contains(a.registry.models[i].provider) {
         profile_model(a.registry.models[i], prompt.profile, current, true)
-    } else { tui.Choice { key: "parent", title: "Parent model", help: "No parent model is available right now." } }
+    } else { tui.Choice { key: "parent", title: "Parent model", help: "No parent model is available right now.",
+        save_verb: if current.model == "parent" { "" } else { "review model" } } }
     let choices: Vec<tui.Choice> = [move parent]
     for model in a.registry.models {
         if model.kind != .Chat || !a.registry.available.contains(model.provider) { continue }
         choices.push(profile_model(model, prompt.profile, current, false))
     }
-    choices.push(tui.Choice { key: "custom", title: "Other provider/model…", verb: "type ID", help: "Enter the provider and model ID as provider/model." })
-    let menu = tui.Menu.options(move choices, prompt.title, current.model)
+    choices.push(tui.Choice { key: "custom", title: "Other provider/model…", verb: "type ID",
+        save_verb: "type ID to save", help: "Enter the provider and model ID as provider/model." })
+    let menu = tui.Menu.options(move choices, title, current.model)
     menu.model_picker = true
-    let (selected, save) = profile_option(a, move menu, prompt.scope, prompt.warn)? ?? return .None
+    let (selected, save) = profile_option(a, move menu, prompt)? ?? return .None
     if selected != "custom" { return .Some((selected, save)) }
     // Text entry has a single title line. Keep the action and scope ahead
     // of a potentially long set name and use the compact command spelling.
@@ -230,7 +236,7 @@ priv fn context_mode(value: str) -> agents.History {
     match value { "fresh" => .Fresh, "fork" => .Fork, _ => .Auto }
 }
 
-priv fn change_route_field(mut c: agents.Candidate, a: Agent, profile: agents.Profile, key: str, direction: i64, scope: str, warn: bool)
+priv fn change_route_field(mut c: agents.Candidate, a: Agent, key: str, direction: i64, prompt: RolePicker)
     -> bool needs { Display } fails { Problem } {
     let caps = agents.capabilities(a, c.model)
     let (title, choices, value): (str, Vec<str>, str) = match key {
@@ -252,15 +258,15 @@ priv fn change_route_field(mut c: agents.Candidate, a: Agent, profile: agents.Pr
                 item.help = profile_access_help(a, item.key == "On")
             } else if key == "effort" && item.key == "default" {
                 item.title = "Role default"
-                item.detail = profile_effort(a, profile, c.model)
+                item.detail = profile_effort(a, prompt.profile, c.model)
                 item.help = "Use this role's default within the model's limits."
             } else if key == "context" {
-                let (_, help) = route_context(profile, context_mode(item.key))
+                let (_, help) = route_context(prompt.profile, context_mode(item.key))
                 item.help = help
             }
         }
         let menu = tui.Menu.options(move items, title, value)
-        profile_option(a, move menu, scope, warn)? ?? return false
+        profile_option(a, move menu, prompt)? ?? return false
     } else { (cycle_setting(choices, value, direction), false) }
     match key {
         "effort" => c.effort = ai.Thinking.parse(next),
@@ -305,10 +311,11 @@ priv fn route_choices(a: Agent, profile: agents.Profile, route: agents.Resolved,
         let hint = if caps.is_none() { "Unavailable now. Choose another model or keep this route." }
             else if c.model == "parent" { "Follows $effective at launch." }
             else { "Fixed even if the parent changes." }
+        let step_title = if draft.len() == 1 { "Model" } else { current.clone() }
         items.push(tui.Choice { key: "model", title: current, detail: model, compact_detail: c.model.clone(),
-            help: hint, tags, verb: "choose", draft_step: true })
+            help: hint, tags, verb: "list", step_title })
         items.push(tui.Choice { key: "effort", title: "Effort", compact_detail: effort.replace("Role default", "Default"),
-            detail: effort, draft_step: caps.is_some(),
+            detail: effort, step_title: "Effort",
             help: "Default uses the role's effort within the model's limits." })
         items.push(tui.Choice { key: "context", title: "Context", detail: context, help: context_help })
         items.push(tui.Choice {
@@ -435,6 +442,7 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
         }
         selected = key.clone()
         let warn = key is "access" | "add" || changed && access_changed(route, draft)
+        let prompt = RolePicker { scope: move scope, target: label.clone(), warn, profile }
         match key {
             "save" => return .Some(.Apply(.Candidates(move draft))),
             "disable" => return .Some(.Apply(.Disabled)),
@@ -448,8 +456,7 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
                 let adding = key == "add"
                 let current = if adding { agents.Candidate.builtin(profile) } else { draft[index].clone() }
                 let kind = if adding && !draft.is_empty() { "Add fallback · ${profile.name()}" } else { "${profile.name()} model" }
-                let prompt = ModelPrompt { title: move kind, scope: move scope, target: label.clone(), warn, profile }
-                let (selector, save) = select_candidate_model(a, current, prompt) catch {
+                let (selector, save) = select_candidate_model(a, current, kind, prompt) catch {
                     err => { message = err.message; continue },
                 } ?? continue
                 if adding { index = draft.len(); draft.push(move current) }
@@ -474,7 +481,7 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
                 selected = "model"
             },
             _ => {
-                if change_route_field(mut draft[index], a, profile, key, direction, scope, warn)? {
+                if change_route_field(mut draft[index], a, key, direction, prompt)? {
                     return .Some(.Apply(.Candidates(move draft)))
                 }
             },

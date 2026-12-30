@@ -161,7 +161,7 @@ class JumpTests(Harness):
             tty.wait("Done ✓")
             tty.send("draft!\x1b[D")
             for steps, cue, destination, addition in (
-                ("", "Tap or type", "browse", "1"),
+                ("", "Tap or type key", "browse", "1"),
                 ("a", "y copy path", "browse", "2"),
                 ("a\r", "y copy path", "browse", "3"),
             ):
@@ -190,7 +190,7 @@ class JumpTests(Harness):
                 tty.wait_frame(" Jump   ")
                 tty.wait("Esc browse")
                 tty.send("?")
-                tty.wait("a inspect")
+                tty.wait("a read")
                 # Esc closes the guide. The file label needs no second confirmation.
                 tty.send("\x1b[27ua")
                 tty.wait_frame(" File   ")
@@ -393,6 +393,43 @@ class JumpTests(Harness):
         self.assertFalse(self.opened.exists())
         self.assertFalse(self.copied.exists())
 
+    def test_jump_action_labels_follow_their_targets_across_resize(self):
+        self.settings({"quietStartup": True})
+        log = fixture(self, [
+            ("read", {"path": "session.ts"}, "recorded_session"),
+            ("read", {"path": "retry.ts"}, "recorded_retry"),
+        ])
+        log.write_text(log.read_text().replace("End of items", "See session.ts:1 and retry.ts:1."))
+        (self.cwd / "retry.ts").write_text("current_retry\n")
+        with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="retry.ts:1") as tty:
+            tty.send("draft!\x1b[D\x1bns")
+            tty.wait_frame("Read from disk")
+            for cue in ("[a] Expand", "[s] Read", "[d] Read", "[f] Read", "[j] Read", "Tap or type key"):
+                self.assertIn(cue, tty.painted_rows())
+            self.assertNotIn("current_retry", tty.painted_rows())
+            tty.resize(104, 28)
+            tty.wait_frame("Read files from disk")
+            x, y = label_cell(tty, "[j] Read", history=True)
+            tty.send(click(x + 7, y))
+            tty.wait_frame("current_retry")
+            self.assertIn("On disk · retry.ts", tty.painted_rows())
+            self.assertNotIn("recorded_retry", tty.painted_rows())
+            tty.send("s")
+            tty.wait_frame("[a] Expand")
+            x, y = label_cell(tty, "[a] Expand", history=True)
+            tty.send(click(x + 9, y))
+            tty.wait_frame("recorded_retry")
+            tty.send("s")
+            tty.wait_frame("[a] Collapse")
+            tty.send("a")
+            tty.wait_frame("▸ Explored")
+            tty.send("i ok")
+            tty.wait("draft ok!")
+            tty.send("\x15\x0b")
+        self.assertFalse(self.requests)
+        self.assertFalse(self.opened.exists())
+        self.assertFalse(self.copied.exists())
+
     def test_tool_group_jump_toggles_without_consuming_draft(self):
         self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
         log = fixture(self, [("read", {"path": f"file-{i}.txt"}, f"hidden body {i}") for i in range(3)])
@@ -441,7 +478,8 @@ class JumpTests(Harness):
     def test_narrow_reader_wraps_pan_and_resize_preserve_reference_and_caret(self):
         declaration = "export async function refresh() {"
         condition = "if (retryable && response.failed) { break; }"
-        lines = [declaration, condition, "return staleSession();", "}", "password=never_visible"]
+        nested = "    if (!shouldRetry(res.status) || attempts >= retryLimit)"
+        lines = [declaration, condition, nested, "return staleSession();", "}", "password=never_visible"]
         (self.cwd / "wrap.ts").write_text("\n".join(lines))
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             tty.send("read wrap.ts:2\r")
@@ -452,14 +490,18 @@ class JumpTests(Harness):
             tty.wait(declaration)
             tty.wait("› 2 if (retryable && response.failed)")
             tty.wait("↳ { break; }")
-            tty.wait("[REDACTED]")
+            tty.wait_frame("[REDACTED]")
+            x, y = label_cell(tty, "if (!shouldRetry")
+            self.assertEqual(label_cell(tty, "|| attempts"), (x, y + 1))
             tty.send("w")
             tty.wait("w wrap")
             tty.wait("response.failed)…")
             tty.send("ll")
             tty.wait("response.failed) { break; }")
             tty.send("h")
-            tty.wait("response.failed) {…")
+            # The nested condition makes the document wide enough for
+            # two full eight-cell pans. One step left lands at offset 8.
+            tty.wait(condition[8:41] + "…")
             tty.send("0")
             tty.wait("response.failed)…")
             tty.send("w")
@@ -470,8 +512,10 @@ class JumpTests(Harness):
             tty.wait("w unwrap")
             tty.resize(104, 28)
             tty.wait(condition)
+            tty.wait(nested)
             tty.resize(38, 24)
-            tty.wait("↳ { break; }")
+            tty.wait_frame("↳ { break; }")
+            self.assertEqual(label_cell(tty, "|| attempts"), (x, y + 1))
             tty.send("\x1b")
             tty.wait_frame(" Browse   ")
             tty.send("i still\r")
