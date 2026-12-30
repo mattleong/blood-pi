@@ -156,13 +156,20 @@ class AgentBubbles(Tree):
             tty.send("b")
             tty.wait("+O Resume")
             tty.resize(39, 24)
-            tty.wait("Keep this!")
+            # The last bytes of the old 38-column frame can still contain
+            # the whole draft. Wait for its newly sized row instead.
+            tty.wait("│    Keep this!".ljust(38) + "│")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
-            for label in ("ask user Refresh", "? Refresh", "1 report ›", "+O Resume",
+            for label in ("? Refresh", "1 report ›", "+O Resume question",
                           "Esc interrupt", "First line", "Second line"):
                 self.assertIn(label, screen)
-            for label in ("Waiting for input", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review"):
+            for label in ("ask user Refresh", "Waiting for input", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review"):
                 self.assertNotIn(label, screen)
+            tty.send("\x1bn")
+            tty.wait("ask user Refresh")
+            tty.wait("deferred")
+            tty.send("i")
+            tty.wait("Esc interrupt")
             tty.send("\x1bo")
             tty.wait("Preview")
             tty.wait("Draft held")
@@ -262,7 +269,7 @@ class AgentBubbles(Tree):
             tty.wait("main draft")
             tty.send("\x15")
 
-    def test_update_owns_the_shortcut_while_the_reminder_click_still_answers_its_sender(self):
+    def test_later_keeps_its_shortcut_and_click_target_ahead_of_a_new_finding(self):
         def update(_peer, req):
             if "release review" in content(req):
                 self.release.wait(5)
@@ -280,28 +287,34 @@ class AgentBubbles(Tree):
             tty.send("\x1bx")
             tty.wait("+O Resume")
             self.release.set()
-            tty.wait("Pilot · Finding")
-            tty.wait("Ctrl+R → /ask-user")
-            tty.send(click(9, row_of(tty, "Ctrl+R → /ask-user")))
+            tty.until(lambda: len(self.children) >= 3, "Pilot delivered its update")
+            tty.wait("2 to review")
+            tty.resize(38, 24)
+            tty.wait("+O Resume")
+            self.assertNotIn("Pilot · Finding".encode(), terminal.CONTROL.sub(b"", tty.log))
+            self.assertNotIn("Ctrl+R → /ask-user".encode(), terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("\x1bo")
             tty.wait("Scout asks")
             tty.wait("Preview")
             tty.wait("Draft held")
             tty.send("b")
+            tty.wait("+O Resume")
+            tty.resize(104, 28)
+            tty.send(click(9, row_of(tty, "+O Resume")))
+            tty.wait("Scout asks")
+            tty.wait("Preview")
+            self.assertNotIn("Pilot · Finding".encode(), terminal.CONTROL.sub(b"", tty.log))
+            tty.send("2")
+            tty.until(lambda: "dev (Dev)" in content(self.roots[-1]), "correct question answered")
             tty.wait("Pilot · Finding")
-            tty.wait("Ctrl+R → /ask-user")
+            tty.wait("Release is ready.")
             tty.send("\x1bo")
             tty.wait("Pilot › ")
             tty.send(click(5, 2))
-            tty.wait("+O Resume")
-            tty.send("\x1bo")
-            tty.wait("Scout asks")
-            tty.wait("Preview")
-            tty.send("2")
-            tty.until(lambda: "dev (Dev)" in content(self.roots[-1]), "correct question answered")
             tty.wait("main draft")
             tty.send("\x15")
 
-    def test_question_quiets_only_its_sender_and_restores_the_receipt_after_later(self):
+    def test_question_quiets_only_its_sender_and_retains_the_receipt_in_history(self):
         self.scripts = [start(launch(name="Token audit", task="Review the token cache."),
                               launch(name="Race review", task="Check for races."))]
         with self.terminal("--no-session", "--approve", columns=105) as tty:
@@ -325,9 +338,10 @@ class AgentBubbles(Tree):
             tty.send("\x1bx")
             tty.wait("+O Resume")
             tty.wait("2 to review")
-            tty.wait("ask user Branch")
             self.assertNotIn(b"1 report to review", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
-            tty.send("/ask-user\r")
+            tty.send("\x1bn")
+            tty.wait("ask user Branch")
+            tty.send("i/ask-user\r")
             tty.wait("Preview")
             tty.send("1")
             tty.until(lambda: "main (Main)" in content(self.roots[-1]), "answer delivered after deferral")

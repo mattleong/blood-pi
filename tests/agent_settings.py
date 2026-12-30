@@ -114,7 +114,7 @@ class AgentSettings(Tree):
             tty.wait("lab/demo")
             tty.wait("Esc discard")
             tty.send("\x13")
-            tty.wait("─")
+            tty.wait_editor()
             tty.send("/subagents doctor\r")
             tty.wait("lab/demo")
         self.assertFalse(self.requests)
@@ -135,7 +135,7 @@ class AgentSettings(Tree):
             tty.wait("Save to this session")
             # The previous label remains a searchable alias for muscle memory.
             tty.send("/Apply to this session\r")
-            tty.wait("─")
+            tty.wait_editor()
 
     def saved_profiles(self, tty):
         tty.send("/subagents profiles\r")
@@ -169,7 +169,7 @@ class AgentSettings(Tree):
                 tty.send("\x1b")
                 tty.wait(title)
             tty.send("\x1b")
-            tty.wait("─")
+            tty.wait_editor()
 
     def test_saved_routes_can_be_pinned_and_reset(self):
         data = {"version": 6, "profileSets": {"Studio": {"profiles": {"explorer": "disabled"}}}}
@@ -184,7 +184,7 @@ class AgentSettings(Tree):
             tty.send("/Return to configured\r")
             tty.wait("Subagent profiles · Built-in")
             tty.send("\x1b")
-            tty.wait("─")
+            tty.wait_editor()
         self.assertEqual(json.loads(file.read_text()), data)
 
     def test_conflict_while_selecting_default_leaves_the_other_editor_intact(self):
@@ -197,7 +197,7 @@ class AgentSettings(Tree):
             tty.send("/Make default\r")
             tty.wait("Settings changed elsewhere")
             tty.send("\x1b")
-            tty.wait("─")
+            tty.wait_editor()
         self.assertEqual(json.loads(file.read_text()), data)
 
     def test_palette_finds_saved_set_and_commits_whole_draft_once(self):
@@ -712,7 +712,7 @@ class AgentSettings(Tree):
             tty.send("/Clear\r")
             tty.wait("Subagent profiles")
             tty.send("\x1b")
-            tty.wait("─")
+            tty.wait_editor()
             tty.send("/subagents settings\r")
             tty.wait("Subagents settings")
             tty.send("\r")
@@ -720,7 +720,7 @@ class AgentSettings(Tree):
             tty.send("j\r")
             tty.wait("Session delegation")
             tty.send("\x1b")
-            tty.wait("─")
+            tty.wait_editor()
 
 
 if __name__ == "__main__":

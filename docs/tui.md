@@ -138,7 +138,9 @@ Press `?` in a picker to see its controls, including while filtering. Alt+K (`ap
 
 In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
-In a searchable picker, click or tap **? more** or **? less** to toggle the guide. Tap the displayed Esc shortcut to go back, close the picker, or return to the previous filter and selection. **Tab section** and **Tab scope** work wherever they appear, including on a section divider. These targets follow your remapped keys. Shortcuts for changing, saving, discarding or deleting data are keyboard-only.
+In a searchable picker, the footer names the highlighted action. When space permits, **Tab section** appears on a section divider and **Tab scope** or **Ctrl+S save** appears beside the title. On narrower screens, look in the footer for these shortcuts.
+
+Click or tap **? more** or **? less** to toggle the guide. Tap a return shortcut such as **Esc back**, **Esc close** or **Esc restore** to follow it. **Tab section** and **Tab scope** work in their displayed positions. These targets follow your remapped keys. Shortcuts for changing, saving, discarding or deleting data are keyboard-only.
 
 Press Ctrl+R (`app.palette`) or type `/palette`. With an empty filter, Tab jumps to the next section and Shift+Tab to the previous one. While editing, recent choices come first, followed by quick access, available chat actions, sessions, agents, tools, settings and models. When transcript actions are available, **Quick access** keeps context, model and settings together. Resume appears in **Sessions** and Activity in **Agents & tools**. In Normal mode, **In this chat** moves to the top. Typing searches every group. The right column shows available shortcuts. If the label and shortcut would collide on a narrow screen, look in the selected action’s description. Move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`.
 
@@ -165,6 +167,8 @@ Type `/settings` to browse, or include a search such as `/settings max depth`. T
 
 In fullscreen chat or a subagent conversation, press Alt+N (`app.navigation`) to enter Normal mode. Press **`i` to resume typing** at the same cursor position from Normal, Visual, Jump, a preview or the read-only file viewer. While you edit or search, letters such as `i`, `j` and `k` type normally.
 
+In the main chat, the rounded composer folds into two lines while you read. The **Draft** line shows a preview and any attachment count. Click it or press `i` to return to the original caret. Your text, attachments and quote formatting stay intact.
+
 With the default keys in the main chat, you can also start from an ordinary text draft while the model is idle.
 
 - Press **Esc** at the end of the conversation to browse. Press `v` to select reply lines and Enter to quote them at the caret. Esc still dismisses suggestions, returns to the latest message when scrolled up, clears a shell command or interrupts a live turn first. Double Esc on an empty draft retains its configured action.
@@ -172,7 +176,7 @@ With the default keys in the main chat, you can also start from an ordinary text
 
 These shortcuts leave the draft unsent. They stay out of attachment and subagent controls. Disabling or moving `app.navigation` off Alt+N disables both fallbacks. If the first follow-up has room above the composer, click **Esc browse** or the actions shortcut there. The hint disappears once you browse or submit the draft.
 
-The control row names the current action on the left and the way out on the right. **Esc draft** returns to the composer. **Esc browse** returns to Normal mode. Press `?` for more controls. While the guide is open, **Esc close** dismisses just the guide.
+The badge above the composer shows your mode. The main action sits beside it. On a narrow screen, look for **? more** on the right and **i edit** directly below it. **Esc draft** returns to the composer. **Esc browse** returns to Normal mode. Press `?` for more controls. While the guide is open, **Esc close** dismisses just the guide.
 
 Esc in a file returns to the preview, then to the jump labels, then to the draft or Normal mode. Use `q` in the reader to go straight to the labels. Esc in Normal mode returns to the draft, even during streaming. To stop a running turn from the reader, press `i` then Esc. A separately bound interrupt key such as Ctrl+G still works in Normal mode.
 
@@ -209,7 +213,11 @@ For a source preview, Enter opens a read-only snapshot at the referenced line. L
 
 Press `y` to copy, or Enter to insert a Markdown quote at the draft cursor for review. The quote is one undoable edit and works in a subagent reply too. Esc retraces one step to the draft or Normal mode. Press `i` to resume typing from either route. In the draft, `↳` marks a wrapped quotation. The arrow stays out of the message. If the selected text changes during streaming or reflow, press `v` to reselect it.
 
-In the command palette and searchable lists, Alt+N switches between typing and navigation without clearing the filter. In navigation, use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `i` to edit the filter, Enter to select and `q` to go back. In Settings, `/` starts a fresh filter and `h` and `l` adjust values where indicated. In other lists, `l` selects and `h` goes back. A confirmation still requires the confirm key. In the tree and session picker, leave navigation before using editing shortcuts such as Ctrl+D to delete a session.
+To browse a filtered list, press Alt+N or tap **browse** beside the movement keys. If space is tight, open `?` to find the same shortcut. Use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `i` or Alt+N again to keep editing at the same caret. You can also click inside the filter to position the caret. The filter and selected result stay in place as you switch. Esc follows its displayed destination.
+
+Tab uses the list’s section, scope or other named action where available. In a plain list such as Models with no cycle configured, Tab moves to the next result. Shift+Tab moves back a result or section. If you reassign or disable `tui.input.tab`, the original Tab and Shift+Tab keys stop moving through the list.
+
+In navigation, press Enter to select and `q` to go back. In Settings, `/` starts a fresh filter and `h` and `l` adjust values where indicated. In other lists, `l` selects and `h` goes back. A confirmation still requires the confirm key. In the tree and session picker, leave navigation before using editing shortcuts such as Ctrl+D to delete a session.
 
 ## Recover from errors
 
@@ -256,11 +264,13 @@ Fenced `mermaid` diagrams adapt to the terminal width. The Mermaid setting contr
 
 A colored vertical mark identifies each prompt. On narrow screens the prompt drops its extra padding. Related tool calls sit together. With timing enabled, headings omit durations below 100 ms. Hover over a tool heading in fullscreen to see its exact recorded duration. Prose wraps at 104 cells on wide screens. Code blocks and tables can use the full width.
 
+On narrow screens, expanded source previews put the line number beside the code. A `↳` in place of a number continues the same source line. The original indentation stays visible.
+
 `bpi --tui-mode fullscreen` uses the alternate screen. With `--tui-mode regular` the terminal keeps the normal scrollback. The defaults below apply to fullscreen.
 
 - While you read above the latest message, the view tracks the first visible message and your line within it. Incoming messages and changes to earlier tool output preserve that position when space permits. Ctrl+End resumes following the conversation.
 - Page Up and Page Down scroll a page. Ctrl+Home and Ctrl+End go to the top and bottom. Ctrl+Up and Ctrl+Down jump between prompts.
-- Ctrl+Shift+F opens search. Enter or Ctrl+G selects the next match. Shift+Enter or Ctrl+Shift+G selects the previous one. Esc closes search.
+- Ctrl+Shift+F opens search below the transcript. Enter or Ctrl+G selects the next match. Shift+Enter or Ctrl+Shift+G selects the previous one. You can also tap the displayed controls. Esc closes search and returns to editing or browsing.
 - Use the mouse wheel to scroll. Drag to select text. `fullscreenCopyOnSelect` controls automatic copying. Click a tool heading to expand or collapse it.
 - Right-click transcript text to copy the line or selection, quote it in your draft, or paste text. Right-click a hyperlink to copy its target. Esc dismisses the menu.
 - Follow URLs and existing local file references with your terminal’s link gesture, often Cmd+click or Ctrl+click. A reference such as `src/main.blood:42` links to the file and keeps the line number visible.

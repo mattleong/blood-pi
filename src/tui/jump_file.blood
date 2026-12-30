@@ -33,7 +33,18 @@ priv fn PreviewSource.wrapped(file: PreviewSource) -> bool { file.wrap && file.c
 
 priv fn PreviewSource.ranges(file: PreviewSource, text: str) -> Vec<Span> {
     if !file.wrapped() || width(text) <= file.room { return [Span { start: 0, end: text.len() }] }
-    wrap_ranges(text, file.room)
+    let rows = wrap_ranges(text, file.room)
+    // A continuation can borrow the selection column. Reflow only if
+    // doing so actually saves a row, keeping the numbered line anchored.
+    if rows.len() > 2 && file.room >= 16 && file.room < 48 {
+        let start = rows[0].end
+        let rest = wrap_ranges(text[start..], file.room + 1)
+        if rest.len() + 1 < rows.len() {
+            rows.truncate(1)
+            for span in rest { rows.push(.{ start: start + span.start, end: start + span.end }) }
+        }
+    }
+    rows
 }
 
 priv fn source_part(ranges: Vec<Span>, byte: u64) -> u64 {
@@ -131,18 +142,22 @@ priv fn PreviewSource.rows(mut file: PreviewSource, theme: Theme, columns: u64, 
         let n = "${end + 1}"
         let text = painter.line(safe_source_line(file, end))
         widest = std.num.max(widest, width(text.text))
-        let parts: Vec<str> = if file.wrapped() { text.rows(theme, file.room) }
-            else if file.column == 0 { [text.clipped(theme, file.room)] }
-            else { [styled_cells(text.clipped(theme, file.column + file.room), file.column, file.column + file.room)] }
-        let start = if end == top.line && top.byte > 0 { source_part(file.ranges(text.text), top.byte) } else { 0 }
-        for i in start..parts.len() {
+        let spans = file.ranges(text.text)
+        let start = if end == top.line && top.byte > 0 { source_part(spans, top.byte) } else { 0 }
+        let part: u64 = 0
+        for i in start..spans.len() {
             if rows.len() > file.page { break }
+            let body = if file.wrapped() { paint_range(text, theme, spans[i], mut part) }
+                else if file.column == 0 { text.clipped(theme, file.room) }
+                else { styled_cells(text.clipped(theme, file.column + file.room), file.column, file.column + file.room) }
+            let tight = i > 0 && std.text.str_width_range(text.text, spans[i].start, spans[i].end) > file.room
             let label = if i == 0 || rows.len() == 1 {
                 let join = if i > 0 { "↳" } else { " " }
-                "$marker$join${std.text.repeat(" ", digits - n.len())}$n$gap"
-            } else { "${std.text.repeat(" ", digits + 1)}↳$gap" }
+                let lead = if tight { "" } else { marker }
+                "$lead$join${std.text.repeat(" ", digits - n.len())}$n$gap"
+            } else { "${std.text.repeat(" ", if tight { digits } else { digits + 1 })}↳$gap" }
             let gutter = theme.paint(if selected { "accent" } else { "dim" }, label)
-            rows.push("$gutter${parts[i]}")
+            rows.push("$gutter$body")
         }
         end += 1
     }
@@ -222,6 +237,30 @@ test "file reader fits narrow code and wraps longer lines without splitting grap
     assert !file.wrapped() && file.column == 0
     navigate_source(mut file, .Text("w"))
     assert file.wrapped() && file.start == 1
+}
+
+test "file reader borrows the marker cell without losing a continuation anchor" {
+    let line = "export const shouldRetry = (status: number) => status >= 500;"
+    let file = PreviewSource { name: "retry.ts", lang: "ts", lines: [
+        line.clone(), "  next()", "", "", "", "", "", "", "", "end()"
+    ], top: .{ line: 0 }, start: 0 }
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let frame = Frame { rows: ["", "", "", "", "draft"] }
+    let size = Size { columns: 38, rows: 5 }
+    show_source(mut file, theme, mut frame, size, 0, 4)
+    assert plain(frame.rows[1]) == "›  1 export const shouldRetry = "
+    assert plain(frame.rows[2]) == "  ↳ (status: number) => status >= 500;"
+    assert plain(frame.rows[3]) == "   2   next()"
+    for row in frame.rows { assert width(plain(row)) <= size.columns }
+    navigate_source(mut file, .Text("j"))
+    let anchor = file.top
+    assert anchor == SourceRow { line: 0, byte: "export const shouldRetry = ".len() }
+    show_source(mut file, theme, mut frame, size, 0, 4)
+    assert plain(frame.rows[1]) == "↳ 1 (status: number) => status >= 500;"
+    show_source(mut file, theme, mut frame, .{ columns: 104, rows: 5 }, 0, 4)
+    assert plain(frame.rows[1]).contains(line) && file.top == anchor
+    show_source(mut file, theme, mut frame, size, 0, 4)
+    assert plain(frame.rows[1]).contains("↳ 1 (status: number)") && frame.rows[4] == "draft"
 }
 
 test "file reader walks display rows of one very long line and preserves the byte on reflow" {

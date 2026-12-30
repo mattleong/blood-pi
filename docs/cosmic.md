@@ -37,11 +37,11 @@ A subagent's explicit progress note or message to the primary agent can appear a
 
 A locally routed questionnaire from a named subagent takes priority and stays visible. Choose **Answer** or Alt+O to open the form. Choose **Later** or Alt+X to leave it pending in Activity. Deferring a blocking question keeps the caller waiting.
 
-In fullscreen, click the reminder or press the displayed **Resume** shortcut (Alt+O by default) to return to the form with your composer draft intact. While a different update is visible, Alt+O opens that update. You can still click the reminder or run `/ask-user` from the command palette (Ctrl+R). Rebind the update shortcuts with `app.agent.openUpdate` and `app.agent.dismissUpdate`.
+In fullscreen, click the reminder or press the displayed **Resume** shortcut (Alt+O by default) to return to the form with your composer draft intact. The reminder keeps that shortcut while findings and messages wait in the queue. Their display timer resumes when the question clears. Enter Normal mode or scroll through history to see the deferred receipt. You can also run `/ask-user` from the command palette (Ctrl+R). Rebind the update shortcuts with `app.agent.openUpdate` and `app.agent.dismissUpdate`.
 
 ### Work with a subagent
 
-In either list, Enter opens the selected agent’s chat. Press `l` for the assignment and details or `m` for a quick note that returns to the list after sending. For a temporary look at All work from Agents, the earlier `A` shortcut still returns to Agents on Esc.
+In either list, Enter opens the selected agent’s chat. Press `l` for the task and details or `m` for a quick note that returns to the list after sending. Press Esc or tap the return shortcut in the header to go back. For a temporary look at All work from Agents, the earlier `A` shortcut still returns to Agents on Esc.
 
 In an agent chat, you can tap the list, menu and mode shortcuts shown below the draft. The list opens above the chat on a phone and beside it on a wider screen. Tap the list header to hide it or the displayed Esc destination to go back. Tapping a shortcut never sends a draft or stops an agent.
 
@@ -64,7 +64,7 @@ In an agent chat, you can tap the list, menu and mode shortcuts shown below the 
 
 In the agent sidebar, ● means running, ○ means queued or paused, ? signals a question, ✓ means complete and ! signals a failure or blockage. A number next to a session counts unread messages. Open the conversation to clear it. A review count marks agent results awaiting review. Opening the agent conversation clears the marker for that assignment. A ! flags delivery trouble and ⚠ flags a possible stall. The stall warning is advisory. It appears after two minutes without activity, five minutes in a tool, or three consecutive tool failures. The main prompt summarizes outstanding items in one line and drops the line when clear.
 
-In fullscreen, click a live row or a name in the agent list to open its conversation. Click **Back to chat** to return to your original prompt. The 25-column list sits beside the chat on wide terminals. Below 70 columns it starts hidden. Press Tab to show it above the chat and Tab again to hide it. On phones, the header names the recipient and the avatar marks the draft. The draft keeps its name label if the header shortens the name. Enter sends to the displayed agent. Click a different name or use Option+↑/↓ (Alt+↑/↓ outside macOS) to switch conversations.
+In fullscreen, click a live row or a name in the agent list to open its conversation. From an agent chat, **Esc Agents** returns to the list and **Back to chat** in the sidebar returns directly to your original prompt. The 25-column list sits beside the chat on wide terminals. Below 70 columns it starts hidden. Press Tab to show it above the chat and Tab again to hide it. On phones, the header names the recipient and the avatar marks the draft. The draft keeps its name label if the header shortens the name. Enter sends to the displayed agent. Click a different name or use Option+↑/↓ (Alt+↑/↓ outside macOS) to switch conversations.
 
 Below 20 columns or 14 rows on a narrow terminal, Tab returns to the full Agents view so the chat can keep its available space. Press Enter on an agent to resume. Esc in a chat returns to the view shown in its header. Previewing the highlighted agent in the list leaves unread results marked for review.
 

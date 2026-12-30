@@ -24,32 +24,78 @@ priv fn reader_exit(from_draft: bool) -> str {
 priv struct ReaderPath {
     action: str,
     exit: str,
-    controls: str = "",
+    controls: str,
+    extra: str = "",
     more: bool = false,
 }
 
-/// Keep editing at the right edge. Reserve the exits before placing any
-/// inline actions so a chord and its description always travel together.
-priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath) -> str {
-    let left = " ${theme.paint("accent", "$BOLD${path.action}\x1b[22m")}"
-    let toggle = if path.more { "? less" } else { "? more" }
-    let gap = if columns >= 64 { "   " } else { "  " }
-    let back = if path.exit == "i edit" { theme.shortcuts(path.exit, columns) }
-        else { "${theme.shortcuts(path.exit, columns)}$gap${theme.shortcuts("i edit", 6)}" }
-    let right = "${theme.shortcuts(toggle, 6)}$gap$back"
-    let used = width(plain(left)) + width(plain(right))
-    if used + 1 > columns {
-        return mode_row(theme, columns, .{ mode: path.action.clone(), primary: path.controls.clone(), exit: path.exit.clone(), middle: toggle })
+/// The mode is a quiet tag, distinct from the brighter keys that can be
+/// pressed. Keep the primary verb at the same stop for every mode.
+priv fn reader_badge(theme: Theme, name: str) -> str {
+    let label = theme.paint("accent", "$BOLD$name\x1b[22m")
+    if (theme.bg.get("selectedBg") ?? "").is_empty() { return "$REVERSE$label\x1b[27m" }
+    theme.background("selectedBg", label)
+}
+
+/// Fit the secondary keys as whole actions. Use the last few cells for
+/// breathing room before sacrificing a shortcut or its tap target.
+priv fn reader_choices(theme: Theme, body: str, room: u64) -> str {
+    if body.is_empty() { return "" }
+    let hints = body.split(" · ")
+    let total: u64 = 0
+    for hint in hints { total += width(hint) }
+    let space = room - std.num.min(room, total)
+    let gap = if hints.len() < 2 { 0u64 } else { std.num.max(1, std.num.min(3, space / (hints.len() - 1))) }
+    let row = ""
+    let used: u64 = 0
+    for hint in hints {
+        let before = if used == 0 { 0u64 } else { gap }
+        if used + before + width(hint) > room { continue }
+        row.push(std.text.repeat(" ", before))
+        row.push(theme.shortcuts(hint, room))
+        used += before + width(hint)
     }
-    let room = columns - used
-    let pad = if columns >= 64 { gap.clone() } else { " " }
-    if !path.controls.is_empty() && width(path.controls) + pad.len() + 1 <= room {
-        let controls = if path.controls == "Type label" { theme.paint("muted", path.controls) }
-            else { theme.shortcuts(path.controls, room) }
-        left.push("$pad$controls")
-        room -= pad.len() + width(path.controls)
+    row
+}
+
+/// Keep help above the edit key on a phone. At desktop widths both the
+/// actions and their return path fit on a single row.
+priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath) -> (str, str) {
+    let split = columns < 80
+    let toggle = theme.shortcuts(if path.more { "? less" } else { "? more" }, 6)
+    let gap = if columns >= 80 { "   " } else if columns >= 40 { "  " } else { " " }
+    let edit = theme.shortcuts("i edit", 6)
+    let back = if path.exit == "i edit" { edit.clone() }
+        else { "${theme.shortcuts(path.exit, columns)}$gap$edit" }
+    let right = if split { toggle.clone() } else { "$toggle$gap$back" }
+    let badge = " ${path.action} "
+    let left = reader_badge(theme, badge)
+    left.push(std.text.repeat(" ", 10 - width(badge)))
+    if path.controls == "Type label" { left.push(theme.paint("text", path.controls)) }
+    else if (try std.text.split_once(path.controls, " ")) is .Ok(pair) {
+        left.push("${theme.paint("accent", pair.before)} ${theme.paint("text", pair.after)}")
     }
-    "$left${std.text.repeat(" ", std.num.max(1, room - 1))}$right"
+    let room = columns - 1 - width(plain(right)) - width(plain(left))
+    if !split && !path.extra.is_empty() && room > 5 {
+        let choices = reader_choices(theme, path.extra, room - 5)
+        if !choices.is_empty() {
+            left.push("   $choices")
+            room -= 3 + width(plain(choices))
+        }
+    }
+    let first = "$left${std.text.repeat(" ", room)}$right"
+    if !split { return (move first, "") }
+    let available = columns - 2 - width(plain(back))
+    let body = reader_choices(theme, path.extra, available - if columns == 37 { 1 } else { 2 })
+    let second = " $body${std.text.repeat(" ", available - width(plain(body)))}$back"
+    (move first, move second)
+}
+
+priv fn reader_rows(theme: Theme, columns: u64, path: ReaderPath) -> Vec<str> {
+    let (header, detail) = reader_path(theme, columns, path)
+    let rows: Vec<str> = [move header]
+    if !detail.is_empty() { rows.push(move detail) }
+    rows
 }
 
 /// The current action leads every transcript mode. Reserve the way out
@@ -101,20 +147,7 @@ priv fn normal_strip(theme: Theme, size: Size, first: str, choices: Vec<str>, mo
     let exit = if more { "Esc close" } else { "i edit" }
     let body = std.text.join(choices, " · ")
     if cells >= 37 && size.rows >= 9 && !more {
-        let all = if body.is_empty() { first.clone() } else { "$first · $body" }
-        let inline = width(all) + 30 <= cells
-        let header = reader_path(theme, cells, .{
-            action: "NORMAL", exit: "i edit", controls: if inline { move all } else { first.clone() },
-        })
-        let rows: Vec<str> = [move header]
-        if !inline && width(body) + 8 <= cells {
-            guide_group(mut rows, theme, cells, "", body, true)
-        } else if !inline {
-            // A long remap must not push a third row over the draft.
-            let row = theme.shortcuts(body, cells - 9)
-            if !row.is_empty() { rows.push("        $row") }
-        }
-        return rows
+        return reader_rows(theme, cells, .{ action: "NORMAL", exit: "i edit", controls: first.clone(), extra: body })
     }
     let primary = if cells < 36 && !more { "? more" } else { first.clone() }
     let middle = if primary == toggle { "" } else { toggle.clone() }
@@ -177,20 +210,22 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
         } else { "j/k scroll" }
         return normal_strip(theme, size, action, choices, false)
     }
-    let head = if columns >= 37 {
-        reader_path(theme, columns, .{ action: "NORMAL", controls: if columns < 45 { "j/k" } else { "j/k scroll" },
-            exit: "Esc close", more: true })
+    let split = columns >= 37 && columns < 80
+    let rows: Vec<str> = []
+    if columns >= 37 {
+        rows = reader_rows(theme, columns, .{ action: "NORMAL", controls: "j/k scroll",
+            extra: if split { palette.clone() } else { "" }, exit: "Esc close", more: true })
     } else {
-        mode_row(theme, columns, .{ mode: "NORMAL", primary: "j/k scroll", exit: "Esc close", middle: "? less", extra: "i edit" })
+        rows.push(mode_row(theme, columns, .{ mode: "NORMAL", primary: "j/k scroll", exit: "Esc close", middle: "? less", extra: "i edit" }))
     }
-    let rows: Vec<str> = [move head]
     let text: Vec<str> = []
     if select { text.push("v select") }
     if jump { text.push("s jump") }
     if compare { text.push("c compare") }
+    else if split && search { text.push("/ find") }
     guide_group(mut rows, theme, columns, "Text", std.text.join(text, " · "))
     let movement: Vec<str> = []
-    if search && (columns >= 48 || errors) { movement.push("/ find") }
+    if search && !split && (columns >= 48 || errors) { movement.push("/ find") }
     if errors { movement.push("[e ]e errors") }
     if !errors || room >= 45 { movement.push("h/l prompts") }
     movement.push("gg/G ends")
@@ -204,12 +239,12 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
     guide_group(mut rows, theme, columns, "Tools", cards)
     if primary || !palette.is_empty() {
         let related: Vec<str> = []
-        if !palette.is_empty() { related.push(palette) }
+        if !palette.is_empty() && !split { related.push(palette) }
         if live { related.push("a agents") }
-        else if columns < 48 && search && !errors { related.push("/ find") }
+        if search && (split && compare || columns < 37 && !errors && !live) { related.push("/ find") }
         guide_group(mut rows, theme, columns, "Open", std.text.join(related, " · "))
     }
-    rows.truncate(std.num.min(5, size.rows / 2 - 1))
+    rows.truncate(std.num.min(if split { 6 } else { 5 }, size.rows / 2 - 1))
     rows
 }
 
@@ -218,13 +253,13 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
 priv fn guide_group(mut rows: Vec<str>, theme: Theme, columns: u64, name: str, text: str, strip: bool = false) {
     if text.is_empty() { return }
     let labeled = columns >= 38 || strip && columns >= 37
-    let indent = if labeled { std.num.max(8, width(name) + 2) } else { std.num.min(1, columns) }
+    let indent = if labeled { if !strip && columns >= 80 { 10u64 } else { std.num.max(8, width(name) + 2) } } else { std.num.min(1, columns) }
     let room = columns - indent
     let title = if strip && !name.is_empty() {
             theme.paint("accent", "${BOLD} ${pad(name, indent - 1)}\x1b[22m")
         }
         else if name.is_empty() { std.text.repeat(" ", indent) }
-        else if labeled { " ${theme.paint("uiValue", name)}${std.text.repeat(" ", 7 - name.len())}" }
+        else if labeled { " ${theme.paint("uiValue", name)}${std.text.repeat(" ", indent - 1 - name.len())}" }
         else { std.text.repeat(" ", indent) }
     let hints = text.split(" · ")
     let remaining: u64 = 0
@@ -554,7 +589,7 @@ test "normal mode hints fit, respect remaps and never advertise unavailable cont
         assert inline.len() <= 2
         for row in inline { assert width(plain(row)) <= cols }
         if cols >= 12 { assert plain(std.text.join(inline, "\n")).contains("? more") }
-        if cols >= 14 { assert plain(inline[0]).contains("i edit") }
+        if cols >= 14 { assert plain(std.text.join(inline, "\n")).contains("i edit") }
         b.more = true
         let help = b.hints(theme, size, chat, keys)
         assert help.len() <= 5
@@ -573,8 +608,9 @@ test "normal mode hints fit, respect remaps and never advertise unavailable cont
     b.more = false
     let inline = b.hints(theme, size, chat, keys)
     let head = plain(inline[0])
-    assert head.starts_with(" NORMAL") && head.contains("j/k scroll") && head.contains("? more") && head.ends_with("i edit")
-    assert plain(inline[1]).trim() == "v select        Ctrl+R actions"
+    assert head.starts_with(" NORMAL   j/k scroll") && head.ends_with("? more")
+    let tail = plain(inline[1])
+    assert tail.starts_with(" v select   Ctrl+R actions") && tail.ends_with("i edit")
     let live = plain(std.text.join(b.hints(theme, size, chat, keys, .ChatWithAgents), "\n"))
     for action in ["a agents", "Ctrl+R actions", "i edit"] { assert live.contains(action) }
     b.more = true
@@ -637,7 +673,7 @@ test "normal help fits a live agent, a comparison and quoted text beside remappe
     for columns in 1..125 {
         let size = Size { columns, rows: 24 }
         let hints = b.hints(theme, size, chat, keys, .ChatWithAgents)
-        assert hints.len() <= 5
+        assert hints.len() <= if columns >= 37 && columns < 80 { 6 } else { 5 }
         for row in hints { assert width(plain(row)) <= columns }
         if columns < 38 { continue }
         let text = plain(std.text.join(hints, "\n"))

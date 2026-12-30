@@ -2,7 +2,7 @@
 from types import SimpleNamespace
 import unittest
 
-from capture import LAYOUTS, SCENARIOS, SIZES, THEMES, align_wide_text, cases, kitty_images
+from capture import LAYOUTS, SCENARIOS, SIZES, THEMES, align_wide_text, cases, kitty_images, synchronized_capture
 
 
 def plan(scenario="all", size="pair", theme="cosmic", layout="rounded"):
@@ -10,6 +10,53 @@ def plan(scenario="all", size="pair", theme="cosmic", layout="rounded"):
 
 
 class MatrixTest(unittest.TestCase):
+    def test_moving_avatar_never_uses_earlier_rex_text_even_on_an_empty_gutter(self):
+        for indent, header, body in [
+            (4, " ╭─    Scout · Finding", " │ Two requests can refresh"),
+            (1, "    Scout · Finding", "    Two requests can refresh"),
+        ]:
+            with self.subTest(indent=indent):
+                # The working row vanishes. The sender and message both
+                # move down one row, with the same visible marker.
+                data = (f"\x1b[?2026h\x1b[2;1H\x1b[2K\x1b[35m{header}\x1b[0m"
+                        f"\x1b[3;1H\x1b[2K{body}\x1b[0m"
+                        "\x1b_Ga=t,i=1,m=0;YWJj\x1b\\"
+                        f"\x1b[2;{indent+1}H\x1b_Ga=p,i=1,p=1,c=2,r=1;\x1b\\\x1b[?2026l").encode()
+                log = SimpleNamespace(stat=lambda: SimpleNamespace(st_size=len(data)), read_bytes=lambda: data)
+                earlier = f"<div>{header}\n{body}\nResponding</div>"
+                current = f"<div>\n<span>{header}</span>\n{body}</div>"
+                with self.assertRaisesRegex(RuntimeError, "avatar row 2"):
+                    synchronized_capture(log, lambda: earlier, "Scout · Finding", None, timeout=0)
+                frames = iter([earlier, current])
+                source, images = synchronized_capture(log, lambda: next(frames), "Scout · Finding", None)
+                self.assertEqual(source, current)
+                self.assertEqual(images.count("<img "), 1)
+                self.assertIn(f"left:{24+indent*12}px;top:44px", images)
+
+    def test_html_is_recaptured_when_a_complete_paint_arrives_during_snapshot(self):
+        log = SimpleNamespace(data=b"\x1b[?2026h\x1b[?2026l")
+        log.stat = lambda: SimpleNamespace(st_size=len(log.data))
+        log.read_bytes = lambda: log.data
+        snapshots = iter(["older", "newer"])
+
+        def capture():
+            state = next(snapshots)
+            if state == "older":
+                log.data += (b"\x1b[?2026h\x1b_Ga=t,i=2,m=0;YWJj\x1b\\"
+                             b"\x1b[3;2H\x1b_Ga=p,i=2,p=2,c=8,r=4;\x1b\\\x1b[?2026l")
+            return f"<div>Image 1 {state}</div>"
+
+        source, images = synchronized_capture(log, capture, "Image 1", 1)
+        self.assertIn("newer", source)
+        self.assertIn("top:68px", images)
+        with self.assertRaisesRegex(RuntimeError, "Expected 0"):
+            synchronized_capture(log, lambda: source, "Image 1", 0, timeout=0)
+        log.data += b"\x1b[?2026h\x1b_Ga=d,d=I,i=2;\x1b\\"
+        with self.assertRaisesRegex(RuntimeError, "Incomplete terminal paint"):
+            synchronized_capture(log, lambda: source, "Image 1", 0, timeout=0)
+        log.data += b"\x1b[?2026l"
+        self.assertEqual(synchronized_capture(log, lambda: source, "Image 1", 0), (source, ""))
+
     def test_graphics_replay_retains_the_standby_upload_but_only_draws_live_placements(self):
         def packet(s):
             return b"\x1b_G" + s + b"\x1b\\"

@@ -131,6 +131,28 @@ class Previews(Tree):
             tty.wait("Command")
             tty.wait("Output")
 
+    def test_phone_read_fits_an_assignment_in_two_rows_without_changing_the_source(self):
+        code = "export const shouldRetry = (status: number) => status >= 500;"
+        source = code + "\n  retry();\n"
+        path = self.cwd / "retry.ts"
+        path.write_text(source)
+        self.config(toolCallTiming=False, readLineNumbers=True)
+        self.scripts = [("read", {"path": path.name}), None]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("inspect retry logic\r")
+            tty.wait("Done ✓")
+            tty.send("\x0f")
+            tty.wait("1 export const shouldRetry =")
+            tty.wait("↳ (status: number) => status >= 500;")
+            tty.wait("2   retry();")
+            tty.resize(104, 28)
+            tty.wait("1 │ " + code)
+            tty.resize(38, 24)
+            tty.wait("↳ (status: number) => status >= 500;")
+        self.assertEqual(path.read_text(), source)
+        self.assertIn(code, content(self.roots[-1]))
+        self.assertNotIn("↳", content(self.roots[-1]))
+
     def test_codemode_source_streams_before_execution(self):
         self.config(toolCallCollapsedStyle="compact")
         next_fragment = threading.Event()

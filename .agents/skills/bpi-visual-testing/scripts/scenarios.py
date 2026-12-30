@@ -192,11 +192,11 @@ def agents(t):
     t.wait("Enter chat", absent=True)
     t.send("/subagents")
     t.key("enter")
-    t.snap("dashboard", "← Back to chat", pictures=None)
+    t.snap("dashboard", "Esc chat", pictures=None)
     t.send("2")
     t.snap("work", "▾ Agents", pictures=None)
     t.send("1")
-    t.wait("← Back to chat")
+    t.wait("Esc chat")
     t.wait("▾ Agents", absent=True)
     t.key("enter")
     if t.cols in (38, 104):
@@ -496,6 +496,14 @@ def run_scenario(t, h):
         t.send("i")
         t.wait("NORMAL", absent=True)
         t.wait("timeout.")
+        t.send("\x1bn/")
+        t.wait("Find in transcript")
+        t.send("refresh")
+        t.snap("find", "1/2")
+        t.key("escape")
+        t.wait("Find in transcript", absent=True)
+        t.send("i")
+        t.wait("timeout.")
         return
     if t.scenario == "lanes":
         t.wait("underway")
@@ -577,7 +585,7 @@ def run_scenario(t, h):
         t.snap("inspect", "Checking the refresh", pictures=None)
         t.send("1")
         t.wait("Retry tests", absent=True)
-        t.snap("agents", "← Back to chat", pictures=None)
+        t.snap("agents", "Esc chat", pictures=None)
         t.send("2")
         t.wait("Retry tests")
         return

@@ -26,6 +26,49 @@ def tap(tty, label, *, history=False, offset=1):
 class BrowseActions(Harness):
     terminal = terminal.TerminalTests.terminal
 
+    def test_transcript_search_actions_do_not_cover_the_result_or_consume_a_draft(self):
+        log = fixture(self, [("read", {"path": "needle1.txt"}, "first"),
+                             ("read", {"path": "needle2.txt"}, "second")])
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("drft\x1b[D\x1b[D\x1bn/")
+                tty.wait("Find in transcript")
+                tty.send("needle")
+                tty.wait("1/2")
+                first = interaction.row_of(tty, "needle1", history=True)
+                bar = interaction.row_of(tty, "1/2", history=True)
+                self.assertLess(first, bar)
+                tap(tty, "Enter ↓" if columns == 38 else "Enter next", history=True)
+                tty.wait("2/2")
+                tap(tty, "Shift+Enter", history=True)
+                tty.wait("1/2")
+                tap(tty, "Esc browse", history=True)
+                tty.wait("NORMAL")
+                tty.send("/never-matches")
+                tty.wait("No matches")
+                tap(tty, "Draft  drft", history=True)
+                tty.send("a")
+                tty.wait("draft")
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
+    def test_return_from_a_parked_draft_keeps_the_edit_point_in_all_readers(self):
+        log = fixture(self, [("read", {"path": "a.txt"}, "source")])
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("\x1b[200~first\nlast!\x1b[201~\x1b[D")
+                tty.wait("last!")
+                for mode, marker, char in [("", "NORMAL", "1"), ("v", "SELECT", "2"), ("s", "JUMP", "3")]:
+                    tty.send("\x1bn" + mode)
+                    tty.wait(marker)
+                    tap(tty, "Draft  first…", history=True)
+                    tty.send(char)
+                    tty.wait("last" + "123"[:int(char)] + "!")
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
     def test_opening_welcome_help_does_not_expand_later_tools(self):
         with self.terminal("--no-session", columns=104, rows=28) as tty:
             tty.send("\x0f")

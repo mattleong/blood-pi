@@ -59,6 +59,7 @@ pub fn Panel.interrupt_hint(p: Panel) -> str {
 priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = true) -> tui.Frame needs { std.sys.Clock } {
     let width = size.columns
     p.strip = tui.Strip {}
+    p.parked_draft = .None
     p.prompt_rows.clear()
     p.header.target = .None
     p.draft_guide.browse = .None
@@ -134,8 +135,12 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = tru
         }
     }
     if !preview {
-        if p.bubbles.reminder is .Some(target) { p.chat.question_dock(p.bubbles.question_call, target.id, true) }
-        else { p.chat.question_dock("") }
+        if p.bubbles.reminder is .Some(target) {
+            // At the draft, the named reminder already represents this
+            // request. Keep the receipt in history when reading or scrolling.
+            let reading = !p.viewport.follow || p.browse.active || p.viewport.searching() || p.viewport.visual()
+            p.chat.question_dock(p.bubbles.question_call, target.id, reading)
+        } else { p.chat.question_dock("") }
     }
     // In fullscreen, status changes consume transcript space above the
     // prompt. The cursor stays on the same line as providers come and go.
@@ -183,7 +188,8 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = tru
     p.chat.image_warning(p.image_input)
     let focused = p.chat.recovery.focused()
     let window = p.editor.prompt(area.cells, size.rows, p.hardware || p.image_focus.is_some() || p.browse.active || focused)
-    if focused {
+    let finding = p.viewport.searching()
+    if focused && !finding {
         if p.full {
             p.chat.guide_issue(p.theme, size, p.keys)
             let hint = p.chat.recovery.return_hint(p.viewport, p.theme, size, p.keys)
@@ -193,12 +199,12 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = tru
             rows.append_move(p.chat.recovery_hints(p.theme, size, p.keys))
         }
     }
-    else if p.viewport.visual() {
+    else if !finding && p.viewport.visual() {
         let hints = p.viewport.visual_hints(p.theme, size)
         p.viewport.reader_bar(rows.len(), hints)
         rows.append_move(move hints)
     }
-    else if p.browse.active && !p.lanes.expanded() {
+    else if !finding && p.browse.active && !p.lanes.expanded() {
         p.browse.labels.hint_row = rows.len()
         let surface: tui.ReaderSurface = if p.can_expand() { .ChatWithAgents } else { .Chat }
         let hints = p.browse.hints(p.theme, size, p.chat, p.keys, surface)
@@ -209,7 +215,10 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = tru
     if updates && rows.is_empty() && empty_start(p) {
         p.header.target = palette_invitation(mut window, area, p.theme, p.header.invitation)
     }
-    let prompt = p.composer.draw(p.theme, area, window, size.rows, p.editor.text.starts_with("!"), p.pulse)
+    let reading = updates && p.full && (p.browse.active || finding) && !focused && !p.lanes.expanded() &&
+        p.image_focus.is_none() && p.composer.shape == .Rounded
+    let prompt = if reading { p.composer.park(p.theme, window, p.chat.gallery.drafts.len(), p.pulse) }
+        else { p.composer.draw(p.theme, area, window, size.rows, p.editor.text.starts_with("!"), p.pulse) }
     p.draft_guide.eligible = updates && p.cosmic && p.full && rows.is_empty() && !p.draft_guide.learned &&
         !p.finished && !p.exiting && p.login.is_none() && !p.composer.standalone &&
         p.busy.is_empty() && p.queued.is_empty() && p.paste_ticket == 0 && !p.completion.active() &&
@@ -226,7 +235,7 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = tru
         let height = std.num.min(room, size.rows / 3 + 1)
         p.completion.list(p.theme, p.keys, .{ columns: width, rows: height }, limit, mut rows)
     }
-    if !p.chat.gallery.drafts.is_empty() {
+    if !reading && !p.chat.gallery.drafts.is_empty() {
         let reserved = rows.len() + prompt.rows.len() + bottom_rows(p, width, true).len()
         let room = std.num.max(size.rows, reserved + 1) - reserved
         let area = tui.Size { columns: width, rows: std.num.min(room, std.num.max(2, size.rows / 3)) }
@@ -253,12 +262,19 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = tru
         p.strip = p.chat.gallery.strip(p.theme, area, p.image_focus, hint, mut rows, mut pictures)
     }
     p.editor_row = rows.len() + prompt.top
-    p.editor_rows = window.frame.rows.len()
+    p.editor_rows = if reading { 0 } else { window.frame.rows.len() }
     p.editor_left = area.left
     p.editor_cells = area.cells
     p.prompt_rows = [rows.len() + position for position in prompt.positions]
+    if reading && (!p.editor.text.is_empty() || !p.chat.gallery.drafts.is_empty()) {
+        // The parked draft replaces the workspace rail, including its
+        // hover region. The model on the lower rail keeps its usual details.
+        p.parked_draft = .Some(p.editor_row)
+        p.prompt_rows[0] = std.u64.MAX
+    }
     let cursor = tui.Cursor { x: area.left + window.frame.cursor.x, y: p.editor_row + window.frame.cursor.y,
         hardware: p.hardware && p.image_focus.is_none() && !p.browse.active && !focused }
+    if reading { cursor.y = p.editor_row }
     rows.append_move(move prompt.rows)
     widgets(p, false, width, mut rows)
     if !p.full && !p.completion.menu.visible.is_empty() {
@@ -319,7 +335,7 @@ priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame, prompt: boo
     let frame = tui.Frame { rows, cursor, pointer: block.pointer,
         pictures: if covered { [] } else { p.chat.gallery.visible(start, visible, offset) } }
     frame.add_drafts(move block.pictures, p.block_start, p.block_cut)
-    if p.full && !covered { p.viewport.overlay(p.theme, mut frame) }
+    if p.full && !covered && p.viewport.searching() { p.viewport.draw_search(p.theme, mut frame, p.keys, p.browse.active) }
     frame
 }
 
@@ -396,7 +412,7 @@ pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails
     p.chat.tick(now)
     let frame = panel_frame(mut p, size, now)
     if p.browse.labels.active && has_prompt(p) { p.mark_jumps(mut frame, size) }
-    frame.pointer = p.full && p.inspector.is_none() && !p.viewport.searching()
+    frame.pointer = p.full && p.inspector.is_none()
     if has_prompt(p) { p.preview_image(mut frame, now, size.columns) }
     p.preview_text(mut frame, now)
     p.tty.draw(move frame, size, p.chat.gallery)?

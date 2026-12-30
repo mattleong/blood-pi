@@ -24,6 +24,7 @@ ROOT = HERE.parents[3]
 sys.path.insert(0, str(ROOT / "tests"))
 from compare import gallery
 from scenarios import SCENARIOS, prepare, run_scenario
+from terminal import CONTROL
 
 REX = "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
 THEMES = ("system", "light", "dark", "blood", "cosmic", "minimal")
@@ -94,7 +95,29 @@ img {{position:absolute;object-fit:contain}}
 </style>{align_wide_text(source)}{images}"""
 
 
-def kitty_images(transcript, expected):
+def screen_text(source):
+    text = html.unescape(re.sub(r"<[^>]*>", "", source))
+    return "\n".join(line.rstrip() for line in text.splitlines()).rstrip() + "\n"
+
+
+def verify_avatar_row(transcript, screen, y):
+    # Fullscreen bpi paints the complete row with CUP + EL. The log and
+    # Rex can lag one another even after a synchronized write finishes.
+    # Compare the whole header, not just the two reserved spaces: on a
+    # phone the line *below* the avatar has an empty gutter too.
+    prefix = f"\x1b[{y + 1};1H\x1b[2K".encode()
+    start = transcript.rfind(prefix)
+    rows = screen.splitlines()
+    if start < 0 or y >= len(rows):
+        raise RuntimeError(f"Missing avatar row {y + 1}")
+    start += len(prefix)
+    end = re.compile(rb"\x1b(?:\[\d+;\d+H|_G|\[\?)").search(transcript, start)
+    row = CONTROL.sub(b"", transcript[start:end.start() if end else None]).decode().rstrip()
+    if rows[y] != row:
+        raise RuntimeError(f"Rex and Kitty disagree on avatar row {y + 1}")
+
+
+def kitty_images(transcript, expected, screen=None):
     """Rex HTML omits Kitty graphics. Replay bpi's PNG and placement records only."""
     payloads, placements = {}, {}
     position = transfer = None
@@ -127,10 +150,36 @@ def kitty_images(transcript, expected):
         raise RuntimeError(f"Expected {expected} complete Kitty placements, found {len(placements)}")
     tags = []
     for (image, _), (x, y, width, height) in placements.items():
+        if screen is not None and (width, height) == (2, 1):
+            verify_avatar_row(transcript, screen, y)
         encoded = base64.b64encode(payloads[image]).decode("ascii")
         tags.append(f'<img alt="Attachment" src="data:image/png;base64,{encoded}" '
                     f'style="left:{24+x*12}px;top:{20+y*24}px;width:{width*12}px;height:{height*24}px">')
     return "".join(tags)
+
+
+def synchronized_capture(transcript, capture, marker, expected, timeout=5):
+    """Bracket the Rex snapshot with the same complete, append-only PTY paint."""
+    deadline = time.monotonic() + timeout
+    while True:
+        before = transcript.stat().st_size
+        source = capture()
+        data = transcript.read_bytes()
+        try:
+            if len(data) != before:
+                raise RuntimeError("Terminal changed during Rex capture")
+            if not 0 <= data.rfind(b"\x1b[?2026h") < data.rfind(b"\x1b[?2026l"):
+                raise RuntimeError("Incomplete terminal paint")
+            screen = screen_text(source)
+            if marker not in screen:
+                raise RuntimeError(f"{marker!r} disappeared during capture")
+            return source, kitty_images(data, expected, screen)
+        except RuntimeError:
+            if time.monotonic() >= deadline:
+                raise
+            # Discard BOTH halves. Never overlay later Kitty coordinates
+            # on a cached HTML frame, even if the marker is still present.
+            time.sleep(.025)
 
 
 class Terminal:
@@ -249,37 +298,25 @@ class Terminal:
         if not captures or (len(captures) < 3 and "-rounded-" in self.prefix):
             raise RuntimeError("Did not observe the composer moving")
         for i, (when, source) in enumerate(captures):
-            self.save(f"{i:02}-{round((when-captures[0][0])*1000):04}", marker, source, 0)
+            self.save(f"{i:02}-{round((when-captures[0][0])*1000):04}", marker, source)
 
     def snap(self, label, marker, *, pictures=0):
         self.wait(marker)
-        source = self.call("capture", "-b", self.block, "--format=html")
-        return self.save(label, marker, source, pictures)
 
-    def save(self, label, marker, source, pictures):
+        def capture():
+            return self.call("capture", "-b", self.block, "--format=html")
+
+        if hasattr(self, "transcript"):
+            source, images = synchronized_capture(self.transcript, capture, marker, pictures)
+            return self.save(label, marker, source, images)
+        return self.save(label, marker, capture())
+
+    def save(self, label, marker, source, images=""):
         stem = self.output / f"{self.prefix}-{label}"
         # Derive the text from this same frame, even when a live clock is changing.
-        text = html.unescape(re.sub(r"<[^>]*>", "", source))
-        screen = "\n".join(line.rstrip() for line in text.splitlines()).rstrip() + "\n"
+        screen = screen_text(source)
         if marker not in screen:
             raise RuntimeError(f"{marker!r} disappeared during capture")
-        images = ""
-        if pictures != 0:
-            # A synchronized terminal paint can exceed the PTY buffer many
-            # times over. Wait for the matching end marker before replay.
-            end = time.monotonic() + 5
-            while True:
-                transcript = self.transcript.read_bytes()
-                if transcript.rfind(b"\x1b[?2026l") > transcript.rfind(b"\x1b[?2026h"):
-                    try:
-                        images = kitty_images(transcript, pictures)
-                        break
-                    except RuntimeError:
-                        if time.monotonic() > end:
-                            raise
-                if time.monotonic() > end:
-                    raise RuntimeError("Incomplete terminal paint")
-                time.sleep(.025)
         stem.with_suffix(".txt").write_text(screen)
         stem.with_suffix(".html").write_text(document(source, self.theme, images))
         subprocess.run([self.renderer, stem, str(self.cols), str(self.rows)], check=True, timeout=15)

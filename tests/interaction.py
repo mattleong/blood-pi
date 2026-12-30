@@ -705,6 +705,37 @@ class Interaction(Harness):
             tty.send("?q")
             tty.wait_editor(rows=24)
 
+    def test_menu_dividers_keep_remapped_navigation_and_save_distinct(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({
+            "tui.input.tab": "ctrl+g", "app.models.save": "ctrl+y"
+        }))
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
+                tty.send("/settings\r")
+                heading = row_of(tty, "─◆ Settings · All")
+                section = label_cell(tty, "Ctrl+G section")
+                self.assertEqual(section[1], row_of(tty, "Quick access"))
+                self.assertGreater(section[1], heading)
+                self.assertGreater(row_of(tty, "Esc close"), section[1])
+                tty.send(click(*section))
+                tty.wait("Choose section")
+                tty.send(click(*label_cell(tty, "Esc back")))
+                tty.wait("› Auto-compact")
+                tty.send(click(*label_cell(tty, "Esc close")))
+                tty.wait_editor(rows)
+                tty.send("/model\r")
+                title = row_of(tty, "─◆ Models · /login")
+                save = label_cell(tty, "Ctrl+Y set default")
+                self.assertEqual(title == save[1], columns == 104)
+                tty.send(click(*save) * 2 + click(*label_cell(tty, "? more")))
+                tty.wait("? less")
+                tty.send(click(*label_cell(tty, "Esc back")))
+                tty.wait("? more")
+                tty.send(click(*label_cell(tty, "Esc back", history=True)))
+                tty.wait_editor(rows)
+                self.assertNotIn("defaultModel", json.loads((self.agent / "settings.json").read_text()))
+        self.assertFalse(self.requests)
+
     def test_menu_footer_taps_follow_the_section_and_restore_the_settings_filter(self):
         for columns, rows in ((38, 24), (104, 28)):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:

@@ -147,8 +147,7 @@ priv fn Browse.finish_jump(mut b: Browse) {
 
 /// Explain targets with their actual labels. Reserve the other keys for
 /// the guide, so no action is listed on both rows of the same strip.
-priv fn jump_help(j: Jump, theme: Theme, columns: u64, compact: bool = false) -> str {
-    let room = columns - std.num.min(columns, 2)
+priv fn jump_keys(j: Jump, compact: bool = false) -> str {
     let hints: Vec<str> = []
     if j.detail is .Some(d) {
         if d.file is .Some(file) && file.expanded {
@@ -172,8 +171,13 @@ priv fn jump_help(j: Jump, theme: Theme, columns: u64, compact: bool = false) ->
         }
         if !j.prefix.is_empty() { hints.insert(0, "Backspace reset") ?? return "" }
     }
+    std.text.join(hints, " · ")
+}
+
+priv fn jump_help(j: Jump, theme: Theme, columns: u64) -> str {
+    let hints = jump_keys(j)
     if hints.is_empty() { return "" }
-    " ${theme.shortcuts(std.text.join(hints, " · "), room)}"
+    " ${theme.shortcuts(hints, columns - std.num.min(columns, 2))}"
 }
 
 /// Keep the compact and full layouts tied to the same Escape stack.
@@ -182,42 +186,38 @@ priv fn Jump.route(j: Jump) -> ReaderPath {
     let action = if file { "READ" } else if j.detail is .Some(d) {
         if d.web { "LINK" } else if d.file.is_some() { "PREVIEW" } else { "PATH" }
     } else { "JUMP" }
-    let controls = if file { "j/k scroll · y copy path" }
+    let controls = if file { "j/k scroll" }
         else if j.detail is .Some(d) {
-            if d.file.is_some() { "Enter view · y copy path" }
-            else if d.open { "Enter open · y copy link" }
+            if d.file.is_some() { "Enter view" }
+            else if d.open { "Enter open" }
             else if d.web { "y copy link" } else { "y copy path" }
         } else { "Type label" }
+    let extra = if file || controls == "Enter view" { "y copy path" }
+        else if controls == "Enter open" { "y copy link" } else { "" }
     let exit = if j.more { "Esc close" } else if file { "Esc preview" }
         else if j.detail.is_some() || !j.prefix.is_empty() { "Esc jump" }
         else { reader_exit(j.from_draft) }
-    ReaderPath { action, controls, exit, more: j.more }
+    ReaderPath { action, controls, extra, exit, more: j.more }
 }
 
 priv fn Jump.path(j: Jump, theme: Theme, cells: u64) -> (str, str) {
     let route = j.route()
-    let inline = cells >= 80
-    let detail = ""
-    if inline {
-        if j.more { detail = jump_help(j, theme, cells) }
-    } else {
-        let actions = std.mem.take(mut route.controls)
-        if j.detail.is_none() {
-            if j.more { detail = jump_help(j, theme, cells) }
-            else {
-                let examples = jump_help(j, theme, cells - 13, true)
-                detail = " ${theme.paint("muted", actions)}"
-                if !examples.is_empty() { detail.push("${theme.paint("dim", " ·")}$examples") }
-            }
-        } else {
-            if j.more {
-                if route.action == "READ" { actions = "j/k scroll · h/l pan · gg/G ends" }
-                else { actions.push(" · q jump") }
-            }
-            detail = " ${theme.shortcuts(actions, cells - 2)}"
-        }
+    if cells >= 80 {
+        let (header, _) = reader_path(theme, cells, route)
+        return (move header, if j.more { jump_help(j, theme, cells) } else { "" })
     }
-    (reader_path(theme, cells, route), move detail)
+    if j.detail.is_none() {
+        let examples = jump_keys(j, !j.more)
+        if j.more && (try std.text.split_once(examples, " · ")) is .Ok(pair) {
+            route.controls = pair.before.clone()
+            route.extra = pair.after.clone()
+        } else { route.extra = move examples }
+    } else if j.more {
+        if route.action == "READ" { route.extra = "h/l pan · gg/G ends" }
+        else if route.extra.is_empty() { route.extra = "q jump" }
+        else { route.extra.push(" · q jump") }
+    }
+    reader_path(theme, cells, route)
 }
 
 priv fn Jump.hint(j: Jump, theme: Theme, cells: u64, legend: Vec<str>) -> str {
@@ -238,14 +238,14 @@ priv fn Jump.hint(j: Jump, theme: Theme, cells: u64, legend: Vec<str>) -> str {
         if j.tags.any({ t => t.target is .Agent { .. } }) { targets.push("open agent") }
     }
     if legend.is_empty() && (prompt.is_empty() || prompt == "Type label") {
-        let first = route.controls.split(" · ")[0].clone()
+        let first = route.controls.clone()
         let extra = if j.more { "" } else if route.action == "READ" { "y copy path" }
             else if first.starts_with("Enter ") { "y copy" } else { "" }
         let toggle = if j.more { "? less" } else { "? more" }
         let exit = if cells >= 28 { controls } else { route.exit.clone() }
         return mode_row(theme, cells, .{ mode: route.action.clone(), primary: first, exit, middle: toggle, extra })
     }
-    let label = theme.paint("accent", "$BOLD${clip(badge, cells)}\x1b[22m")
+    let label = reader_badge(theme, clip(badge, cells))
     // In a completely packed grid the cue row is the last free space.
     // Show the keys for the underlined references in reading order.
     let room = cells - std.num.min(cells, width(badge))
@@ -569,11 +569,15 @@ test "jump controls give the actual keys and keep their way back at every readin
             let (route, keys) = j.path(theme, columns)
             let line = plain(route)
             assert width(line) <= columns && width(plain(keys)) <= columns
-            assert line.contains("JUMP") && line.ends_with("i edit")
-            assert line.contains(if more { "Esc close" } else { "Esc browse" })
-            if more { assert plain(keys).contains("s toggle tool · f preview") }
-            else if columns < 80 { assert plain(keys).contains("Type label · s tool · f preview") }
-            else { assert line.contains("Type label") }
+            let text = plain("$route $keys")
+            let back = if columns < 80 { plain(keys) } else { line.clone() }
+            assert line.contains("JUMP") && back.ends_with("i edit")
+            assert back.contains(if more { "Esc close" } else { "Esc browse" })
+            if more { assert text.contains("s toggle tool") && text.contains("f preview") }
+            else {
+                assert line.contains("Type label")
+                if columns < 80 { assert text.contains("s tool") && text.contains("f preview") }
+            }
         }
     }
 }
@@ -583,8 +587,8 @@ test "jump names the original destination and the reader retraces each step" {
     for active in [false, true] {
         let b = Browse { active }
         b.begin_jump()
-        let (labels, _) = b.labels.path(theme, 38)
-        assert plain(labels).contains(if active { "Esc browse" } else { "Esc draft" })
+        let (_, exits) = b.labels.path(theme, 38)
+        assert plain(exits).contains(if active { "Esc browse" } else { "Esc draft" })
         for expanded in [false, true] {
             let file = PreviewSource { name: "app.ts", lang: "ts", start: 0, top: .{ line: 0 }, lines: ["first"], expanded }
             b.labels.detail = .Some(Peek { value: "app.ts", web: false, file: .Some(move file) })
@@ -593,7 +597,8 @@ test "jump names the original destination and the reader retraces each step" {
                 let line = plain(header)
                 let exit = if expanded { "Esc preview" } else { "Esc jump" }
                 assert line.contains(if expanded { "READ" } else { "PREVIEW" })
-                assert line.contains(exit) && line.ends_with("i edit") && width(line) <= columns
+                let back = if columns < 80 { plain(actions) } else { line.clone() }
+                assert back.contains(exit) && back.ends_with("i edit") && width(line) <= columns
                 let cue = if expanded { "j/k scroll" } else { "Enter view" }
                 assert plain("$header $actions").contains(cue) && width(plain(actions)) <= columns
                 let compact = plain(b.labels.hint(theme, columns, []))
@@ -601,8 +606,8 @@ test "jump names the original destination and the reader retraces each step" {
                 b.labels.more = true
                 let (guide, detail) = b.labels.path(theme, columns)
                 assert width(plain(guide)) <= columns && width(plain(detail)) <= columns
-                assert plain(guide).contains("Esc close") && !plain(guide).contains(exit)
                 let text = plain("$guide $detail")
+                assert text.contains("Esc close") && !text.contains(exit)
                 assert text.contains(cue) && text.contains(if expanded { "h/l pan" } else { "q jump" })
                 assert text.split("y copy path").len() <= 2
                 b.labels.more = false

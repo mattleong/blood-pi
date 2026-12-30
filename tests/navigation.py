@@ -465,7 +465,7 @@ class NormalNavigation(Harness):
             tty.wait("? less")
             tty.wait("Esc close")
             for hint in ("Move   h/l prompts", "/ find", "gg/G ends", "Text   v select", "s jump",
-                         "Tools  J/K focus", "Enter toggle", "Open   Ctrl+R actions"):
+                         "Tools  J/K focus", "Enter toggle", "Ctrl+R actions"):
                 tty.wait(hint)
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertNotIn(b"a live agents", terminal.CONTROL.sub(b"", tty.log[tty.start:]))

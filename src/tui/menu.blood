@@ -53,7 +53,7 @@ pub enum MenuGroups { None, Headings, Space }
 /// A displayed control can only navigate the menu. Confirm, mutation
 /// and discard actions have no pointer operation.
 @derive(Copy, Eq)
-pub enum MenuTap { None, More, Less, Back, Restore, Section, Scope }
+pub enum MenuTap { None, More, Less, Back, Restore, Browse, Section, Scope }
 
 pub struct MenuBar {
     priv labels: Vec<str> = [],
@@ -119,6 +119,7 @@ pub struct Menu {
     priv targets: Vec<MenuTarget> = [],
     /// The section shortcut and the remaining controls, resolved together.
     pub section_bar: Option<(str, MenuBar)> = .None,
+    pub title_bar: Option<(str, MenuTap, MenuBar)> = .None,
     /// Context that applies to every field, independent of its own help.
     pub note: str = "",
     pub instructions: Vec<(str, str)> = [],
@@ -139,6 +140,7 @@ pub struct Menu {
     pub local_actions: bool = false,
     pub key_guide: bool = false,
     pub movement: str = "↑↓",
+    pub browse_hint: str = "",
     pub search_key: str = "/",
     pub edit_key: str = "i",
     pub clear_hint: str = "",
@@ -261,9 +263,8 @@ priv fn Menu.leave_search(mut menu: Menu) {
 /// A search accelerator must not take over the user's selection, section
 /// or menu shortcuts. The query row uses this same rule for its hints.
 pub fn Menu.search_available(menu: Menu, keys: Bindings, key: str) -> bool {
-    let section = menu.tabs || menu.groups == .Headings && menu.query.text.is_empty()
     menu.searchable && keys.action("tui.select", key).is_empty() &&
-        !keys.matches("app.menu.help", key) && !(section && keys.matches("tui.input.tab", key)) &&
+        !keys.matches("app.menu.help", key) && !keys.matches("tui.input.tab", key) &&
         !menu.shortcuts.any({ pair => keys.matches(pair.0, key) })
 }
 
@@ -287,6 +288,15 @@ priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
     menu.normal = false
     menu.more = false
     menu.search_active = menu.vi || fresh && menu.query.text.is_empty()
+}
+
+/// Focus the matches without changing the current filter, selection or caret.
+/// A subsequent edit will use this filter as its starting point.
+priv fn Menu.browse_matches(mut menu: Menu) {
+    menu.search_active = false
+    menu.normal = !menu.vi
+    menu.origin = .None
+    menu.more = false
 }
 
 /// In Resume, /name searches names just like typing name. A second
@@ -324,15 +334,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
     }
     let prefix = std.mem.take(mut menu.prefix)
     if menu.searchable && keys.matches("app.navigation", name) {
-        // Keep the current filter, selection and caret when moving between
-        // browsing and typing. Both kinds of list use the same transition.
-        if menu.browsing() { menu.edit_query() }
-        else {
-            menu.search_active = false
-            menu.normal = !menu.vi
-            menu.origin = .None
-            menu.more = false
-        }
+        if menu.browsing() { menu.edit_query() } else { menu.browse_matches() }
         return .Pending
     }
     if menu.vi && menu.search_active && action == "cancel" {
@@ -386,11 +388,14 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         if keys.matches("tui.editor.cursorLeft", name) { menu.step(-page.to_i64()); return .Pending }
         if keys.matches("tui.editor.cursorRight", name) { menu.step(page.to_i64()); return .Pending }
     }
+    // Shift+Tab is the reverse of the default Tab gesture. Do not
+    // keep either physical key active after Tab is reassigned.
     let tab = keys.matches("tui.input.tab", name)
+    let reverse = name == "shift+tab" && !tab && keys.matches("tui.input.tab", "tab") && action.is_empty() &&
+        keys.action("tui.editor", name).is_empty() && !keys.matches("tui.input.newLine", name)
     if tab && menu.tabs { return .Shortcut("tab") }
-    if menu.groups == .Headings && menu.query.text.is_empty() && menu.selected < menu.visible.len() &&
-        (tab || name == "shift+tab" && action.is_empty()) {
-        menu.section_step(!tab)
+    if menu.groups == .Headings && menu.query.text.is_empty() && menu.selected < menu.visible.len() && (tab || reverse) {
+        menu.section_step(reverse)
         return .Pending
     }
     // A leading slash focuses an empty field once. A second slash is
@@ -418,8 +423,8 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         "down" => menu.step(1),
         "pageUp" => menu.step(-page.to_i64()),
         "pageDown" => menu.step(page.to_i64()),
-        _ if name == "tab" => menu.step(1),
-        _ if name == "shift+tab" => menu.step(-1),
+        _ if tab && (menu.searchable || name == "tab") => menu.step(1),
+        _ if reverse => menu.step(-1),
         _ => {
             if menu.browsing() {
                 if !menu.searchable || menu.normal && !(input is .Paste(_)) { return .Pending }
@@ -627,6 +632,7 @@ priv fn Menu.navigate(mut menu: Menu, tap: MenuTap) -> Decision {
     match tap {
         .More => menu.more = true,
         .Less => menu.more = false,
+        .Browse if !menu.browsing() => menu.browse_matches(),
         .Restore if menu.vi && menu.search_active => menu.leave_search(),
         .Back if !menu.more => return .Cancel,
         .Section | .Scope => {
@@ -1007,6 +1013,29 @@ test "separated forms and palette sections keep the cursor and pointer on the sa
         let matches: Vec<str> = []
         menu.list(theme, 36, 9, mut matches, false)
         assert menu.headers.is_empty() && menu.hit(0) == .Some(menu.selected)
+    }
+}
+
+test "tab follows its binding for sections, scope and individual matches" {
+    provide { SystemDictionary } {
+        let menu = Menu.new([Choice { key: "$i", title: "Item $i", group: "Group ${i / 2}" } for i in 0..6])
+        let custom = Bindings.load(std.json.Value.parse(r#"{"tui.input.tab":"ctrl+g"}"#)?)
+        let unbound = Bindings.load(std.json.Value.parse(r#"{"tui.input.tab":[]}"#)?)
+        menu.groups = .Headings
+        for filter in ["", "item"] {
+            menu.restore(filter, "1")
+            for key in ["tab", "shift+tab"] {
+                assert menu.handle(.Key(key.clone()), custom, 38) is .Pending && menu.selected == 1
+                assert menu.handle(.Key(key.clone()), unbound, 38) is .Pending && menu.selected == 1
+            }
+            menu.selected = 0
+            assert menu.handle(.Key("ctrl+g"), custom, 38) is .Pending
+            assert menu.selected == if filter.is_empty() { 2 } else { 1 }
+        }
+        menu.tabs = true
+        assert menu.handle(.Key("ctrl+g"), custom, 38) is .Shortcut("tab")
+        let cancel = Bindings.load(std.json.Value.parse(r#"{"tui.select.cancel":"shift+tab"}"#)?)
+        assert menu.handle(.Key("shift+tab"), cancel, 38) is .Cancel
     }
 }
 

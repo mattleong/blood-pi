@@ -73,6 +73,42 @@ class Keybindings(Harness):
             tty.wait_editor(24)
         self.assertFalse(self.requests)
 
+    def test_browse_target_moves_focus_back_to_matches_and_preserves_the_filter(self):
+        from interaction import click, label_cell
+        self.path.write_text(json.dumps({"app.navigation": "ctrl+q"}))
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
+                tty.send("/settings\r")
+                tty.wait("› Auto-compact")
+                tty.send("/image\x1b[B")
+                tty.wait("› Image width")
+                tty.wait("Ctrl+U clear")
+                if columns == 38:
+                    tty.send("?")
+                tty.send(click(*label_cell(tty, "Ctrl+Q browse")))
+                tty.wait("/ image · i edit")
+                tty.wait("j/k move")
+                tty.send("k")
+                tty.wait("› Image protocol")
+                tty.send("i")
+                tty.wait("/ image▏")
+                tty.send("\x11")
+                tty.wait("/ image · i edit")
+                tty.send("q")
+                tty.wait_editor(rows)
+        self.assertFalse(self.requests)
+
+    def test_unscoped_model_tab_moves_by_one_row_and_follows_a_remap(self):
+        for key in ("tab", "ctrl+g"):
+            self.path.write_text(json.dumps({"tui.input.tab": key}))
+            with self.subTest(key=key), self.terminal("--no-session", columns=38, rows=24) as tty:
+                tty.send("/model\r")
+                tty.wait("demo-alpha via lab")
+                # A reassigned physical Tab must not move the selection first.
+                tty.send("\t\r" if key == "tab" else "\t\x07\r")
+                tty.wait("Model: demo-alpha")
+        self.assertFalse(self.requests)
+
     def test_picker_help_tracks_the_resolved_binding_and_filter_mode(self):
         self.path.write_text(json.dumps({"app.menu.help": "ctrl+y", "app.navigation": "ctrl+q"}))
         with self.terminal("--no-session", columns=104, rows=28) as tty:
