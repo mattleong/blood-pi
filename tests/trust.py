@@ -17,7 +17,10 @@ class Trust(Harness):
         def visible():
             rows = {}
             for y, row in re.findall(rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;\d+H|$)", tty.log, re.S):
-                rows[int(y)] = terminal.CONTROL.sub(b"", row).strip()
+                # The detail rail repeats at the left edge of each wrapped
+                # line. Keep all the text, including the scope and warning.
+                label = terminal.CONTROL.sub(b"", row).strip()
+                rows[int(y)] = label.removeprefix("│ ".encode())
             return explanation.encode() in b" ".join(rows[i] for i in sorted(rows))
         tty.until(visible, explanation)
 

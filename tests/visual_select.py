@@ -116,7 +116,7 @@ class Visual(Harness):
             tty.wait("j extend down")
             tty.wait("Ctrl+U/D half")
             tty.wait("Ctrl+B/F page")
-            tty.wait("Esc close help")
+            tty.wait("Esc back")
             tty.wait("? less")
             tty.send("\x1b")
             tty.wait_frame("Esc browse")
@@ -197,7 +197,7 @@ class AgentVisual(subagents.Tree):
             expected = json.dumps("Parent reply: draft\n> " + text + "\ntrunk", ensure_ascii=False)
             self.assertIn(expected[1:-1], subagents.content(self.children[-1]))
             tty.send("\x1b")
-            tty.wait("Agents")
+            tty.wait_frame("Esc chat")
             tty.send("q")
             tty.wait("Done ✓")
 

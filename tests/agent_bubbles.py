@@ -37,7 +37,8 @@ class AgentBubbles(Tree):
             tty.send("\x1bo")
             tty.wait("Scout › ")
             tty.wait("Enter resume")
-            tty.send(click(101, row_of(tty, "Esc chat")))
+            tty.wait_frame("Esc chat")
+            tty.send(click(101, row_of(tty, "Esc chat", history=True)))
             tty.wait("main draft")
             tty.send("\x15")
 
@@ -181,7 +182,8 @@ class AgentBubbles(Tree):
             for label in ("? Refresh · Scout", "Report ready ›", "+O Resume",
                           "Esc interrupt", "First line", "Second line"):
                 self.assertIn(label, screen)
-            for label in ("ask user Refresh", "Waiting", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review", "+O Resume question"):
+            for label in ("ask user Refresh", "Waiting", "? 1 ·", "1 question ·", "Scout asks",
+                          "/ask-user", "✓ Scout", "1 to review", "+O Resume question"):
                 self.assertNotIn(label, screen)
             tty.send("\x1bn")
             tty.wait("ask user Refresh")
@@ -365,7 +367,8 @@ class AgentBubbles(Tree):
             tty.wait("Release is ready.")
             tty.send("\x1bo")
             tty.wait("Pilot › ")
-            tty.send(click(101, row_of(tty, "Esc chat")))
+            tty.wait_frame("Esc chat")
+            tty.send(click(101, row_of(tty, "Esc chat", history=True)))
             tty.wait("main draft")
             tty.send("\x15")
 

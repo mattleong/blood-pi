@@ -128,7 +128,7 @@ From the editor, Escape interrupts a streaming model response first. If the comm
 
 In fullscreen, press Ctrl+R or click `›` on the first line of the composer. With quiet startup, you can also click the **actions** hint in the empty composer. It disappears when you start typing. Search the transcript, copy or quote lines, browse messages, jump to a visible item or expand tool output. The menu only offers actions that apply to the current chat. Esc dismisses the menu and preserves the draft and cursor.
 
-In an agent conversation, Ctrl+R opens actions for that agent’s chat. You can also click **actions** below the composer, or **browse** when shown. In the Agents dashboard, Tab toggles the list. The header shows where Esc returns you after you close any open menu.
+In an agent conversation, Ctrl+R opens actions for that agent’s chat. Click **Ctrl+R actions** below the composer, **Ctrl+R menu** on a narrow screen, or **browse** when shown. While typing, look below the draft for the Enter action on the left and the Esc destination on the right. Browse and selection show their own controls here. In the Agents dashboard, Tab toggles the list.
 
 To inspect one result, choose **Expand 2 reads** or the matching action for the focused tool. With no visible focus, the menu uses the last expandable heading on screen. You can do this while typing in either chat. The action stays attached to that result as new replies arrive. If the group changes, close and reopen the menu to choose again. **Expand all tool details** and Ctrl+O still apply to the whole conversation.
 
@@ -142,7 +142,9 @@ In lists that open with **/ search**, typing a letter that has no shortcut also 
 
 Use ↑ and ↓ to move, and Page Up or Page Down to move by the visible list height. Home and End move to the first and last item when the filter is empty. Use Ctrl+Home and Ctrl+End while editing a filter. Enter chooses the highlighted item. The Esc hint tells you where you’ll return. **Esc show all** removes the filter, **Esc restore** restores the previous filter and **Esc palette** returns to the palette with your search intact.
 
-Press `?` or Alt+K (`app.menu.help`) to see picker controls. When `?` opens help, paste a question mark or type `\?` to search for one. In a Resume regular expression, `?` and `\?` keep their regex meanings. If you move help off Alt+K, you can type `?` directly in the search unless you’ve bound it to another action. Esc closes the guide first and preserves your filter and selection.
+In Settings, profiles, Models and Resume, look at the bottom left for the highlighted action and the bottom right for the return key and help. Long key bindings wrap on narrow screens. Press `?` or Alt+K (`app.menu.help`) to see additional shortcuts above that row. Esc closes the guide first and preserves your filter and selection.
+
+When `?` opens help, paste a question mark or type `\?` to search for one. In a Resume regular expression, `?` and `\?` keep their regex meanings. If you move help off Alt+K, you can type `?` directly in the search unless you’ve bound it to another action.
 
 In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
@@ -154,9 +156,9 @@ Press Ctrl+R (`app.palette`) or type `/palette`. With an empty filter, Tab jumps
 
 On a narrow screen, highlight an action to see its shortcut. Open **? more** to compare shortcuts across the visible choices in the palette or an agent’s chat actions. A long shortcut moves into the highlighted action’s description. Wider screens show the shortcut column by default.
 
-On a phone, the palette over a conversation shows one section at a time. The row marked `╰` explains the highlighted action. You can tap either row to select the action and tap again to run it. Open **? more** for longer descriptions and shortcuts.
+On a phone, the palette over a conversation shows one section at a time. In the palette, search results and agent actions, the row marked `╰` explains the highlighted choice. Tap the title or its description to select the choice and tap again to run it. Open **? more** for longer descriptions and shortcuts.
 
-When you filter the list, look for the vertical line below the search field. It marks the description of the highlighted match. A single match has its description directly below it.
+The lower left shows what Enter does. The return key on the right names the destination. **Esc draft** and **Esc chat** return to the main editor and agent chat. **Esc browse** returns to the transcript if you opened actions from Browse. In a temporary list search, Esc first restores the list. **Esc palette** in Keyboard Shortcuts restores the original palette and its filter.
 
 The model picker uses `model via provider` when it fits, with `provider/model` as the shorter reference. In `/resume`, check the project, message count and age below the selected session. Ctrl+P switches that line to the session filename.
 
@@ -164,9 +166,11 @@ Selecting a core setting focuses its row in Settings. Search for a subagent role
 
 Look under **In this chat** for actions you can use right now. On screens with room for the draft preview, tap **Draft** to resume at the original cursor. Search for `quote lines` to select text, `find in chat` to search, or `jump file` to label visible targets. These actions use the fullscreen transcript. When you cancel a selection or finish a jump, you return to the draft or Browse mode, depending on where you started. Enter on selected lines inserts a quote in your draft. A live agent, draft image or unresolved error adds a shortcut to the relevant controls. Nothing is sent when choosing these actions.
 
-**Quote last reply** inserts the last completed answer as a Markdown blockquote at the cursor in your current draft. It works in both primary and agent conversations. Undo removes the entire insertion in a single edit. The text is fixed when the menu opens. Thinking, tool output and unfinished responses are excluded. If you open the menu during streaming, reopen it after the turn ends. The shortcut stays hidden in command and shell drafts.
+**Quote last reply** inserts the last completed answer with its original Markdown. **Copy or quote lines** lets you choose the displayed text. For example, a bold word becomes `> **twice**` with the full reply or `> twice` when you select the displayed line. Either quote goes into your draft at the cursor, stays unsent and takes one edit to undo. This works in both primary and agent conversations.
 
-To read a linked source file directly, press Ctrl+R and type its name, such as `session.ts`. Choose **View session.ts:1** to open a read-only snapshot at the referenced line. Esc returns to the draft or Browse mode where you started. Press `i` to edit your draft from either route. The palette offers up to six visible project file links from completed assistant replies when terminal hyperlinks are enabled. It checks the [source preview restrictions](#inspect-a-hover-preview) again when you press Enter. If the reference changes or the file is unavailable, reopen the palette to refresh the choices.
+The full reply is fixed when the palette opens. Thinking, tool output and unfinished responses are excluded. If you open the palette during streaming, reopen it after the turn ends. The shortcut stays hidden in command and shell drafts.
+
+To read a linked source file directly, press Ctrl+R and type its name, such as `session.ts`. Choose **View session.ts:1** marked **On disk** to read the project file at the referenced line. Esc returns to the draft or Browse mode where you started. Press `i` to edit your draft from either route. The palette offers up to six visible project file links from completed assistant replies when terminal hyperlinks are enabled. It checks the [source preview restrictions](#inspect-a-hover-preview) again when you press Enter. If the reference changes or the file is unavailable, reopen the palette to refresh the choices.
 
 The palette and inspector can open while a response streams. Commands and setting or model changes selected through the palette wait for the turn to finish. Chat actions and the inspector open immediately.
 
@@ -193,9 +197,9 @@ With the default keys in the main chat, you can also start from an ordinary text
 
 Browsing leaves the draft unsent. Attachment and agent controls keep their own shortcuts. Disabling or moving `app.navigation` off Alt+N disables the Esc shortcut from a draft. When the first follow-up has room above the composer, click **Esc browse** or the actions shortcut there. Each hint disappears when used. Submitting the draft clears both.
 
-The badge above your draft shows the current task. On a narrow screen, the first row holds actions such as **Enter quote line** and **y copy**. The second row holds the ways out and **? more**. Press or tap **? more** for additional commands. In Browse, look under **Chat** for actions and **Move** for navigation. Use **h/l** for the previous or next prompt and **J/K** for the next or previous tool. In Select and Read, **Ctrl+U/D** moves half a page up or down and **Ctrl+B/F** moves a full page. You can tap either key in a pair. The keyboard shortcuts below still work when the labels don’t fit.
+The badge above your draft shows the current task. On narrow screens, movement or copy controls sit beside the badge, with **i edit** on the right. Look to the bottom left for the main action, such as **Enter quote**. Esc and **? more** stay on the right. Press or tap **? more** for additional commands. In Browse, look under **Chat** for actions and **Move** for navigation. Use **h/l** for the previous or next prompt and **J/K** for the next or previous tool. In Select and Read, **Ctrl+U/D** moves half a page up or down and **Ctrl+B/F** moves a full page. You can tap either key in a pair. The keyboard shortcuts below still work when the labels don’t fit.
 
-Esc takes one step back. **Esc close help** keeps your place, then the label beside **? more** shows your next destination. For example, selecting lines from the command palette while editing gives you **Esc draft**. Starting with `v` in Browse gives you **Esc browse**. Press or tap **i edit** to resume typing from either route.
+Esc takes one step back. With help open, **Esc close help** (**Esc back** on narrow screens) keeps your place. Once help closes, the label beside **? more** shows your next destination. For example, selecting lines from the command palette while editing gives you **Esc draft**. Starting with `v` in Browse gives you **Esc browse**. Press or tap **i edit** to resume typing from either route.
 
 In Browse, **? more** puts **a agents** and **]e next error** first when live agents or unresolved errors are available. If Enter controls the only tool group in the chat, the phone guide leaves out the other tool shortcuts. Their keys still work.
 
@@ -230,7 +234,7 @@ On terminals with pointer reporting, tap **? more**, **? less**, **Esc** or **i 
 
 **Jump to an item.** Press `s` and type the one or two letters shown, or tap the label. On a crowded line, you can tap the underlined reference. A tool toggles in place. An agent opens its conversation. A recognized project source opens at the referenced line in **READ**. Press `y` to copy its path. Backspace or Esc resets a partial label. Labels stay tied to their original targets through streaming updates. From the labels in Browse mode, press Esc then `s` for a fresh set.
 
-**Read a source file.** The snapshot stays unchanged if the file is edited. Long lines wrap by default. A `↳` in the gutter marks a continuation. Press `w` to toggle wrapping. Scroll by display row with `j`/`k` or the mouse wheel, use the page keys or jump with `gg`/`G`. Pan with `h`/`l`. Press `0` to return to the left edge and restore your wrap setting. The reader shares the [hover preview](#inspect-a-hover-preview) file restrictions and limits each line to 512 bytes.
+**Read a source file.** The reader keeps the text it opened. Reopen **On disk** to see later edits. Long lines wrap by default. A `↳` in the gutter marks a continuation. Press `w` to toggle wrapping. Scroll by display row with `j`/`k` or the mouse wheel, use the page keys or jump with `gg`/`G`. Pan with `h`/`l`. Press `0` to return to the left edge and restore your wrap setting. The reader shares the [hover preview](#inspect-a-hover-preview) file restrictions and limits each line to 512 bytes.
 
 **Inspect other destinations.** For web links and files the reader cannot display, Jump shows the destination first. Press `y` to copy the reference or Esc to return to the labels. Links open in the browser only when you press Enter with **Enter open** visible. The destination must fit in the preview and pass the URL checks.
 
@@ -252,7 +256,9 @@ Press Alt+E (`app.recovery.focus`) to focus the latest live error without runnin
 
 Use `j` or `l` for the next action and `k` or `h` for the previous one. Left and Right also move between actions. In fullscreen, Up and Down move between stacked actions or scroll one line when the actions sit side by side. Ctrl+U and Ctrl+D scroll half a page. Enter runs the highlighted action. If you scroll away, the first Enter brings the action back into view for review.
 
-The **ERROR** row shows what the confirm key will do. In fullscreen you can tap a shortcut or its label. **Enter return** brings the selected action back into view without running it. Press `?` to see more controls. Esc closes this guide first, then returns to your draft. Press `i` to return directly to typing. Use `d` to toggle details and `y` to copy diagnostics. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
+In fullscreen, the **ERROR** controls sit above the composer. The highlighted choice stays with the failed request. Tap the confirm key or its label to run that choice. **Enter return** brings a hidden choice back into view without running it. With a rounded composer, tap the folded **Draft** line to resume editing at the saved cursor, even from help.
+
+Press `?` for extra commands above the controls. **Esc back** on a phone or **Esc close help** on a wider screen closes help without changing the selection. **Esc draft** returns to typing. Press `i` to return directly. Use `d` to toggle details and `y` to copy diagnostics. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
 
 - **Provider requests** show the automatic retry countdown in the working row. Cancel the wait, switch models, or retry once automatic attempts stop. Signing in leaves retry under your control. A request that never passed the credential check stays in the editor.
 - **Tools** let you inspect failures and expand the recorded output. Blood pi offers **Rerun** only for recognized test commands such as `pnpm test` and `cargo test`. Confirm before running the command in the current workspace. Actions that need an idle agent wait for the turn to finish.
@@ -291,9 +297,9 @@ A colored vertical mark identifies each prompt. On narrow screens the prompt dro
 
 On narrow screens, expanded source previews put the line number beside the code. A subtle tint marks each new line in color themes with plain tool backgrounds. A `↳` in place of a number continues the same source line. The original indentation stays visible.
 
-In fullscreen, tap **View snapshot** beside an expanded read to inspect the result saved in the conversation. The button shortens to **Snapshot** or **Saved** on crowded rows. **Captured** identifies the saved text in the reader. You can scroll and unwrap it even if the file has changed or disappeared. The reader filters common credentials. The action appears when a complete source read fits the preview limits and the heading has room. Esc returns you to the draft or Browse mode.
+In fullscreen, tap **View snapshot** beside an expanded read to inspect the result saved in the conversation. The button shortens to **Snapshot** or **Saved** on crowded rows. The reader identifies this text as **Snapshot**. You can scroll and unwrap it even if the file has changed or disappeared. The reader filters common credentials. The action appears when a complete source read fits the preview limits and the heading has room. Esc returns you to the draft or Browse mode.
 
-Press Ctrl+R and type a visible filename to see **Current** for a file linked in a reply or **Snapshot** for a saved read. For example, type `session` and press Enter to inspect `session.ts`. The first exact filename or stem match comes first, with a current file taking precedence over a snapshot. Type `/session` for the command instead. Jump and file hover inspect the current project file. Jump shows the file destination once below the labels.
+Press Ctrl+R and type a visible filename. **On disk** reads the project file when you open it. **Snapshot** shows what the tool read earlier. If you see both, add `on disk` or `snapshot` to your search. For example, type `session` and press Enter to inspect `session.ts`. The palette prioritizes the first exact filename or stem match, preferring **On disk** over **Snapshot**. Type `/session` for the command instead. Jump and file hover inspect the project file on disk.
 
 For a short capture, the reader can keep the next assistant reply above the code when the whole reply is visible and fits in the spare space. This text is for context. Return to the conversation to follow a link.
 

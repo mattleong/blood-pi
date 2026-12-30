@@ -254,8 +254,7 @@ priv fn Item.live_row(item: Item, theme: pi.tui.Theme, width: u64, name: u64, pa
     row.push(theme.paint("text", pi.tui.pad(item.caption(name), name)))
     let cells = width - name - 8
     let label = item.live_label(cells)
-    let role = if item.state == .Running { "muted" } else { item.state.role() }
-    row.push(theme.paint(role, "  ${shortened(label, cells)}"))
+    row.push(theme.paint(item.lane_role(), "  ${shortened(label, cells)}"))
     // Don't repeat the draft's model. A different route is useful only
     // if the complete model and provider fit after the current operation.
     if width >= 52 && item.kind == .Agent && !item.model.is_empty() && item.model != parent_model {
@@ -273,6 +272,18 @@ priv fn Item.live_row(item: Item, theme: pi.tui.Theme, width: u64, name: u64, pa
         }
     }
     move row
+}
+
+priv fn Counts.widget_overflow(c: Counts, hidden: u64, theme: pi.tui.Theme, width: u64, interactive: bool) -> str {
+    if interactive && c.input + c.failed + c.waiting + c.blocked > 0 {
+        let alerts = c.alerts(theme, width)
+        if !alerts.is_empty() {
+            let rest = " · $hidden more"
+            if pi.tui.width(pi.tui.plain(alerts)) + pi.tui.width(rest) <= width { alerts.push(theme.paint("muted", rest)) }
+            return alerts
+        }
+    }
+    theme.paint("muted", c.overflow(hidden, width))
 }
 
 priv fn widget_rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64, avatars: bool,
@@ -305,7 +316,7 @@ priv fn widget_rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64,
     }
     if plan.overflow {
         let summary = plan.summary(w)
-        if summary.total != 0 { rows.push(theme.paint("muted", summary.overflow(summary.total, width))) }
+        if summary.total != 0 { rows.push(summary.widget_overflow(summary.total, theme, width, avatars)) }
     } else {
         let name = if avatars { plan.name_cells(w, width) } else { 0 }
         for g in 0..w.groups.len() {
@@ -330,15 +341,22 @@ priv fn widget_rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64,
                 rows.push(move line)
             }
             if shown < group.members.len() {
-                rows.push(theme.paint("muted", group.counts.overflow(group.members.len() - shown, width)))
+                rows.push(group.counts.widget_overflow(group.members.len() - shown, theme, width, avatars))
             }
         }
     }
     if !w.failures.is_empty() && !plan.fold_failures {
         let suffix = " · /activity"
-        let label = if w.failures.len() == 1 { pi.tui.clip(w.failures[0].title, std.num.max(4, remaining(width, 16))) }
-            else { "${w.failures.len()} failed" }
-        rows.push(theme.paint("error", pi.tui.clip("! $label$suffix", width, "")))
+        if avatars {
+            let label = if w.failures.len() == 1 { "Failed  ${shortened(w.failures[0].title, std.num.max(6, remaining(width, 20)))}" }
+                else { "${w.failures.len()} failed" }
+            let link = if pi.tui.width(label) + pi.tui.width(suffix) <= width { theme.paint("muted", suffix) } else { "" }
+            rows.push("${theme.paint("error", pi.tui.clip(label, width))}$link")
+        } else {
+            let label = if w.failures.len() == 1 { pi.tui.clip(w.failures[0].title, std.num.max(4, remaining(width, 16))) }
+                else { "${w.failures.len()} failed" }
+            rows.push(theme.paint("error", pi.tui.clip("! $label$suffix", width, "")))
+        }
     }
     rows
 }
@@ -494,7 +512,7 @@ priv fn WidgetRows.phone_work(mut painted: WidgetRows, w: Widget, theme: pi.tui.
             summary.push("${pi.tui.avatar(theme, item.profile)} ")
         }
         let space = remaining(room, pi.tui.width(pi.tui.plain(summary)))
-        summary.push(theme.paint("muted", pi.tui.pad(" $label", space)))
+        summary.push(theme.paint("uiValue", pi.tui.pad(" $label", space)))
         summary.push(theme.shortcuts(painted.options.header, size.columns - room))
     }
     // Only collapse task rows if this actually buys transcript space.
@@ -600,16 +618,17 @@ pub fn Widget.attention(w: Widget, theme: pi.tui.Theme, width: u64, unread: u64,
     let parts: Vec<(str, str)> = []
     let small = width < 60
     if questions > 0 {
-        let label = if small { "? $questions" } else if questions == 1 { "1 question" } else { "$questions questions" }
+        let label = if questions == 1 { "1 question" } else { "$questions questions" }
         parts.push((label, "warning"))
     }
     if issues > 0 {
-        let label = if small { "! $issues" } else if issues == 1 { "1 delivery issue" } else { "$issues delivery issues" }
+        let label = if small { if issues == 1 { "1 issue" } else { "$issues issues" } }
+            else if issues == 1 { "1 delivery issue" } else { "$issues delivery issues" }
         parts.push((label, "error"))
     }
     if unread > 0 { parts.push(("$unread unread", "accent")) }
-    if w.stalled > 0 { parts.push((if small { "⚠ ${w.stalled}" } else { "${w.stalled} stalled" }, "warning")) }
-    if review > 0 { parts.push(("$review to review", "uiValue")) }
+    if w.stalled > 0 { parts.push(("${w.stalled} stalled", "warning")) }
+    if review > 0 { parts.push(("$review to review", "success")) }
     let line = pi.tui.Rich.new()
     for (label, role) in parts {
         line.add(if line.text.is_empty() { " " } else { " · " }, "dim")
@@ -638,6 +657,26 @@ test "attention counts use visible cells with and without terminal color" {
         assert !Widget { review: 1 }.attention(theme, 38, 0, 1, .Review).is_empty()
         assert pi.tui.width(pi.tui.plain(w.attention(theme, 24, 12, 3))) <= 24
         assert Widget {}.attention(theme, 80, 0, 0).is_empty()
+    }
+}
+
+test "compact work summaries retain questions and failures ahead of routine counts" {
+    let totals = Counts { input: 1, failed: 2, running: 12, waiting: 3, total: 18 }
+    let widget = Widget.collect([example("Audit", .Agent, .Failed)], Set.new(), 0)
+    for depth in [pi.tui.Depth.TrueColor, pi.tui.Depth.None] {
+        let theme = pi.tui.Theme.load("cosmic", depth, false)?
+        let summary = totals.widget_overflow(18, theme, 24, true)
+        assert pi.tui.plain(summary) == "1 input · 2 failed"
+        assert summary.contains(theme.paint("warning", "1 input")) && summary.contains(theme.paint("error", "2 failed"))
+        assert pi.tui.plain(totals.widget_overflow(18, theme, 24, false)) == totals.overflow(18, 24)
+        let notice = Widget { counts: Counts { input: 1 }, issues: 2 }
+        assert pi.tui.plain(notice.attention(theme, 38, 1, 0)) == " 1 question · 2 issues · 1 unread"
+        let painted = WidgetRows.new()
+        for width in [38u64, 104] {
+            let rows = painted.render(widget, theme, .{ columns: width, rows: 24 }, 0)
+            assert rows.len() == 1 && pi.tui.plain(rows[0]) == "Failed  Audit · /activity"
+            assert painted.agent_at(widget, 0).is_none()
+        }
     }
 }
 

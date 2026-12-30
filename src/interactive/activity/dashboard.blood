@@ -28,23 +28,22 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     let width = size.columns - pane.columns
     let compact = pane.columns < SPLIT_AT && !view.quick
     let top = size.rows - pane.rows
-    let prefix = if width > 0 || !m.workspace() || m.single { "" } else { "› ${m.scope()}  │  " }
     let name = if view.card.name.is_empty() { "Agent" } else { pi.tui.line(view.card.name) }
     // Keep the same recipient heading as the phone when the list is
     // beside it. Preserve the full path for nested agents.
     let path = if view.quick { view.quick_title() }
         else if !m.single && m.tree.index.get_view(view.card.id) is .Some(i) {
-            if width > 0 && m.selection.id == view.card.id && m.tree.items[i].parent.is_empty() { name.clone() }
-            else { trail(m, i, prefix.is_empty()) }
+            if m.workspace() && m.selection.id == view.card.id && m.tree.items[i].parent.is_empty() { name.clone() }
+            else { trail(m, i, true) }
         } else { name.clone() }
     let actions = view.actions.is_some()
     let nested = view.browse.active || view.viewport.searching() || view.viewport.visual() || actions
     let back = if view.quick || nested { "" }
         else if m.quick_entry { keys.hint("tui.select.cancel", if m.switcher.is_some() { "switcher" } else { "chat" }) }
         else { keys.hint("tui.select.cancel", m.scope()) }
-    let spare = remaining(pane.columns, pi.tui.width(back) + 2)
+    let spare = remaining(pane.columns, 1)
     // Leave a stable slot for the current activity next to the recipient.
-    let available = remaining(spare, pi.tui.width(prefix) + 1)
+    let available = remaining(spare, 1)
     let limit = if compact && available >= 21 {
         // The viewer can give up two spaces before cutting a recipient.
         // Keep the usual margins unless they alone would truncate the name.
@@ -73,19 +72,17 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
             menu.local_actions && menu.title.ends_with(" · $name") && pi.tui.width(menu.title) + 11 <= pane.columns {
         heading = "Agent chat"
     }
-    let list = if !m.workspace() || width > 0 || top > 0 { "" }
+    let list = if !m.workspace() || view.quick || width > 0 || top > 0 { "" }
         else if size.columns < 20 || size.rows < 14 && m.single { m.scope() } else { "list" }
     // The count belongs to the list button, even for short names. The
     // recipient stays put as agents join, finish or change selection.
-    let list_position = if list == "list" && compact && switchable && position > 0 && !nested {
+    let list_position = if list == "list" && switchable && position > 0 && !nested {
         "$position/$total"
     } else { "" }
-    if size.rows > 3 && spare >= pi.tui.width(heading) + pi.tui.width(prefix) + 1 && !back.is_empty() {
-        m.pointer.back_at = .Some(width + spare + 1)
-    }
     // A direct chat already has a tappable return to the draft or switcher.
     // A chat opened through Agents still needs its separate route to chat.
-    let shared_return = m.quick_entry && m.header_return()
+    let shared_return = m.quick_entry && m.same_return() && !back.is_empty() && pane.rows >= 8 &&
+        pi.tui.width(back) + 2 <= pane.columns
     if shared_return && top == m.tree.rows.len() + 2 {
         top -= 1
         pane.rows += 1
@@ -106,15 +103,11 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
             item.state == .Running && item.work() == view.card.activity
     } else { false }
     let header = pi.agents.ViewHeader {
-        title: "$prefix$heading", waiting, room: spare, list, list_position, compact, named_above, switchable, status_above,
+        title: move heading, waiting, room: spare, back, list, list_position, compact, named_above, switchable, status_above,
     }
     let body = view.frame(theme, pane, hardware, keys, header)
-    if m.pointer.back_at.is_some() {
-        body.rows[0] = "${contained(body.rows[0], spare + 1)}${theme.shortcuts(back, pi.tui.width(back))}"
-    }
     if width > 0 { m.pointer.toggle = .Some((0, width)) }
     else if top > 0 { m.pointer.toggle = .Some((0, size.columns)) }
-    else if !prefix.is_empty() { m.pointer.toggle = .Some((0, pi.tui.width(prefix))) }
     let frame = if top > 0 { move body }
         else { m.with_sidebar(theme, width, size, move body, keys, "", actions, now, shared_return) }
     if top > 0 {
@@ -181,7 +174,7 @@ pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tu
         let hit: pi.agents.ChatControl = if input is .Mouse(e) && e.button == .Left && e.x >= left && e.y >= top {
             view.control_at(e.x - left, e.y - top)
         } else { .None }
-        let mouse = if input is .Mouse(e) && e.button == .Left && (!m.single || top > 0) {
+        let mouse = if input is .Mouse(e) && e.button == .Left && m.pointer.width > 0 {
             m.toggle_hit(e.x, e.y)
         } else { false }
         let toggle = m.workspace() && (mouse || hit == .List || keys.matches("tui.input.tab", key))
@@ -222,7 +215,7 @@ pub fn Manager.chat_key(mut m: Manager, mut view: pi.agents.Viewer, input: pi.tu
                 return .Edit(.Continue)
             }
             if e.button == .Left {
-                if hit == .Back || e.y == top && m.pointer.back_at is .Some(x) && e.x >= x {
+                if hit == .Back {
                     return if m.quick_entry { .Navigate(.Close) } else { .Edit(.Close) }
                 }
                 if view.reader_press(e.x - left, e.y - top, keys) is .Some(action) { return .Edit(move action) }
@@ -275,6 +268,16 @@ pub fn Manager.dashboard_status(m: Manager, item: Item) -> str {
     item.state.label()
 }
 
+/// A narrow rail still distinguishes a reply owed by the user from
+/// one an agent is waiting for elsewhere in its delegation tree.
+priv fn Item.rail_state(item: Item) -> str {
+    match item.state {
+        .Running => if item.stalled { "stalled" } else { "active" },
+        .User => "input", .Parent => if item.parent.is_empty() { "reply" } else { "parent" },
+        .Done => "done", .Cancelled => "stopped", _ => item.state.label(),
+    }
+}
+
 priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u64, y: u64,
                            mut pictures: Vec<pi.tui.Placement>, now: u64) -> str {
     let row = m.tree.rows[i]
@@ -283,7 +286,7 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         let item = m.tree.items[n]
         let mark = item.state.glyph()
         let review = item.needs_review(m.selection.seen)
-        let role = item.lane_role(selected || review)
+        let role = item.lane_role()
         let branch = guide(row.trail, width / 2, if row.folded { "▸" } else { "" })
         let badge = ""
         if item.unread > 0 {
@@ -293,59 +296,55 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
             }
         }
         if item.has_issue(m.selection.seen) { badge.push(" !") }
-        if item.stalled { badge.push(" ⚠") }
+        if item.stalled && item.state != .Running { badge.push(" ⚠") }
         if review { badge.push(if width >= 33 { " review" } else { " •" }) }
         // Match the switcher when the full name and action fit together.
         // A role belongs with the recipient or preview, never in the status column.
         if width >= 32 && width < 52 && item.kind == .Agent && (item.state is .Running | .Parent) &&
-                branch.is_empty() && badge.is_empty() && pi.tui.width(pi.tui.line(item.title)) +
+                !item.stalled && branch.is_empty() && badge.is_empty() && pi.tui.width(pi.tui.line(item.title)) +
                 pi.tui.width(m.dashboard_status(item)) + 8 <= width {
             if selected { m.pointer.named_status = true }
             pictures.push(pi.tui.avatar_placement(item.profile, 2, y))
             let cursor = if selected { theme.paint("accent", "› ") } else { "  " }
-            let (body, _) = item.phone_lane(theme, width, selected, now)
+            let (body, _) = item.phone_lane(theme, width, now)
             let line = "$cursor${pi.tui.avatar(theme, item.profile)} $body"
             return if selected { theme.focused(line) } else { line }
         }
         let tint = if item.has_issue(m.selection.seen) { "error" } else if item.stalled { "warning" } else { "accent" }
-        let room = remaining(width, pi.tui.width(branch) + 4 + pi.tui.width(badge))
+        let room = remaining(width, pi.tui.width(branch) + pi.tui.width(badge) + 3)
         let portrait = ""
-        if item.kind == .Agent && room >= 10 {
+        if item.kind == .Agent && room >= 12 {
             portrait = "${pi.tui.avatar(theme, item.profile)} "
             pictures.push(pi.tui.avatar_placement(item.profile, 2 + pi.tui.width(branch), y))
-            room -= 3
         }
-        let name = item.caption(room)
+        let lead = if portrait.is_empty() { "${theme.paint(role, mark)} " } else { portrait }
+        room = remaining(room, pi.tui.width(pi.tui.plain(lead)))
+        let title = pi.tui.width(pi.tui.line(item.title))
+        let status = ""
+        if item.kind != .Session {
+            let description = m.dashboard_status(item)
+            let short = item.rail_state()
+            if !item.stalled && title + pi.tui.width(description) + 1 <= room {
+                status = description
+                if selected { m.pointer.named_status = true }
+            } else if pi.tui.width(short) + 3 <= room { status = short }
+            else if !portrait.is_empty() { status = mark }
+        }
+        // Reserve a word for the state before truncating a long title.
+        // Only the remaining gap is available to the assignment clock.
+        let used = if status.is_empty() { 0 } else { pi.tui.width(status) + 1 }
+        let name = item.caption(remaining(room, used))
         let ink = if row.history && !selected { "muted" } else { "text" }
-        let status = if item.kind != .Session && (width >= 32 || item.state == .Pending) { m.dashboard_status(item) } else { "" }
-        let space = remaining(room, pi.tui.width(name))
-        let full = !status.is_empty() && pi.tui.width(status) + (if portrait.is_empty() { 3 } else { 1 }) <= space
-        if selected && full { m.pointer.named_status = true }
-        // A request for user input and a question parked on a parent
-        // share a glyph. Keep the distinction even on the compact rail.
-        if !full && item.state is .User | .Parent {
-            let word = if item.state == .User { "input" } else if item.parent.is_empty() { "reply" } else { "parent" }
-            if pi.tui.width(word) + (if portrait.is_empty() { 3 } else { 1 }) <= space {
-                status = word
-                full = true
-            }
-        }
-        let text = "${theme.paint("dim", branch)}$portrait"
-        if portrait.is_empty() { text.push("${theme.paint(role, mark)} ") }
-        text.push("${theme.paint(ink, name)}${theme.paint(tint, badge)}")
-        // The desktop rail has room for a state glyph. Align it with
-        // the right edge instead of pushing every agent name two cells over.
-        if full || !portrait.is_empty() {
-            let value = if full { status } else { mark }
-            let cells = space + if portrait.is_empty() { 0 } else { 2 }
-            let age = if !full && !item.stalled { item.run_age(now) } else { "" }
-            let gap = std.num.max(1, remaining(cells, pi.tui.width(value) + 1))
+        let text = "${theme.paint("dim", branch)}$lead${theme.paint(ink, name)}${theme.paint(tint, badge)}"
+        if !status.is_empty() {
+            let gap = remaining(room, pi.tui.width(name) + pi.tui.width(status))
+            let age = if item.stalled { "" } else { item.run_age(now) }
             if !age.is_empty() && pi.tui.width(age) + 3 <= gap {
                 gap -= pi.tui.width(age) + 1
                 text.push(theme.paint("muted", "${std.text.repeat(" ", gap)}$age"))
                 gap = 1
             }
-            text.push("${std.text.repeat(" ", gap)}${theme.paint(role, value)}")
+            text.push("${std.text.repeat(" ", gap)}${theme.paint(role, status)}")
         }
         text
     } else if row.section == .Session { theme.paint("accent", "Sessions") }
@@ -353,11 +352,15 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
     else {
         let arrow = if row.folded { "▸" } else { "▾" }
         let label = "$arrow ${row.section.heading()}"
-        let facts = row.counts.attention()
-        row.counts.progress(mut facts)
-        let status = if facts.is_empty() { "${row.counts.total}" } else { std.text.join(facts, " · ") }
-        let word = if pi.tui.width("$label · $status") <= remaining(width, 2) { status } else { "${row.counts.total}" }
-        "${theme.paint("accent", label)}${theme.paint("muted", " · $word")}"
+        let room = remaining(width, pi.tui.width(label) + 5)
+        let word = row.counts.alerts(theme, room)
+        if word.is_empty() {
+            let facts: Vec<str> = []
+            row.counts.progress(mut facts)
+            let status = std.text.join(facts, " · ")
+            word = theme.paint("muted", if !status.is_empty() && pi.tui.width(status) <= room { status } else { "${row.counts.total}" })
+        }
+        "${theme.paint("accent", label)}${theme.paint("dim", " · ")}$word"
     }
     let cursor = if selected { theme.paint("accent", "› ") } else { "  " }
     let line = contained("$cursor$label", width)
@@ -365,12 +368,14 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
     theme.focused(line)
 }
 
-/// The root is still reachable with k or g. Fold its return action into
-/// the clickable header only when Esc leads to the same destination.
-priv fn Manager.header_return(m: Manager) -> bool {
-    m.dashboard && m.pointer.back_at.is_some() && !m.details && !m.from_agents && m.filter.text.is_empty() &&
+/// The dashboard root can share a return control only if it leads to the
+/// same destination. List and conversation place that control separately.
+priv fn Manager.same_return(m: Manager) -> bool {
+    m.dashboard && !m.details && !m.from_agents && m.filter.text.is_empty() &&
         !m.tree.rows.is_empty() && m.tree.rows[0].source.is_none() && m.tree.rows[0].section == .Agent
 }
+
+priv fn Manager.header_return(m: Manager) -> bool { m.pointer.back_at.is_some() && m.same_return() }
 
 /// Compose with the actual rendered editor. Column offsets also apply to
 /// images and the hardware cursor, never to the editor's wrapping width.
@@ -432,7 +437,8 @@ priv fn dashboard_actions(m: Manager, keys: pi.tui.Bindings, cells: u64, list: b
         if m.max_scroll > 0 { labels.push("j/k scroll") }
     } else if inspect is .Some(i) {
         let row = m.tree.items[i]
-        let action = if m.has_chat() { "chat" } else if row.kind == .Session { "open" } else { "details" }
+        let action = if m.has_chat() { "chat" } else if row.kind == .Session { "open" }
+            else if row.kind == .Question && cells < 48 { "view" } else { "details" }
         labels.push(keys.hint("tui.select.confirm", action))
     } else if !m.tree.rows.is_empty() {
         let row = m.tree.rows[m.current]
@@ -441,7 +447,6 @@ priv fn dashboard_actions(m: Manager, keys: pi.tui.Bindings, cells: u64, list: b
         } else if m.switcher.is_some() { "switcher" } else { "return" }
         labels.push(keys.hint("tui.select.confirm", verb))
     }
-    if !list && pi.tui.width(m.back_hint(keys)) + 12 > cells { labels.push(m.back_hint(keys)) }
     if !m.details && m.has_chat() && (!list || cells >= 48) {
         labels.push(if m.tree.rows[m.current].folded { "l expand" } else { "l details" })
     }
@@ -474,26 +479,63 @@ priv fn dashboard_actions(m: Manager, keys: pi.tui.Bindings, cells: u64, list: b
     std.text.join([key.clone() for key in labels if !key.is_empty()], " · ")
 }
 
-priv fn dashboard_footer(m: Manager, theme: pi.tui.Theme, cells: u64, keys: pi.tui.Bindings, list: bool) -> Vec<str> {
+/// Give the primary verb the left edge and reserve the right for
+/// navigation. Mouse targets use the exact same ranges as the paint.
+priv fn Manager.dashboard_footer(mut m: Manager, theme: pi.tui.Theme, cells: u64, keys: pi.tui.Bindings,
+                                 list: bool, size: pi.tui.Size) -> Vec<str> {
     let rows: Vec<str> = []
-    if !m.sessions.error.is_empty() && m.message.is_empty() && !m.filtering {
-        rows.push(theme.paint("warning", pi.tui.clip(" ${pi.tui.line(m.sessions.error)}", cells)))
-        return rows
-    }
-    if m.filtering || !m.message.is_empty() {
+    if !m.sessions.composing.is_empty() { return rows }
+    if m.filtering {
         let text = hint(m, keys)
         for span in pi.tui.wrap_ranges(text, cells) {
             rows.push(theme.paint("muted", " ${text[span.start..span.end]}"))
         }
         return rows
     }
-    if list && m.tree.rows.is_empty() {
-        let empty = if !m.filter.text.is_empty() { "No matches · ${keys.hint("tui.select.cancel", "Clear")}" }
-            else if m.dashboard { "No subagents in this session." } else { "No session activity." }
-        return [theme.paint("muted", pi.tui.clip(" $empty", cells))]
+    let limit = std.num.max(1, size.rows / 4)
+    if !m.message.is_empty() || !m.sessions.error.is_empty() {
+        let text = if !m.message.is_empty() { pi.tui.line(m.message) } else { pi.tui.line(m.sessions.error) }
+        let role = if m.message.is_empty() { "warning" } else { "muted" }
+        for span in pi.tui.wrap_ranges(text, cells) {
+            rows.push(theme.paint(role, " ${text[span.start..span.end]}"))
+        }
+        if rows.len() >= limit { return rows }
     }
+    let back = m.back_hint(keys)
+    if pi.tui.width(back) > cells { back = keys.hint("tui.select.cancel") }
+    if pi.tui.width(back) > cells { back = "" }
     let actions = dashboard_actions(m, keys, cells, list)
-    [" ${controls(theme, actions, cells)}"]
+    let primary = if (try std.text.split_once(actions, " · ")) is .Ok(pair) { pair.before.clone() } else { actions.clone() }
+    let resume = m.inspect() is .Some(i) && m.tree.items[i].kind == .Question && actions.contains("u resume")
+    let needed = pi.tui.width(primary) + pi.tui.width(back) + 2
+    if resume && needed + 15 <= cells { needed += 11 }
+    let more = if !keys.action("tui.select", "?").is_empty() || needed + 4 > cells { "" }
+        else if needed + 9 <= cells { "? more" } else { "?" }
+    let end = size.columns - 1
+    m.pointer.back_row = size.rows - 1
+    let tail = ""
+    if !more.is_empty() {
+        let start = end - pi.tui.width(more)
+        m.pointer.help_at = .Some((start, end))
+        tail = theme.shortcuts(more, cells)
+        if !back.is_empty() { tail = "   $tail" }
+        end = start - if back.is_empty() { 0 } else { 3 }
+    }
+    if !back.is_empty() {
+        m.pointer.back_at = .Some(end - pi.tui.width(back))
+        m.pointer.back_end = end
+        let label = theme.shortcuts(back, cells)
+        if m.current == 0 && m.header_return() { label = theme.focused(label) }
+        tail = "$label$tail"
+    }
+    let space = remaining(cells, pi.tui.width(pi.tui.plain(tail)))
+    let left = if list && m.tree.rows.is_empty() {
+        let empty = if !m.filter.text.is_empty() { "No matches" }
+            else if m.dashboard { "No subagents in this session." } else { "No session activity." }
+        theme.paint("muted", pi.tui.clip(empty, remaining(space, 1)))
+    } else { theme.shortcuts(actions, remaining(space, 2), true) }
+    rows.push(" ${contained(left, space)}$tail")
+    rows
 }
 
 /// Reuse spare rows below the list. A preview is passive and must never
@@ -624,23 +666,14 @@ priv fn preview_lines(theme: pi.tui.Theme, text: str, room: u64, start: u64, mut
 /// click regions here, from the same cell widths used for the paint.
 priv fn Manager.workspace_title(mut m: Manager, theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64, columns: u64) -> str {
     let split = width > 0 && width < columns
-    let back = m.back_hint(keys)
     let end = columns - 1
     let room = end
     let suffix = ""
-    if !back.is_empty() && pi.tui.width(back) + 11 <= end {
-        room = end - pi.tui.width(back)
-        m.pointer.back_at = .Some(room)
-        suffix = theme.shortcuts(back, end)
-        if m.current == 0 && m.header_return() { suffix = theme.focused(suffix) }
-    }
     let toggle = keys.hint("tui.input.tab", if width == 0 { "list" } else { "hide list" })
     if (split || width == 0) && !toggle.is_empty() && pi.tui.width(toggle) + 37 <= room {
-        let right = remaining(room, if suffix.is_empty() { 0 } else { 3 })
-        room = right - pi.tui.width(toggle)
-        m.pointer.toggle = .Some((room, right))
-        let gap = if suffix.is_empty() { "" } else { "   " }
-        suffix = "${theme.shortcuts(toggle, end)}$gap$suffix"
+        room = end - pi.tui.width(toggle)
+        m.pointer.toggle = .Some((room, end))
+        suffix = theme.shortcuts(toggle, end)
     }
     let title = ""
     if m.can_switch() && room >= 23 {
@@ -672,7 +705,11 @@ priv fn Manager.workspace_title(mut m: Manager, theme: pi.tui.Theme, keys: pi.tu
         if !heading.is_empty() { heading.push(" · ") }
         heading.push(status)
     }
-    if space >= 8 { title.push(theme.paint("muted", " ${shortened(heading, space)}")) }
+    // Keep the name of /activity on the All work view when there is
+    // room. The Agents tab names its own destination.
+    if space >= 8 && (split || !m.dashboard || !m.can_switch() || filtered || m.details || remote) {
+        title.push(theme.paint("muted", " ${shortened(heading, space)}"))
+    }
     "${contained(title, room)}$suffix"
 }
 
@@ -684,7 +721,7 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
     let rows: Vec<str> = []
     if width == size.columns {
         let footer = if m.pending.is_some() { m.confirmation(theme, width, width - 2, height - 3) }
-            else { dashboard_footer(m, theme, width - 1, keys, true) }
+            else { m.dashboard_footer(theme, width - 2, keys, true, size) }
         if m.pending.is_none() { footer.truncate(std.num.min(footer.len(), std.num.max(1, height / 4))) }
         m.page = height - footer.len() - 1
         let list = m.with_sidebar(theme, width, .{ columns: width, rows: height - footer.len() }, pi.tui.Frame {}, keys, header, false, now)
@@ -699,7 +736,7 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
     if m.pending.is_some() {
         for row in move m.confirmation(theme, size.columns, cells, height - 3) { footer.push(" $row") }
     } else {
-        footer = dashboard_footer(m, theme, cells, keys, false)
+        footer = m.dashboard_footer(theme, cells, keys, false, size)
         footer.truncate(std.num.min(footer.len(), std.num.max(1, height / 4)))
     }
     let composing = !m.sessions.composing.is_empty()

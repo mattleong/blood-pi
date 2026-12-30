@@ -72,7 +72,7 @@ class QuestionUI(Tree):
             # rows from the completed narrow frame, then verify a tap there.
             self.assertEqual(row_of(tty, "Retry timeouts", history=True), network - 2)
             y = row_of(tty, "caller.", history=True)
-            self.assertEqual(row_of(tty, "Write a custom answer", history=True), y + 2)
+            self.assertEqual(row_of(tty, "Custom answer", history=True), y + 2)
             self.assertEqual(row_of(tty, "[n] Note", history=True), y + 2)
             self.assertEqual(row_of(tty, "Never retry", history=True), network + 3)
             tty.send(click(8, y))
@@ -137,7 +137,7 @@ class QuestionUI(Tree):
             tty.send("choose\r")
             tty.wait("Preview only  Main branch")
             self.assertEqual(row_of(tty, "Preview only"), row_of(tty, "Experiment") + 1)
-            actions = row_of(tty, "Write a custom answer")
+            actions = row_of(tty, "Custom answer")
             self.assertEqual(row_of(tty, "[n] Note"), actions)
             tty.send(click(32, actions))
             tty.wait("Note for Branch")

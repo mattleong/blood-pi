@@ -252,9 +252,14 @@ class Selector(Harness):
             tty.wait("› Other")
             tty.wait("Enter open")
             tty.send("nothing")
-            tty.wait("No matches")
-            tty.wait("Tab scope")
-            self.assertNotIn(b"(0/0)", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.wait_frame("/ nothing▏")
+            # Scope is independent of the selected session and can remain
+            # on the same row when the list becomes empty.
+            screen = tty.painted_rows()
+            self.assertIn("No matches", screen)
+            self.assertIn("Tab scope", screen)
+            self.assertNotIn("Enter open", screen)
+            self.assertNotIn("(0/0)", screen)
             tty.send("\x1b")
             tty.wait("No session selected")
         self.assertFalse(self.requests)

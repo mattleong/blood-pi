@@ -68,7 +68,10 @@ class PaletteActions(Harness):
                 tty.send(click(4, line))
                 tty.wait("Quick access")
                 tty.send("\x1b[27ua")
-                tty.wait("draft")
+                # The palette can still be painting its Esc draft hint.
+                # Wait for the actual composer before targeting its gutter.
+                tty.wait_frame("› draft")
+                line = row_of(tty, "› draft", history=True)
                 # The space beside the arrow is still an editing target.
                 tty.send(click(5, line) + "my ")
                 tty.wait("my draft")
@@ -203,11 +206,41 @@ class PaletteActions(Harness):
             target = row_of(tty, "Copy or quote lines")
             tty.send(hover(5, target))
             tty.wait_frame("› Copy or quote lines")
-            self.assertEqual(row_of(tty, "╰ Copy text or add to your draft"), target)
+            self.assertEqual(row_of(tty, "╰ Select lines as displayed"), target)
             tty.send(hover(5, target) + click(5, target) * 2)
             tty.wait("SELECT")
             tty.send("\x1b[27u!")
             tty.wait("draft!")
+            tty.send("\x03")
+            tty.wait_editor(24)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_remapped_return_taps_distinguish_temporary_search_and_browse_origin(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"tui.select.cancel": "ctrl+t"}))
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("question\r")
+            tty.wait("Omega")
+            tty.send("drft\x1b[D\x1b[D\x12")
+            tty.wait("Command palette")
+            tty.send(click(*label_cell(tty, "Ctrl+T draft")))
+            # The caret is two cells into the draft. wait_editor looks
+            # only for the first column of an empty composer.
+            tty.wait_frame("Esc browse")
+            self.assertNotIn("Command palette", tty.painted_rows())
+            tty.send("\x1bn\x12")
+            tty.wait_frame("Ctrl+T browse")
+            tty.send("\x1bn")
+            tty.wait_frame("j/k move")
+            tty.send("/")
+            tty.wait_frame("▏ Search actions")
+            # The first tap closes only the temporary search. The very
+            # same chord in the list then returns to the transcript.
+            tty.send(click(*label_cell(tty, "Ctrl+T browse", history=True)))
+            tty.wait_frame("j/k move")
+            tty.send(click(*label_cell(tty, "Ctrl+T browse", history=True)))
+            tty.wait_frame("BROWSE")
+            tty.send("ia")
+            tty.wait("draft")
             tty.send("\x03")
             tty.wait_editor(24)
         self.assertEqual(len(self.requests), 1)
@@ -222,7 +255,7 @@ class PaletteActions(Harness):
                 tty.wait("Esc draft")
                 tty.send("?")
                 tty.wait_frame("? less")
-                self.assertIn("Esc close help", tty.painted_rows())
+                self.assertIn("Esc back" if 37 <= columns < 80 else "Esc close help", tty.painted_rows())
                 self.assertIn("i edit", tty.painted_rows())
                 tty.send("\x1b[27u")
                 tty.wait("? more")
@@ -379,7 +412,7 @@ class AgentActions(subagents.Tree):
     def test_agent_actions_keep_the_draft_and_cannot_run_session_commands(self):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             self.chat(tty, narrow=True)
-            tty.wait("Ctrl+R actions")
+            tty.wait("Ctrl+R menu")
             tty.send("drft\x1b[D\x1b[D")
             line = row_of(tty, "drft")
             tty.send(click(7, line))
@@ -391,7 +424,10 @@ class AgentActions(subagents.Tree):
             tty.wait("No matches")
             tty.send("\x1b[27ua")
             tty.wait("draft")
-            tty.send("\x12quote lines\r")
+            tty.send("\x12quote lines")
+            tty.wait_frame("╰ Select lines as displayed")
+            self.assertIn("Esc chat", tty.painted_rows())
+            tty.send("\r")
             tty.wait("SELECT")
             tty.wait("Esc draft")
             tty.send("\x1b[27u-")

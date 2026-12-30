@@ -498,7 +498,7 @@ class NormalNavigation(Harness):
             self.assertNotIn(b"Ctrl+R actions", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("?")
             tty.wait("? less")
-            tty.wait("Esc close help")
+            tty.wait("Esc back")
             for hint in ("/ find text", "s jump to item", "J/K tools",
                          "Ctrl+O all tools", "Ctrl+R actions", "h/l prompts", "gg first", "G last"):
                 tty.wait(hint)

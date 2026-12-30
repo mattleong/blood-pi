@@ -12,6 +12,9 @@ priv struct SourceRow {
 /// the agent works. The viewer never launches an editor or rereads it.
 priv struct PreviewSource {
     name: str,
+    /// Keep the origin separate from the real path. A read result may
+    /// have no live file or adjacent reply left in the conversation.
+    snapshot: bool = false,
     lang: str,
     lines: Vec<str>,
     start: u64,
@@ -141,19 +144,39 @@ priv fn navigate_source(mut file: PreviewSource, input: Input) {
     }
 }
 
+/// Give both the hover and the reader the filename before its folders.
+priv fn source_path(name: str, cells: u64) -> str {
+    if width(name) <= cells { return name.clone() }
+    let leaf = std.path.file_name(name) ?? return clip(name, cells)
+    path_fit(name[..name.len() - leaf.len()].clone(), leaf, cells)
+}
+
 priv fn PreviewSource.title(file: PreviewSource, theme: Theme, columns: u64, first: u64, end: u64) -> str {
+    let origin = if file.snapshot { SOURCE_SNAPSHOT } else { SOURCE_DISK }
     let place = if first + 1 == end { "$end/${file.lines.len()}" } else { "${first + 1}–$end/${file.lines.len()}" }
     let suffix = if width(place) + 10 <= columns { "  $place " } else { "" }
     let room = columns - width(suffix)
     let action = if file.wrapped() { "w unwrap" } else { "w wrap" }
     let hint = ""
-    if (file.right > 0 || !file.wrapped()) && room >= width(action) + 12 {
-        let gap = if room < width(action) + width(file.name) + 4 { " " } else { "  " }
-        hint = "$gap${theme.shortcuts(action, width(action))}"
-        room -= width(action) + gap.len()
+    // Drop decorative spaces before losing the name, source or range.
+    // The wrap command is also available in the reader guide.
+    if file.right > 0 || !file.wrapped() {
+        let leaf = std.path.file_name(file.name) ?? file.name.clone()
+        let need = width(origin) + width(leaf) + width(action) + 5
+        if room < need && room + 2 >= need && !suffix.is_empty() {
+            suffix = " $place"
+            room += 2
+        }
+        if room >= need {
+            hint = theme.shortcuts(action, width(action))
+            room -= width(action)
+        }
     }
-    let heading = pad(" ${end_elide(file.name, room - 2)}", room)
-    theme.background("userMessageBg", "${theme.paint("accent", heading)}$hint${theme.paint("muted", suffix)}")
+    let tag = if room >= width(origin) + 8 { "$origin · " } else { "" }
+    let field = room - width(tag) - 1
+    let name = pad(source_path(file.name, field - 1), field)
+    let heading = "${theme.paint("muted", " $tag")}${theme.paint("accent", name)}"
+    theme.background("userMessageBg", "$heading$hint${theme.paint("muted", suffix)}")
 }
 
 priv fn PreviewSource.rows(mut file: PreviewSource, theme: Theme, columns: u64, digits: u64, gap: str) -> Vec<str> {
@@ -276,7 +299,7 @@ test "file reader fits narrow code and wraps longer lines without splitting grap
     let frame = Frame { rows: ["", "", "", "", "", "", "draft"] }
     show_source(mut file, theme, mut frame, size, 0, 6)
     let rows = [plain(row) for row in frame.rows]
-    assert rows[0].contains("w unwrap") && rows[0].contains("1–4/10")
+    assert rows[0].contains("On disk · session.ts") && rows[0].contains("w unwrap") && rows[0].contains("1–4/10")
     assert rows[1] == "   1 $header"
     assert rows[2].starts_with("›  2 ") && rows[3] == "   ↳ 猫é()"
     assert "${rows[2]["›  2 ".len()..]}${rows[3]["   ↳ ".len()..]}" == code
@@ -296,14 +319,31 @@ test "file reader fits narrow code and wraps longer lines without splitting grap
 }
 
 test "one wrapped captured line keeps its name and position beside the phone unwrap hint" {
-    let file = PreviewSource { name: "Captured · session.ts", lang: "ts",
+    let file = PreviewSource { name: "session.ts", snapshot: true, lang: "ts",
         lines: ["const result = request.status >= 500;"], top: .{ line: 0 }, start: 0 }
     let theme = Theme.load("minimal", .None, false)?
     let frame = Frame { rows: ["", "", "", "", "draft"] }
     show_source(mut file, theme, mut frame, .{ columns: 38, rows: 5 }, 0, 4)
     let title = plain(frame.rows[0])
-    assert title.contains("Captured · session.ts") && title.contains("w unwrap") && title.contains("1/1")
+    assert title.contains("Snapshot · session.ts") && title.contains("w unwrap") && title.contains("1/1")
     assert width(title) == 38 && frame.rows[4] == "draft"
+}
+
+test "source headers preserve the basename and range before a long directory at both widths" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let file = PreviewSource { name: "packages/利用者/project/src/session.ts", lang: "ts",
+        lines: ["" for _ in 0..10], top: .{ line: 0 }, start: 0, right: 12 }
+    for snapshot in [false, true] {
+        file.snapshot = snapshot
+        for columns in 12..105 {
+            let title = plain(file.title(theme, columns, 0, 4))
+            assert width(title) == columns
+            if columns < 38 { continue }
+            assert title.contains(if snapshot { "Snapshot · " } else { "On disk · " })
+            assert title.contains("session.ts") && title.contains("w unwrap") && title.contains("1–4/10")
+            if columns == 104 { assert title.contains(file.name) }
+        }
+    }
 }
 
 test "file reader borrows the marker cell without losing a continuation anchor" {

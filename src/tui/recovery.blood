@@ -17,7 +17,7 @@ pub struct RecoveryRequest {
 }
 
 @derive(Copy, Eq)
-pub enum RecoveryPress { Stay, Confirm, Reveal, Back, Help, Next, Previous, Details, Copy, Earlier, Later, Up, Down }
+pub enum RecoveryPress { Stay, Confirm, Reveal, Back, Edit, Help, Next, Previous, Details, Copy, Earlier, Later, Up, Down }
 
 @derive(Copy)
 priv struct Control {
@@ -62,9 +62,8 @@ pub struct Recovery {
     priv focus: Option<u64> = .None,
     priv button: u64 = 0,
     priv reveal: bool = false,
-    priv guide: Vec<str> = [],
+    priv guide: Span = .{ start: 0, end: 0 },
     priv hits: Vec<Control> = [],
-    priv away_hits: Vec<Control> = [],
     pub prefix: str = "",
     pub more: bool = false,
 }
@@ -152,9 +151,8 @@ pub fn Chat.unfocus(mut chat: Chat) {
     chat.recovery.prefix = ""
     chat.recovery.more = false
     let i = std.mem.take(mut chat.recovery.focus) ?? return
-    chat.recovery.guide.clear()
+    chat.recovery.guide = .{ start: 0, end: 0 }
     chat.recovery.hits.clear()
-    chat.recovery.away_hits.clear()
     chat.recovery.reveal = false
     chat.invalidate(chat.recovery.issues[i].owner)
 }
@@ -296,12 +294,13 @@ priv fn Issue.stack_width(item: Issue) -> u64 {
 }
 
 priv fn paint_issue(mut item: Issue, mut rows: Vec<str>, theme: Theme, gap: str, room: u64, focused: bool, button: u64,
-                    shortcut: str, guide: Vec<str>) {
+                    shortcut: str) {
     item.controls.clear()
     item.entry = .None
-    item.row = rows.len()
     if item.title.is_empty() { return }
     let closed = item.actions.is_empty()
+    if !closed && !rows.is_empty() && !rows[rows.len() - 1].is_empty() { rows.push("") }
+    item.row = rows.len()
     let role = if closed { if item.warning { "muted" } else { "success" } }
         else if item.warning { "warning" } else { "error" }
     let icon = if closed { if item.warning { "·" } else { "✓" } } else if item.warning { "!" } else { "×" }
@@ -317,6 +316,8 @@ priv fn paint_issue(mut item: Issue, mut rows: Vec<str>, theme: Theme, gap: str,
         hint.add(line(item.summary), "muted")
         for part in hint.rows(theme, space) { rows.push("$pad$part") }
     }
+    let summary_end = rows.len() - 1
+    if summary_end > item.row { rows.push("") }
     let stack = item.stacked(room)
     let used: u64 = 0
     let row = pad.clone()
@@ -342,15 +343,12 @@ priv fn paint_issue(mut item: Issue, mut rows: Vec<str>, theme: Theme, gap: str,
         used += size
     }
     rows.push(move row)
-    // The guide owns rows in the transcript. Hit targets, diagnostics and
-    // any following pictures therefore share the same layout coordinates.
-    if focused { for hint in guide { rows.push(hint.clone()) } }
     if !focused && !shortcut.is_empty() {
         let hint = "$shortcut actions"
         let cells = width(hint)
         // Reuse space on the last action line, heading or wrapped summary.
         // Never treat the shortcut as a hit on an executable button.
-        for y in [rows.len() - 1, item.row, item.controls[0].row - 1] {
+        for y in [rows.len() - 1, item.row, summary_end] {
             let used = width(plain(rows[y]))
             let available = gap.len() + room
             let spacing: u64 = if used + cells + 3 <= available { 3 } else { 1 }
@@ -361,7 +359,8 @@ priv fn paint_issue(mut item: Issue, mut rows: Vec<str>, theme: Theme, gap: str,
             break
         }
     }
-    if item.expanded {
+    if item.expanded && !item.diagnostic.is_empty() {
+        rows.push("")
         let data = Rich {}
         data.add(item.diagnostic, "muted")
         for part in data.rows(theme, space) { rows.push("$pad$part") }
@@ -409,10 +408,11 @@ priv fn recovery_key(keys: Bindings, confirm: bool) -> str {
     "Esc"
 }
 
-priv fn Recovery.exit_hint(r: Recovery, keys: Bindings) -> str {
+priv fn Recovery.exit_hint(r: Recovery, keys: Bindings, cells: u64) -> str {
     let key = recovery_key(keys, false)
     if key.is_empty() { return "" }
-    if r.more { "$key close help" } else { "$key draft" }
+    if !r.more { return "$key draft" }
+    if cells < 80 { "$key back" } else { "$key close help" }
 }
 
 priv fn Issue.verb(item: Issue, button: u64) -> str {
@@ -441,6 +441,7 @@ priv fn RecoveryStrip.add(mut bar: RecoveryStrip, theme: Theme, left: u64, label
     let row = bar.rows.len() - 1
     let used = width(plain(bar.rows[row]))
     let right = left + width(label)
+    if used > left { return }
     bar.rows[row].push(std.text.repeat(" ", left - used))
     bar.rows[row].push(theme.shortcuts(label, right - left, action is .Confirm | .Reveal))
     if split > 0 {
@@ -449,50 +450,94 @@ priv fn RecoveryStrip.add(mut bar: RecoveryStrip, theme: Theme, left: u64, label
     } else { bar.hits.push(Control { row, left, right, action }) }
 }
 
-/// Put confirmation in the same place for horizontal and stacked actions.
-/// In tight splits preserve complete bindings, including a custom confirm.
-priv fn recovery_head(theme: Theme, cells: u64, keys: Bindings, verb: str, action: RecoveryPress) -> RecoveryStrip {
-    let key = recovery_key(keys, true)
-    let confirm = if key.is_empty() { "" } else { "$key $verb" }
-    let start = if cells >= width(confirm) + 10 { 10u64 } else { 8u64 }
-    if !key.is_empty() && start + width(confirm) > cells && action == .Confirm { confirm = "$key run" }
-    let badge = if cells >= 7 { reader_badge(theme, " ERROR ", "error") } else { "" }
-    let bar = RecoveryStrip { rows: [badge] }
-    if start + width(confirm) <= cells { bar.add(theme, start, confirm, action) }
-    bar
+/// Confirm and Cancel are configurable. Never describe a key that could
+/// run the selected remedy as a way to return to the parked editor.
+pub fn recovery_edit(keys: Bindings) -> bool {
+    recovery_shortcut(keys, "i") && !keys.matches("tui.input.submit", "i") && !keys.matches("app.message.followUp", "i")
 }
 
-priv fn recovery_strip(chat: Chat, theme: Theme, size: Size, keys: Bindings, scroll: bool) -> RecoveryStrip {
+priv fn RecoveryStrip.motion(mut bar: RecoveryStrip, theme: Theme, x: u64, label: str) {
+    if label == "j/k move" { bar.add(theme, x, label, .Next, .Previous, 2) }
+    else if label == "Tab next" { bar.add(theme, x, label, .Next) }
+    else { bar.add(theme, x, label, .Previous, .Next, 2) }
+}
+
+priv fn split_recovery(size: Size) -> bool { size.columns < 80 && size.columns >= 8 && size.rows >= 5 }
+
+/// The selected action stays visible in the request. Shorten only the
+/// verb beside the binding when the full label would displace an exit.
+priv fn confirmation(item: Issue, button: u64, key: str, room: u64, away: bool) -> str {
+    if key.is_empty() || width(key) > room { return "" }
+    let verb = if away { "return" } else { item.verb(button) }
+    if width(key) + width(verb) + 1 <= room { return "$key $verb" }
+    let short = match verb {
+        "toggle output" => "output", "choose model" => "model", "view failures" => "view",
+        "inspect logs" => "logs", "review rerun" => "review", "show details" => "show",
+        "hide details" => "hide", "sign in" => "login", "reconnect" => "connect",
+        _ => verb.split(" ")[0].clone(),
+    }
+    if width(key) + width(short) + 1 <= room { return "$key $short" }
+    if width(key) + 4 <= room && !away { return "$key run" }
+    key.clone()
+}
+
+/// The primary action stays on the last line, directly above the draft.
+/// A phone puts the badge and movement on the preceding line. Desktop
+/// keeps the badge in the same ten cells as the reader.
+priv fn recovery_controls(chat: Chat, theme: Theme, size: Size, keys: Bindings, away: bool) -> RecoveryStrip {
     let r = chat.recovery
     let item = r.issues[r.focus ?? return RecoveryStrip {}]
     let cells = size.columns
-    let bar = recovery_head(theme, cells, keys, item.verb(r.button), .Confirm)
-    let exit = r.exit_hint(keys)
-    let toggle = if !recovery_shortcut(keys, "?") { "" } else if r.more { "? less" } else { "? more" }
+    let split = split_recovery(size)
+    let badge = if cells >= 7 && (split || cells >= 80) { reader_badge(theme, " ERROR ", "error") } else { "" }
+    let bar = RecoveryStrip { rows: [badge] }
     let motion = if item.actions.len() < 2 { "" }
         else if recovery_shortcut(keys, "j") && recovery_shortcut(keys, "k") { "j/k move" }
         else if recovery_shortcut(keys, "h") && recovery_shortcut(keys, "l") { "h/l move" }
         else if recovery_shortcut(keys, "left") && recovery_shortcut(keys, "right") { "←/→ move" }
         else if recovery_shortcut(keys, "tab") { "Tab next" } else { "" }
-    let head = width(plain(bar.rows[0]))
-    let tail = width(exit)
-    if !toggle.is_empty() && tail + width(toggle) + 3 <= cells { tail += width(toggle) + 3 }
-    // Keep the motion pair at a fixed stop across actions and help levels.
-    let stop = std.num.max(36, head + 3)
-    let split = stop + width(motion) + std.num.max(23, tail) + 2 > cells && size.rows >= 8 && cells >= 8
-    if split { bar.rows.push("") }
-    let start = if split { 1u64 } else { stop }
-    let end = if cells >= tail { cells - tail } else { 0u64 }
-    if start + width(motion) + 2 <= end {
-        if motion == "j/k move" { bar.add(theme, start, motion, .Next, .Previous, 2) }
-        else if motion == "Tab next" { bar.add(theme, start, motion, .Next) }
-        else { bar.add(theme, start, motion, .Previous, .Next, 2) }
+    let start = if cells >= 80 { 10u64 } else { 1u64 }
+    let right = cells - std.num.min(cells, 1)
+    let key = recovery_key(keys, true)
+    let exit = r.exit_hint(keys, cells)
+    let toggle = if !recovery_shortcut(keys, "?") { "" } else if r.more { "? less" } else { "? more" }
+    let required = start + width(key) + 1
+    let tail = width(exit) + if toggle.is_empty() { 0u64 } else { width(toggle) + 3 }
+    let keep = tail + required <= right
+    if !keep { tail = width(exit) }
+    if tail + required > right && !exit.is_empty() {
+        exit = recovery_key(keys, false)
+        tail = width(exit)
     }
-    if tail <= cells && (split || end >= head + 1) {
-        bar.add(theme, end, exit, .Back)
-        if tail > width(exit) { bar.add(theme, cells - width(toggle), toggle, .Help) }
+    let end = right - std.num.min(right, tail)
+    let room = end - std.num.min(end, start + 1)
+    let confirm = confirmation(item, r.button, key, room, away)
+    let action = if away { RecoveryPress.Reveal } else { RecoveryPress.Confirm }
+    if !split { bar.add(theme, start, confirm, action) }
+    let x = if split { 10u64 } else { std.num.max(36, start + width(confirm) + 3) }
+    let limit = if split { right } else { end - std.num.min(end, 3) }
+    if x + width(motion) <= limit { bar.motion(theme, x, motion) }
+    let edit = if split && !keep { toggle.clone() } else if recovery_edit(keys) { "i edit" } else { "" }
+    if !edit.is_empty() && x + width(motion) + 3 + width(edit) <= limit {
+        let left = if split { limit - width(edit) } else { x + width(motion) + 3 }
+        bar.add(theme, left, edit, if edit == toggle { .Help } else { .Edit })
     }
-    if !r.more || size.rows < 8 || cells < 8 { return bar }
+    if split {
+        bar.rows.push("")
+        bar.add(theme, start, confirm, action)
+    }
+    if width(exit) <= right { bar.add(theme, end, exit, .Back) }
+    if keep && !toggle.is_empty() { bar.add(theme, right - width(toggle), toggle, .Help) }
+    bar
+}
+
+/// Additional commands grow upwards. Reserve enough room above them
+/// for the selected remedy in a short split.
+priv fn recovery_help(chat: Chat, theme: Theme, size: Size, keys: Bindings, scroll: bool) -> RecoveryStrip {
+    let r = chat.recovery
+    let item = r.issues[r.focus ?? return RecoveryStrip {}]
+    let bar = RecoveryStrip {}
+    if !r.more || size.rows < 8 || size.columns < 8 { return bar }
     let extra: Vec<(str, RecoveryPress)> = []
     if recovery_shortcut(keys, "d") && !item.diagnostic.is_empty() {
         extra.push((if item.expanded { "d hide details" } else { "d details" }, .Details))
@@ -505,80 +550,73 @@ priv fn recovery_strip(chat: Chat, theme: Theme, size: Size, keys: Bindings, scr
         !keys.matches("app.recovery.focus", "]") && !keys.matches("app.recovery.focus", "e") {
         extra.push(("[e ]e errors", .Earlier))
     }
+    let cells = size.columns - 1
+    let split = split_recovery(size)
     let inset = if split { 1u64 } else { 10u64 }
+    let limit = std.num.min(4, size.rows - 7)
     let x = cells
     for (label, press) in extra {
         let n = width(label)
         if inset + n > cells { continue }
-        if x + n > cells { bar.rows.push(""); x = inset }
+        if x + n > cells {
+            if bar.rows.len() >= limit { break }
+            bar.rows.push("")
+            x = inset
+        }
         if press == .Up { bar.add(theme, x, label, press, .Down, 7) }
         else if press == .Earlier { bar.add(theme, x, label, press, .Later, 3) }
         else { bar.add(theme, x, label, press) }
-        x += n + 3
+        x = if split && size.columns >= 37 && x == inset { size.columns / 2 + 1 } else { x + n + 3 }
     }
     bar
 }
 
 pub fn Chat.recovery_hints(chat: Chat, theme: Theme, size: Size, keys: Bindings) -> Vec<str> {
-    recovery_strip(chat, theme, size, keys, false).rows
+    let rows = recovery_help(chat, theme, size, keys, false).rows
+    let controls = recovery_controls(chat, theme, size, keys, false)
+    rows.append_move(move controls.rows)
+    rows
 }
 
-/// Rebuild only the active card when a binding, help level or width changes.
-/// Never include keyboard hints in a saved transcript or regular scrollback.
-pub fn Chat.guide_issue(mut chat: Chat, theme: Theme, size: Size, keys: Bindings) {
-    let index = chat.recovery.focus ?? return
-    let room = Size { columns: std.num.max(1, size.columns) - 1, rows: size.rows }
-    let bar = recovery_strip(chat, theme, room, keys, true)
-    chat.recovery.hits = move bar.hits
-    if bar.rows == chat.recovery.guide { return }
-    chat.recovery.guide = move bar.rows
-    chat.recovery.reveal = true
-    chat.invalidate(chat.recovery.issues[index].owner)
+/// Only the remedy list belongs to the transcript. Reserve controls in
+/// the prompt block, then bind the confirm action after viewport reflow.
+pub fn Chat.guide_issue(mut chat: Chat, theme: Theme, size: Size, keys: Bindings, v: Viewport, mut rows: Vec<str>) {
+    let extra = recovery_help(chat, theme, size, keys, v.limit() > 0)
+    let first = rows.len()
+    rows.append_move(move extra.rows)
+    if split_recovery(size) { rows.push("") }
+    rows.push("")
+    chat.recovery.guide = .{ start: first, end: rows.len() }
+    chat.recovery.hits = move extra.hits
 }
 
-/// A scroll can put the action out of sight while the draft remains locked.
-/// The next confirmation reveals it first, without executing a hidden retry.
+/// A scrolled or hidden action must be revealed before it can run.
 priv fn Recovery.away(r: Recovery, v: Viewport) -> bool {
-    if r.reveal || v.height == 0 { return false }
+    if v.height == 0 { return true }
+    if r.reveal { return false }
     let item = r.issues[r.focus ?? return false]
-    let control = item.controls.get(r.button) ?? return false
+    let control = item.controls.get(r.button) ?? return true
     let y = v.header.len() + control.row
-    if y < v.top || y >= v.top + v.height { return true }
-    // A one-line scroll can leave the action visible at the bottom while
-    // hiding its mode. Reveal both unless the split cannot fit them.
-    let first_hint = v.header.len() + item.controls[item.controls.len() - 1].row + 1
-    !r.guide.is_empty() && first_hint - y < v.height && first_hint >= v.top + v.height
+    y < v.top || y >= v.top + v.height
 }
 
-/// Keep the mode visible while reading earlier output. Dispatch and this
-/// temporary hint share the same visibility check.
-pub fn Recovery.return_hint(mut r: Recovery, v: Viewport, theme: Theme, size: Size, keys: Bindings, row: u64 = 0) -> str {
-    r.away_hits.clear()
-    if !r.away(v) { return "" }
-    let bar = recovery_head(theme, size.columns, keys, "return", .Reveal)
-    let exit = r.exit_hint(keys)
-    if width(plain(bar.rows[0])) + width(exit) + 1 <= size.columns {
-        bar.add(theme, size.columns - width(exit), exit, .Back)
+pub fn Chat.paint_recovery(mut chat: Chat, theme: Theme, size: Size, keys: Bindings, v: Viewport, mut rows: Vec<str>) {
+    let guide = chat.recovery.guide
+    let bar = recovery_controls(chat, theme, size, keys, chat.recovery.away(v))
+    if guide.end > rows.len() || guide.end - guide.start < bar.rows.len() { return }
+    let top = guide.end - bar.rows.len()
+    for i in 0..bar.rows.len() { rows[top + i] = std.mem.take(mut bar.rows[i]) }
+    for hit in move bar.hits {
+        hit.row += top - guide.start
+        chat.recovery.hits.push(hit)
     }
-    for hit in bar.hits { r.away_hits.push(Control { row, left: hit.left, right: hit.right, action: hit.action }) }
-    bar.rows[0].clone()
 }
 
-pub fn Recovery.press(r: Recovery, v: Viewport, x: u64, y: u64, local: Option<u64>) -> Option<RecoveryPress> {
-    let item = r.issues[r.focus ?? return .None]
-    if local is .Some(row) {
-        for hit in r.away_hits {
-            if hit.row == row && x >= hit.left && x < hit.right { return .Some(hit.action) }
-        }
-        return .None
-    }
-    if !v.in_chat(y) || item.controls.is_empty() { return .None }
-    let row = v.top + y - v.header.len()
-    let first = item.controls[item.controls.len() - 1].row + 1
-    if row < first || row - first >= r.guide.len() { return .None }
+pub fn Recovery.press(r: Recovery, x: u64, row: u64) -> Option<RecoveryPress> {
+    if !r.focused() || row < r.guide.start || row >= r.guide.end { return .None }
     if !r.reveal {
         for hit in r.hits {
-            if row - first == hit.row && x >= hit.left && x < hit.right { return .Some(hit.action) }
+            if row - r.guide.start == hit.row && x >= hit.left && x < hit.right { return .Some(hit.action) }
         }
     }
     .Some(.Stay)
@@ -598,8 +636,8 @@ pub fn Viewport.reveal_issue(mut v: Viewport, mut r: Recovery) {
     let button = v.header.len() + item.controls[r.button].row
     let top = v.header.len() + item.row
     let room = std.num.max(1, v.height) - 1
-    let last = v.header.len() + item.controls[item.controls.len() - 1].row + r.guide.len()
-    // Keep the request and its guide still while moving between actions.
+    let last = v.header.len() + item.controls[item.controls.len() - 1].row
+    // Keep the request still while moving between actions.
     // In a split shorter than the card, the highlighted action wins.
     let end = std.num.min(last, button + room)
     if item.actions[r.button] == .Output && end > room { v.top = end - room }

@@ -4,7 +4,7 @@ import unittest
 import clipboard
 import terminal
 from cli import Harness
-from interaction import click, hover, label_cell
+from interaction import click, hover, label_cell, row_of
 from preview_cosmic_reference import fixture
 from subagents import Tree, content, launch, start
 
@@ -49,14 +49,15 @@ class JumpTests(Harness):
                 tty.send("draft!\x1b[D\x12session")
                 tty.wait_frame("› View session.ts:2")
                 frame = tty.painted_rows()
-                self.assertRegex(frame, r"View session\.ts:2 +Current")
+                self.assertRegex(frame, r"View session\.ts:2 +On disk")
                 if columns == 38:
-                    self.assertIn("Current file on disk", frame)
+                    self.assertIn("Read the file in your project", frame)
                 self.assertNotIn(b"selected_line", tty.log)
                 tty.send("\r")
                 tty.wait("y copy path")
                 tty.wait("Esc draft")
-                tty.wait("selected_line")
+                tty.wait_frame("selected_line")
+                self.assertRegex(tty.painted_rows(), r"On disk · session\.ts +1–3/3")
                 tty.wait("[REDACTED]")
                 tty.send("\x1b[27ux")
                 tty.wait("draftx!")
@@ -65,7 +66,8 @@ class JumpTests(Harness):
                 tty.send("\x15retry.ts")
                 tty.wait("View retry.ts:1")
                 tty.send("\r")
-                tty.wait("retry_code")
+                tty.wait_frame("retry_code")
+                self.assertRegex(tty.painted_rows(), r"On disk · retry\.ts +1/1")
                 tty.wait("Esc browse")
                 tty.send("\x1b[27u")
                 tty.wait("BROWSE")
@@ -114,6 +116,7 @@ class JumpTests(Harness):
             tty.wait("Type label")
             tty.send("a")
             tty.wait("visible_at_line_two")
+            tty.wait("On disk · probe.py")
             tty.wait("y copy")
             self.assertFalse(self.copied.exists())
             tty.send("s")
@@ -152,7 +155,7 @@ class JumpTests(Harness):
                 tty.wait("i edit")
                 tty.send("?")
                 tty.wait("? less")
-                tty.wait("Esc close help")
+                tty.wait("Esc back")
                 tty.send("i\x1b[13;1:2u" + addition)
                 tty.wait("draft" + "123"[:int(addition)] + "!")
                 self.assertEqual(len(self.requests), 1)
@@ -180,7 +183,7 @@ class JumpTests(Harness):
                 self.assertNotIn(b"Enter view", tty.log[tty.start:])
                 tty.send("?")
                 tty.wait("s labels")
-                tty.wait("Esc close help")
+                tty.wait("Esc back" if columns < 80 else "Esc close help")
                 tty.send("\x1b[27u")
                 tty.wait("Esc browse")
                 tty.send("\x1b[27u\x1b[27;1:2u")
@@ -247,15 +250,17 @@ class JumpTests(Harness):
                 x, _ = label_cell(tty, "View snapshot")
                 _, y = label_cell(tty, "read b.ts")
                 tty.send(hover(x, y))
-                tty.wait("View saved read result")
+                tty.wait("View saved tool result")
                 tty.wait("View b.ts")
                 tty.send(click(x, y))
-                tty.wait("Captured · b.ts")
+                tty.wait("Snapshot · b.ts")
                 tty.wait("[REDACTED]")
                 tty.wait_frame("Esc draft")
                 frame = tty.painted_rows()
+                self.assertNotIn("Tool output: expanded", frame)
                 self.assertLess(frame.index("Reply"), frame.index("End of items"))
-                self.assertLess(frame.index("End of items"), frame.index("Captured · b.ts"))
+                self.assertLess(frame.index("End of items"), frame.index("Snapshot · b.ts"))
+                self.assertRegex(frame, r"Snapshot · b\.ts +1–2/2")
                 self.assertNotIn("hide_in_reader", frame)
                 self.assertNotIn("Preview probes", frame)
                 # The retained reply is plain context. A pointer over it
@@ -263,7 +268,7 @@ class JumpTests(Harness):
                 x, y = label_cell(tty, "End of items")
                 tty.send(hover(x, y) + click(x, y) + "w")
                 tty.wait("w wrap")
-                self.assertNotIn(b"View saved read result", tty.log[tty.start:])
+                self.assertNotIn(b"View saved tool result", tty.log[tty.start:])
                 tty.send("\x1b[27ux")
                 tty.wait("draftx!")
                 tty.send("\x1bn\x12file a.ts")
@@ -273,9 +278,9 @@ class JumpTests(Harness):
                 self.assertIn("› View a.ts", frame)
                 self.assertRegex(frame, r"View a\.ts +Snapshot")
                 if columns == 38:
-                    self.assertIn("Saved read result", frame)
+                    self.assertIn("Read the saved tool result", frame)
                 tty.send("\r")
-                tty.wait("Captured · a.ts")
+                tty.wait("Snapshot · a.ts")
                 tty.wait_frame("Esc browse")
                 self.assertIn("End of items", tty.painted_rows())
                 tty.send("iy")
@@ -453,7 +458,7 @@ class AgentJumps(Tree):
             tty.send("note.txt\r")
             tty.wait("completed")
             self.assertIn("Parent reply: note.txt", content(self.children[-1]))
-            tty.send(click(106, 1))  # Esc chat
+            tty.send(click(106, row_of(tty, "Esc chat", history=True)))  # Esc chat
             tty.wait("main draft")
             tty.send("i\x15")
 

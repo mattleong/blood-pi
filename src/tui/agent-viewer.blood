@@ -11,6 +11,7 @@ pub struct ViewHeader {
     pub compact: bool = false,
     pub named_above: bool = false,
     pub status_above: bool = false,
+    pub back: str = "",
     pub list: str = "",
     pub list_position: str = "",
     pub switchable: bool = false,
@@ -142,40 +143,51 @@ pub fn Viewer.control_at(view: Viewer, x: u64, y: u64) -> ChatControl {
     .None
 }
 
-priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64,
+priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, cells: u64,
                      header: ViewHeader, mut targets: Vec<ChatTarget>) -> str {
     let card = view.card
     let sender = if card.resumable { "resume" } else if card.question.is_empty() { "send" } else { "reply" }
     let submit = keys.hint("tui.input.submit", sender)
     let submit_width = pi.tui.width(submit)
+    // Reserve the exit before fitting secondary commands. Its label and
+    // pointer target move together, including for a remapped cancel key.
+    let back = if view.quick {
+        let verb = if view.editor.text.is_empty() { "back" } else if cells < 42 { "save" } else { "keep draft" }
+        keys.hint("tui.select.cancel", verb)
+    } else { header.back.clone() }
+    let exit = pi.tui.width(back)
+    let edge = if exit > 0 && exit < cells { cells - exit - 1 } else { cells }
+    let width = if edge == cells || edge == 0 { edge } else { edge - 1 }
     let hints: Vec<(str, ChatControl)> = [(submit, .None)]
     let spacing: u64 = 3
     let dock: u64 = 0
     if view.quick {
-        let back = if view.editor.text.is_empty() { "back" } else if width < 42 { "save" } else { "keep draft" }
-        hints.push((keys.hint("tui.select.cancel", back), .Back))
         if !view.editor.text.is_empty() { hints.push(("Ctrl+C clear", .None)) }
     } else if !header.title.is_empty() {
-        let terse = width < 44 && !view.chat.rows.is_empty()
         let list = if header.list.is_empty() || targets.any({ target => target.action == .List }) { "" }
             else { keys.hint("tui.input.tab", header.list) }
         let menu = if view.chat.rows.is_empty() { "" } else { keys.hint("app.palette", "actions") }
         let switcher = if header.switchable { "${switch_chord()} switch" } else { "" }
-        if terse {
-            // Keep the full action label at phone width. Longer remaps
-            // may need a shorter verb before we drop a whole control.
-            let cells = submit_width + pi.tui.width(list) + pi.tui.width(menu)
-            if !list.is_empty() && cells + 6 > width {
-                spacing = 2
-                if cells + 4 > width { menu = keys.hint("app.palette", "menu") }
+        if width < 44 {
+            let count: u64 = if list.is_empty() { 1 } else { 2 }
+            let fixed = submit_width + pi.tui.width(list)
+            if !menu.is_empty() && fixed + pi.tui.width(menu) + 2 * count + 1 > width {
+                menu = keys.hint("app.palette", "menu")
+                if fixed + pi.tui.width(menu) + count > width { menu = keys.hint("app.palette") }
             }
+            let required = fixed + pi.tui.width(menu)
+            if required + 2 * count > width { spacing = 1 } else { spacing = 2 }
             hints.push((list, .List))
             hints.push((menu, .Menu))
         } else {
             // Keep chat actions together. Reserve the far end for agent
             // controls before offering a second route into the transcript.
-            let side = pi.tui.width(list) + pi.tui.width(switcher) + if !list.is_empty() && header.switchable { 3 } else { 0 }
             let chat = submit_width + if menu.is_empty() { 0 } else { pi.tui.width(menu) + 3 }
+            if !list.is_empty() && !header.list_position.is_empty() &&
+                    chat + pi.tui.width(list) + pi.tui.width(header.list_position) + 4 <= width {
+                list.push(" ${header.list_position}")
+            }
+            let side = pi.tui.width(list) + pi.tui.width(switcher) + if !list.is_empty() && header.switchable { 3 } else { 0 }
             if side > 0 && chat + side + 6 <= width { dock = width - side - 1 }
             hints.push((menu, .Menu))
             let browse = keys.hint("app.navigation", "browse")
@@ -214,8 +226,13 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, w
             }
             targets.push(.{ row, left, right: end + 1, action })
         }
-        text.push(theme.shortcuts(hint, width))
+        text.push(theme.shortcuts(hint, width, used == 0 && !header.title.is_empty()))
         used = end
+    }
+    if edge < cells {
+        text.push(std.text.repeat(" ", edge - used))
+        text.push(theme.shortcuts(back, exit))
+        targets.push(.{ row, left: edge + 1, right: cells, action: .Back })
     }
     text
 }
@@ -236,8 +253,12 @@ priv fn access_rows(footer: pi.chrome.Footer, size: pi.tui.Size) -> Vec<str> {
     let detail = if footer.read_only { "Shell/MCP may write" }
         else { "This agent may change files with enabled tools." }
     if !footer.read_only && pi.tui.width(access) + pi.tui.width(detail) + 4 > size.columns { detail = "May change files" }
-    if pi.tui.width(access) + pi.tui.width(detail) + 4 > size.columns { return [access, detail] }
-    ["$access · $detail"]
+    // Give up the divider before moving access onto the workspace rail,
+    // where it would compete with the agent list shortcut.
+    let words = pi.tui.width(access) + pi.tui.width(detail)
+    if words + 4 <= size.columns { return ["$access · $detail"] }
+    if words + 3 <= size.columns { return ["$access  $detail"] }
+    [access, detail]
 }
 
 pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, hardware: bool,
@@ -255,7 +276,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         } else { status.label() }
     let gap = if compact { "  " } else { "   " }
     // Recover one or two cells from the margins before shortening a
-    // recipient or a status beside the return destination.
+    // recipient or a status.
     if compact {
         let needed = pi.tui.width(title) + pi.tui.width(owner) + 2
         if needed + 2 > header.room { gap = " " }
@@ -323,10 +344,11 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let fixed = hints.len() + notice.len() + 2
     let height = std.num.max(fixed + 1, size.rows) - fixed
     let field = view.editor.prompt(area.cells, height, hide_cursor)
-    // Keep the full name, activity and Esc destination in a narrow header.
-    // A visible position belongs to the same touch target as the list key.
-    let list = if editing && !view.quick && !header.list.is_empty() && !header.list_position.is_empty() {
-        keys.hint("tui.input.tab", "${header.list} ${header.list_position}")
+    // Keep the same list target for one agent or many. The count is
+    // part of that target and never displaces workspace information.
+    let list = if editing && !view.quick && !header.list.is_empty() {
+        let label = if header.list_position.is_empty() { header.list.clone() } else { "${header.list} ${header.list_position}" }
+        keys.hint("tui.input.tab", label)
     } else { "" }
     let list_at = composer.rail_hint(theme, list)
     let prompt = composer.draw(theme, area, field, height, false, view.pulse)
@@ -466,7 +488,7 @@ priv fn Viewer.open_actions(mut view: Viewer, keys: pi.tui.Bindings) {
     menu.palette = true
     menu.local_actions = true
     menu.clear_query = true
-    menu.instructions = [("tui.select.confirm", "open"), ("tui.select.cancel", "chat")]
+    menu.instructions = [("tui.select.confirm", "open"), ("tui.select.cancel", if view.browse.active { "browse" } else { "chat" })]
     view.actions = .Some(move menu)
 }
 
