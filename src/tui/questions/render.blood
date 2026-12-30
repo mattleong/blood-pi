@@ -1,5 +1,8 @@
 namespace pi.ask
 
+@derive(Copy, Eq)
+pub enum ClosingRule { Plain, HeldDraft }
+
 priv struct Lines {
     rows: Vec<str> = [],
     width: u64,
@@ -8,6 +11,7 @@ priv struct Lines {
     x: u64 = 0,
     targets: Vec<(u64, u64)> = [],
     target_width: u64 = 0,
+    paired_note: Option<(u64, u64)> = .None,
     preview_start: u64 = 0,
     preview_end: u64 = 0,
 }
@@ -135,7 +139,7 @@ priv fn Lines.review(mut l: Lines, theme: pi.tui.Theme, f: Form) {
 /// Separate the actions first, then space all answers equally if they fit.
 priv fn Lines.space_choices(mut l: Lines, count: u64, room: u64) {
     if count == 0 || room < l.rows.len() + 3 { return }
-    let first = if room >= l.rows.len() + count + 2 { 1u64 } else { count }
+    let first = if l.paired_note.is_none() && room >= l.rows.len() + count + 2 { 1u64 } else { count }
     let focus = l.focus
     let offset: u64 = 0
     for i in first..l.targets.len() {
@@ -149,7 +153,13 @@ priv fn Lines.space_choices(mut l: Lines, count: u64, room: u64) {
     }
 }
 
-priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, single: bool, height: u64, room: u64) {
+pub fn Form.short_choice(f: Form, size: pi.tui.Size) -> bool {
+    size.columns < 52 && size.rows <= 20 && f.edit == .None && f.current == 0 &&
+        f.request.questions.len() == 1 && f.request.questions[0].mode == .Single
+}
+
+priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, single: bool,
+                      height: u64, room: u64, short: bool) {
     l.add(theme, "text", q.prompt, if single && l.width >= 14 { 3 } else { 1 })
     if height >= 12 { l.rows.push("") }
     // The arrow is focus. A single choice takes effect on confirmation,
@@ -174,6 +184,21 @@ priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, 
         else if q.mode == .Text { "Write an answer" } else { "Write a custom answer" }
     let summary = d.buffer.clone() ?? d.saved_text()
     if !summary.is_empty() { label.push(" — ${pi.tui.end_elide(pi.tui.line(summary), 48)}") }
+    // On a short phone dock, keep the answers together and leave a gap
+    // before their secondary actions. Drafts always get their own lines.
+    if short && l.rows.len() + 5 <= height &&
+            d.buffer.is_none() && d.answer.is_none() && d.note_buffer.is_none() && d.note.is_empty() &&
+            pi.tui.width("  ✎  $label   [n] Note ") <= l.width {
+        l.option(theme, d.cursor == q.choices.len(), label, "✎  ", "muted")
+        let row = l.rows.len() - 1
+        let end = pi.tui.width(pi.tui.plain(l.rows[row]))
+        let note = l.width - pi.tui.width("[n] Note ")
+        l.paired_note = .Some((end, note))
+        l.rows[row].push(std.text.repeat(" ", note - end))
+        l.rows[row].push("${theme.paint("accent", "[n]")} ${theme.paint("muted", "Note")}")
+        l.space_choices(q.choices.len(), room)
+        return
+    }
     let saved = written && d.buffer.is_none()
     l.option(theme, d.cursor == q.choices.len(), label, if saved { "✓   " } else { "✎   " }, if saved { "success" } else { "muted" })
     if multiple {
@@ -224,10 +249,12 @@ priv fn Lines.question(mut lines: Lines, theme: pi.tui.Theme, f: Form, height: u
     let preview = q.choices.any { c => !c.preview.is_empty() }
     let split = preview && lines.width >= 92
     let left = Lines { width: if split { lines.width * 48 / 100 } else { lines.width } }
-    left.choices(theme, q, d, f.drafts.len() == 1, height, if preview { 0 } else { room })
+    let short = f.short_choice(.{ columns: lines.width, rows: height })
+    left.choices(theme, q, d, f.drafts.len() == 1, height, if preview { 0 } else { room }, short)
     lines.focus = lines.rows.len() + left.focus
     lines.focus_end = lines.rows.len() + left.focus_end
     lines.target_width = left.width
+    lines.paired_note = left.paired_note
     for (start, end) in left.targets { lines.targets.push((lines.rows.len() + start, lines.rows.len() + end)) }
     if !split { lines.rows.append_move(std.mem.take(mut left.rows)) }
     if !preview { return }
@@ -323,7 +350,8 @@ priv fn Form.status(f: Form, l: Lines) -> str {
 
 /// A dock and a routed pane use the same viewport. Status and keyboard
 /// hints remain visible while the user inspects a long prompt or review.
-pub fn Form.frame(mut f: Form, theme: pi.tui.Theme, size: pi.tui.Size, hardware: bool, keys: pi.tui.Bindings) -> pi.tui.Frame {
+pub fn Form.frame(mut f: Form, theme: pi.tui.Theme, size: pi.tui.Size, hardware: bool, keys: pi.tui.Bindings,
+                  closing_rule: ClosingRule = .Plain) -> pi.tui.Frame {
     let width = std.num.max(1, size.columns)
     let height = std.num.max(1, size.rows)
     let lines = Lines { width, target_width: width }
@@ -366,12 +394,13 @@ pub fn Form.frame(mut f: Form, theme: pi.tui.Theme, size: pi.tui.Size, hardware:
     for i in 0..count { frame.rows.push(feedback.rows[i].clone()) }
     if remaining > lines.rows.len() + 1 { frame.rows.push("") }
     frame.rows.append_move(move hints)
-    if remaining > lines.rows.len() { frame.rows.push(move rule) }
+    if closing_rule == .Plain && remaining > lines.rows.len() { frame.rows.push(move rule) }
     if editing && f.top <= lines.focus && lines.focus < f.top + f.height {
         frame.cursor = pi.tui.Cursor { x: std.num.min(width - 1, lines.x), y: f.header + lines.focus - f.top, hardware }
     }
     f.targets = move lines.targets
     f.target_width = lines.target_width
+    f.paired_note = lines.paired_note
     f.size = size
     f.dirty = false
     frame

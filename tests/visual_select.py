@@ -26,11 +26,12 @@ class Visual(Harness):
         peer.send_header("Content-Type", "text/event-stream")
         peer.end_headers()
         if self.pause:
-            peer.chunk({"role": "assistant", "content": "Partial"})
+            peer.chunk({"role": "assistant", "content": getattr(self, "partial_reply", "Partial")})
             self.release.wait(7)
             peer.chunk({"content": " answer"})
         else:
-            peer.chunk({"role": "assistant", "content": "**Alpha**\nBeta 猫👩‍💻\n[Omega](https://example.org)"})
+            reply = getattr(self, "wrapped_reply", "**Alpha**\nBeta 猫👩‍💻\n[Omega](https://example.org)")
+            peer.chunk({"role": "assistant", "content": reply})
         peer.chunk({}, "stop")
 
     def test_copy_and_quote_uses_plain_text_in_transcript_order(self):
@@ -53,6 +54,51 @@ class Visual(Harness):
         self.assertEqual(self.requests[-1][2]["messages"][-1]["content"][0]["text"],
                          "draft\n> Alpha\n> Beta 猫👩‍💻\n> Omega (https://example.org)\nfollow-up")
 
+    def test_wrapped_prose_copies_and_quotes_the_same_lines_at_both_widths(self):
+        copied = private_clipboard(self)
+        first = "- Retry the request only after checking whether the response is safe."
+        token = "a" * 111 + "猫👩‍💻é"
+        last = f"Docs (https://example.org)  {token}"
+        self.wrapped_reply = f"Earlier\n{first}\n[**Docs**](https://example.org)  {token}"
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
+                tty.send("prompt\r")
+                tty.wait("Docs")
+                tty.send("draft\x1bnv")
+                tty.wait("Enter quote line")
+                tty.send("y")
+                tty.wait("Copied")
+                self.assertEqual(copied.read_text(), last)
+                tty.send("Gvkkj")
+                tty.wait("Enter quote 2")
+                tty.send("\r")
+                tty.wait("aaaaaaaaaaa")
+                before = len(self.requests)
+                tty.send("follow-up\r")
+                tty.until(lambda: len(self.requests) == before + 1, "quoted lines")
+                tty.wait("Docs")
+                sent = self.requests[-1][2]["messages"][-1]["content"][0]["text"]
+                self.assertEqual(sent, f"draft\n> {first}\n> {last}\nfollow-up")
+
+    def test_wrapping_stream_requires_reselection_before_copy(self):
+        copied = private_clipboard(self)
+        self.pause = True
+        for columns in (38, 104):
+            self.release.clear()
+            self.partial_reply = "x" * (columns - 2)
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
+                tty.send("prompt\r")
+                tty.wait(self.partial_reply)
+                tty.send("draft\x1bnv")
+                tty.wait("Enter quote line")
+                self.release.set()
+                tty.wait("answer")
+                tty.send("\rvy")
+                tty.wait("Copied")
+                self.assertEqual(copied.read_text(), self.partial_reply + " answer")
+                tty.send("i\x15")
+        self.assertEqual(len(self.requests), 2)
+
     def test_narrow_guide_and_escape_preserve_draft(self):
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             tty.send("prompt\r")
@@ -63,13 +109,13 @@ class Visual(Harness):
             for hint in ("SELECT", "y copy", "Enter quote", "j/k extend", "Esc back  i edit", "? more"):
                 tty.wait(hint)
             tty.send("k")
-            tty.wait("Enter quote 2 rows")
+            tty.wait("Enter quote 2")
             tty.send("?")
             tty.wait("gg/G ends")
             tty.wait("Esc back  i edit")
             tty.wait("? less")
             tty.send("\x1b")
-            tty.wait("Enter quote 2 rows")
+            tty.wait("Enter quote 2")
             tty.send("\x1b[A\x1b[B\x17\x1b[200~replace\x1b[201~\x1b")
             tty.wait("NORMAL")
             self.assertEqual(len(self.requests), 1)

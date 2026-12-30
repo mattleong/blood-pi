@@ -1,15 +1,14 @@
 namespace pi.tui
 
-/// Visual positions count transcript rows, excluding the startup header.
-/// Snapshot only the selected rows, starting at the anchor. A streaming
-/// update must never silently substitute new text for the highlighted text.
+/// Positions are the first transcript row of each selected line, excluding
+/// the startup header. Snapshots run from the anchor towards the moving end.
 priv struct Visual {
     anchor: u64,
     head: u64,
     follow: bool,
     from_draft: bool = false,
     more: bool = false,
-    rows: Vec<str> = [],
+    lines: Vec<ProseLine>,
 }
 
 pub enum VisualAction { Pass, Handled, Copy { text: str }, Quote { text: str } }
@@ -25,8 +24,10 @@ pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> 
         let first = if columns >= 48 { "Text changed · v retry" } else { "v retry" }
         return [mode_row(theme, columns, .{ mode: "VISUAL", primary: first, exit, middle: "" })]
     }
-    let count = selection.rows.len()
-    let quote = if count > 1 { "Enter quote $count rows" } else { "Enter quote" }
+    let count = selection.lines.len()
+    let quote = if count > 1 { "Enter quote $count lines" } else { "Enter quote line" }
+    let range = selection.range(v)
+    let height = range.end.row - range.start.row + 1
     let toggle = if selection.more { "? less" } else { "? more" }
     if columns >= 37 && size.rows >= 8 {
         let actions = "j/k extend · $quote · y copy"
@@ -43,6 +44,10 @@ pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> 
             let after = std.text.repeat(" ", room - room / 2)
             rows.push(" ${theme.shortcuts("j/k extend", 10)}$before${theme.shortcuts(center, columns)}$after${theme.shortcuts("y copy", 6)}")
         }
+        if height > v.height && height > count {
+            let unit = if count == 1 { "line" } else { "lines" }
+            rows.push(" ${theme.paint("muted", clip("$count $unit · $height screen rows", columns - 2))}")
+        }
         if selection.more {
             rows.push(" ${theme.shortcuts("gg/G ends · Ctrl+U/D half page", columns - 2)}")
         }
@@ -58,30 +63,53 @@ pub fn Viewport.visual_hints(v: Viewport, theme: Theme, size: Size) -> Vec<str> 
 
 priv fn Visual.range(s: Visual, v: Viewport) -> Range {
     let top = v.header.len() + std.num.min(s.anchor, s.head)
-    let bottom = v.header.len() + std.num.max(s.anchor, s.head)
+    let bottom = v.header.len() + std.num.max(s.lines[0].rows.end, s.lines[s.lines.len() - 1].rows.end) - 1
     Range { start: .{ row: top, column: 0 }, end: .{ row: bottom, column: v.columns } }
 }
 
-priv fn Visual.index(s: Visual, distance: u64) -> u64 {
-    if s.head < s.anchor { s.anchor - distance } else { s.anchor + distance }
+/// The layout keeps only wrapped lines in transcript order.
+priv fn Chat.wrap_at(chat: Chat, row: u64) -> Option<u64> {
+    let start: u64 = 0
+    let end = chat.wraps.len()
+    while start < end {
+        let mid = start + (end - start) / 2
+        let span = chat.wraps[mid].rows
+        if row < span.start { end = mid }
+        else if row >= span.end { start = mid + 1 }
+        else { return .Some(mid) }
+    }
+    .None
 }
 
-/// Ordinary repaints only compare existing strings. A theme change can
-/// repaint the same words with different escape sequences.
+priv fn Chat.snapshot_line(chat: Chat, row: u64) -> ProseLine {
+    if chat.wrap_at(row) is .Some(index) { return chat.wraps[index].clone() }
+    ProseLine { rows: .{ start: row, end: row + 1 }, text: chat.rows[row].clone() }
+}
+
+/// A stream can grow past an unchanged last cell or replace a soft wrap
+/// with a hard break. Check the boundaries as well as the visible text.
 priv fn visual_matches(s: Visual, chat: Chat) -> bool {
-    if std.num.max(s.anchor, s.head) >= chat.rows.len() { return false }
-    for i in 0..s.rows.len() {
-        let row = chat.rows[s.index(i)]
-        if row != s.rows[i] && plain(row).trim_end() != plain(s.rows[i]).trim_end() { return false }
+    for saved in s.lines {
+        if saved.rows.end > chat.rows.len() { return false }
+        if chat.wrap_at(saved.rows.start) is .Some(index) {
+            let current = chat.wraps[index]
+            if current.rows != saved.rows || current.text != saved.text { return false }
+        } else {
+            if saved.rows.end != saved.rows.start + 1 { return false }
+            let row = chat.rows[saved.rows.start]
+            if row != saved.text && plain(row).trim_end() != plain(saved.text).trim_end() { return false }
+        }
     }
     true
 }
 
-priv fn Viewport.show_row(mut v: Viewport, index: u64) {
+priv fn Viewport.show_line(mut v: Viewport, s: Visual) {
     if v.height == 0 { return }
-    let row = v.header.len() + index
-    if row < v.top { v.top = row }
-    else if row >= v.top + v.height { v.top = row + 1 - v.height }
+    let first = v.header.len() + s.head
+    let end = v.header.len() + s.lines[s.lines.len() - 1].rows.end
+    if end - first > v.height { v.top = std.num.clamp(v.top, first, end - v.height) }
+    else if first < v.top { v.top = first }
+    else if end > v.top + v.height { v.top = end - v.height }
     v.follow = false
 }
 
@@ -95,20 +123,23 @@ pub fn Viewport.sync_visual(mut v: Viewport, chat: Chat) {
         return
     }
     v.selection.selected = .Some(s.range(v))
-    v.show_row(s.head)
+    v.show_line(s)
 }
 
 priv fn Viewport.select_rows(mut v: Viewport, chat: Chat, move s: Visual, head: u64) {
-    if (s.head < s.anchor) != (head < s.anchor) { s.rows.truncate(1) }
-    s.head = head
-    let range = s.range(v)
-    let count = range.end.row - range.start.row + 1
-    s.rows.truncate(count)
-    for i in s.rows.len()..count {
-        let row = s.index(i)
-        s.rows.push(chat.rows[row].clone())
+    let up = head < s.anchor
+    if (s.head < s.anchor) != up { s.lines.truncate(1) }
+    loop {
+        let last = s.lines[s.lines.len() - 1].rows
+        if head >= last.start && head < last.end { s.head = last.start; break }
+        if up && head >= last.end || !up && head < last.start {
+            let _ = s.lines.pop() ?? break
+        } else {
+            s.lines.push(chat.snapshot_line(if up { last.start - 1 } else { last.end }))
+        }
     }
-    v.show_row(s.head)
+    let range = s.range(v)
+    v.show_line(s)
     v.selection = Selection { selected: .Some(range), visual: .Some(move s) }
 }
 
@@ -131,7 +162,10 @@ pub fn Viewport.begin_visual(mut v: Viewport, mut b: Browse, chat: Chat) {
     }
     let from_draft = !b.active
     b = Browse { active: true }
-    v.select_rows(chat, Visual { anchor: selected, head: selected, follow: v.follow, from_draft }, selected)
+    let line = chat.snapshot_line(selected)
+    let anchor = line.rows.start
+    let selection = Visual { anchor, head: anchor, follow: v.follow, from_draft, lines: [move line] }
+    v.select_rows(chat, move selection, anchor)
 }
 
 /// The palette can select lines directly. Only a reader who entered
@@ -189,13 +223,27 @@ pub fn Viewport.visual_key(mut v: Viewport, mut b: Browse, chat: Chat, input: In
     let half = std.num.max(1, v.height / 2)
     let page = std.num.max(1, v.height)
     let end = chat.rows.len() - 1
+    let bottom = s.lines[s.lines.len() - 1].rows.end - 1
+    // Let the reader inspect a line taller than the screen before extending
+    // past it. Single-line motions always cross the whole logical line.
+    if bottom + 1 - s.head > page && key is "ctrl+u" | "ctrl+d" | "ctrl+b" | "pageup" | "ctrl+f" | "pagedown" {
+        let step = if key is "ctrl+u" | "ctrl+d" { half } else { page }
+        let up = key is "ctrl+u" | "ctrl+b" | "pageup"
+        let top = if up { std.num.max(v.header.len() + s.head, v.top - std.num.min(step, v.top)) }
+            else { std.num.min(v.header.len() + bottom + 1 - page, v.top + step) }
+        if top != v.top {
+            v.top = top
+            v.selection.visual = .Some(move s)
+            return .Handled
+        }
+    }
     let head = match key {
         "k" | "up" => s.head - std.num.min(1, s.head),
-        "j" | "down" => std.num.min(end, s.head + 1),
+        "j" | "down" => std.num.min(end, bottom + 1),
         "ctrl+u" => s.head - std.num.min(half, s.head),
-        "ctrl+d" => std.num.min(end, s.head + half),
+        "ctrl+d" => std.num.min(end, bottom + half),
         "ctrl+b" | "pageup" => s.head - std.num.min(page, s.head),
-        "ctrl+f" | "pagedown" => std.num.min(end, s.head + page),
+        "ctrl+f" | "pagedown" => std.num.min(end, bottom + page),
         "g" if !prefix => { b.prefix = true; s.head },
         "gg" | "g" | "home" => 0,
         "G" | "end" => end,
@@ -238,6 +286,94 @@ test "selecting from a draft restores the editor even after retry or copy" {
         assert v.visual_key(mut b, chat, .Text("i"), keys) is .Handled
         assert !b.active && !v.visual()
     }
+}
+
+test "visual selection follows Markdown lines across wraps, explicit breaks and styled links" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load()
+    let token = std.text.repeat("abc猫👩‍💻é", 20)
+    let first = "Refresh retries twice on server errors. A 401 ends the session immediately."
+    let second = "- See   [docs](https://example.org) and $token"
+    for columns in [38u64, 104] {
+        for links in [false, true] {
+            let chat = Chat.new()
+            chat.format.links = links
+            chat.preview("Refresh retries **twice** on server errors. A 401 ends the session immediately.\n\n$second\n- Next")
+            chat.layout(theme, columns)
+            let v = Viewport.new()
+            let b = Browse { active: true }
+            let area = Size { columns, rows: 24 }
+            let _ = v.render(mut chat, ["Title"], theme, area, "never")
+            v.begin_visual(mut b, chat)
+            assert v.selection(chat) == .Some("- Next")
+            let visible = if links { "- See   docs and $token" } else { "- See   docs (https://example.org) and $token" }
+            assert v.visual_key(mut b, chat, .Text("k"), keys) is .Handled
+            assert v.selection(chat) == .Some("$visible\n- Next")
+            assert v.visual_key(mut b, chat, .Text("k"), keys) is .Handled
+            assert v.visual_key(mut b, chat, .Text("k"), keys) is .Handled
+            assert v.selection(chat) == .Some("$first\n\n$visible\n- Next")
+            assert v.visual_key(mut b, chat, .Text("j"), keys) is .Handled
+            assert v.visual_key(mut b, chat, .Text("j"), keys) is .Handled
+            assert v.visual_key(mut b, chat, .Key("enter"), keys) is .Quote(text) && text == "$visible\n- Next"
+        }
+    }
+}
+
+test "a growing prose line invalidates unchanged cells and a tall selection can be inspected" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load()
+    let chat = Chat.new()
+    let v = Viewport.new()
+    let b = Browse { active: true }
+    let area = Size { columns: 38, rows: 4 }
+    let part = std.text.repeat("z", 36)
+    chat.preview(part)
+    chat.layout(theme, area.columns)
+    let _ = v.render(mut chat, [], theme, area, "never")
+    v.begin_visual(mut b, chat)
+    let token = std.text.repeat(part, 12)
+    chat.preview(token)
+    chat.layout(theme, area.columns)
+    assert chat.wraps.len() == 1 && plain(chat.rows[1]).trim() == part
+    assert v.selection(chat).is_none()
+    let _ = v.render(mut chat, [], theme, area, "never")
+    assert v.visual_key(mut b, chat, .Key("enter"), keys) is .Handled
+    assert v.visual_key(mut b, chat, .Text("v"), keys) is .Handled
+    assert v.selection(chat) == .Some(token.clone())
+    let hints = v.visual_hints(theme, .{ columns: 38, rows: 24 })
+    assert plain(std.text.join(hints, "\n")).contains("1 line · 12 screen rows")
+    let before = v.top
+    assert v.visual_key(mut b, chat, .Key("pagedown"), keys) is .Handled
+    assert v.top > before && v.selection(chat) == .Some(token.clone())
+    assert v.visual_key(mut b, chat, .Text("y"), keys) is .Copy(text) && text == token
+    chat.preview("short")
+    chat.layout(theme, area.columns)
+    assert chat.wraps.is_empty() && v.selection(chat).is_none()
+}
+
+test "pointer selections, fenced code and plain notices keep their physical rows" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let chat = Chat.new()
+    let token = std.text.repeat("x", 90)
+    chat.note(token)
+    chat.preview("~~~ts\n$token\n~~~\n$token")
+    chat.layout(theme, 38)
+    assert chat.wraps.len() == 1 && chat.wraps[0].text == token
+    let v = Viewport.new()
+    let b = Browse { active: true }
+    let _ = v.render(mut chat, [], theme, .{ columns: 38, rows: 24 }, "never")
+    let row = chat.wraps[0].rows.start
+    v.selection.selected = .Some(.{ start: .{ row, column: 1 }, end: .{ row, column: 5 } })
+    assert v.selection(chat) == .Some("xxxx")
+    v.clear_selection()
+    v.begin_visual(mut b, chat)
+    assert v.selection(chat) == .Some(token.clone())
+    let selected = v.selection.selected ?? fail pi.problem("missing visual range")
+    assert selected.start.row == row && selected.end.row + 1 == chat.rows.len()
+    let keys = Bindings.load()
+    assert v.visual_key(mut b, chat, .Text("k"), keys) is .Handled
+    let extended = v.selection.selected ?? fail pi.problem("missing extended range")
+    assert extended.start.row == row - 1
 }
 
 test "visual mode selects whole rendered rows and rebases a stable selection as the stream grows" {

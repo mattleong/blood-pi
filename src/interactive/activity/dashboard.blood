@@ -431,11 +431,9 @@ pub fn Manager.agent_preview(m: Manager, theme: pi.tui.Theme, cells: u64, now: u
     if m.filtering || cells < 18 || rows.len() < start + 6 { return }
     let room = cells - 4
     rows[start] = theme.paint("border", "  ${std.text.repeat("─", room)}")
-    let working = item.state == .Running && !item.task.is_empty()
     let label = m.dashboard_status(item)
     let next = start + 1
-    // When the list already displays both the name and the full
-    // activity, the preview can start directly with the role and model.
+    // Repeat the title only if the list could not show the full status.
     if m.workspace() && !m.pointer.named_status {
         let state = "${item.state.glyph()} $label"
         for row in move title_rows(theme, item.caption(room), state, item.state.role(), room, item.elapsed(now)) {
@@ -443,14 +441,15 @@ pub fn Manager.agent_preview(m: Manager, theme: pi.tui.Theme, cells: u64, now: u
             next += 1
         }
     }
-    let identity: Vec<str> = if item.kind == .Agent { item.identity_rows(room) } else { [shortened(pi.tui.line(item.route), room)] }
-    for line in identity {
-        if !line.is_empty() && next + 2 < rows.len() {
-            rows[next] = theme.paint("muted", "  $line")
-            next += 1
-        }
+    if item.kind == .Agent {
+        m.agent_work(item, label, theme, room, next, mut rows)
+        return
     }
-    if item.kind != .Agent && !item.model.is_empty() && next + 3 < rows.len() {
+    if !item.route.is_empty() && next + 2 < rows.len() {
+        rows[next] = theme.paint("muted", "  ${shortened(pi.tui.line(item.route), room)}")
+        next += 1
+    }
+    if !item.model.is_empty() && next + 3 < rows.len() {
         let model = shortened(pi.tui.line(item.model), room)
         let effort = " · ${pi.tui.line(item.extra)}"
         if !item.extra.is_empty() && pi.tui.width(model) + pi.tui.width(effort) <= room { model.push(effort) }
@@ -461,49 +460,80 @@ pub fn Manager.agent_preview(m: Manager, theme: pi.tui.Theme, cells: u64, now: u
         if m.sessions.drafts.contains(item.id) { rows[next + 1] = theme.paint("muted", "  Draft saved") }
         return
     }
-    let text = pi.tui.line(pi.plugins.redact(if working { item.task } else { item.summary }))
-    // Use the same section headings as the inspector only when there is
-    // room for the task, access note and live excerpt beneath them.
-    let sections = working && next + 12 <= rows.len() && room >= 30
-    if sections {
-        next += 1
-        rows[next] = theme.paint("muted", "  ${pi.tui.BOLD}Task")
-    }
-    let at = preview_lines(theme, text, room, next + 1, mut rows) + 1
-    if item.kind == .Agent && !item.access.is_empty() {
-        // Keep the qualification together, with room for live work when present.
-        let caveat = access_note(item.access, room)
-        let lines = pi.tui.wrap_ranges(caveat, room)
-        let keep: u64 = if working { 2 } else { 0 }
-        if at + lines.len() + keep <= rows.len() {
-            if sections && at + lines.len() + keep < rows.len() {
-                rows[at] = theme.paint("muted", "  ${pi.tui.BOLD}Access")
-                at += 1
-            }
-            for span in lines {
-                rows[at] = theme.paint("muted", "  ${caveat[span.start..span.end].trim()}")
-                at += 1
-            }
-            at += 1
-        }
-    }
-    if !working || m.loaded != item.id { return }
-    let latest = m.detail.sections.find_index { s => s.title == "Recent activity" } ?? return
-    if at + 1 >= rows.len() { return }
+    let _ = preview_lines(theme, pi.tui.line(pi.plugins.redact(item.summary)), room, next + 1, mut rows)
+}
+
+priv fn Manager.latest_note(m: Manager, item: Item, label: str, text: str) -> str {
+    if m.loaded != item.id { return "" }
+    let latest = m.detail.sections.find_index { s => s.title == "Recent activity" } ?? return ""
     let notes = m.detail.sections[latest].body.split("\n")
     notes.reverse()
     for note in notes {
-        if note == label || note == text || note == "Progress: $label" ||
+        if note.trim().is_empty() || note == label || note == text || note == "Progress: $label" ||
             note.starts_with("→ ") && label == "Running ${note["→ ".len()..]}" { continue }
-        rows[at] = theme.paint("muted", "  ${pi.tui.BOLD}${shortened("Recent activity", room)}")
-        let _ = preview_lines(theme, pi.tui.line(note), room, at + 1, mut rows)
-        break
+        return pi.tui.line(note)
+    }
+    ""
+}
+
+/// Keep the assignment and its latest change together. Reserve the entire
+/// permission note before fitting excerpts, then use spare rows for routing.
+priv fn Manager.agent_work(m: Manager, item: Item, label: str, theme: pi.tui.Theme, room: u64, start: u64, mut rows: Vec<str>) {
+    let working = item.state == .Running && !item.task.is_empty()
+    let waiting = item.state == .Parent
+    let text = pi.tui.line(pi.plugins.redact(if working { item.task } else { item.summary }))
+    let assignment = if m.workspace() { "Assignment" } else { "Task" }
+    let heading = if waiting { "Question for parent" } else if working { assignment.clone() } else { "" }
+    let note = if working { m.latest_note(item, label, text) }
+        else if waiting { pi.tui.line(pi.plugins.redact(item.task)) } else { "" }
+    let caveat = access_note(item.access, room)
+    let lines = pi.tui.wrap_ranges(caveat, room)
+    let keep = if !caveat.is_empty() && start + lines.len() < rows.len() { lines.len() } else { 0 }
+    let end = rows.len() - keep
+    let space = remaining(end, start)
+    let second = !note.is_empty() && note != text && space >= 3
+    let gap: u64 = if second && space >= 6 { 1 } else { 0 }
+    let reserve: u64 = if second { 2 + gap } else { 0 }
+    let at = start
+    if !heading.is_empty() && !text.is_empty() && space >= reserve + 2 {
+        let ink = if waiting { "warning" } else { "muted" }
+        rows[at] = theme.paint(ink, "  ${pi.tui.BOLD}${shortened(heading, room)}")
+        at += 1
+    }
+    at = preview_lines(theme, text, room, at, mut rows, remaining(end, at + reserve))
+    if second {
+        at += gap
+        let title = if working { "Recent activity" } else { assignment.clone() }
+        rows[at] = theme.paint(if working { "accent" } else { "muted" }, "  ${pi.tui.BOLD}${shortened(title, room)}")
+        at += 1
+        at = preview_lines(theme, note, room, at, mut rows, end - at)
+    }
+    let identity = item.identity_rows(room)
+    if keep > 0 {
+        if at < end { at += 1 }
+        if at + identity.len() < end {
+            rows[at] = theme.paint("muted", "  ${pi.tui.BOLD}Access")
+            at += 1
+        }
+        for span in lines {
+            rows[at] = theme.paint("muted", "  ${caveat[span.start..span.end].trim()}")
+            at += 1
+        }
+    }
+    if at + identity.len() < rows.len() { at += 1 }
+    // A long route can occupy two lines. Prefer the model when only one fits.
+    let first = remaining(identity.len(), remaining(rows.len(), at))
+    for i in first..identity.len() {
+        rows[at] = theme.paint("muted", "  ${identity[i]}")
+        at += 1
     }
 }
 
-priv fn preview_lines(theme: pi.tui.Theme, text: str, room: u64, start: u64, mut rows: Vec<str>) -> u64 {
+priv fn preview_lines(theme: pi.tui.Theme, text: str, room: u64, start: u64, mut rows: Vec<str>,
+                      limit: u64 = 4) -> u64 {
     let spans = pi.tui.wrap_ranges(text, room)
-    let count = std.num.min(std.num.min(4, remaining(rows.len(), start)), spans.len())
+    let cap = std.num.min(limit, remaining(rows.len(), start))
+    let count = std.num.min(std.num.min(4, cap), spans.len())
     for i in 0..count {
         let span = spans[i]
         let line = if i + 1 == count { shortened(text[span.start..].clone(), room) } else { text[span.start..span.end].trim() }

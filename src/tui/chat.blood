@@ -42,6 +42,7 @@ pub struct Chat {
     pub expand_key: str = "ctrl+o",
     pub interrupt_key: str = "escape",
     priv offsets: Vec<u64> = [],
+    priv wraps: Vec<ProseLine> = [],
     priv columns: u64 = 0,
     pub rows: Vec<str> = [],
     pub gallery: Gallery = Gallery {},
@@ -78,6 +79,9 @@ pub fn Chat.invalidate(mut chat: Chat, from: u64 = 0) {
     let start = chat.group_start(from)
     let first = chat.offsets[start]
     if chat.gallery.positions.find_index({ p => p.y >= first }) is .Some(index) { chat.gallery.positions.truncate(index) }
+    while !chat.wraps.is_empty() && chat.wraps[chat.wraps.len() - 1].rows.end > first {
+        let _ = chat.wraps.pop() ?? break
+    }
     chat.rows.truncate(first)
     chat.offsets.truncate(start)
 }
@@ -412,7 +416,8 @@ priv fn expand_hint(key: str) -> str {
     if key.is_empty() { "" } else { ", $key to expand" }
 }
 
-priv fn render(item: Bubble, theme: Theme, cells: u64, expanded: bool, gallery: Gallery, format: MarkdownStyle, live: bool, expand_key: str) -> Vec<str> {
+priv fn render(item: Bubble, theme: Theme, cells: u64, expanded: bool, gallery: Gallery, format: MarkdownStyle,
+               live: bool, expand_key: str, mut wraps: Vec<ProseLine>) -> Vec<str> {
     let rows: Vec<str> = []
     if item.card is .Some(card) {
         return render_tool(card, item, theme, cells, expanded, gallery, expand_hint(expand_key))
@@ -423,7 +428,8 @@ priv fn render(item: Bubble, theme: Theme, cells: u64, expanded: bool, gallery: 
         .User | .Assistant | .Summary | .Markdown => {
             let context: MarkdownContext = if item.kind == .Markdown { .Notice } else if live { .Streaming } else { .Transcript }
             let prose = if item.kind == .User { "userMessageText" } else { "text" }
-            rows.append_move(markdown(item.body.trim_end(), theme, cells, format, context, prose))
+            let offset = rows.len()
+            rows.append_move(markdown_rows(item.body.trim_end(), theme, cells, format, context, prose, offset, mut wraps))
         },
         _ => {
             let role = match item.kind {
@@ -503,6 +509,7 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
         let margin = n
         let prompt = item.kind == .User && room > 4
         let available = if prompt { room - 2 } else { room }
+        let wraps: Vec<ProseLine> = []
         let output = if item.card is .Some(card) && card.native is .Some(boxed) && chat.policy is .Some(policy) {
             let compact = policy.settings.tool_call_collapsed_style == "compact"
             if compact || policy.settings.tool_call_background != "on" {
@@ -516,10 +523,11 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
             if compact && !expanded { images = false }
             if chat.syntax.is_none() { chat.syntax = .Some(code_theme(theme, policy.settings.shiki_theme)) }
             match chat.syntax {
-                .Some(syntax) => render_preview(policy, boxed.view(), card, item, syntax, available, expanded, chat.gallery, true, chat.expand_key, docked),
-                .None => render_preview(policy, boxed.view(), card, item, theme, available, expanded, chat.gallery, true, chat.expand_key, docked),
+                .Some(syntax) => render_preview(policy, boxed.view(), card, item, syntax, available, expanded, chat.gallery, i >= group_end, chat.expand_key, docked, margin),
+                .None => render_preview(policy, boxed.view(), card, item, theme, available, expanded, chat.gallery, i >= group_end, chat.expand_key, docked, margin),
             }
-        } else { render(item, theme, available, expanded, chat.gallery, chat.format, chat.streaming is .Some(start) && i >= start, chat.expand_key) }
+        } else { render(item, theme, available, expanded, chat.gallery, chat.format,
+                        chat.streaming is .Some(start) && i >= start, chat.expand_key, mut wraps) }
         // Keep adjacent operations together, including expanded tool groups.
         let previous = i
         if item.card.is_some() && chat.hide_thinking {
@@ -529,6 +537,14 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
         if !joined && i >= group_end { transcript_gap(mut chat.rows, item.kind == .User) }
         let pad = !bg.is_empty() && item.kind != .User
         if pad && !joined { chat.rows.push(theme.background(bg, empty)) }
+        // A wrapped prompt repeats its rail on screen, but the visible line
+        // has just one. Record absolute rows after every gap and card header.
+        for wrap in move wraps {
+            wrap.rows.start += chat.rows.len()
+            wrap.rows.end += chat.rows.len()
+            if prompt { wrap.text = "▎ ${wrap.text}" }
+            chat.wraps.push(move wrap)
+        }
         for row in move output {
             let text = if prompt { "$gap${theme.paint("accent", "▎")} $row" }
                 else if margin == 0 { move row } else { "$gap$row" }

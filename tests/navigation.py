@@ -228,6 +228,50 @@ class TreeTests(Harness):
 class NormalNavigation(Harness):
     terminal = terminal.TerminalTests.terminal
 
+    def test_spare_space_hint_is_clickable_and_retires_without_moving_the_draft(self):
+        from interaction import click, hover, row_of
+        from preview_cosmic_reference import fixture
+
+        self.settings({"quietStartup": True})
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w"}))
+        log = fixture(self, [])
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("drft\x1b[D\x1b[D")
+                hint = row_of(tty, "Esc browse")
+                tty.wait("Ctrl+W actions")
+                editor = row_of(tty, "drft")
+                self.assertLess(hint, editor)
+                tty.send(click(21, hint))
+                tty.wait("Command palette")
+                tty.send("\x1b[27u")
+                tty.wait("Esc browse")
+                tty.send(hover(5, hint))
+                tty.wait("Browse chat")
+                tty.wait("Return to the draft")
+                tty.send(click(5, hint))
+                tty.wait("NORMAL")
+                tty.send("ia")
+                self.assertEqual(row_of(tty, "draft"), editor)
+                self.assertNotIn(b"Esc browse", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                tty.send("\x03")
+        self.assertFalse(self.requests)
+
+    def test_first_draft_guide_never_displaces_a_conversation(self):
+        from preview_cosmic_reference import fixture
+
+        self.settings({"quietStartup": True})
+        log = fixture(self, [("bash", {"command": f"echo {i}"}, f"reply {i}") for i in range(12)])
+        with self.terminal("--session", str(log), "--approve", columns=38, rows=16, ready="End of items") as tty:
+            tty.send("unsent draft")
+            tty.wait("unsent draft")
+            self.assertNotIn(b"Esc browse", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("\x1b[27u")
+            tty.wait("NORMAL")
+            tty.send("i\x03")
+        self.assertFalse(self.requests)
+
     def test_idle_escape_to_quote_keeps_middle_caret_and_ignores_repeat(self):
         from preview_cosmic_reference import fixture
 
@@ -261,7 +305,8 @@ class NormalNavigation(Harness):
                 tty.wait("unique-file.txt")
                 tty.send(" and review.\t")
                 tty.wait("Enter expand")
-                tty.wait("J/K tools")
+                tty.wait("v select")
+                self.assertNotIn(b"J/K tools", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\r")
                 tty.wait("hidden body 1")
                 tty.wait("Enter collapse")

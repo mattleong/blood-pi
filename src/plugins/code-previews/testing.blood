@@ -17,6 +17,7 @@ test "provisional CodeMode cards follow interleaved drafts until the authoritati
         for i in 0..2 { draft_event(mut chat, .ToolcallStart { content_index: i, id: "id-$i", tool_name: "codemode" }) }
         chat.layout(theme, 60)
         assert !flat(chat).contains("Call details")
+        assert !flat(chat).contains("▸")
         draft_event(mut chat, .ToolcallDelta { content_index: 0, delta: r#"{"co"# })
         draft_event(mut chat, .ToolcallDelta { content_index: 1, delta: r#"{"code": "const other = 2"# })
         draft_event(mut chat, .ToolcallDelta { content_index: 0, delta: r#"de":"text(\"a\u26"# })
@@ -90,6 +91,7 @@ test "compact calls hide source, timing and child arguments until requested" {
     chat.layout(theme, 92)
     let compact = flat(chat)
     assert chat.rows.len() == 3
+    assert compact.split("▸").len() == 3 && compact.contains(" ▸ ✓ read")
     assert compact.contains("✓ read") && compact.contains("MCP discovery")
     assert !compact.contains("2026") && !compact.contains("the answer")
     assert !chat.toggle_at(0)
@@ -97,6 +99,7 @@ test "compact calls hide source, timing and child arguments until requested" {
     chat.layout(theme, 92)
     let opened = flat(chat)
     assert !opened.contains("symbol") && opened.contains("2026")
+    assert opened.split("▾").len() == 2 && opened.split("▸").len() == 2
     assert opened.contains("✓ MCP call notes / show")
     assert !opened.contains("88ms") && !opened.contains("147ms")
     chat.toggle_all()
@@ -105,6 +108,104 @@ test "compact calls hide source, timing and child arguments until requested" {
     chat.toggle_all()
     chat.layout(theme, 92)
     assert flat(chat) == compact
+}
+
+test "single tool disclosure keeps status and command across tiny, padded and edge-to-edge layouts" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    for style in ["preview", "compact"] {
+        let chat = Chat.new()
+        let policy = pi.previews.Policy {}
+        policy.settings.tool_call_collapsed_style = style.clone()
+        policy.settings.bash_result_preview = false
+        policy.settings.tool_call_timing = false
+        chat.policy = .Some(move policy)
+        add_preview(mut chat, "bash", r#"{"command":"printf ready"}"#, "ready")?
+        let icon = if style == "compact" { "✓" } else { ">_" }
+        for n in [4u64, 7, 8, 19, 29, 30, 38, 104] {
+            chat.layout(theme, n)
+            let title = plain(chat.rows[1])
+            assert chat.rows.len() == 2 && width(title) <= n
+            if n >= 30 {
+                assert title.starts_with(" ▸ $icon bash printf ready")
+                assert chat.rows[1].contains(theme.paint("accent", "▸"))
+            } else { assert title.ends_with("▸") == (n >= 8) }
+            assert chat.toggle_at(1)
+            chat.layout(theme, n)
+            if n >= 30 { assert plain(chat.rows[1]).starts_with(" ▾ $icon bash printf ready") }
+            for row in chat.rows { assert width(plain(row)) <= n }
+            assert chat.toggle_at(1)
+        }
+        chat.padding = 0
+        chat.layout(theme, 104)
+        assert plain(chat.rows[1]).starts_with("$icon bash printf ready") && plain(chat.rows[1]).ends_with("▸")
+        chat.toggle_all()
+        chat.layout(theme, 104)
+        assert !flat(chat).contains("▾") && plain(chat.rows[1]).starts_with("$icon bash printf ready")
+    }
+}
+
+test "a complete bash result only needs a disclosure when its command is shortened" {
+    let theme = Theme.load("minimal", .None, false)?
+    let chat = Chat.new()
+    let policy = pi.previews.Policy {}
+    policy.settings.tool_call_timing = false
+    chat.policy = .Some(policy.clone())
+    let command = "printf abcdefghijklmnopqrstu"
+    let columns = width(" >_ bash $command ")
+    add_preview(mut chat, "bash", r#"{"command":"printf abcdefghijklmnopqrstu"}"#, "ready")?
+    chat.layout(theme, columns)
+    assert plain(chat.rows[1]) == " >_ bash $command"
+    chat.layout(theme, columns - 1)
+    assert plain(chat.rows[1]).starts_with(" ▸ >_ bash") && flat(chat).contains("ready")
+    chat.toggle_all()
+    chat.layout(theme, columns - 1)
+    assert plain(chat.rows[1]).starts_with(" ▾") && flat(chat).contains("abcdefghijklmnopqrstu")
+    policy.settings.bash_result_preview = false
+    chat.policy = .Some(move policy)
+    chat.layout(theme, columns)
+    let full = plain(chat.rows[1])
+    assert full.starts_with(" ▾") && full.ends_with(command) && width(full) <= columns
+}
+
+test "a solitary read and a folded run expose only their own actions" {
+    let theme = Theme.load("dark", .None, false)?
+    let paths = pi.Paths { cwd: "", home: "", agent: "" }
+    let view = Viewport { height: 24, columns: 38 }
+    let pointer = Mouse { button: .Hover, x: 1, y: 1 }
+    let chat = Chat.new()
+    let policy = pi.previews.Policy {}
+    policy.settings.tool_call_timing = false
+    chat.policy = .Some(policy.clone())
+    add_preview(mut chat, "read", r#"{"path":"one.ts"}"#, "const n = 2")?
+    chat.layout(theme, 38)
+    assert !flat(chat).contains("▸") && flat(chat).contains("const n = 2")
+    policy.settings.tool_call_collapsed_style = "compact"
+    chat.policy = .Some(move policy)
+    chat.invalidate()
+    chat.layout(theme, 38)
+    assert plain(chat.rows[1]).starts_with(" ▸ ✓ read one.ts")
+    let single = provide { std.sys.MemFs } {
+        view.tip(chat, paths, pointer)
+    } ?? fail pi.problem("missing tool tip")
+    assert single.title == "read"
+    for _ in 0..2 { add_preview(mut chat, "read", r#"{"path":"two.ts"}"#, "const m = 1")? }
+    chat.layout(theme, 38)
+    assert plain(chat.rows[1]).starts_with(" ▸ Explored")
+    let group = provide { std.sys.MemFs } {
+        view.tip(chat, paths, pointer)
+    } ?? fail pi.problem("missing group tip")
+    assert group.title == "Tool group" && group.fields[0].text.contains("Expand group")
+    assert chat.toggle_at(1)
+    chat.layout(theme, 38)
+    assert plain(chat.rows[1]).starts_with(" ▾ Explored")
+    assert flat(chat).split("▾").len() == 2 && !flat(chat).contains("▸")
+    let child = provide { std.sys.MemFs } {
+        view.tip(chat, paths, .{ button: .Hover, x: 1, y: 2 })
+    } ?? fail pi.problem("missing read tip")
+    assert child.title == "read" && child.fields.any({ row => row.text.contains("Collapse group") })
+    assert chat.toggle_at(2)
+    chat.layout(theme, 38)
+    assert plain(chat.rows[1]).starts_with(" ▸ Explored")
 }
 
 test "preview and compact renderers keep tool text and ANSI inside the viewport" {

@@ -6,7 +6,7 @@ Use `/help` for the current session and `bpi --list-plugins` for the configured 
 
 ## See what is running
 
-With Cosmic UI and subagents enabled, `/subagents` opens **1 Agents** and `/activity` opens **2 All work** in the same workspace. Press `1` or `2` or click a heading to change the list. Agents brings together active and finished conversations. All work includes background tasks and questionnaires. Each list remembers its own filter, selection and reading position. Work continues while you browse. The preview sits below the list on a narrow terminal. Open `/tasks` or `/ask-user` to go directly to those tools.
+With Cosmic UI and subagents enabled, `/subagents` opens **1 Agents** and `/activity` opens **2 All work** in the same workspace. Press `1` or `2` or click a heading to change the list. Agents brings together active and finished conversations. All work includes background tasks and questionnaires. Each list remembers its own filter, selection and reading position. Work continues while you browse. On a narrow terminal the selected agent’s preview appears below the list. It leads with a pending question or the current assignment and latest update, followed by tool permissions and model details as space allows. Open `/tasks` or `/ask-user` to go directly to those tools.
 
 | Key | Action |
 |---|---|
@@ -31,7 +31,7 @@ The live rows above your draft show what each agent is doing. **Responding** mea
 
 In the quick switcher, move with `j`/`k`, the arrow keys or the wheel. Press Enter or click a row to chat. Press `1` or click **1 Agents** to preview the selected agent in the full list. Esc returns to the switcher while the selected assignment is still live. From the switcher, **Esc back** restores your previous mode, even if you arrived through the command palette. Press `i` to go straight to your draft from either mode. `a` and `q` also go back one step.
 
-Each row pairs an agent’s name with its current activity. A clock (◷) marks a background task, with its latest output beside the task name. On wider screens, an agent using a different model or provider shows its route when space permits. The switcher adds roles when both the name and status fit. On wide terminals it also shows the model, elapsed time and a trace of model and tool events. Each cell represents one second, up to eight seconds, with the latest at the right. A dot means a quiet second.
+Each row pairs an agent’s name with its current activity. A clock (◷) marks a background task, with its latest output beside the task name. On wider screens, an agent using a different model or provider shows its route when space permits. The switcher adds a role when there is room to separate it from the name and status. On wide terminals it also shows the model, elapsed time and a trace of model and tool events. Each cell represents one second, up to eight seconds, with the latest at the right. A dot means a quiet second.
 
 A subagent's explicit progress note or message to the primary agent can appear above the editor. Ordinary reads, tool calls and streaming text stay in the activity display. Updates appear one at a time, with room for up to 32 queued notices. Click the update or press Alt+O to open its conversation. Alt+X dismisses it. Findings disappear after five visible seconds. Hover pauses the timer. You can review recent progress in Activity or reopen the conversation.
 

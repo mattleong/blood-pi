@@ -22,7 +22,9 @@ Project files live under `.blood-pi/`. The first trust prompt opens on **Skip fo
 
 `/trust` opens on **Cancel** and shows any saved decision. Enter on Cancel or Esc leaves it unchanged. Other choices save a rule for future runs. **Do not trust** saves a refusal for this project.
 
-**Trust parent folder…** opens a separate review with **Cancel** selected. Check the parent path before choosing **Trust parent and subfolders**. Saving the parent rule removes this project's saved decision and trusts existing and future sibling projects by default. Other, more specific rules still take precedence. Trusted projects can load local settings and start MCP servers that run commands.
+**Trust parent folder…** opens a separate review with **Cancel** selected. Check the parent path before choosing **Trust parent and subfolders**. Long paths wrap, with the target folder named in the heading when it fits. If the prompt warns that the path is incomplete, enlarge the terminal to verify the full path. Control characters appear as `\u` escapes and literal backslashes are doubled.
+
+Saving the parent rule removes this project's saved decision and trusts existing and future sibling projects by default. Other, more specific rules still take precedence. Trusted projects can load local settings and start MCP servers that run commands.
 
 Use `--approve` to allow the starting project or `--no-approve` to exclude project resources throughout a run. The global `defaultProjectTrust` accepts `ask`, `always` or `never`. Unattended runs treat an unanswered prompt as a refusal. A project cannot grant itself trust.
 

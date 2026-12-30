@@ -51,7 +51,8 @@ class QuestionUI(Tree):
             tty.wait("b hide · Esc cancel · ? more")
             y = row_of(tty, "caller.")
             self.assertEqual(row_of(tty, "Write a custom answer"), y + 2)
-            self.assertEqual(row_of(tty, "Never retry"), row_of(tty, "Stop on any HTTP response.") + 2)
+            self.assertEqual(row_of(tty, "[n] Note"), y + 2)
+            self.assertEqual(row_of(tty, "Never retry"), row_of(tty, "Stop on any HTTP response.") + 1)
             tty.send(click(8, y))
             tty.wait("› 3. Never retry")
             self.assertEqual(len(self.roots), 1)
@@ -60,6 +61,24 @@ class QuestionUI(Tree):
             tty.send(click(8, y + 1) + "\r")
             tty.wait("Done ✓")
             self.assertIn("never (Never retry)", content(self.roots[-1]))
+
+    def test_phone_note_tap_keeps_preview_selection_and_cannot_send_an_answer(self):
+        self.scripts = [("ask_user", request())]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("choose\r")
+            tty.wait("Preview  Main branch")
+            actions = row_of(tty, "Write a custom answer")
+            self.assertEqual(row_of(tty, "[n] Note"), actions)
+            tty.send(click(32, actions))
+            tty.wait("Note for Branch")
+            tty.send("Keep this checkout\r")
+            tty.wait("Edit note — Keep this checkout")
+            tty.wait("› 1. Main")
+            self.assertEqual(len(self.roots), 1)
+            tty.send("\r")
+            tty.wait("Done ✓")
+            self.assertIn("main (Main)", content(self.roots[-1]))
+            self.assertIn("Note: Keep this checkout", content(self.roots[-1]))
 
     def test_rex_status_question_and_unblock(self):
         self.scripts = [("ask_user", request())]
