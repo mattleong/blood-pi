@@ -1,11 +1,23 @@
 namespace pi
 
-priv const PROFILE_ACCESS_NOTE: str = "Shell or MCP may write if enabled."
+/// Only mention tools available to the session. A named role may further
+/// limit these, and MCP tools can be exposed through search or CodeMode.
+priv fn profile_access_note(a: Agent) -> str {
+    let names = a.active.names()
+    let shell = names.any { name => name is "bash" | "powershell" | "background_task" }
+    let remote = names.any({ name => name.starts_with("mcp__") }) ||
+        !a.mcp.servers.is_empty() && (names.contains("codemode") || names.contains("tool_search")) &&
+        a.searchable(false).any({ entry => entry.tool.name.starts_with("mcp__") })
+    if shell && remote { "Shell or MCP may change files." }
+    else if shell { "Shell commands may change files." }
+    else if remote { "MCP tools may change files." }
+    else { "" }
+}
 
 /// Profiles can withhold tools but cannot grant a missing tool to a child.
 /// Named roles may further restrict the tools inherited from this session.
 priv fn profile_access_help(a: Agent, allowed: bool) -> str {
-    if !allowed { return "Blocks edit and write. Other tools may still change files." }
+    if !allowed { return "Blocks edit and write." }
     let edit = a.active.contains("edit")
     let write = a.active.contains("write")
     if !edit && !write { return "Neither tool is enabled in this session." }
@@ -26,9 +38,9 @@ priv fn candidate_label(c: agents.Candidate) -> str {
 
 /// Enter only changes the working draft. The existing Save binding also
 /// accepts the highlighted option, using the same whole-role commit below.
-priv fn profile_option(move menu: tui.Menu, scope: str) -> Option<(str, bool)> needs { Display } fails { Problem } {
+priv fn profile_option(a: Agent, move menu: tui.Menu, scope: str) -> Option<(str, bool)> needs { Display } fails { Problem } {
     menu.title.push(" · $scope")
-    menu.note = PROFILE_ACCESS_NOTE.clone()
+    menu.note = profile_access_note(a)
     menu.show_aside = true
     menu.shortcuts = [("app.models.save", .Save)]
     menu.instructions = [("tui.select.confirm", "set draft"), ("app.models.save", "save role"), ("tui.select.cancel", "back")]
@@ -50,7 +62,7 @@ priv fn select_candidate_model(a: Agent, initial: str, title: str, scope: str) -
     choices.push(tui.Choice { key: "custom", title: "Other provider/model…", verb: "type ID", help: "Enter the provider and model ID as provider/model." })
     let menu = tui.Menu.options(move choices, title, initial)
     menu.model_picker = true
-    let (selected, save) = profile_option(move menu, scope)? ?? return .None
+    let (selected, save) = profile_option(a, move menu, scope)? ?? return .None
     if selected != "custom" { return .Some((selected, save)) }
     let key = Display.ask("Provider/model", "", false)? ?? return .None
     if !agents.valid_selector(key) { fail problem("Expected provider/model.") }
@@ -97,7 +109,7 @@ priv fn change_route_field(mut c: agents.Candidate, a: Agent, profile: agents.Pr
     let (title, choices, value): (str, Vec<str>, str) = match key {
         "effort" => ("Thinking effort", profile_efforts(caps), if c.effort is .Some(level) { level.name() } else { "default" }),
         "context" => ("Context", ["auto", "fresh", "fork"], c.context.name()),
-        "access" => ("Edit and write tools", ["Off", "On"], if c.access == .Writer { "On" } else { "Off" }),
+        "access" => ("Edit/write tools", ["Off", "On"], if c.access == .Writer { "On" } else { "Off" }),
         _ => {
             let tiers: Vec<str> = if caps is .Some(model) { model.speeds() } else { ["normal"] }
             let speed = match c.speed { .Normal => "normal", .Priority => "fast", .Ultrafast => "ultrafast" }
@@ -121,7 +133,7 @@ priv fn change_route_field(mut c: agents.Candidate, a: Agent, profile: agents.Pr
             }
         }
         let menu = tui.Menu.options(move items, title, value)
-        profile_option(move menu, scope)? ?? return false
+        profile_option(a, move menu, scope)? ?? return false
     } else { (cycle_setting(choices, value, direction), false) }
     match key {
         "effort" => c.effort = ai.Thinking.parse(next),
@@ -162,7 +174,7 @@ priv fn route_choices(a: Agent, profile: agents.Profile, route: agents.Resolved,
         let hint = if caps.is_none() { "Unavailable now. Choose another model or keep this route." }
             else if c.model == "parent" { "Inherits parent model at launch." }
             else { "Uses this model even if the parent changes." }
-        items.push(tui.Choice { key: "model", title: current, detail: model, help: hint, tags: "Model", verb: "pick model" })
+        items.push(tui.Choice { key: "model", title: current, detail: model, help: hint, tags: "Model", verb: "choose" })
         items.push(tui.Choice { key: "effort", title: "Effort", detail: effort, help: "Default uses the role's effort within the model's limits." })
         items.push(tui.Choice { key: "context", title: "Context", detail: context, help: context_help })
         items.push(tui.Choice {
@@ -232,14 +244,14 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
         menu.show_aside = true
         menu.groups = .Space
         menu.max_rows = 16
-        if !draft.is_empty() { menu.note = PROFILE_ACCESS_NOTE.clone() }
+        if !draft.is_empty() { menu.note = profile_access_note(a) }
         menu.status = std.mem.take(mut message)
         menu.status_role = "warning"
         menu.adjustable = ["effort", "context", "access", "speed"]
-        menu.instructions = [("tui.select.confirm", "edit draft")]
+        menu.instructions = [("tui.select.confirm", "choose")]
         if !draft.is_empty() {
             menu.shortcuts.push(("app.models.save", .Save))
-            menu.instructions.push(("app.models.save", "save"))
+            menu.instructions.push(("app.models.save", "save role"))
         }
         if draft.len() > 1 {
             menu.tabs = true
@@ -259,7 +271,7 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
             _ => return .None,
         }
         selected = key.clone()
-        let scope = if changed { pending } else { label }
+        let scope = if changed { pending } else if target.is_empty() { "Draft · Session" } else { label }
         match key {
             "save" => return .Some(.Apply(.Candidates(move draft))),
             "disable" => return .Some(.Apply(.Disabled)),

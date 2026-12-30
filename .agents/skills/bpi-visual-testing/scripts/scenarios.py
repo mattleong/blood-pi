@@ -611,10 +611,12 @@ def run_scenario(t, h):
         t.send("\x1bns")
         t.snap("jump", "Type label")
         t.send("s")
-        t.snap("source", "Enter view")
-        t.key("enter")
         t.snap("reader", "j/k scroll")
-        t.send("q")
+        t.send("?")
+        t.snap("file-help", "s labels")
+        t.key("escape")
+        t.wait("s labels", absent=True)
+        t.send("s")
         t.wait("Type label")
         t.send("qvkkk")
         t.snap("visual", "SELECT" if t.cols >= 37 else "VISUAL")
@@ -654,9 +656,15 @@ def run_scenario(t, h):
     if t.scenario == "overview":
         return
     # Complete text has arrived but the provider may still be active.
-    # The plain-draft shortcuts are intentionally idle-only.
+    # Only an idle editor offers Esc to browse. An unmatched Tab must
+    # preserve the caret, regardless of which tool heading is visible.
     t.wait("Esc interrupt", absent=True)
     t.send("\t")
+    t.send("!")
+    t.wait("timeout.!")
+    t.send("\x7f")
+    t.wait("timeout.!", absent=True)
+    t.key("escape")
     t.snap("tool-focus", "Enter expand")
     t.send("i")
     t.wait("NORMAL", absent=True)

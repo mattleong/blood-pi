@@ -1,9 +1,11 @@
 """Exercise configuration, command templates, CodeMode discovery, and session resets."""
 import json
 from pathlib import Path
+import sys
 import unittest
 
 import terminal
+from interaction import row_of
 from subagents import Tree, content, launch, tools
 
 
@@ -326,7 +328,7 @@ class AgentSettings(Tree):
             tty.send("/subagents profiles explorer\r")
             tty.wait("explorer · Draft · Session")
             tty.send("/Context\r")
-            tty.wait("Context · Session")
+            tty.wait("Context · Draft · Session")
             tty.wait("Enter set draft")
             tty.wait("Ctrl+S save role")
             tty.send("j\x13")
@@ -365,13 +367,13 @@ class AgentSettings(Tree):
             tty.wait("OpenAI tier")
             tty.wait("/ search")
             tty.wait("j/k move")
-            tty.wait("Shell or MCP may write if enabled.")
+            tty.wait("! Shell commands may change files.")
             tty.wait("Parent · lab/demo")
             tty.wait("Role default · low")
             tty.wait("auto · fresh")
             tty.wait("Inherits parent model at launch.")
-            tty.wait("Enter pick model")
-            tty.wait("Ctrl+S save")
+            tty.wait("Enter choose")
+            tty.wait("Ctrl+S save role")
             tty.wait("Esc cancel")
             tty.send("\x1b")
             tty.wait_editor()
@@ -384,8 +386,11 @@ class AgentSettings(Tree):
                 tty.send("/subagents profiles explorer\r")
                 tty.wait("explorer · Draft · Session")
                 tty.wait("Primary model")
+                title = row_of(tty, "explorer · Draft · Session")
+                save = row_of(tty, "Ctrl+S save role")
+                self.assertEqual(save == title, columns == 104)
                 tty.send("\r")
-                tty.wait("explorer model · Session")
+                tty.wait("explorer model · Draft · Session")
                 tty.wait("✓ Parent model")
                 tty.wait("Enter set draft · Ctrl+S save role")
                 # The same model ID can be a fixed choice or an inherited default.
@@ -408,7 +413,7 @@ class AgentSettings(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("/subagents profiles explorer\r")
             tty.wait("explorer · Draft · Session")
-            tty.wait("Shell or MCP may write if enabled.")
+            tty.wait("! Shell commands may change files.")
             tty.wait("Edit/write tools")
             self.assertNotIn(b"Clear this session", tty.log[tty.start:])
             tty.send("jjj")
@@ -418,8 +423,8 @@ class AgentSettings(Tree):
             tty.send("h")
             tty.wait("Blocks edit and write.")
             tty.send("\r")
-            tty.wait("Edit and write tools")
-            tty.wait("Shell or MCP may write if enabled.")
+            tty.wait("Edit/write tools")
+            tty.wait("! Shell commands may change files.")
             tty.wait("✓ Off")
             tty.send("j")
             tty.wait("Allows edit and write")
@@ -442,6 +447,10 @@ class AgentSettings(Tree):
                 tty.send("/subagents profiles worker\r")
                 tty.wait("Edit/write tools")
                 tty.wait("Allowed")
+                tty.wait("Ctrl+S save role")
+                shown = terminal.CONTROL.sub(b"", tty.log[tty.start:])
+                self.assertNotIn(b"may change files", shown)
+                self.assertNotIn(b"Shell or MCP", shown)
                 tty.send("jjj")
                 tty.wait(reason)
                 tty.send("\r")
@@ -456,28 +465,52 @@ class AgentSettings(Tree):
                 tty.wait_editor(24)
         self.assertFalse(self.requests)
 
+    def test_profile_warning_only_names_reachable_shell_and_mcp_tools(self):
+        server = {"command": sys.executable,
+                  "args": [str(Path(__file__).parent.resolve() / "fixtures/mcp_stdio.py"), str(self.dir / "log")]}
+        for exposure, tools, warning in (
+                ("direct", "bash,mcp__*", "! Shell or MCP may change files."),
+                ("deferred", "read,tool_search", "! MCP tools may change files."),
+                ("deferred", "read", None)):
+            with self.subTest(exposure=exposure, tools=tools):
+                server["exposure"] = exposure
+                (self.agent / "mcp.json").write_text(json.dumps({"mcpServers": {"demo": server}}))
+                with self.terminal("--no-session", "--approve", "--tools", tools, columns=104) as tty:
+                    # Wait for discovery and the associated tool selection.
+                    tty.send("/mcp reconnect demo\r")
+                    tty.wait('Reconnected to MCP server "demo"')
+                    tty.send("/subagents profiles explorer\r")
+                    tty.wait("Primary model")
+                    if warning:
+                        tty.wait(warning)
+                    else:
+                        self.assertNotIn(b"may change files", tty.log[tty.start:])
+                    tty.send("q")
+                    tty.wait_editor()
+        self.assertFalse(self.requests)
+
     def test_profile_role_access_and_fallback_explanations_at_both_widths(self):
         for columns in (38, 104):
             with self.subTest(columns=columns), self.terminal(
                     "--no-session", "--approve", columns=columns, rows=24) as tty:
                 tty.send("/subagents profiles\r")
-                tty.wait("Shell or MCP may write if enabled.")
+                tty.wait("! Shell commands may change files.")
                 tty.wait("edit/write off · Parent")
-                tty.wait("edit/write allowed · Parent")
+                tty.wait("edit/write on · Parent")
                 tty.send("\r")
                 tty.wait("Primary")
-                tty.wait("Shell or MCP may write if enabled.")
+                tty.wait("! Shell commands may change files.")
                 tty.wait("Role default · low")
                 tty.send("/Add fallback")
                 tty.wait("At launch, try this")
                 tty.send("\r")
                 tty.wait("Parent model")
-                tty.wait("Shell or MCP may write if enabled.")
+                tty.wait("! Shell commands may change files.")
                 tty.wait("Follow the parent at launch.")
                 tty.wait("lab/demo.")
                 tty.send("/lab/demo-alpha\r")
                 tty.wait("Fallback 1")
-                tty.wait("Shell or MCP may write if enabled.")
+                tty.wait("! Shell commands may change files.")
                 tty.wait("Role default · off")
                 tty.send("/Save to this session")
                 tty.wait("Save all models")
@@ -667,6 +700,9 @@ class AgentSettings(Tree):
             self.assertEqual(json.loads((self.agent / "code-previews.json").read_text())["shikiTheme"], "dracula")
             tty.send("/footer layout\r")
             tty.wait("Three columns")
+            tty.wait("Footer layout · Global")
+            tty.wait("Enter save")
+            tty.wait("Esc cancel")
             tty.send("j\r")
             tty.wait("Settings · All")
             self.assertEqual(json.loads((self.agent / "extensions/pi-cosmic-ui.json").read_text())["footer"]["layout"], "columns")

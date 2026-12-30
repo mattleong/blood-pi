@@ -949,6 +949,27 @@ class Interaction(Harness):
         self.assertNotIn("compaction", json.loads((self.agent / "settings.json").read_text()))
         self.assertFalse(self.requests)
 
+    def test_empty_chat_balances_settings_without_moving_search_as_results_shrink(self):
+        self.settings({"quietStartup": True})
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal(
+                "--no-session", columns=columns, rows=rows, ready="Ctrl+R actions"
+            ) as tty:
+                tty.send("/settings\r")
+                tty.wait_frame("› Auto-compact")
+                query = row_of(tty, "/ search", history=True)
+                tty.send("/image")
+                tty.wait_frame("› Image protocol")
+                self.assertEqual(row_of(tty, "/ image"), query)
+                tty.send(" protocol")
+                tty.wait_frame("/ image protocol")
+                self.assertEqual(row_of(tty, "/ image protocol"), query)
+                tty.send("\x1b[27u")
+                tty.wait("› Auto-compact")
+                tty.send("q")
+                tty.wait_editor(rows)
+        self.assertFalse(self.requests)
+
     def test_settings_filter_and_guide_keep_the_search_and_first_choice_in_place(self):
         for columns, rows in ((38, 24), (104, 28)):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
@@ -998,8 +1019,8 @@ class Interaction(Harness):
                 if columns == 38:
                     # At most eleven palette rows, plus the draft and status.
                     self.assertGreaterEqual(opened, 12)
-                    self.assertEqual(row_of(tty, "Type to search actions"), opened + 1)
-                    rule = row_of(tty, "Tab section")
+                    self.assertEqual(row_of(tty, "/ ▏ Type to search actions"), opened + 1)
+                    rule = row_of(tty, "Tab → Quick access")
                     self.assertEqual(row_of(tty, "In this chat"), opened)
                     self.assertEqual(row_of(tty, "Quick access"), rule)
                     self.assertEqual(row_of(tty, "Quote last reply"), opened + 5)
@@ -1032,6 +1053,30 @@ class Interaction(Harness):
                 tty.send("\x03")
                 tty.wait_editor(rows)
         self.assertEqual(len(self.requests), 2)
+
+    def test_phone_palette_destination_and_search_slash_follow_their_keys(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"tui.input.tab": "ctrl+g"}))
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("reply here\r")
+            tty.wait("Done ✓")
+            tty.send("saved draft")
+            tty.wait("Esc browse")
+            tty.send("\x12")
+            x, y = label_cell(tty, "Ctrl+G → Quick access")
+            tty.send(click(x + len("Ctrl+G → "), y))
+            tty.wait("› /context")
+            tty.wait("Ctrl+G → Sessions")
+            tty.send("\x07")
+            tty.wait("› /resume")
+            tty.send(click(*label_cell(tty, "/ ▏ Type to search actions", history=True)))
+            tty.wait("/ ▏ Search actions")
+            tty.send("quote lines")
+            tty.wait("› Copy or quote lines")
+            tty.send("\x1b[27u")
+            tty.wait("saved draft")
+            tty.send("\x03")
+            tty.wait_editor(24)
+        self.assertEqual(len(self.requests), 1)
 
     def test_footer_layout_explains_stacking_at_the_actual_preview_width(self):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
@@ -1190,8 +1235,8 @@ class Interaction(Harness):
             tty.send("\x14")
             tty.wait_editor(35)
             tty.send("/cosmic-ui settings\r")
-            tty.wait("Cosmic UI settings")
-            tty.wait("Ctrl+Y change")
+            tty.wait("Cosmic UI settings · Global")
+            tty.wait("Ctrl+Y turn off")
             tty.wait("Ctrl+T close")
             tty.send("\x14")
             tty.wait_editor(35)

@@ -234,6 +234,34 @@ class Comparison(Harness):
         self.assertEqual(text["text"], "check?!")
         self.assertEqual(base64.b64decode(image["image_url"]["url"].split(",")[1]), attachments.tile())
 
+    def test_full_height_attachment_track_follows_pan_and_moves_back_on_resize(self):
+        with self.terminal("--no-session", columns=38, rows=24, model="lab/demo-alpha") as tty:
+            tty.send(drop(f"'{self.a}'"))
+            tty.wait("Image 1")
+            tty.send("\x1ba")
+            tty.wait("z zoom")
+            tty.send("z")
+            tty.wait("━" * 18 + "┄" * 18)
+            # Eight picture rows fill this window without a lower margin.
+            tty.resize(38, 11)
+            tty.wait("Upper left  ━━━━━┄┄┄┄┄ Zoom")
+            tty.send("l")
+            tty.wait("x 6  y 0")
+            tty.wait("Upper left  ┄━━━━━┄┄┄┄ Zoom")
+            tty.send(click(23, 10))
+            tty.wait("x 32  y 0")
+            tty.wait("Upper right ┄┄┄┄┄━━━━━ Zoom")
+            tty.send("\x1b[<0;22;10M\x1b[<32;14;10M\x1b[<0;14;10m")
+            tty.wait("x 0  y 0")
+            tty.resize(38, 24)
+            tty.wait("━" * 18 + "┄" * 18)
+            tty.send(click(37, 23))
+            tty.wait("4×")
+            tty.send("\x1b")
+            tty.wait("z zoom")
+            tty.send("x")
+        self.assertFalse(self.requests)
+
     def test_draft_zoom_preserves_remapped_cancel_and_skips_text_terminals(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"tui.select.cancel": "z"}))
         for protocol in ("iterm2", "none"):

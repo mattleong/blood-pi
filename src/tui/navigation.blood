@@ -46,11 +46,9 @@ priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath) -> (str, str) 
     let exit = theme.shortcuts(back, 14)
     // Esc and i coincide at the draft. Show one destination there and
     // keep i available in the guide and wherever it skips a step.
-    let draft = back == "Esc draft"
-    let edit = if draft { exit.clone() } else { theme.shortcuts("i edit", 6) }
+    let exits = if back == "Esc draft" { exit.clone() } else { "${theme.shortcuts("i edit", 6)}   $exit" }
     let right = if split { toggle.clone() }
-        else if draft { "$toggle${std.text.repeat(" ", 28 - width(back))}$exit" }
-        else { "$toggle    $exit${std.text.repeat(" ", 18 - width(back))}$edit" }
+        else { "$toggle${std.text.repeat(" ", 28 - width(plain(exits)))}$exits" }
     let badge = " ${path.action} "
     let left = reader_badge(theme, badge)
     left.push(std.text.repeat(" ", 10 - width(badge)))
@@ -66,14 +64,8 @@ priv fn reader_path(theme: Theme, columns: u64, path: ReaderPath) -> (str, str) 
     }
     let first = "$left${std.text.repeat(" ", room)}$right"
     if !split { return (move first, "") }
-    let exits = if path.more || draft { edit.clone() }
-        else { "$exit${std.text.repeat(" ", 14 - width(back))}$edit" }
     let available = columns - 2 - width(plain(exits))
-    let body = if path.more { exit.clone() } else { theme.shortcuts(extra, available - 2) }
-    if path.more && !extra.is_empty() && width(back) + 6 < available {
-        let hint = theme.shortcuts(extra, available - width(back) - 6)
-        if !hint.is_empty() { body.push("   $hint") }
-    }
+    let body = theme.shortcuts(extra, available - 2)
     let second = " $body${std.text.repeat(" ", available - width(plain(body)))}$exits"
     (move first, move second)
 }
@@ -386,17 +378,6 @@ pub fn Browse.clear_tool(mut b: Browse) {
     b.offered = .None
 }
 
-/// A Tab that didn't complete a word may inspect a tool already on screen.
-/// Don't scroll to old work or leave the draft if there isn't a visible target.
-pub fn Browse.inspect_visible(mut b: Browse, mut v: Viewport, chat: Chat) {
-    if b.active { return }
-    let i = b.visible_tool(v, chat) ?? return
-    let line = v.header.len() + (chat.tool_row(i) ?? return)
-    b = Browse { active: true, tool: .Some(i) }
-    if v.follow && line < v.top + 2 && v.total + 2 > v.height { v.follow = false }
-    if !v.follow && line + 3 >= v.top + v.height { v.top = line - std.num.min(line, v.height / 3) }
-}
-
 priv fn Browse.move_tool(mut b: Browse, mut v: Viewport, chat: Chat, previous: bool) {
     if chat.policy.is_none() || chat.offsets.is_empty() || v.height == 0 { return }
     let boundary = if previous { v.top + v.height - 1 } else { v.top }
@@ -427,7 +408,7 @@ priv fn Browse.move_tool(mut b: Browse, mut v: Viewport, chat: Chat, previous: b
 /// Highlight the rendered title only. Do not change cached transcript rows,
 /// selections, copy output or the positions used for mouse hit testing.
 pub fn Browse.mark(b: Browse, v: Viewport, chat: Chat, theme: Theme, mut rows: Vec<str>) {
-    let i = b.tool ?? return
+    let i = b.tool ?? (suggested_tool(b, chat) ?? return)
     let header = chat.tool_row(i) ?? return
     let line = v.header.len() + header
     if line >= v.top && line < v.top + v.height && line - v.top < rows.len() {
@@ -468,7 +449,7 @@ pub fn Browse.handle(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Inpu
         if b.active { b = Browse {} } else { b.start(v, chat) }
         return true
     }
-    if key == "escape" && input.repeated() { return true }
+    if input.repeated() && key is "escape" | "q" | "s" { return true }
     if key == "?" || b.more && key == "escape" { b.more = !b.more; return true }
     if key == "enter" { activate_tool(mut b, mut v, mut chat); return true }
     b.offered = .None
@@ -532,7 +513,7 @@ test "normal mode moves a viewport by prompts, half pages and boundaries without
     assert !b.handle(mut v, mut chat, .Text("k"), keys)
 }
 
-test "draft inspection can only focus a visible tool, without moving the viewport" {
+test "browsing offers a visible group for Enter without scrolling or changing the selection origin" {
     if !pi.plugins.Plan.base().supports(.ToolPreviews) { return }
     let theme = Theme.load("cosmic", .TrueColor, false)?
     let chat = Chat.new()
@@ -543,8 +524,12 @@ test "draft inspection can only focus a visible tool, without moving the viewpor
     let v = Viewport.new()
     let area = Size { columns: 38, rows: 8 }
     let _ = v.render(mut chat, [], theme, area, "never")
-    b.inspect_visible(mut v, chat)
-    assert b.active && b.tool == .Some(0) && v.follow
+    b.start(v, chat)
+    assert b.active && b.tool.is_none() && suggested_tool(b, chat) == .Some(0) && v.follow
+    let rows = chat.rows.clone()
+    b.mark(v, chat, theme, mut rows)
+    let heading = chat.tool_row(0) ?? fail pi.problem("missing read heading")
+    assert rows[heading] != chat.rows[heading] && plain(rows[heading]) == plain(chat.rows[heading])
     let hints = plain(std.text.join(b.hints(theme, area, chat, Bindings.load()), "\n"))
     assert hints.contains("Enter expand") && !hints.contains("J/K tools")
     b = Browse {}
@@ -552,8 +537,8 @@ test "draft inspection can only focus a visible tool, without moving the viewpor
     chat.layout(theme, area.columns)
     let _ = v.render(mut chat, [], theme, area, "never")
     let location = v.top
-    b.inspect_visible(mut v, chat)
-    assert !b.active && b.tool.is_none() && v.top == location && v.follow
+    b.start(v, chat)
+    assert b.active && b.offered.is_none() && v.top == location && v.follow
 }
 
 test "normal mode focuses whole tool groups and preserves the transcript through reflow" {

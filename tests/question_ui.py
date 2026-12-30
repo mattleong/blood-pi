@@ -35,8 +35,8 @@ class QuestionUI(Tree):
         self.scripts = [("ask_user", request(retry))]
         with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             tty.send("choose\r")
-            tty.wait("Enter send answer   j/k move")
-            self.assertEqual(row_of(tty, "Enter send answer"), row_of(tty, "b later   Esc cancel request   ? more"))
+            tty.wait("Enter/1–3 send now   j/k or tap to focus")
+            self.assertEqual(row_of(tty, "Enter/1–3 send now"), row_of(tty, "b later   Esc cancel request   ? more"))
             first = row_of(tty, "Retry timeouts")
             second = row_of(tty, "Network errors only")
             self.assertEqual(second, first + 2)
@@ -49,16 +49,16 @@ class QuestionUI(Tree):
             tty.send("/ask-user\r")
             tty.wait("› 1. Transient errors")
             tty.resize(38, 24)
-            tty.wait_frame("Enter send answer  j/k · tap to focus")
+            tty.wait_frame("Enter/1–3 send now  j/k, tap to focus")
             guide = row_of(tty, "b later   Esc cancel request   ? more")
-            self.assertEqual(guide, row_of(tty, "Enter send answer") + 1)
+            self.assertEqual(guide, row_of(tty, "Enter/1–3 send now") + 1)
             network = row_of(tty, "2. Network errors only")
             self.assertEqual(row_of(tty, "3. Never retry"), network + 1)
             tty.send(click(8, network))
             tty.wait("› 2. Network errors only")
             tty.wait("Stop on any HTTP response.")
             tty.send(click(35, guide))
-            tty.wait("Enter/1–3 send answer")
+            tty.wait("Enter/1–3 send now")
             tty.wait("Esc back   ? less")
             tty.wait("Retry timeouts")
             y = row_of(tty, "caller.")
@@ -77,6 +77,20 @@ class QuestionUI(Tree):
             tty.send("\r")
             tty.wait("Done ✓")
             self.assertIn("never (Never retry)", content(self.roots[-1]))
+
+    def test_tapping_a_number_only_focuses_but_typing_one_sends_that_answer(self):
+        self.scripts = [("ask_user", request())]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("choose\r")
+            tty.wait_frame("Enter/1–2 send now  j/k, tap to focus")
+            tty.send(click(*label_cell(tty, "2. Dev")))
+            tty.wait("› 2. Dev")
+            tty.send(click(*label_cell(tty, "2. Dev")))
+            self.assertEqual(len(self.roots), 1)
+            tty.send("1")
+            tty.wait("Done ✓")
+            self.assertEqual(len(self.roots), 2)
+            self.assertIn("main (Main)", content(self.roots[-1]))
 
     def test_phone_note_tap_keeps_preview_selection_and_cannot_send_an_answer(self):
         self.scripts = [("ask_user", request())]
@@ -109,7 +123,7 @@ class QuestionUI(Tree):
         with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             tty.send("choose\r")
             tty.wait("Preview only · Main")
-            send = label_cell(tty, "Enter send answer")
+            send = label_cell(tty, "Enter/1–2 send now")
             cancel = label_cell(tty, "Esc cancel request")
             note = label_cell(tty, "[n] Add a note")
             tty.send(click(*send) + click(*cancel) + click(*note))
@@ -125,7 +139,7 @@ class QuestionUI(Tree):
             tty.wait("Enter save note")
             tty.send("\r")
             tty.wait("Edit note — Use this branch")
-            tty.wait("Enter send answer")
+            tty.wait("Enter/1–2 send now")
             self.assertEqual(len(self.roots), 1)
             tty.send("\r")
             tty.wait("Done ✓")

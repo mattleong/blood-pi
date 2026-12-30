@@ -342,6 +342,61 @@ priv fn reminder_subject(title: str) -> str {
     if name.is_empty() || name.contains("[REDACTED]") { "Question" } else { move name }
 }
 
+priv fn local_question(item: activity.Item) -> bool {
+    item.kind == .Question && item.state == .User && !item.in_pane && item.actions.any({ a => a.key == "u" })
+}
+
+/// A palette can outlive the request that opened it. Do not hide a
+/// successor's receipt when the queue advances during filtering.
+pub fn Bubbles.owns_question(b: Bubbles, w: activity.Widget, id: str, action: QuestionAction) -> bool {
+    if action == .Answer { return b.question is .Some(q) && q.id == id }
+    action == .Resume && w.live.any({ item => item.id == id && local_question(item) })
+}
+
+/// Show only the public subject and sender. Prompts, choices and replies
+/// belong to the form, not to labels indexed by the command palette.
+pub fn Bubbles.question_detail(b: Bubbles, w: activity.Widget, id: str) -> str {
+    if b.question is .Some(q) && q.id == id {
+        let name = tui.line(plugins.redact(q.name)).trim()
+        if name.is_empty() || name.contains("[REDACTED]") { return "Waiting for your answer" }
+        return "From $name"
+    }
+    let i = w.live.find_index { item => item.id == id && local_question(item) } ?? return "Pending question"
+    let q = w.live[i]
+    let title = reminder_subject(q.title)
+    if !q.parent.is_empty() {
+        for sender in w.live {
+            if sender.kind != .Agent || sender.id != q.parent { continue }
+            let name = tui.line(plugins.redact(sender.title)).trim()
+            if !name.is_empty() && !name.contains("[REDACTED]") { return "$title · $name" }
+            break
+        }
+    }
+    title
+}
+
+/// If other work is still visible, keep the switcher and interrupt shortcut
+/// without a second amber "Waiting for input" or an active spinner.
+pub fn Panel.waiting_context(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool {
+    let target = p.bubbles.reminder ?? return false
+    if p.busy != "Working…" || !p.working.only_question(p.bubbles.question_call, target.id) { return false }
+    let stop = p.interrupt_hint()
+    let status = " Waiting"
+    if !stop.is_empty() { status.push("   $stop") }
+    let used = tui.width(status) + 1
+    if used > width || p.can_expand() && used + 10 > width { return false }
+    let agents = if p.can_expand() { p.agent_switcher(width - used) } else { "" }
+    if !agents.is_empty() {
+        let left = width - tui.width(agents.trim()) - 1
+        p.lanes.mark(rows.len(), left)
+        let text = p.theme.paint("dim", tui.pad(status, left))
+        rows.push("$text${p.theme.shortcuts(agents.trim(), width - left)}")
+    } else {
+        rows.push(p.theme.paint("dim", status))
+    }
+    true
+}
+
 /// A completed caller stays in the activity tree solely because its
 /// question is open. Keep both hit rows and fold the review count and
 /// waiting indicator into them. Live work and unrelated alerts stay put.
@@ -350,8 +405,7 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
     p.bubbles.reminder = .None
     if width < 28 || !p.full || p.lanes.expanded() || rows.is_empty() || p.bubbles.question.is_some() { return false }
     let w = p.activity
-    let i = w.live.find_index { item => item.kind == .Question && item.state == .User && !item.in_pane &&
-        item.actions.any({ a => a.key == "u" }) } ?? return false
+    let i = w.live.find_index { item => local_question(item) } ?? return false
     let q = w.live[i]
     let row = p.activity_rows.question_row(q.id) ?? return false
     if row >= rows.len() || p.lanes.control(row, width - 1) { return false }
@@ -365,19 +419,26 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
             p.activity_rows.agent_at(w, 0) == .Some(sender.id.clone())
     }
     let root = solo && w.live.len() == 1 && w.review == 0 && q.parent.is_empty()
-    let interrupt = if busy && (folded || root) { p.interrupt_hint() } else { "" }
-    if tui.width(interrupt) + 14 > width { return false }
-    let right = width - tui.width(interrupt) - 1
+    let holding = busy && (folded || root)
+    let stop_key = if holding { p.interrupt_hint() } else { "" }
+    if tui.width(stop_key) + 14 > width { return false }
     let detail = reminder_subject(q.title)
-    let review = folded && w.review == 1 && w.sole_review == q.parent
-    let target = Reminder { id: q.id.clone(), row, right, review }
-    let report = if !review { "Open chat ›" } else if right < 26 { "1 report ›" }
-        else if width < 48 { "1 new report ›" } else { "1 report to review ›" }
-    // Keep the question and its shortcut together next to the draft.
-    // Leave room above for the avatar, sender and two gaps around the report.
     let topic_cells = std.num.min(12, tui.width(detail))
+    let review = folded && w.review == 1 && w.sole_review == q.parent
+    let report = if !review { "Open chat ›" } else if width < 48 { "1 report ›" } else { "1 report to review ›" }
+    // Use the existing phone gap or the far side of the desktop row for
+    // quiet waiting context. Only the subject and Resume are highlighted.
+    let route = question_resume_hint(p, width - 4)
+    let question_cells = tui.width(route) + topic_cells + 7
+    let context = if stop_key.is_empty() { "Waiting for you" } else { "Waiting for you   $stop_key" }
+    let aside = holding && width >= question_cells &&
+        width >= tui.width(context) + (if folded { tui.width(report) + 14 } else { question_cells })
+    let stacked = holding && !aside && size.rows >= 22 && width >= question_cells && width >= tui.width(context) + 2
+    let interrupt = if aside { context.clone() } else if stacked { "" } else { stop_key.clone() }
+    let right = width - tui.width(interrupt) - 1
+    let target = Reminder { id: q.id.clone(), row, right, review }
     let separate_stop = folded && !interrupt.is_empty() && right >= tui.width(report) + 12
-    let route = question_resume_hint(p, if separate_stop { width - 4 } else { right - 3 })
+    if !separate_stop && !interrupt.is_empty() { route = question_resume_hint(p, right - 3) }
     let grouped = separate_stop && tui.width(route) + topic_cells + 7 <= width
     if grouped {
         target.interrupt = .Some((0, right))
@@ -401,7 +462,7 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
             target.subject = .Some((start, start + 2 + tui.width(topic)))
             text.push(question_action_hint(p.theme, topic, ""))
         }
-        let gap = if grouped { 2u64 } else { width - 1 - tui.width(report) - tui.width(tui.plain(text)) }
+        let gap = if grouped || stacked { 2u64 } else { width - 1 - tui.width(report) - tui.width(tui.plain(text)) }
         text.push("${std.text.repeat(" ", gap)}${p.theme.paint("dim", report)}")
         if grouped {
             let space = std.text.repeat(" ", right - tui.width(tui.plain(text)))
@@ -418,15 +479,15 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
     if !above && !label.is_empty() && (grouped || interrupt.is_empty()) {
         // Only the current turn actually awaiting this answer is paused.
         // Never shorten the subject or a custom shortcut to make room.
-        let status = if busy && (folded || root) { "Waiting  " } else { "" }
+        let status = if holding && !aside && !stacked { "Waiting  " } else { "" }
         if tui.width(label) + tui.width(hint) + tui.width(status) + 4 > target.right { status = "" }
         // Keep the action at a stable right edge on the phone.
         let fixed = 4 + tui.width(status) + tui.width(hint)
         if width < 48 { label = tui.pad(label, target.right - fixed) }
-        if folded && width < 48 && size.rows >= 22 {
-            // Only the completed sender and this question occupy the dock.
-            // Give the report and keyboard interrupt their own quiet line.
-            rows[row] = ""
+        if stacked {
+            let context_line = tui.pad(" Waiting for you", width - 1 - tui.width(stop_key))
+            rows[row] = p.theme.paint("dim", "$context_line$stop_key")
+            target.interrupt = .Some((row, 0))
             target.row = rows.len()
             rows.push("")
         }
@@ -494,6 +555,30 @@ test "an update counts only painted time and a hover or modal pauses it" {
     assert b.deadline == 9 * UPDATE_TIME
     assert b.activate(false) is .OpenAgent("second")
     assert b.pending.is_empty() && b.end == 0
+}
+
+test "only a matching local palette question replaces its receipt" {
+    let q = activity.Item {
+        kind: .Question, owner: "session", id: "q", title: "Refresh", state: .User, revision: 1, parent: "scout",
+        actions: [activity.Action { key: "u", label: "Resume" }],
+    }
+    let worker = activity.Item {
+        kind: .Agent, owner: "session", id: "scout", title: "Scout", state: .Done, revision: 1,
+    }
+    let w = activity.Widget { live: [q, worker] }
+    let b = Bubbles {}
+    assert b.owns_question(w, "q", .Resume) && b.question_detail(w, "q") == "Refresh · Scout"
+    assert !b.owns_question(w, "q", .Answer) && !b.owns_question(w, "next", .Resume)
+    w.live[0].title = "Refresh token=hidden"
+    assert b.question_detail(w, "q") == "Question · Scout"
+    w.live[0].in_pane = true
+    assert !b.owns_question(w, "q", .Resume)
+    w.live[0].in_pane = false
+    w.live[0].id = "next"
+    assert !b.owns_question(w, "q", .Resume) && b.owns_question(w, "next", .Resume)
+    b.question = .Some(agents.Update { id: "preview", name: "Scout", profile: "worker", text: "Private body" })
+    assert b.owns_question(w, "preview", .Answer) && !b.owns_question(w, "q", .Answer)
+    assert b.question_detail(w, "preview") == "From Scout"
 }
 
 test "the question action captures the local request before opening a palette" {

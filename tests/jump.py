@@ -98,7 +98,7 @@ class JumpTests(Harness):
         self.assertEqual(len(self.requests), 1)
         self.assertFalse(self.opened.exists())
 
-    def test_path_preview_copy_and_link_open_require_explicit_keys(self):
+    def test_source_copy_and_link_open_require_explicit_keys(self):
         (self.cwd / "probe.py").write_text("at_start = 0\nvisible_at_line_two = 1\n")
         url = "https://example.com/destination"
         with self.terminal("--no-session") as tty:
@@ -110,7 +110,7 @@ class JumpTests(Harness):
             tty.wait("visible_at_line_two")
             tty.wait("y copy")
             self.assertFalse(self.copied.exists())
-            tty.send("q")
+            tty.send("s")
             tty.wait("Type label")
             tty.send("s")
             tty.wait("Link destination")
@@ -136,8 +136,8 @@ class JumpTests(Harness):
             tty.send("draft!\x1b[D")
             for steps, cue, destination, addition in (
                 ("", "Type label", "browse", "1"),
-                ("a", "Enter view", "jump", "2"),
-                ("a\r", "j/k scroll", "preview", "3"),
+                ("a", "j/k scroll", "browse", "2"),
+                ("a\r", "j/k scroll", "browse", "3"),
             ):
                 tty.send("\x1bns" + steps)
                 tty.wait(cue)
@@ -154,37 +154,77 @@ class JumpTests(Harness):
         self.assertFalse(self.opened.exists())
         self.assertFalse(self.copied.exists())
 
-    def test_escape_steps_back_through_reader_preview_labels_and_normal(self):
+    def test_source_selection_and_one_step_return_keep_the_caller_and_draft(self):
         (self.cwd / "review.ts").write_text("export async function refresh() {\n  return 1\n}\n")
-        with self.terminal("--no-session", columns=38, rows=24) as tty:
-            tty.send("review.ts:1\r")
-            tty.wait("Done ✓")
-            tty.send("keep!\x1b[D\x1bns")
-            tty.wait("Type label")
-            tty.wait("Esc browse")
-            tty.send("?")
-            tty.wait("a preview")
-            # An explicit Escape cannot merge with the label into Alt+A.
-            tty.send("\x1b[27ua")
-            tty.wait("Enter view")
-            tty.wait("Esc jump")
-            tty.wait("↳ refresh() {")
-            tty.send("\r")
-            tty.wait("j/k scroll")
-            tty.wait("Esc preview")
-            tty.send("?")
-            tty.wait("h/l pan")
-            tty.wait("Esc close help")
-            tty.send("\x1b[27u")
-            tty.wait("Esc preview")
-            for marker in ("Esc jump", "Esc browse", "NORMAL"):
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
+                tty.send("review.ts:1\r")
+                tty.wait("Done ✓")
+                tty.send("keep!\x1b[D\x1bns")
+                tty.wait("Type label")
+                tty.wait("Esc browse")
+                tty.send("?")
+                tty.wait("a inspect")
+                # Esc closes the guide. The file label needs no second confirmation.
+                tty.send("\x1b[27ua")
+                tty.wait("READ")
+                tty.wait("refresh()")
+                tty.wait("Esc browse")
+                tty.wait("y copy path")
+                self.assertNotIn(b"Enter view", tty.log[tty.start:])
+                tty.send("?")
+                tty.wait("s labels")
+                tty.wait("Esc close help")
                 tty.send("\x1b[27u")
-                tty.wait(marker)
-            tty.send("i me")
-            tty.wait("keep me!")
-            tty.send("\x15\x0b")
-        self.assertEqual(len(self.requests), 1)
+                tty.wait("Esc browse")
+                tty.send("\x1b[27u\x1b[27;1:2u")
+                tty.wait("NORMAL")
+                tty.send("sa")
+                tty.wait("READ")
+                tty.send("q\x1b[113;1:2u")
+                tty.wait("NORMAL")
+                tty.send("i me")
+                tty.wait("keep me!")
+                tty.send("\x12jump file\r")
+                tty.wait("Type label")
+                tty.send("a")
+                tty.wait("READ")
+                tty.wait("Esc draft")
+                tty.send("\x1b[27u here")
+                tty.wait("keep me here!")
+                tty.send("\x15\x0b")
+        self.assertEqual(len(self.requests), 2)
         self.assertFalse(self.opened.exists())
+        self.assertFalse(self.copied.exists())
+
+    def test_hidden_and_sensitive_aliases_and_unreadable_sources_only_show_the_path(self):
+        public = self.cwd / "public.py"
+        public.write_text("source_must_not_be_read_through_alias")
+        (self.cwd / ".hidden.py").symlink_to(public)
+        (self.cwd / "credentials.py").symlink_to(public)
+        (self.cwd / "binary.py").write_bytes(b"not_text\x00")
+        (self.cwd / "large.py").write_bytes(b"too_large" * 32768)
+        outside = self.home / "outside.py"
+        outside.write_text("outside_project")
+        (self.cwd / "escape.py").symlink_to(outside)
+        with self.terminal("--no-session", columns=104, rows=24) as tty:
+            tty.send("inspect .hidden.py credentials.py binary.py large.py escape.py absent.py\r")
+            tty.wait("Done ✓")
+            tty.send("draft\x1bns")
+            tty.wait("Type label")
+            for label in "asdfjk":
+                tty.send(label)
+                tty.wait("File path")
+                tty.wait("y copy path")
+                tty.wait("Esc jump")
+                self.assertNotIn(b"j/k scroll", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                tty.send("\rq")
+                tty.wait("Type label")
+            tty.send("qi\x15")
+            for marker in (b"source_must_not_be_read_through_alias", b"not_text", b"too_large", b"outside_project"):
+                self.assertNotIn(marker, tty.log)
+        self.assertFalse(self.opened.exists())
+        self.assertFalse(self.copied.exists())
 
     def test_tool_group_jump_toggles_without_consuming_draft(self):
         self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
@@ -207,10 +247,9 @@ class JumpTests(Harness):
             tty.send("read review.py:8\r")
             tty.wait("Done ✓")
             tty.send("draft!\x1b[D\x1bnsa")
-            tty.wait("Enter view")
+            tty.wait("READ")
             tty.wait("answer_8")
-            path.write_text("replaced_after_preview")
-            tty.send("\r")
+            path.write_text("replaced_after_read")
             tty.wait("j/k scroll")
             tty.wait("answer_13")
             tty.wait("[REDACTED]")
@@ -223,10 +262,10 @@ class JumpTests(Harness):
             tty.wait("answer_80")
             tty.send("gg")
             tty.wait("answer_1 = 1")
-            self.assertNotIn(b"replaced_after_preview", tty.log)
+            self.assertNotIn(b"replaced_after_read", tty.log)
             tty.send("q")
-            tty.wait("Type label")
-            tty.send("qi check\r")
+            tty.wait("NORMAL")
+            tty.send("i check\r")
             tty.wait("Done ✓")
         self.assertFalse(self.opened.exists())
         self.assertFalse(self.copied.exists())
@@ -241,8 +280,7 @@ class JumpTests(Harness):
             tty.send("read wrap.ts:2\r")
             tty.wait("Done ✓")
             tty.send("draft!\x1b[D\x1bnsa")
-            tty.wait("Enter view")
-            tty.send("\r")
+            tty.wait("READ")
             tty.wait("w unwrap")
             tty.wait(declaration)
             tty.wait("› 2 if (retryable && response.failed)")
@@ -268,10 +306,8 @@ class JumpTests(Harness):
             tty.resize(38, 24)
             tty.wait("↳ { break; }")
             tty.send("\x1b")
-            tty.wait("Enter view")
-            tty.send("\x1b")
-            tty.wait("Type label")
-            tty.send("qi still\r")
+            tty.wait("NORMAL")
+            tty.send("i still\r")
             tty.wait("Done ✓")
         self.assertNotIn(b"never_visible", tty.log)
         self.assertEqual(self.requests[-1][2]["messages"][-1]["content"][0]["text"], "draft still!")

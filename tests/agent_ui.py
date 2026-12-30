@@ -137,6 +137,46 @@ class Activity(Tree):
             self.assertEqual(len(self.children), 2)
             self.assertFalse(any("Parent reply:" in content(child) for child in self.children))
 
+    def test_phone_position_opens_the_list_without_sending_or_losing_the_recipient(self):
+        def ask(_peer, req):
+            branch = "alpha" if "first task" in content(req) else "beta"
+            return "agent_contact_parent", {"kind": "question", "message": f"Continue {branch}?"}
+
+        self.scripts = [start(launch(name="Token audit", task="first task"),
+                              launch(name="Race review", task="second task"))]
+        self.child_steps = [ask, ask]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("launch both\r")
+            tty.wait("Continue alpha?")
+            tty.wait("Continue beta?")
+            tty.send("main draft\x1bj")
+            tty.wait("Quick switch  1/2 explorer")
+            tty.send("j\r")
+            tty.wait("Race review")
+            tty.wait("Esc switcher")
+            tty.wait("Tab list 2/2")
+            tty.wait("edit/write off · Shell/MCP may write")
+            tty.send("drft\x1b[D\x1b[D")
+            tty.wait("drft")
+            tty.send(click(35, row_of(tty, "Tab list 2/2", history=True)))
+            tty.wait("Tab hide list")
+            tty.wait("› ⡯⢽ Race review")
+            tty.send("\t")
+            tty.wait("Tab list 2/2")
+            tty.send("a")
+            tty.wait("draft")
+            tty.send("\x1b")
+            tty.wait_frame("Quick switch  2/2")
+            tty.send("\x1b")
+            # The switcher also paints the parent's draft behind it.
+            # Wait for the collapsed control before expecting editor input.
+            tty.wait(SWITCH)
+            tty.send(" intact")
+            tty.wait("main draft intact")
+            tty.send("\x15")
+            self.assertEqual(len(self.children), 2)
+            self.assertFalse(any("Parent reply:" in content(child) for child in self.children))
+
     def test_switch_from_palette_returns_to_draft_without_replying(self):
         self.scripts = [start(launch(name="Scout"))]
         self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which file?"})]
@@ -1001,11 +1041,12 @@ class Activity(Tree):
             tty.wait("Esc draft")
             tty.wait("j/k move")
             tty.wait("1 Agents")
-            tty.wait("› ⡯⢽ Token audit  explorer  Responding")
+            tty.wait("Quick switch  1/1 explorer")
+            tty.wait("› ⡯⢽ Token audit           Responding")
             tty.resize(41, 24)
             tty.wait("Token audit   explorer   Responding")
             tty.resize(38, 24)
-            tty.wait("› ⡯⢽ Token audit  explorer  Responding")
+            tty.wait("› ⡯⢽ Token audit           Responding")
             tty.send("\x1b")
             tty.wait(SWITCH)
             tty.send("/activity\r")
@@ -1059,8 +1100,8 @@ class Activity(Tree):
                     self.assertIn(b"Tab list", painted)
                     self.assertIn(b"Ctrl+R actions", painted)
                     self.assertIn(b"Esc Agents", painted)
-                    self.assertIn(b"Shell or MCP may write if enabled.", painted)
-                    self.assertEqual(row_of(tty, "edit/write off"), row_of(tty, "Shell or MCP may write if enabled.") + 2)
+                    self.assertIn("edit/write off · Shell/MCP may write".encode(), painted)
+                    self.assertEqual(row_of(tty, "edit/write off"), row_of(tty, "Shell/MCP may write"))
                 else:
                     self.assertIn(b"Agent chat", painted)
                     self.assertIn(b"Ctrl+R actions", painted)

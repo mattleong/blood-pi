@@ -292,7 +292,7 @@ class NormalNavigation(Harness):
                 tty.send("\x03")
         self.assertFalse(self.requests)
 
-    def test_draft_tab_completes_first_then_inspects_one_visible_group(self):
+    def test_draft_tab_stays_in_the_editor_and_escape_offers_the_visible_group(self):
         from preview_cosmic_reference import fixture
 
         self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
@@ -303,15 +303,18 @@ class NormalNavigation(Harness):
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("Use unique-f\t")
                 tty.wait("unique-file.txt")
-                tty.send(" and review.\t")
+                tty.send(" and review.\tNow")
+                tty.wait("review.Now")
+                self.assertNotIn(b"NORMAL", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                tty.send("\x1b[27u")
                 tty.wait("Enter expand")
                 tty.wait("v select")
                 self.assertNotIn(b"J/K tools", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\r")
                 tty.wait("hidden body 1")
                 tty.wait("Enter collapse")
-                tty.send("iNow")
-                tty.wait("review.Now")
+                tty.send("i!")
+                tty.wait("review.Now!")
                 tty.send("\x15")
         self.assertFalse(self.requests)
 

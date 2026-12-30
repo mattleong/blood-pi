@@ -121,6 +121,8 @@ priv struct Peek {
     web: bool,
     open: bool = false,
     failed: bool = false,
+    /// A held label such as j must not immediately scroll the new file.
+    held: str = "",
 }
 
 pub struct Jump {
@@ -129,7 +131,7 @@ pub struct Jump {
     pub hint_rows: u64 = 1,
     priv controls: ReaderBar = ReaderBar {},
     priv from_draft: bool = false,
-    /// A source opened directly has no label list or preview to retrace.
+    /// The palette has no original label list to return to.
     priv direct: bool = false,
     priv more: bool = false,
     priv painted: bool = false,
@@ -153,24 +155,32 @@ priv fn Browse.finish_jump(mut b: Browse) {
     else { b.labels = Jump {} }
 }
 
+priv fn Jump.reading(j: Jump) -> bool {
+    j.detail is .Some(d) && d.file.is_some()
+}
+
+priv fn Jump.can_relabel(j: Jump) -> bool {
+    !j.direct && !j.tags.is_empty()
+}
+
 /// Explain targets with their actual labels. Reserve the other keys for
 /// the guide, so no action is listed on both rows of the same strip.
 priv fn jump_keys(j: Jump, compact: bool = false) -> str {
     let hints: Vec<str> = []
     if j.detail is .Some(d) {
-        if d.file is .Some(file) && file.expanded {
+        if d.file.is_some() {
+            if j.can_relabel() { hints.push("s labels") }
             hints.push("h/l pan")
             hints.push("gg/G ends")
             hints.push("0 left edge")
-        }
-        if !j.direct { hints.push("q jump") }
+        } else { hints.push("q jump") }
     } else {
         let kinds: Vec<str> = []
         for tag in j.tags {
             if !tag.label.starts_with(j.prefix) { continue }
             let action = match tag.target {
                 .Tool { .. } => if compact { "tool" } else { "toggle tool" },
-                .Reference(_) => "preview",
+                .Reference(_) => "inspect",
                 .Agent { .. } => "agent",
             }
             if kinds.contains(action) { continue }
@@ -190,20 +200,17 @@ priv fn jump_help(j: Jump, theme: Theme, columns: u64) -> str {
 
 /// Keep the compact and full layouts tied to the same Escape stack.
 priv fn Jump.route(j: Jump) -> ReaderPath {
-    let file = j.detail is .Some(d) && d.file is .Some(f) && f.expanded
+    let file = j.reading()
     let action = if file { "READ" } else if j.detail is .Some(d) {
-        if d.web { "LINK" } else if d.file.is_some() { "PREVIEW" } else { "PATH" }
+        if d.web { "LINK" } else { "PATH" }
     } else { "JUMP" }
     let controls = if file { "j/k scroll" }
         else if j.detail is .Some(d) {
-            if d.file.is_some() { "Enter view" }
-            else if d.open { "Enter open" }
-            else if d.web { "y copy link" } else { "y copy path" }
+            if d.open { "Enter open" } else if d.web { "y copy link" } else { "y copy path" }
         } else { "Type label" }
-    let extra = if file || controls == "Enter view" { "y copy path" }
+    let extra = if file { "y copy path" }
         else if controls == "Enter open" { "y copy link" } else { "" }
-    let exit = if j.more { "Esc close" } else if j.direct { reader_exit(j.from_draft) }
-        else if file { "Esc preview" }
+    let exit = if j.more { "Esc close" } else if file { reader_exit(j.from_draft) }
         else if j.detail.is_some() || !j.prefix.is_empty() { "Esc jump" }
         else { reader_exit(j.from_draft) }
     ReaderPath { action, controls, extra, exit, more: j.more }
@@ -284,10 +291,6 @@ priv fn Jump.hint(j: Jump, theme: Theme, cells: u64, legend: Vec<str>) -> str {
 priv fn Peek.show(mut detail: Peek, theme: Theme, mut frame: Frame, columns: u64, room: u64, tag: Tag) {
     let pointer = Mouse { button: .Hover, x: tag.x, y: tag.y }
     detail.open = false
-    if detail.file is .Some(file) {
-        let _ = frame.tooltip(source_tooltip(file), theme, columns, pointer, room)
-        return
-    }
     if columns < 16 { return }
     let cells = std.num.min(58, columns - 6)
     let tip = Tooltip { title: if detail.web { "Link destination" } else { "File path" } }
@@ -420,8 +423,7 @@ pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: F
     j.tags = move tags
     j.painted = true
     if std.mem.take(mut j.detail) is .Some(detail) {
-        if detail.file is .Some(file) && file.expanded {
-            let opened = std.mem.take(mut detail.file) ?? return
+        if std.mem.take(mut detail.file) is .Some(opened) {
             show_source(mut opened, theme, mut frame, size, left, room)
             detail.file = .Some(move opened)
             j.detail = .Some(move detail)
@@ -436,7 +438,7 @@ pub fn Jump.paint(mut j: Jump, move map: JumpTargets, theme: Theme, mut frame: F
     if j.hint_row < frame.rows.len() && left < size.columns {
         let cells = size.columns - left
         let second = j.hint_rows >= 2 && j.hint_row + 1 < frame.rows.len()
-        let simple = j.prefix.is_empty() && (j.direct || !j.tags.is_empty()) && legend.is_empty() &&
+        let simple = j.prefix.is_empty() && (j.reading() || !j.tags.is_empty()) && legend.is_empty() &&
             !(j.detail is .Some(d) && d.failed)
         let (header, detail) = if simple && (cells >= 80 || cells >= 37 && second) {
             j.path(theme, cells)
@@ -466,6 +468,7 @@ priv fn Jump.guide_key(j: Jump, event: Mouse) -> str {
     let row = plain(j.controls.rows[event.y - j.controls.first])
     let cell = event.x - j.controls.left
     if j.detail.is_some() {
+        if over(row, cell, "s labels") && j.can_relabel() { return "s" }
         if over(row, cell, "q jump") { return "q" }
         if over(row, cell, "0 left edge") { return "0" }
         if over(row, cell, "h/l pan") { return if over(row, cell, "h/") { "h" } else { "l" } }
@@ -507,7 +510,6 @@ pub fn Browse.jump_key(mut b: Browse, mut v: Viewport, mut chat: Chat, input: In
                 let action: Input = match button {
                     .Back => Input.Key("escape"), .Help => .Text("?"), .Edit => .Text("i"),
                     .Copy => .Text("y"),
-                    .View if b.labels.detail is .Some(d) && d.file.is_some() => .Key("enter"),
                     _ => return .None,
                 }
                 return b.jump_input(mut v, mut chat, action, paths)
@@ -539,41 +541,39 @@ priv fn Browse.jump_input(mut b: Browse, mut v: Viewport, mut chat: Chat, input:
         if !input.repeated() { b.labels.more = !b.labels.more }
         return .None
     }
-    if b.labels.direct {
-        // Enter normally collapses a snapshot into its preview. A direct
-        // read must not expose a preview the user never opened.
-        if key == "enter" { return .None }
+    // A bounded project source is the destination. Web links and
+    // unrecognized paths still stop at an explicit destination preview.
+    if b.labels.reading() {
         if key is "escape" | "q" | "backspace" | "ctrl+c" {
             if !input.repeated() { b.finish_jump() }
             return .None
         }
-    }
-    // Esc walks one level at a time. q still jumps straight to the labels.
-    if key == "escape" && b.labels.detail is .Some(d) && d.file is .Some(source) && source.expanded {
-        if !input.repeated() {
+        if key == "s" {
+            if !input.repeated() && b.labels.can_relabel() {
+                b.labels.detail = .None
+                b.labels.more = false
+            }
+            return .None
+        }
+        if key == "enter" { return .None }
+        if key != "y" {
             let detail = std.mem.take(mut b.labels.detail) ?? return .None
             let file = std.mem.take(mut detail.file) ?? return .None
-            file.expanded = false
+            if !input.repeated() || detail.held != key {
+                detail.held = ""
+                navigate_source(mut file, input)
+            }
             detail.file = .Some(move file)
             b.labels.detail = .Some(move detail)
+            return .None
         }
-        return .None
     }
+    if input.repeated() { return .None }
     if key == "escape" && b.labels.detail.is_none() && !b.labels.prefix.is_empty() {
         b.labels.prefix = ""
         return .None
     }
     if key is "enter" | "q" | "backspace" || JUMP_KEYS.contains(key) { b.labels.more = false }
-    if b.labels.detail is .Some(peek) && peek.file is .Some(file) && (key == "enter" ||
-        file.expanded && !(key is "y" | "escape" | "q" | "backspace" | "ctrl+c")) {
-        let detail = std.mem.take(mut b.labels.detail) ?? return .None
-        let opened = std.mem.take(mut detail.file) ?? return .None
-        navigate_source(mut opened, input)
-        detail.file = .Some(move opened)
-        b.labels.detail = .Some(move detail)
-        return .None
-    }
-    if input.repeated() || input is .Mouse(Mouse { button: .Hover, .. }) { return .None }
     if b.labels.detail is .Some(detail) {
         if key == "y" {
             let text = detail.value.clone()
@@ -601,7 +601,7 @@ priv fn Browse.jump_input(mut b: Browse, mut v: Viewport, mut chat: Chat, input:
         .Reference(text) => {
             let web = text.starts_with("https://") || text.starts_with("http://")
             let file: Option<PreviewSource> = if web { .None } else { preview_source(paths, text) }
-            b.labels.detail = .Some(Peek { value: text.clone(), file, web })
+            b.labels.detail = .Some(Peek { value: text.clone(), file, web, held: key.clone() })
         },
         .Agent { owner, id, assignment } => {
             let action = JumpAction.Agent { owner: owner.clone(), id: id.clone(), assignment }
@@ -640,7 +640,7 @@ test "a direct source returns to its caller without an intermediate preview or l
         for from_draft in [true, false] {
             for columns in [38u64, 104] {
                 let file = PreviewSource {
-                    name: "app.ts", lang: "ts", start: 0, top: .{ line: 0 }, lines: ["first"], expanded: true,
+                    name: "app.ts", lang: "ts", start: 0, top: .{ line: 0 }, lines: ["first"],
                 }
                 let labels = Jump { active: true, direct: true, from_draft, hint_row: 4, hint_rows: 2,
                     detail: .Some(Peek { value: "app.ts", web: false, file: .Some(move file) }) }
@@ -687,50 +687,79 @@ test "jump controls give the actual keys and keep their way back at every readin
             assert width(line) <= columns && width(plain(keys)) <= columns
             let text = plain("$route $keys")
             let back = if columns < 80 { plain(keys) } else { line.clone() }
-            assert line.contains("JUMP") && back.ends_with("i edit")
-            assert back.contains(if more { "Esc close" } else { "Esc browse" })
+            assert line.contains("JUMP") && back.contains("i edit")
+            assert back.ends_with(if more { "Esc close help" } else { "Esc browse" })
             assert line.contains("Type label or tap")
-            if more && columns >= 80 { assert text.contains("s toggle tool") && text.contains("f preview") }
+            if more && columns >= 80 { assert text.contains("s toggle tool") && text.contains("f inspect") }
             else if more { assert text.contains("s tool") }
-            else { assert !text.contains("s tool") && !text.contains("f preview") }
+            else { assert !text.contains("s tool") && !text.contains("f inspect") }
         }
     }
 }
 
-test "jump names the original destination and the reader retraces each step" {
+test "files return to the caller and unavailable paths keep their destination preview" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     for active in [false, true] {
         let b = Browse { active }
         b.begin_jump()
+        b.labels.tags = [.{ x: 0, y: 0, target: .Reference("app.ts"), label: "s" }]
+        let origin = reader_exit(!active)
         let (_, exits) = b.labels.path(theme, 38)
-        assert plain(exits).contains(if active { "Esc browse" } else { "Esc draft" })
-        assert plain(exits).contains("i edit") == active
-        for expanded in [false, true] {
-            let file = PreviewSource { name: "app.ts", lang: "ts", start: 0, top: .{ line: 0 }, lines: ["first"], expanded }
-            b.labels.detail = .Some(Peek { value: "app.ts", web: false, file: .Some(move file) })
+        assert plain(exits).ends_with(origin) && plain(exits).contains("i edit") == active
+        for reading in [false, true] {
+            let exit = if reading { reader_exit(!active) } else { "Esc jump" }
+            let file = PreviewSource { name: "app.ts", lang: "ts", start: 0, top: .{ line: 0 }, lines: ["first"] }
+            let snapshot: Option<PreviewSource> = if reading { .Some(move file) } else { .None }
+            b.labels.detail = .Some(Peek { value: "app.ts", web: false, file: snapshot })
             for columns in [37u64, 38, 64, 80, 104] {
                 let (header, actions) = b.labels.path(theme, columns)
                 let line = plain(header)
-                let exit = if expanded { "Esc preview" } else { "Esc jump" }
-                assert line.contains(if expanded { "READ" } else { "PREVIEW" })
+                assert line.contains(if reading { "READ" } else { "PATH" })
                 let back = if columns < 80 { plain(actions) } else { line.clone() }
-                assert back.contains(exit) && back.ends_with("i edit") && width(line) <= columns
-                let cue = if expanded { "j/k scroll" } else { "Enter view" }
-                assert plain("$header $actions").contains(cue) && width(plain(actions)) <= columns
+                assert back.ends_with(exit) && back.contains("i edit") == (!reading || active)
+                assert width(line) <= columns && width(plain(actions)) <= columns
+                let primary = if reading { "j/k scroll" } else { "y copy path" }
+                assert line.contains(primary) && plain("$header $actions").contains("y copy path")
                 let compact = plain(b.labels.hint(theme, columns, []))
-                assert compact.contains(exit) && compact.ends_with("i edit") && width(compact) <= columns
+                assert compact.contains(exit) && width(compact) <= columns
                 b.labels.more = true
                 let (guide, detail) = b.labels.path(theme, columns)
                 assert width(plain(guide)) <= columns && width(plain(detail)) <= columns
                 let text = plain("$guide $detail")
-                assert text.contains("Esc close") && !text.contains(exit)
-                assert text.contains(cue) && text.contains(if expanded { "h/l pan" } else { "q jump" })
+                assert text.contains("Esc close help") && !text.contains(exit)
+                assert text.contains(primary) && text.contains(if reading { "s labels" } else { "q jump" })
                 assert text.split("y copy path").len() <= 2
                 b.labels.more = false
             }
         }
         b.finish_jump()
         assert b.active == active && !b.labels.active
+    }
+}
+
+test "a held label cannot move or quit the snapshot and explicit s restores the same labels" {
+    provide { std.sys.Host } {
+        let paths = pi.Paths { cwd: "", home: "", agent: "" }
+        let v = Viewport { top: 17, height: 4, total: 30, follow: false }
+        let chat = Chat.new()
+        let file = PreviewSource { name: "app.ts", lang: "ts", start: 0, top: .{ line: 0 },
+            lines: ["one", "two", "three"], room: 38 }
+        let b = Browse { active: true, tool: .Some(3), labels: .{
+            active: true, tags: [.{ x: 0, y: 0, target: .Reference("app.ts"), label: "j" }],
+            detail: .Some(Peek { value: "app.ts", file: .Some(move file), web: false, held: "j" }),
+        } }
+        for key in ["j", "s", "q", "i", "enter", "escape", "y"] {
+            assert b.jump_key(mut v, mut chat, .RepeatKey(key.clone()), paths) is .None
+        }
+        assert b.labels.detail is .Some(d) && d.file is .Some(f) && f.top.line == 0
+        let _ = b.jump_key(mut v, mut chat, .Text("j"), paths)
+        let _ = b.jump_key(mut v, mut chat, .RepeatText("j"), paths)
+        assert b.labels.detail is .Some(d) && d.file is .Some(f) && f.top.line == 2
+        let _ = b.jump_key(mut v, mut chat, .Text("?"), paths)
+        let _ = b.jump_key(mut v, mut chat, .Text("s"), paths)
+        assert b.labels.active && b.labels.detail.is_none() && !b.labels.more && b.labels.tags[0].label == "j"
+        let _ = b.jump_key(mut v, mut chat, .Key("escape"), paths)
+        assert b.active && !b.labels.active && b.tool == .Some(3) && v.top == 17 && !v.follow
     }
 }
 
@@ -748,7 +777,7 @@ test "a partial jump keeps Escape visible beside the next letter prompt" {
 test "jump guide taps only use labels that are still on the current page" {
     let j = Jump { active: true, more: true, tags: [
         .{ x: 0, y: 0, label: "ha", target: .Reference("https://example.org") },
-    ], controls: .{ first: 2, left: 7, rows: [" ha preview"] } }
+    ], controls: .{ first: 2, left: 7, rows: [" ha inspect"] } }
     let tap = Mouse { button: .Left, x: 13, y: 2 }
     assert j.guide_key(tap) == "ha"
     j.prefix = "h"

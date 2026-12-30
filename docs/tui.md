@@ -104,7 +104,7 @@ The fullscreen viewer compares images locally. It requires **Show images** and K
 
 The bold **Before** or **After** tab identifies the image on screen, including during a peek. Tap either tab to pin it or **Diff** to toggle the outlines. Shaded controls accept taps. On monochrome terminals they’re underlined. Tapping the Space control switches sides even if the keyboard supports press and release.
 
-In both viewers, the zoomed view names the region in view, such as **Upper left** or **Center**. The header shows the top-left pixel coordinates when space permits. Scrollbars appear in the free margins beside and below the image. Each solid segment shows how much of that axis is visible. Tap a track to move or drag its solid segment. Tap the zoom level or **0 fit** to see the whole image again. Touch gestures need a terminal that forwards mouse events.
+In both viewers, the zoomed view names the region in view, such as **Upper left** or **Center**. The header shows the top-left pixel coordinates when space permits. Scrollbars appear in the free margins beside and below the image. When an attachment fills the available height, look beside the region name for a shorter horizontal scrollbar. Each solid segment shows the position and extent of the visible area along that axis. Tap a track to move or drag its solid segment. Tap the zoom level or **0 fit** to see the whole image again. Touch gestures need a terminal that forwards mouse events.
 
 Space toggles on terminals that send only a plain space. The viewer requests key releases using the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/) and restores the normal keyboard mode on exit.
 
@@ -134,7 +134,7 @@ To inspect one result, choose **Expand 2 reads** or the matching action for the 
 
 To look up a key, press Ctrl+R and type `keys`, then Enter. You can also open `/hotkeys` directly. In fullscreen, type an action or chord to filter the guide. Try `/hotkeys quote` or `/hotkeys ctrl+r`. An arrow between shortcuts means to press them in sequence. You can search for `Alt+N then v` or `Option+N → v` with the default bindings. Tab and Shift+Tab move between sections with an empty search. The selected row shows alternate bindings or how to reach the right mode. Enter and Esc leave the guide without running an action. If you came from the palette, your search is still there. Esc again returns to the draft. Use `/hotkeys --text` for a reference in the transcript. Regular mode always uses the text version.
 
-When a list shows **Type to search** and a caret, type immediately. When it shows **/ search**, `j` and `k` move through the rows. Press `/` or click the field to start searching. The slash works in either kind of list. Follow the displayed key if you’ve remapped `/`. In the palette, `/model` and `model` both find the model command. To include a literal leading slash in a new search, type it twice or paste the text.
+Press `/` or tap the slash in an empty list filter to start searching. A caret means you can also type immediately. With **/ search** and no caret, `j` and `k` move through the rows. Press `i` to edit a retained filter. If you’ve reassigned `/`, follow the displayed search key or click the field. In the palette, `/model` and `model` both find the model command. To include a literal leading slash in a new search, type it twice or paste the text.
 
 Use ↑ and ↓ to move, and Page Up or Page Down to move by the visible list height. Home and End move to the first and last item when the filter is empty. Use Ctrl+Home and Ctrl+End while editing a filter. Enter chooses the highlighted item. The Esc hint tells you where you’ll return. **Esc show all** removes the filter, **Esc restore** restores the previous filter and **Esc palette** returns to the palette with your search intact.
 
@@ -142,7 +142,7 @@ Press `?` or Alt+K (`app.menu.help`) to see picker controls. When `?` opens help
 
 In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
-In a searchable picker, the footer names the highlighted action. When space permits, **Tab section** appears on a section divider and **Tab scope** or **Ctrl+S save** appears beside the title. On narrower screens, look in the footer for these shortcuts.
+In a searchable picker, the footer names the highlighted action. When space permits, **Tab section** appears on a section divider and **Tab scope** or **Ctrl+S save** appears beside the title. On narrower screens, look in the footer for these shortcuts. When the palette shows one section at a time, **Tab → Quick access** names the next destination. Press Tab or tap that label to go there.
 
 Click or tap **? more** or **? less** to toggle the guide. Tap a return shortcut such as **Esc back**, **Esc close** or **Esc restore** to follow it. **Tab section** and **Tab scope** work in their displayed positions. These targets follow your remapped keys. Shortcuts for changing, saving, discarding or deleting data are keyboard-only.
 
@@ -180,15 +180,15 @@ In the main chat, the rounded composer folds into two lines while you read. The 
 With the default keys in the main chat, you can also start from an ordinary text draft while the model is idle.
 
 - Press **Esc** at the end of the conversation to browse. Press `v` to select reply lines and Enter to quote them at the caret. Esc still dismisses suggestions, returns to the latest message when scrolled up, clears a shell command or interrupts a live turn first. Double Esc on an empty draft retains its configured action.
-- Press **Tab** to complete a word. If plain text has no match, Tab focuses the last visible tool group. Enter toggles the group. Commands, explicit file paths and `@` references retain their completion behavior.
+- In the editor, **Tab** completes a word, command or file reference. If there is no match, keep typing. To inspect a tool, press **Esc** to browse. When one visible tool group is highlighted, Enter expands or collapses it. Use `J` or `K` to focus a different group.
 
-These shortcuts leave the draft unsent. They stay out of attachment and subagent controls. Disabling or moving `app.navigation` off Alt+N disables both fallbacks. When the first follow-up has room above the composer, click **Esc browse** or the actions shortcut there. Inspecting a tool with Tab leaves those controls available when you return. Using **Esc browse** or submitting the draft retires the hint.
+Browsing leaves the draft unsent. Attachment and agent controls keep their own shortcuts. Disabling or moving `app.navigation` off Alt+N disables the Esc shortcut from a draft. When the first follow-up has room above the composer, click **Esc browse** or the actions shortcut there. Using **Esc browse** or submitting the draft retires the hint.
 
 The badge above the draft shows your mode and the main action. Press or tap **? more** to see the available actions. In Normal mode you can find text, jump to an item or focus a tool. In Select, use the guide to extend the selection. On a narrow screen the guide prioritizes the actions that fit. The keyboard shortcuts below work even when hidden.
 
-**Esc close help** dismisses the guide and keeps your place. **Esc browse** returns to Normal mode. **Esc draft** returns to the composer. When Esc would take you somewhere else, **i edit** at the right edge takes you straight to the composer. The `i` shortcut also works when only **Esc draft** is shown.
+The right edge shows where Esc goes. **Esc close help** dismisses the guide and keeps your place. **Esc browse** returns to Normal mode. **Esc draft** returns to the composer. When Esc would take you somewhere else, **i edit** beside it takes you straight to the composer. The `i` shortcut also works when only **Esc draft** is shown.
 
-Esc in a file opened through Jump returns to the preview, then to the jump labels, then to the draft or Normal mode. Use `q` to go straight to the labels. If you opened a source directly from the actions menu, Esc or `q` goes straight back to the draft or Normal mode.
+In a read-only file, Esc or `q` returns to the draft or Normal mode in one step. If you opened the file through Jump, use `s` to choose another label. **? more** shows **s labels** while the original targets are still available.
 
 Esc in Normal mode returns to the draft, even during streaming. To stop a running turn from the reader, press `i` then Esc. A separately bound interrupt key such as Ctrl+G still works in Normal mode.
 
@@ -217,9 +217,11 @@ If just one expandable result is visible when you enter Normal mode, look for **
 
 On terminals with pointer reporting, tap **? more**, **? less**, **Esc** or **i edit** in the reader controls. You can also tap the visible controls for selecting, copying, quoting, inspecting a file or expanding a tool. A quote remains in the draft of the current conversation. Opening an external link still takes an explicit keypress.
 
-**Jump to an item.** Press `s` and type the one or two letters shown, or tap the label. On a crowded line, you can tap the underlined reference. A tool toggles in place. An agent opens its conversation. A path or link shows its destination. Press `y` to copy the reference or Esc to return to the labels. Backspace or Esc resets a partial label. Labels stay tied to their original targets through streaming updates. From the labels in Normal mode, press Esc then `s` for a fresh set.
+**Jump to an item.** Press `s` and type the one or two letters shown, or tap the label. On a crowded line, you can tap the underlined reference. A tool toggles in place. An agent opens its conversation. A recognized project source opens at the referenced line in **READ**. Press `y` to copy its path. Backspace or Esc resets a partial label. Labels stay tied to their original targets through streaming updates. From the labels in Normal mode, press Esc then `s` for a fresh set.
 
-For a source preview, Enter opens a read-only snapshot at the referenced line. Long lines wrap by default. A `↳` in the gutter marks a continuation. Press `w` to toggle wrapping. Scroll by display row with `j`/`k` or the mouse wheel, use the page keys or jump with `gg`/`G`. Pan with `h`/`l`. Press `0` to return to the left edge and restore your wrap setting. The reader shares the [hover preview](#inspect-a-hover-preview) file restrictions and limits each line to 512 bytes. Links open in the browser only when you press Enter with **Enter open** visible. The destination must fit in the preview and pass the URL checks.
+**Read a source file.** The snapshot stays unchanged if the file is edited. Long lines wrap by default. A `↳` in the gutter marks a continuation. Press `w` to toggle wrapping. Scroll by display row with `j`/`k` or the mouse wheel, use the page keys or jump with `gg`/`G`. Pan with `h`/`l`. Press `0` to return to the left edge and restore your wrap setting. The reader shares the [hover preview](#inspect-a-hover-preview) file restrictions and limits each line to 512 bytes.
+
+**Inspect other destinations.** For web links and files the reader cannot display, Jump shows the destination first. Press `y` to copy the reference or Esc to return to the labels. Links open in the browser only when you press Enter with **Enter open** visible. The destination must fit in the preview and pass the URL checks.
 
 **Select and ask.** Press `v` on a focused tool or on the current page. In Markdown prose, `v` selects a whole line even when it wraps. Press `j` or `k` to extend by one line. Explicit line breaks and separate list items stay separate. Code, tables and tool output use screen rows. For a line taller than the screen, use the half-page or page keys to inspect it before extending further. Use `gg` or `G` to select to the beginning or end.
 

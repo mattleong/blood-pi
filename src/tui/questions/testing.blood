@@ -138,14 +138,16 @@ test "single choice focus is distinct from a saved answer and obeys the confirma
         let keys = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":"ctrl+y","tui.select.cancel":[]}"#)?)
         let first = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
         assert first.contains("› 1. Local") && !first.contains("( )") && !first.contains("✓")
-        assert first.contains("Ctrl+Y send answer") && !first.contains("Enter send answer") && !first.contains("Esc cancel")
+        assert first.contains("Ctrl+Y/1–2 send now") && !first.contains("Enter") && !first.contains("Esc cancel")
         assert f.handle(.Key("enter"), keys) is .Stay && f.completed() == 0
         // A pending note temporarily holds the chosen value for confirmation.
         let _ = f.handle(.Text("n"), keys)
         let _ = f.handle(.Text("check locally"), keys)
+        let note = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
+        assert note.contains("Enter save note") && !note.contains("send now")
         let _ = f.handle(.Key("escape"), keys)
         let pending = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
-        assert pending.contains("Ctrl+Y select") && !pending.contains("Ctrl+Y send answer")
+        assert pending.contains("Ctrl+Y select") && !pending.contains("send now")
         assert f.handle(.Key("ctrl+y"), keys) is .Stay && f.edit == .Note
         let _ = f.handle(.Key("enter"), keys)
         let _ = f.handle(.Text("j"), keys)
@@ -153,6 +155,38 @@ test "single choice focus is distinct from a saved answer and obeys the confirma
         assert changed.contains("  ✓ 1. Local") && changed.contains("›   2. Staging")
         let .Finish(result) = f.handle(.Key("ctrl+y"), keys) else { fail pi.problem("Missing confirmation") }
         assert result.answers[0].values == ["staging"] && result.answers[0].note == "check locally"
+    }
+}
+
+test "taps focus, digits send their own answer and typed digits stay in the editor" {
+    provide { pi.tui.SystemDictionary } {
+        let original = fixture_form()
+        let f = Form.new(Request { questions: [original.request.questions[0].clone()] })
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let dock = pi.tui.Size { columns: 38, rows: 19 }
+        let keys = pi.tui.Bindings.load()
+        let frame = f.frame(theme, dock, false, keys)
+        let y = frame.rows.find_index { row => pi.tui.plain(row).contains("2. Staging") } ?? fail pi.problem("missing option")
+        for _ in 0..2 {
+            assert f.handle(.Mouse(.{ button: .Left, x: 2, y }), keys) is .Stay
+            assert f.drafts[0].cursor == 1 && f.completed() == 0
+        }
+        assert f.handle(.RepeatText("1"), keys) is .Stay && f.completed() == 0
+        let .Finish(result) = f.handle(.Text("1"), keys) else { fail pi.problem("Missing answer") }
+        assert result.answers[0].values == ["local"]
+
+        let custom = Form.new(Request { questions: [original.request.questions[0].clone()] })
+        let remap = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.down":"2"}"#)?)
+        let first = pi.tui.plain(std.text.join(custom.frame(theme, dock, false, remap).rows, "\n"))
+        assert first.contains("Enter/1 send now") && !first.contains("1–2")
+        assert custom.handle(.Text("2"), remap) is .Stay && custom.drafts[0].cursor == 1
+        assert custom.handle(.Text("j"), keys) is .Stay
+        let write = pi.tui.plain(std.text.join(custom.frame(theme, dock, false, keys).rows, "\n"))
+        assert write.contains("Enter write") && write.contains("1–2 send now") && !write.contains("Enter/1–2")
+        assert custom.handle(.Key("enter"), keys) is .Stay && custom.edit == .Custom
+        assert custom.handle(.Text("2"), keys) is .Stay && custom.editor.value() == "2"
+        let editing = pi.tui.plain(std.text.join(custom.frame(theme, dock, false, keys).rows, "\n"))
+        assert editing.contains("Enter send answer") && !editing.contains("send now")
     }
 }
 
@@ -164,13 +198,18 @@ test "question hints omit disabled controls and distinguish multiple selections"
         let keys = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":[]}"#)?)
         let _ = f.handle(.Text("?"), keys)
         let first = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
-        assert first.contains("1–2 select") && !first.contains("/1–2") && !first.contains("Enter")
+        assert first.contains("1–2 select") && !first.contains("/1–2") && !first.contains("Enter") && !first.contains("send now")
         f.request.questions[0].mode = .Multiple
         let _ = f.handle(.Text(" "), keys)
         let _ = f.handle(.Text("j"), keys)
         let changed = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
         assert changed.contains("  [✓] 1. Local") && changed.contains("› [ ] 2. Staging")
-        assert changed.contains("Space/1–2 toggle") && !changed.contains("Enter")
+        assert changed.contains("Space/1–2 toggle") && !changed.contains("Enter") && !changed.contains("send now")
+        let one = Form.new(Request { questions: [f.request.questions[0].clone()] })
+        let normal = pi.tui.Bindings.load()
+        assert one.handle(.Text("1"), normal) is .Stay && one.drafts[0].selected == [0u64]
+        let multiple = pi.tui.plain(std.text.join(one.frame(theme, dock, false, normal).rows, "\n"))
+        assert multiple.contains("Space toggle") && !multiple.contains("send now")
     }
 }
 
@@ -192,14 +231,34 @@ test "a short questionnaire leaves space between its choices actions and shortcu
             assert frame.rows.len() <= 13
             assert text.contains("5xx responses.\n  2. Network errors only\n  3. Never retry\n\n  ✎")
             assert !text.contains("HTTP response.") && !text.contains("caller.")
-            assert text.contains("Write a custom answer   [n] Note\n\n Enter send answer  j/k · tap to focus")
+            assert text.contains("Write a custom answer   [n] Note\n\n Enter/1–3 send now  j/k, tap to focus")
             assert text.contains("b later   Esc cancel request   ? more")
         } else {
             assert text.contains("5xx responses.\n\n  2.") && text.contains("HTTP response.\n\n  3.")
-            assert text.contains("[n] Add a note\n\n Enter send answer   j/k move")
+            assert text.contains("[n] Add a note\n\n Enter/1–3 send now   j/k or tap to focus")
             assert text.contains("  2. Network errors only\n     Stop on any HTTP response.")
             assert text.contains("caller.\n\n  ✎")
             assert text.contains("b later   Esc cancel request   ? more")
+        }
+    }
+}
+
+test "single choice shortcuts keep their row budget when focus moves to Write" {
+    let original = fixture_form()
+    let f = Form.new(Request { questions: [original.request.questions[0].clone()] })
+    let keys = pi.tui.Bindings.load()
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    for cursor in [0u64, 2] {
+        f.drafts[0].cursor = cursor
+        for width in 32..106 {
+            let rows = help_rows(mut f, theme, width, keys, true)
+            let wide = if cursor == 0 { 65u64 } else { 59u64 }
+            let limit = if width >= wide { 1u64 } else if width >= 36 { 2u64 } else { 3u64 }
+            assert rows.len() <= limit
+            for row in rows { assert pi.tui.width(pi.tui.plain(row)) <= width }
+            let text = pi.tui.plain(rows[0])
+            assert text.contains("1–2 send")
+            if width == 38 || width == 104 { assert rows[0].contains(theme.paint("text", " send now")) }
         }
     }
 }
@@ -216,7 +275,7 @@ test "a compact preview leaves space for the held draft without squeezing a desk
     assert phone.rows.len() <= 11 && f.limit == 0
     assert compact.contains("Run on this machine\n     Preview only  Private checkout\n  2. Staging")
     assert compact.contains("[n] Note")
-    assert compact.contains("Enter send answer") && compact.contains("b later   Esc cancel request   ? more")
+    assert compact.contains("Enter/1–2 send now") && compact.contains("b later   Esc cancel request   ? more")
     let wide = f.frame(theme, .{ columns: 104, rows: 17 }, false, keys)
     let text = pi.tui.plain(std.text.join(wide.rows, "\n"))
     assert text.contains("Preview only · Local") && text.contains("[n] Add a note") && !text.contains("[n] Note")
@@ -249,7 +308,7 @@ test "phone guide taps reveal every description without committing, cancelling o
         let all = pi.tui.plain(std.text.join(guide.rows, "\n"))
         assert all.contains("Run on this machine") && all.contains("Deploy to staging")
         assert all.contains("Preview only  Private checkout") && all.contains("Esc back   ? less")
-        assert all.contains("Enter/1–2 send answer   j/k/↑↓ move\n n note  b later (/ask-user to resume)")
+        assert all.contains("Enter/1–2 send now   j/k/↑↓ move\n n note  b later (/ask-user to resume)")
         let less = guide.rows.find_index { line => pi.tui.plain(line).contains("? less") } ?? fail pi.problem("Missing less")
         let back = f.origin + less - f.cut
         assert f.handle(.Mouse(.{ button: .Left, x: 14, y: back }), keys) is .Stay && !f.help

@@ -155,7 +155,7 @@ priv fn Lanes.paint_button(mut lanes: Lanes, theme: pi.tui.Theme, mut line: str,
 }
 
 priv fn Lanes.bars(mut lanes: Lanes, theme: pi.tui.Theme, keys: pi.tui.Bindings, columns: u64,
-                   index: u64, total: u64) -> (str, str) {
+                   index: u64, total: u64, profile: str) -> (str, str) {
     let split = lanes.footer.is_some()
     let number = "${index + 1}/$total"
     let title = " Quick switch  $number"
@@ -170,7 +170,7 @@ priv fn Lanes.bars(mut lanes: Lanes, theme: pi.tui.Theme, keys: pi.tui.Bindings,
     let movement = if motion.is_empty() { "" } else { "$motion move" }
     let verbs = pi.tui.width(open) + pi.tui.width(agents) + pi.tui.width(close) + pi.tui.width(movement)
     let can_name = split || pi.tui.width(title) + verbs + 8 <= columns
-    let label = if can_name { title } else if verbs + pi.tui.width(number) + 6 <= columns { " $number" } else { "" }
+    let label = if can_name { title.clone() } else if verbs + pi.tui.width(number) + 6 <= columns { " $number" } else { "" }
     let reserved = if split { pi.tui.width(close) + 3 } else { verbs + 8 }
     let free = remaining(columns, pi.tui.width(label) + reserved)
     // The trace counts model and tool events in one-second buckets. Align
@@ -188,6 +188,17 @@ priv fn Lanes.bars(mut lanes: Lanes, theme: pi.tui.Theme, keys: pi.tui.Bindings,
     let room = remaining(right, first)
     if split {
         let x = remaining(edge, pi.tui.width(close) + 1)
+        // On phones give the highlighted role its own place beside the
+        // counter. Never trade the return key or an agent name for it.
+        if columns < 41 && label == title && !profile.is_empty() {
+            let role = pi.tui.line(profile)
+            let cells = pi.tui.width(label) + pi.tui.width(role)
+            if cells + pi.tui.width(close) + 2 <= edge {
+                x = std.num.max(x, cells + 2)
+                heading.push(std.text.repeat(" ", (x - cells) / 2))
+                heading.push(theme.paint("muted", role))
+            }
+        }
         if x > 0 { lanes.paint_button(theme, mut heading, lanes.first, x, close, .Back) }
     } else { controls = heading.clone() }
     // Preserve a complete back action even when a remap needs more room.
@@ -252,19 +263,18 @@ pub fn Item.phone_lane(item: Item, theme: pi.tui.Theme, columns: u64, profile: b
         state = shortened(if item.parent.is_empty() { "needs reply" } else { "needs parent" }, limit)
     }
     let status = if state.is_empty() { 0 } else { pi.tui.width(state) + 2 }
-    let hint = if !age.is_empty() { age } else if profile { pi.tui.line(item.profile) } else { "" }
+    let hint = if !age.is_empty() { age } else if profile && columns >= 41 { pi.tui.line(item.profile) } else { "" }
     let spare = remaining(cells, title + status)
     let middle = pi.tui.width(hint)
-    // On a phone the last margin may be the difference between two
-    // clearly separated columns and no room for the role at all.
-    let show = !hint.is_empty() && middle + 1 <= spare
+    // Keep a margin between role and activity. An elapsed time can
+    // still occupy a shorter gap without merging two text labels.
     let roomy = middle + 4 <= spare
-    let edge = show && middle + 1 == spare
-    let name = cells - status - if show { middle + if roomy { 4 } else if edge { 1 } else { 2 } } else { 0 }
+    let show = !hint.is_empty() && (roomy || !age.is_empty() && middle + 2 <= spare)
+    let name = cells - status - if show { middle + if roomy { 4 } else { 2 } } else { 0 }
     let row = theme.paint("text", pi.tui.pad(item.caption(name), name))
     if show { row.push(theme.paint("muted", if roomy { "   $hint " } else { "  $hint" })) }
     if status > 0 { row.push(theme.paint(if item.stalled { "warning" } else { item.state.role() }, "  $state")) }
-    if !edge { row.push(" ") }
+    row.push(" ")
     row
 }
 
@@ -352,7 +362,7 @@ pub fn Lanes.render(mut lanes: Lanes, w: Widget, theme: pi.tui.Theme, size: pi.t
     let limit = std.num.max(1, remaining(room, if split { 2 } else { 1 }))
     let offset = std.num.min(remaining(order.len(), limit), remaining(current, limit / 2))
     lanes.footer = if split { .Some(lanes.first + 1 + std.num.min(order.len(), limit)) } else { .None }
-    let (heading, actions) = lanes.bars(theme, keys, width, current, order.len())
+    let (heading, actions) = lanes.bars(theme, keys, width, current, order.len(), w.live[order[current]].profile)
     rows.push(move heading)
     for i in offset..std.num.min(order.len(), offset + limit) {
         let item = w.live[order[i]]
@@ -446,7 +456,8 @@ test "agent lanes fit desktop and phone, retain questions and failures and wake 
                 assert heading.contains("Quick switch  1/1") && heading.contains("Esc draft")
                 assert controls.contains("j/k move") && controls.contains("Enter chat") && controls.contains("1 Agents")
                 if columns == 38 {
-                    assert line.contains("Running codemode") && line.contains("explorer") && lanes.button(2, 29) == .Agents
+                    assert line.contains("Running codemode") && !line.contains("explorer") && heading.contains("explorer")
+                    assert lanes.button(2, 29) == .Agents
                     assert lanes.button(2, 15) == .Chat && lanes.button(0, 34) == .Back && lanes.button(0, 18) == .Idle
                 } else { assert controls.contains("events/s") }
             }
@@ -529,8 +540,16 @@ test "resting rows align each name and status with tasks, while the switcher kee
     let due = std.u64.MAX
     let compact = switching.render(widget, theme, narrow, 1000, pi.tui.Bindings.load(), mut due)
     assert pi.tui.plain(compact[0]) == pi.tui.plain(lines[3]) && due == 60100
+    assert pi.tui.plain(compact[1]).contains("Quick switch  1/2 explorer Esc draft")
+    assert !pi.tui.plain(compact[2]).contains("explorer")
     assert switching.agent_at(widget, 0).is_none() && switching.agent_at(widget, 2) == .Some("Token audit")
     assert switching.agent_at(widget, 3) == .Some("Race review")
+    assert switching.open(widget, false)
+    switching.step(widget, .Next)
+    let next = switching.render(widget, theme, narrow, 1000, pi.tui.Bindings.load(), mut due)
+    assert pi.tui.plain(next[1]).contains("Quick switch  2/2 reviewer Esc Normal")
+    assert switching.button(1, 26) == .Idle && switching.button(1, 28) == .Back && switching.button(1, 37) == .Back
+    assert switching.selected(widget) == .Some("Race review")
     for columns in 27..109 {
         let rows = rendered.render(widget, theme, .{ columns, rows: 24 }, 1300, "", "lab/demo")
         for line in rows { assert pi.tui.width(pi.tui.plain(line)) <= columns }
@@ -546,9 +565,9 @@ test "resting rows align each name and status with tasks, while the switcher kee
     }
     for worker in [scout.clone(), reviewer.clone()] {
         let focused = pi.tui.plain(worker.lane(theme, 38, 1000, true))
-        assert focused.contains("${worker.title}  ${worker.profile}  Responding") && pi.tui.width(focused) == 38
+        assert focused.contains("${worker.title}           Responding") && pi.tui.width(focused) == 38
         let smaller = pi.tui.plain(worker.lane(theme, 40, 1000, true))
-        assert smaller.contains(worker.title) && smaller.contains("Responding") && smaller.contains(worker.profile)
+        assert smaller.contains(worker.title) && smaller.contains("Responding") && !smaller.contains(worker.profile)
         let wide = pi.tui.plain(worker.lane(theme, 41, 1000, true))
         assert wide.contains("${worker.title}   ${worker.profile}   Responding") && pi.tui.width(wide) == 41
     }
