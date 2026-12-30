@@ -41,7 +41,7 @@ priv fn completed_reply(chat: Chat, item: u64) -> bool {
 
 /// Only the transcript as it stood before opening the palette. No path
 /// probes, file reads, or guesses based on the user's search query.
-pub fn source_choices(viewport: Viewport, chat: Chat, paths: pi.Paths) -> Vec<Choice> {
+priv fn linked_sources(viewport: Viewport, chat: Chat, paths: pi.Paths) -> Vec<Choice> {
     let choices: Vec<Choice> = []
     for y in 0..viewport.height {
         if !viewport.in_chat(y) { continue }
@@ -58,6 +58,25 @@ pub fn source_choices(viewport: Viewport, chat: Chat, paths: pi.Paths) -> Vec<Ch
         }
     }
     choices
+}
+
+pub fn source_choices(viewport: Viewport, chat: Chat, paths: pi.Paths) -> Vec<Choice> {
+    let choices = linked_sources(viewport, chat, paths)
+    if !viewport.show_reads || chat.needs_layout() { return choices }
+    let first = first_read_header(chat, viewport.top - std.num.min(viewport.top, viewport.header.len()))
+    for i in first..chat.read_headers.len() {
+        let h = chat.read_headers[i]
+        if viewport.header.len() + h.row >= viewport.top + viewport.height { break }
+        choices.push(.{ key: read_key(h), title: "View ${h.name}", section: "Action", group: "In this chat",
+            detail: "Captured result", role: "uiValue", tags: "file source read snapshot", verb: "view" })
+    }
+    choices
+}
+
+priv fn direct_source(mut browse: Browse, value: str, move file: PreviewSource) {
+    browse.begin_jump()
+    browse.labels.direct = true
+    browse.labels.detail = .Some(Peek { value: value.clone(), file: .Some(move file), web: false })
 }
 
 // The palette can hide or reflow the row. Recheck the original assistant
@@ -82,17 +101,54 @@ pub fn accept_source(move menu: Menu, key: str, mut browse: Browse, chat: Chat, 
     if menu.selected >= menu.visible.len() { return .Some(move menu) }
     let i = menu.visible[menu.selected]
     if menu.choices[i].key != key || menu.choices[i].verb != "view" { return .Some(move menu) }
-    if pinned_source(chat, paths, key) is .Some(value) && preview_source(paths, value) is .Some(file) {
-        browse.begin_jump()
-        browse.labels.direct = true
-        browse.labels.detail = .Some(Peek { value, file: .Some(move file), web: false })
-        .None
-    } else {
-        menu.choices[i].title = "File unavailable · reopen actions"
-        menu.choices[i].role = "warning"
-        menu.choices[i].detail = ""
-        menu.choices[i].verb = ""
-        .Some(move menu)
+    if key.starts_with("source read ") {
+        if !chat.needs_layout() {
+            for h in chat.read_headers {
+                if read_key(h) == key && menu.choices[i].title == "View ${h.name}" {
+                    open_captured_read(h, chat, mut browse)
+                    return .None
+                }
+            }
+        }
+    } else if pinned_source(chat, paths, key) is .Some(value) && preview_source(paths, value) is .Some(file) {
+        direct_source(mut browse, value, move file)
+        return .None
+    }
+    menu.choices[i].title = "File unavailable · reopen actions"
+    menu.choices[i].role = "warning"
+    menu.choices[i].detail = ""
+    menu.choices[i].verb = ""
+    .Some(move menu)
+}
+
+test "captured read choices reject stale output in the same slot" {
+    if !pi.plugins.Plan.base().supports(.ToolPreviews) { return }
+    provide { std.sys.MemFs } {
+        let paths = pi.Paths { cwd: "/work", home: "/me", agent: "/agent" }
+        let theme = Theme.load("cosmic", .TrueColor, false)?
+        let chat = Chat.new()
+        chat.policy = .Some(pi.previews.Policy {})
+        add_preview(mut chat, "read", r#"{"path":"a.ts"}"#, "first")?
+        chat.toggle_all()
+        chat.layout(theme, 38)
+        let v = Viewport.new()
+        let _ = v.render(mut chat, [], theme, .{ columns: 38, rows: 12 }, "never", true)
+        let menu = Menu.new(source_choices(v, chat, paths))
+        assert menu.choices.len() == 1 && menu.choices[0].title == "View a.ts"
+        let key = menu.choices[0].key.clone()
+        chat.preview("New output")
+        chat.layout(theme, 38)
+        assert source_choices(v, chat, paths)[0].key == key
+        chat.preview("")
+        chat.message(.ToolResult(pi.ai.ToolResult {
+            tool_call_id: "call-0", tool_name: "read", content: [pi.ai.Block.text("replacement")],
+            is_error: false, timestamp: 2,
+        }))
+        chat.layout(theme, 38)
+        let browse = Browse {}
+        let stale = accept_source(move menu, key, mut browse, chat, paths) ?? fail pi.problem("retargeted a stale snapshot")
+        assert stale.choices[0].role == "warning" && !browse.labels.active
+        assert accept_source(move stale, key, mut browse, chat, paths).is_some()
     }
 }
 

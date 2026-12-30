@@ -127,7 +127,7 @@ class Selector(Harness):
         with self.terminal("--resume", *self.scope, columns=104, rows=28) as tty:
             tty.wait("› Token00")
             tty.send("Tken\x1b[D\x1b[D\x1b[D\x1bn")
-            tty.wait("NORMAL")
+            tty.wait("BROWSE")
             tty.send("\x13")
             tty.wait("recent")
             tty.send("\x10")

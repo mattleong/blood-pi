@@ -163,7 +163,9 @@ class DialogReference(unittest.TestCase):
                         shown.clear()
                     if wait_at and len(harness.roots) == wait_at:
                         tty.drain(.15)
-                        tty.send(b"2")
+                        # Cosmic sends immediately. In bpi a number only
+                        # focuses that row, so the same answer needs Enter.
+                        tty.send(b"2" if extensions else b"2\r")
                         wait_at = None
                 self.assertIsNone(wait_at)
                 tty.drain(.18)
@@ -239,7 +241,13 @@ class DialogReference(unittest.TestCase):
                     (b"?", "? More") if extensions else (b"\x1b", "? more"),
                     (b"n", "Note for Branch"),
                     (b"my note", "7 / 2,000"), (b"\r", "Edit note"),
-                    (b"1", "0 selected"), (b"2", "1 selected"), (b"1", "2 selected"),
+                    # Preserve the original Cosmic keystrokes. In bpi use
+                    # Enter to commit the branch and Space to toggle each
+                    # focused scope. Compare every resulting frame and the
+                    # complete submitted answers as before.
+                    (b"1" if extensions else b"1\r", "0 selected"),
+                    (b"2" if extensions else b"2 ", "1 selected"),
+                    (b"1" if extensions else b"1 ", "2 selected"),
                     (b"\t", "0 / 4,000"), (b"bq23 ship this", "14 / 4,000"), (b"\r", "Submit answers")
                 ]:
                     tty.send(keys)
@@ -317,6 +325,10 @@ class DialogReference(unittest.TestCase):
                         self.assertEqual(len(row[start:]), 2 if width == 57 else 1)
                     elif reference[-1].endswith("? Less"):
                         actions[0], actions[1] = actions[1], actions[0]
+                        # This branch has exactly two choices. Cosmic uses
+                        # the digit as selection, bpi uses it for focus.
+                        self.assertEqual(actions[0], "Enter/1–2 select")
+                        actions[:1] = ["Enter select", "1–2 focus"]
                     elif "Note for Branch" in reference:
                         actions[0] = actions[0].replace("Enter save", "Enter save note")
                     wanted = " ".join(actions).replace("Enter submit", "Enter send answers")

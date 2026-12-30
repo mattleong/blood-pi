@@ -1,0 +1,86 @@
+namespace pi.tui
+
+/// An expanded, complete read owns a header separate from any group
+/// heading above it. Never infer a target from text in the output.
+priv struct ReadHeader {
+    item: u64,
+    row: u64,
+    left: u64,
+    generation: u64,
+    name: str,
+}
+
+priv fn read_header(chat: Chat, index: u64, title: str, margin: u64) -> Option<ReadHeader> {
+    // The inspection group key already excludes failed, truncated,
+    // non-text and warning-bearing results. A slice is not a whole file.
+    let item = chat.items[index]
+    let card = item.card ?? return .None
+    let native = card.native ?? return .None
+    let e = native.view()
+    if e.renderer != .Read || e.name != "read" || e.args.get_view("limit").is_some() ||
+        e.args.get_view("path").is_some() && e.args.get_view("file_path").is_some() ||
+        e.args.get_view("offset").is_some() && pi.previews.numeric_arg(e.args, "offset") != .Some(1) ||
+        item.body.len() > 262144 || item.body.contains("\x00") ||
+        plain(item.body).trim().is_empty() { return .None }
+    let name = e.file
+    if !path_candidate(name) || name.starts_with("/") || name.starts_with("~") || name.contains(":") ||
+        name.contains("\\") || !preview_name(name) || source_language(name) is "" | "env" ||
+        line(name) != name || pi.plugins.redact(name) != name { return .None }
+    let heading = plain(title)
+    let used = margin + width(heading)
+    if chat.columns < 24 || used + 8 > chat.columns || !heading.contains(name) { return .None }
+    let left = std.num.max(used + 2, std.num.min(32, chat.columns - 6))
+    .Some(ReadHeader { item: index, row: chat.rows.len(), left, generation: chat.revision, name: name.clone() })
+}
+
+priv fn first_read_header(chat: Chat, row: u64) -> u64 {
+    std.slice.partition_point(chat.read_headers.view_of()) { h => h.row < row }
+}
+
+/// Add the action to the visible frame only. Selection, quoting, export,
+/// search and scrolling all continue to use the original transcript.
+priv fn mark_reads(v: Viewport, chat: Chat, theme: Theme, mut rows: Vec<str>) {
+    let first = first_read_header(chat, v.top - std.num.min(v.top, v.header.len()))
+    let label = "\x1b[4m${theme.paint("muted", "View")}\x1b[24m"
+    if chat.policy is .Some(p) && p.settings.tool_call_background == "on" && p.settings.tool_call_collapsed_style != "compact" {
+        label = theme.background("toolSuccessBg", label)
+    }
+    for i in first..chat.read_headers.len() {
+        let h = chat.read_headers[i]
+        let y = v.header.len() + h.row - v.top
+        if y >= rows.len() { break }
+        stamp(mut rows[y], v.columns, h.left, label)
+    }
+}
+
+priv fn read_at(v: Viewport, chat: Chat, x: u64, y: u64) -> Option<u64> {
+    if !v.show_reads || !v.in_chat(y) || v.visual() || chat.needs_layout() { return .None }
+    let row = v.top + y - v.header.len()
+    let index = first_read_header(chat, row)
+    if index >= chat.read_headers.len() { return .None }
+    let h = chat.read_headers[index]
+    if h.row == row && x >= h.left && x < h.left + 4 { .Some(index) } else { .None }
+}
+
+// Pin the header, not the whole transcript. New output below it can
+// stream without allowing a replacement at the same index to take over.
+priv fn read_key(h: ReadHeader) -> str { "source read ${h.generation} ${h.item}" }
+
+/// Only the recorded tool result can be opened. The path is a label,
+/// never an instruction to touch the filesystem, even during replay.
+priv fn open_captured_read(h: ReadHeader, chat: Chat, mut browse: Browse) {
+    let lines = preview_text(pi.plugins.redact(chat.items[h.item].body)).split("\n")
+    let file = PreviewSource { name: "Captured · ${h.name}", lang: source_language(h.name), lines, start: 0, top: .{ line: 0 } }
+    direct_source(mut browse, h.name, move file)
+}
+
+pub fn Viewport.press_read(mut v: Viewport, mut browse: Browse, chat: Chat, x: u64, y: u64) -> bool {
+    let index = read_at(v, chat, x, y) ?? return false
+    v.clear_selection()
+    open_captured_read(chat.read_headers[index], chat, mut browse)
+    true
+}
+
+pub fn Viewport.click_read(mut v: Viewport, mut browse: Browse, chat: Chat, event: Mouse) -> bool {
+    clicked_row(v, event).is_some() && v.press_read(mut browse, chat, event.x, event.y)
+}

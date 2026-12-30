@@ -276,13 +276,16 @@ priv fn Item.live_row(item: Item, theme: pi.tui.Theme, width: u64, name: u64, pa
 }
 
 priv fn widget_rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64, avatars: bool,
-                    mut painted: WidgetRows, header: str = "", parent_model: str = "", group_title: str = "") -> Vec<str> {
+                    mut painted: WidgetRows, group_title: str = "", names: str = "") -> Vec<str> {
     let rows: Vec<str> = []
     let width = size.columns
     if width == 0 || size.rows == 0 { return rows }
     let plan = w.plan(size)
-    if !group_title.is_empty() { rows.push(group_title.clone()) }
-    else if !header.is_empty() {
+    if !group_title.is_empty() {
+        rows.push(group_title.clone())
+        if !names.is_empty() { rows.push(names.clone()) }
+    } else if !painted.options.header.is_empty() {
+        let header = painted.options.header
         let room = remaining(width, pi.tui.width(header) + 1)
         let label = if room >= 16 { "     Live work" } else if room >= 12 { "  Live work" } else { "  Work" }
         let title = theme.paint("muted", pi.tui.pad(label, room))
@@ -316,7 +319,7 @@ priv fn widget_rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64,
                 }
                 if avatars && item.uses_columns(member.trail, width) {
                     if item.kind == .Agent { painted.pictures.push(pi.tui.avatar_placement(item.profile, 2, rows.len())) }
-                    rows.push(item.live_row(theme, width, name, parent_model))
+                    rows.push(item.live_row(theme, width, name, painted.options.parent_model))
                     continue
                 }
                 if item.kind == .Question && item.state == .User && !item.in_pane {
@@ -370,7 +373,18 @@ test "redraw depends only on visible progress and the clock resolution the user 
 priv struct LiveTarget {
     row: u64,
     x: Option<u64> = .None,
+    span: u64 = 2,
     address: Assignment,
+}
+
+@derive(Copy, Eq)
+pub enum WorkGrouping { None, Portraits, Names }
+
+@derive(Eq)
+pub struct WidgetOptions {
+    pub header: str = "",
+    pub parent_model: str = "",
+    pub grouping: WorkGrouping = .None,
 }
 
 /// The panel owns one rendering for the current snapshot and theme.
@@ -378,14 +392,12 @@ priv struct LiveTarget {
 /// alone does not advance a spinner or change an elapsed-time label.
 pub struct WidgetRows {
     priv size: Option<pi.tui.Size> = .None,
-    priv header: str = "",
-    priv parent_model: str = "",
+    priv options: WidgetOptions = WidgetOptions {},
     priv at: u64 = 0,
     priv lines: Vec<str> = [],
     priv pictures: Vec<pi.tui.Placement> = [],
     priv question: Option<(str, u64)> = .None,
     priv agents: Vec<LiveTarget> = [],
-    priv compact: bool = false,
     pub grouped: bool = false,
     pub more_tasks: Option<u64> = .None,
     pub due: u64 = std.u64.MAX,
@@ -402,13 +414,13 @@ pub fn WidgetRows.question_row(painted: WidgetRows, id: str) -> Option<u64> {
 }
 
 /// A whole agent row has a single recipient. A grouped row only has
-/// recipients under its visible portraits, never under the count.
+/// recipients under its portraits and names, never under the count.
 pub fn WidgetRows.agent_at(painted: WidgetRows, widget: Widget, row: u64, x: Option<u64> = .None) -> Option<str> {
     for target in painted.agents {
         if target.row != row { continue }
         if target.x is .Some(left) {
             let cell = x ?? continue
-            if cell < left || cell >= left + 2 { continue }
+            if cell < left || cell >= left + target.span { continue }
         }
         let a = target.address
         if widget.live.any({ item => item.kind == .Agent && item.id == a.id &&
@@ -417,10 +429,31 @@ pub fn WidgetRows.agent_at(painted: WidgetRows, widget: Widget, row: u64, x: Opt
     .None
 }
 
+/// A pair can share one status and still have two unmistakable targets.
+/// Never squeeze or shorten two names to create apparent room for both.
+priv fn WidgetRows.pair(mut painted: WidgetRows, w: Widget, group: Vec<u64>, theme: pi.tui.Theme, width: u64) -> str {
+    if painted.options.grouping != .Names || group.len() != 2 { return "" }
+    let titles = [pi.tui.line(w.live[i].title) for i in group]
+    if titles[0].is_empty() || titles[1].is_empty() || titles[0] == titles[1] { return "" }
+    let space = remaining(width, pi.tui.width(titles[0]) + pi.tui.width(titles[1]) + 9)
+    if space < 3 { return "" }
+    let line = "  "
+    for i in 0..2 {
+        let item = w.live[group[i]]
+        if i == 1 { line.push(std.text.repeat(" ", space)) }
+        let x = pi.tui.width(pi.tui.plain(line))
+        let span = pi.tui.width(titles[i]) + 3
+        painted.agents.push(.{ row: 1, x: .Some(x), span, address: item.lane_assignment() })
+        painted.pictures.push(pi.tui.avatar_placement(item.profile, x, 1))
+        line.push("${pi.tui.avatar(theme, item.profile)} ${theme.paint("text", titles[i])}")
+    }
+    move line
+}
+
 /// Group only identical routine phases. A question, tool, custom update,
 /// delivery problem or child keeps its full row and original ownership.
 priv fn WidgetRows.phone_work(mut painted: WidgetRows, w: Widget, theme: pi.tui.Theme, size: pi.tui.Size,
-                              now: u64, header: str, parent_model: str) -> bool {
+                              now: u64) -> bool {
     let parents: Set<str> = Set.new()
     for item in w.live {
         if !item.parent.is_empty() { let _ = parents.insert(item.parent.clone()) }
@@ -439,15 +472,17 @@ priv fn WidgetRows.phone_work(mut painted: WidgetRows, w: Widget, theme: pi.tui.
     let group = if responding { move streams } else { move thinking }
     let hidden: Set<u64> = Set.new()
     let summary = ""
+    let names = ""
     let label = if responding { "${group.len()} responding" } else { "${group.len()} thinking" }
-    let room = remaining(size.columns, pi.tui.width(header) + 1)
+    let room = remaining(size.columns, pi.tui.width(painted.options.header) + 1)
     let slots = remaining(room, pi.tui.width(label) + 4) / 3
     if group.len() >= 2 && slots >= 2 {
         painted.grouped = true
-        summary.push("  ")
+        names = painted.pair(w, group, theme, size.columns)
+        summary.push(if names.is_empty() { "  " } else { "    " })
         for i in 0..group.len() {
             let _ = hidden.insert(group[i])
-            if i >= slots { continue }
+            if !names.is_empty() || i >= slots { continue }
             let item = w.live[group[i]]
             let x = 2 + i * 3
             painted.agents.push(.{ row: 0, x: .Some(x), address: item.lane_assignment() })
@@ -456,7 +491,7 @@ priv fn WidgetRows.phone_work(mut painted: WidgetRows, w: Widget, theme: pi.tui.
         }
         let space = remaining(room, pi.tui.width(pi.tui.plain(summary)))
         summary.push(theme.paint("muted", pi.tui.pad(" $label", space)))
-        summary.push(theme.shortcuts(header, size.columns - room))
+        summary.push(theme.shortcuts(painted.options.header, size.columns - room))
     }
     // Only collapse task rows if this actually buys transcript space.
     if tasks.len() > 2 {
@@ -466,7 +501,7 @@ priv fn WidgetRows.phone_work(mut painted: WidgetRows, w: Widget, theme: pi.tui.
     let visible = Widget.collect([w.live[i].clone() for i in 0..w.live.len() if !hidden.contains(i)], Set.new(), now)
     visible.failures = w.failures.clone()
     painted.due = visible.redraw_at(size, now, true)
-    let lines = widget_rows(visible, theme, size, now, true, mut painted, header, parent_model, summary)
+    let lines = widget_rows(visible, theme, size, now, true, mut painted, summary, names)
     if tasks.len() > 2 {
         painted.more_tasks = .Some(lines.len())
         let count = pi.tui.pad("     ${tasks.len() - 1} more tasks", size.columns - 10)
@@ -477,23 +512,19 @@ priv fn WidgetRows.phone_work(mut painted: WidgetRows, w: Widget, theme: pi.tui.
 }
 
 pub fn WidgetRows.render(mut painted: WidgetRows, widget: Widget, theme: pi.tui.Theme,
-                         size: pi.tui.Size, now: u64, header: str = "", parent_model: str = "",
-                         compact: bool = false) -> Vec<str> {
-    if painted.size != .Some(size) || painted.header != header || painted.parent_model != parent_model ||
-            painted.compact != compact || now < painted.at || now >= painted.due {
+                         size: pi.tui.Size, now: u64, options: WidgetOptions = WidgetOptions {}) -> Vec<str> {
+    if painted.size != .Some(size) || painted.options != options || now < painted.at || now >= painted.due {
         painted.size = .Some(size)
-        painted.header = header.clone()
-        painted.parent_model = parent_model.clone()
+        painted.options = options.clone()
         painted.at = now
-        painted.compact = compact
         painted.grouped = false
         painted.more_tasks = .None
         painted.agents.clear()
         painted.pictures.clear()
         painted.question = .None
-        if !compact || size.columns < 34 || !painted.phone_work(widget, theme, size, now, header, parent_model) {
+        if options.grouping == .None || size.columns < 34 || !painted.phone_work(widget, theme, size, now) {
             painted.due = widget.redraw_at(size, now, true)
-            let lines = widget_rows(widget, theme, size, now, true, mut painted, header, parent_model)
+            let lines = widget_rows(widget, theme, size, now, true, mut painted)
             painted.lines = move lines
         }
     }
@@ -589,7 +620,7 @@ test "a crowded dock offers only its single resumable local question" {
         if scenario == "group" { items.push(Item { id: "other", ..request.clone() }) }
         let w = Widget.collect(move items, Set.new(), 1000)
         let painted = WidgetRows.new()
-        let rows = painted.render(w, theme, size, 1000, "Alt+J Agents")
+        let rows = painted.render(w, theme, size, 1000, .{ header: "Alt+J Agents" })
         assert pi.tui.plain(rows[1]).contains("Needs your input")
         assert painted.agent_at(w, 1).is_none() && painted.agent_at(w, 2) == .Some("worker-0")
         if scenario == "local" { assert painted.question_row("request") == .Some(1) }

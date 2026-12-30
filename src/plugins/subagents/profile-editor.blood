@@ -53,19 +53,60 @@ priv fn profile_option(a: Agent, move menu: tui.Menu, scope: str, warn: bool) ->
 
 /// Both steps edit the same route. Keep its draft state and save
 /// destination together when switching to manual model entry.
-priv struct ModelPrompt { title: str, scope: str, target: str, warn: bool }
+priv struct ModelPrompt { title: str, scope: str, target: str, warn: bool, profile: agents.Profile }
 
-priv fn select_candidate_model(a: Agent, initial: str, prompt: ModelPrompt)
+/// Compare the effort each model would use for this role.
+/// Keep the selector's full provider ID and search aliases intact.
+priv fn profile_model(model: ai.Model, profile: agents.Profile, current: agents.Candidate, parent: bool) -> tui.Choice {
+    let item = if parent { tui.Choice { key: "parent", title: "Parent model" } }
+        else { tui.model_choice(model, .Selector) }
+    let key = model.key()
+    let requested = current.effort ?? model.clamp(profile.level())
+    let reset = !model.supports(requested)
+    let tier = !current.speed.allowed(key)
+    let effort = if reset { model.clamp(profile.level()) } else { requested }
+    item.detail = "Effort ${effort.name()}"
+    if !model.supports(effort) || (reset || tier) && item.key == current.model {
+        item.detail = "Unavailable"
+        item.help = "Check this role's effort and tier."
+    } else if reset || tier {
+        let field = if reset && tier { "effort and tier" } else if reset { "effort" } else { "tier" }
+        item.help = "Resets $field. Review before saving."
+    } else if parent { item.help = "Follows parent · now $key" }
+    else { item.help = "Fixed · ${item.compact_detail}" }
+    item.compact_detail = "${item.detail} · ${item.help}"
+    item
+}
+
+test "role model comparisons preview launch effort and flag a reset without changing the draft" {
+    let model = ai.Model { provider: "lab", id: "demo", api: "", base_url: "", reasoning: true }
+    let plain = ai.Model { provider: "lab", id: "alpha", api: "", base_url: "", input: ["text", "image"] }
+    let role = agents.Candidate.builtin(.Explorer)
+    let parent = profile_model(model, .Explorer, role, true)
+    assert parent.key == "parent" && parent.detail == "Effort low" && parent.help.contains("lab/demo")
+    let fixed = profile_model(plain, .Explorer, role, false)
+    assert fixed.key == "lab/alpha" && fixed.detail == "Effort off" && fixed.help.contains("images")
+    role.effort = .Some(.High)
+    role.speed = .Priority
+    let alternative = profile_model(plain, .Explorer, role, false)
+    assert alternative.detail == "Effort off" && alternative.help.contains("Resets effort and tier")
+    assert role.model == "parent" && role.effort == .Some(.High) && role.speed == .Priority
+    let current = profile_model(model, .Explorer, role, true)
+    assert current.detail == "Unavailable" && !current.help.contains("Resets")
+}
+
+priv fn select_candidate_model(a: Agent, current: agents.Candidate, prompt: ModelPrompt)
     -> Option<(str, bool)> needs { Display } fails { Problem } {
-    let parent = if agents.capabilities(a, "parent") is .Some(model) { "Follow the parent at launch. Now ${model.key}." }
-        else { "No parent model is available right now." }
-    let choices: Vec<tui.Choice> = [tui.Choice { key: "parent", title: "Parent model", help: parent }]
+    let parent = if a.selected is .Some(i) && a.registry.available.contains(a.registry.models[i].provider) {
+        profile_model(a.registry.models[i], prompt.profile, current, true)
+    } else { tui.Choice { key: "parent", title: "Parent model", help: "No parent model is available right now." } }
+    let choices: Vec<tui.Choice> = [move parent]
     for model in a.registry.models {
         if model.kind != .Chat || !a.registry.available.contains(model.provider) { continue }
-        choices.push(tui.model_choice(model, .Selector))
+        choices.push(profile_model(model, prompt.profile, current, false))
     }
     choices.push(tui.Choice { key: "custom", title: "Other provider/model…", verb: "type ID", help: "Enter the provider and model ID as provider/model." })
-    let menu = tui.Menu.options(move choices, prompt.title, initial)
+    let menu = tui.Menu.options(move choices, prompt.title, current.model)
     menu.model_picker = true
     let (selected, save) = profile_option(a, move menu, prompt.scope, prompt.warn)? ?? return .None
     if selected != "custom" { return .Some((selected, save)) }
@@ -313,15 +354,15 @@ priv fn route_form(a: Agent, profile: agents.Profile, route: agents.Resolved, ta
             "undo" => return .Some(.Undo),
             "add" | "model" => {
                 let adding = key == "add"
-                let initial = if adding { "parent" } else { draft[index].model.clone() }
+                let current = if adding { agents.Candidate.builtin(profile) } else { draft[index].clone() }
                 let kind = if adding && !draft.is_empty() { "Add fallback · ${profile.name()}" } else { "${profile.name()} model" }
-                let prompt = ModelPrompt { title: move kind, scope: move scope, target: label.clone(), warn }
-                let (selector, save) = select_candidate_model(a, initial, prompt) catch {
+                let prompt = ModelPrompt { title: move kind, scope: move scope, target: label.clone(), warn, profile }
+                let (selector, save) = select_candidate_model(a, current, prompt) catch {
                     err => { message = err.message; continue },
                 } ?? continue
-                if adding { index = draft.len(); draft.push(agents.Candidate.builtin(profile)) }
+                if adding { index = draft.len(); draft.push(move current) }
                 selected = "model"
-                if selector != initial {
+                if selector != draft[index].model {
                     let caps = agents.capabilities(a, selector)
                     message = draft[index].change_model(move selector, caps)
                     if caps.is_none() && message.is_empty() { message = "Unavailable now. Review the model before saving." }

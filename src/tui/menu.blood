@@ -90,7 +90,7 @@ priv struct QueryField {
     clear_width: u64,
 }
 
-priv struct FilterOrigin { query: Editor, selected: u64 }
+priv struct FilterOrigin { query: Editor, selected: u64 = 0, key: str = "" }
 
 pub struct Menu {
     pub reply: Option<str> = .None,
@@ -202,7 +202,7 @@ pub fn Menu.options(move choices: Vec<Choice>, title: str, current: str = "") ->
 
 pub fn Menu.filter(mut menu: Menu, pattern: str) {
     menu.click = 0
-    if !menu.vi && pattern.is_empty() { menu.search_active = false }
+    if !menu.vi && menu.origin.is_none() && pattern.is_empty() { menu.search_active = false }
     menu.targets.clear()
     let previous = menu.selected
     menu.selected = 0
@@ -222,7 +222,13 @@ pub fn Menu.restore(mut menu: Menu, query: str, key: str) {
 
 /// A catalog refresh or sort change may replace every row. Preserve the
 /// search editor (including its caret and undo history) and navigation mode.
-pub struct MenuFocus { priv query: Editor, priv normal: bool, priv more: bool, priv search_active: bool }
+pub struct MenuFocus {
+    priv query: Editor,
+    priv normal: bool,
+    priv more: bool,
+    priv search_active: bool,
+    priv origin: Option<FilterOrigin>,
+}
 
 /// On a blank screen, share the spare rows above and below the picker.
 /// Keep the heading and query still as the results narrow. Only pad the
@@ -257,13 +263,14 @@ test "an empty workspace centers the picker once and keeps the search field stea
 
 pub fn Menu.take_focus(mut menu: Menu) -> MenuFocus {
     MenuFocus { query: std.mem.replace(mut menu.query, Editor.new()), normal: menu.normal, more: menu.more,
-        search_active: menu.search_active }
+        search_active: menu.search_active, origin: std.mem.take(mut menu.origin) }
 }
 
 pub fn Menu.resume(mut menu: Menu, move focus: MenuFocus) {
     if menu.query.text == focus.query.text {
         menu.query = move focus.query
         menu.search_active = focus.search_active
+        menu.origin = move focus.origin
     }
     menu.normal = focus.normal
     menu.more = focus.more
@@ -281,6 +288,12 @@ pub fn Menu.step(mut menu: Menu, delta: i64) {
     if menu.wrap && delta == -1 { menu.selected = (menu.selected + n - 1) % n }
     else if menu.wrap && delta == 1 { menu.selected = (menu.selected + 1) % n }
     else { menu.selected = std.num.clamp(menu.selected.to_i64() + delta, 0, n.to_i64() - 1).to_u64() }
+}
+
+/// Slash from the list is reversible. A slash typed into a live, empty
+/// field remains ordinary type-ahead, with one Escape to close.
+pub fn Menu.temporary_filter(menu: Menu) -> bool {
+    menu.vi && menu.search_active || menu.origin.is_some()
 }
 
 /// A temporary search starts from the current list, which may itself be
@@ -306,13 +319,19 @@ priv fn Menu.query_changed(mut menu: Menu) -> Decision {
     .Pending
 }
 
-priv fn Menu.leave_search(mut menu: Menu) {
+priv fn Menu.leave_search(mut menu: Menu) -> Decision {
     menu.search_active = false
-    let previous = std.mem.take(mut menu.origin) ?? FilterOrigin { query: Editor.new(), selected: 0 }
+    menu.normal = !menu.vi
+    let previous = std.mem.take(mut menu.origin) ?? FilterOrigin { query: Editor.new() }
     menu.query = move previous.query
     let pattern = menu.query.text.clone()
+    if menu.tree { return .Run { op: .Search, key: move previous.key, query: move pattern } }
     menu.filter(pattern)
-    menu.selected = std.num.min(previous.selected, std.num.max(1, menu.visible.len()) - 1)
+    // A model catalog or session scan may have reordered the rows.
+    let fallback = std.num.min(previous.selected, std.num.max(1, menu.visible.len()) - 1)
+    menu.selected = if previous.key.is_empty() { fallback }
+        else { menu.visible.find_index { i => menu.choices[i].key == previous.key } ?? fallback }
+    .Pending
 }
 
 /// A search accelerator must not take over the user's selection, section
@@ -348,16 +367,24 @@ pub fn Menu.question_help(menu: Menu, keys: Bindings) -> bool {
 priv fn Menu.edit_query(mut menu: Menu, fresh: bool = false) {
     // An empty result has no previous selection to restore. Leave a way
     // back to the complete list after a failed command-line filter.
-    if menu.vi && !menu.search_active && !menu.visible.is_empty() {
-        menu.origin = .Some(FilterOrigin { query: menu.query.clone(), selected: menu.selected })
+    if menu.vi && !menu.search_active || fresh && menu.normal {
+        let key = if menu.selected < menu.visible.len() { menu.choices[menu.visible[menu.selected]].key.clone() } else { "" }
+        let query = if menu.visible.is_empty() { Editor.new() } else { menu.query.clone() }
+        menu.origin = .Some(FilterOrigin { query, key, selected: menu.selected })
     }
-    if fresh && menu.settings && !menu.query.text.is_empty() { menu.query.reset(""); menu.filter("") }
+    if fresh && !menu.query.text.is_empty() { menu.query.reset(""); menu.filter("") }
     menu.prefix = false
     menu.normal = false
     menu.more = false
     // Repositioning the cursor in an active field keeps a leading
     // slash pending, including while entering a Resume path.
     menu.search_active = menu.search_active || menu.vi || fresh && menu.query.text.is_empty()
+}
+
+priv fn Menu.start_search(mut menu: Menu) -> Decision {
+    let refresh = menu.tree && !menu.query.text.is_empty()
+    menu.edit_query(true)
+    if refresh { menu.query_changed() } else { .Pending }
 }
 
 /// Focus the matches without changing the current filter, selection or caret.
@@ -407,10 +434,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
         if menu.browsing() { menu.edit_query() } else { menu.browse_matches() }
         return .Pending
     }
-    if menu.vi && menu.search_active && action == "cancel" {
-        menu.leave_search()
-        return .Pending
-    }
+    if menu.temporary_filter() && action == "cancel" { return menu.leave_search() }
     if menu.browsing() {
         if !menu.adjustable.is_empty() && name is "h" | "l" | "left" | "right" {
             let item = menu.current() ?? return .Pending
@@ -431,10 +455,8 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
             "g" | "gg" => { menu.selected = 0; return .Pending },
             "G" => { menu.selected = std.num.max(1, menu.visible.len()) - 1; return .Pending },
             "q" | "h" => return .Cancel,
-            "/" | "i" if menu.search_available(keys, name) => {
-                menu.edit_query(name == "/")
-                return .Pending
-            },
+            "/" if menu.search_available(keys, name) => return menu.start_search(),
+            "i" if menu.search_available(keys, name) => { menu.edit_query(); return .Pending },
             _ => {},
         }
     }
@@ -471,8 +493,7 @@ pub fn Menu.handle(mut menu: Menu, input: Input, keys: Bindings, columns: u64) -
     // A leading slash focuses an empty field once. A second slash is
     // literal, as are slashes inserted into an existing query.
     if name == "/" && !menu.browsing() && !menu.search_active && menu.query.text.is_empty() && menu.slash_search(keys) {
-        menu.edit_query(true)
-        return .Pending
+        return menu.start_search()
     }
     if name == "eof" || action == "cancel" { return .Cancel }
     if !menu.searchable && action == "confirm" && input.repeated() { return .Pending }
@@ -707,7 +728,7 @@ priv fn Menu.navigate(mut menu: Menu, tap: MenuTap) -> Decision {
             menu.query.delete_to_line_start()
             return menu.query_changed()
         },
-        .Restore if menu.vi && menu.search_active => menu.leave_search(),
+        .Restore if menu.temporary_filter() => return menu.leave_search(),
         .Back if !menu.more => return .Cancel,
         .Section | .Scope => {
             for (binding, op) in menu.shortcuts {
@@ -748,8 +769,8 @@ pub fn Menu.point(mut menu: Menu, y: u64, now: u64, x: u64 = 0) -> Decision {
         let column = x - left - std.num.min(x - left, prompt)
         // The slash is a shortcut only while browsing. Clicking inside
         // an active field must preserve the meaning of the next slash.
-        let slash = menu.browsing() && x == left && menu.search_key == "/" && menu.query.text.is_empty()
-        menu.edit_query(slash)
+        if menu.browsing() && x == left && menu.search_key == "/" { return menu.start_search() }
+        menu.edit_query()
         // The field scrolls horizontally. Convert its column back to
         // an editor line so its paste markers remain indivisible.
         let text = menu.query.text
@@ -864,11 +885,45 @@ test "picker normal mode leaves filters intact and hover never confirms" {
         let _ = menu.handle(.Text("g"), keys, 50)
         let _ = menu.handle(.Text("g"), keys, 50)
         assert menu.selected == 0
-        let _ = menu.handle(.Text("/"), keys, 50)
+        let _ = menu.handle(.Text("i"), keys, 50)
         let _ = menu.handle(.Text("k"), keys, 50)
         assert menu.query.text == "jk"
         menu.searchable = false
         assert menu.handle(.Text("l"), keys, 50) is .Pending
+    }
+}
+
+test "slash from browsing restores a filter, its caret and its result after a reordered refresh" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let menu = Menu.new([Choice.item("a", "Alpha"), Choice.item("b", "Blue"), Choice.item("c", "Black")])
+        menu.restore("bl", "c")
+        menu.query.at = 1
+        assert menu.handle(.Key("alt+n"), keys, 38) is .Pending && menu.browsing()
+        assert menu.handle(.Text("/"), keys, 38) is .Pending && menu.temporary_filter()
+        assert menu.query.text.is_empty() && menu.filter_return() == "restore"
+        assert menu.handle(.Paste("alpha"), keys, 38) is .Pending && menu.visible == [0]
+        let focus = menu.take_focus()
+        menu = Menu.new([Choice.item("c", "Black"), Choice.item("a", "Alpha"), Choice.item("b", "Blue")])
+        menu.restore("alpha", "a")
+        menu.resume(move focus)
+        assert menu.handle(.Key("escape"), keys, 38) is .Pending && menu.browsing()
+        assert menu.query.text == "bl" && menu.query.at == 1
+        assert menu.current() is .Some(choice) && choice.key == "c"
+        assert menu.handle(.Key("escape"), keys, 38) is .Cancel
+    }
+}
+
+test "slash from a filtered tree requests both the full tree and the restored branch" {
+    provide { SystemDictionary } {
+        let keys = Bindings.load()
+        let menu = Menu.new([Choice.item("a", "Alpha")])
+        menu.tree = true
+        menu.query.reset("alpha")
+        menu.normal = true
+        assert menu.handle(.Text("/"), keys, 38) is .Run { op: .Search, query: "", .. }
+        assert menu.handle(.Key("escape"), keys, 38) is .Run { op: .Search, key: "a", query: "alpha" }
+        assert menu.browsing() && !menu.temporary_filter()
     }
 }
 

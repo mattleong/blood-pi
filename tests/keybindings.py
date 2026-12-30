@@ -167,7 +167,11 @@ class Keybindings(Harness):
             tty.wait("gg/G first/last")
             tty.send("?/theme")
             tty.wait("/ theme")
-            tty.send("\x1b")
+            tty.wait("Esc show all")
+            tty.send("\x1b[27u")
+            tty.wait_frame("BROWSE")
+            self.assertNotIn("/ theme", tty.painted_rows())
+            tty.send("\x1b[27u")
             tty.wait_editor()
 
     def test_guide_shortcuts_and_tui_theme(self):

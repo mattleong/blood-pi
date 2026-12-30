@@ -4,7 +4,7 @@ import unittest
 import clipboard
 import terminal
 from cli import Harness
-from interaction import click
+from interaction import click, hover, label_cell
 from preview_cosmic_reference import fixture
 from subagents import Tree, content, launch, start
 
@@ -62,7 +62,7 @@ class JumpTests(Harness):
                 tty.wait("retry_code")
                 tty.wait("Esc browse")
                 tty.send("\x1b[27u")
-                tty.wait("NORMAL")
+                tty.wait("BROWSE")
                 tty.send("\x12retry.ts\r")
                 tty.wait("retry_code")
                 tty.send("iy")
@@ -119,7 +119,7 @@ class JumpTests(Harness):
             self.assertFalse(self.opened.exists())
             tty.send("\r")
             tty.until(self.opened.exists, "explicit browser request")
-            tty.wait("NORMAL")
+            tty.wait("BROWSE")
             self.assertEqual(self.opened.read_text(), url)
             tty.send("say")
             tty.wait("Copied")
@@ -178,11 +178,11 @@ class JumpTests(Harness):
                 tty.send("\x1b[27u")
                 tty.wait("Esc browse")
                 tty.send("\x1b[27u\x1b[27;1:2u")
-                tty.wait("NORMAL")
+                tty.wait("BROWSE")
                 tty.send("sa")
                 tty.wait("READ")
                 tty.send("q\x1b[113;1:2u")
-                tty.wait("NORMAL")
+                tty.wait("BROWSE")
                 tty.send("i me")
                 tty.wait("keep me!")
                 tty.send("\x12jump file\r")
@@ -226,6 +226,42 @@ class JumpTests(Harness):
         self.assertFalse(self.opened.exists())
         self.assertFalse(self.copied.exists())
 
+    def test_expanded_reads_open_the_recorded_result_by_touch_and_palette(self):
+        log = fixture(self, [("read", {"path": "a.ts"}, "const version = 1;"),
+                             ("read", {"path": "b.ts"}, "const retry = 2;\npassword=hide_in_reader")])
+        # Replay may refer to an older checkout. Neither path may be read.
+        outside = self.home / "replacement.ts"
+        outside.write_text("replacement_outside_workspace")
+        (self.cwd / "a.ts").symlink_to(outside)
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
+                    columns=columns, rows=24, ready="End of items") as tty:
+                tty.send("draft!\x1b[D\x0f")
+                tty.wait("2 reads")
+                x, _ = label_cell(tty, "View")
+                _, y = label_cell(tty, "read b.ts")
+                tty.send(hover(x, y))
+                tty.wait("Captured result")
+                tty.wait("View b.ts")
+                tty.send(click(x, y))
+                tty.wait("Captured · b.ts")
+                tty.wait("[REDACTED]")
+                tty.wait("Esc draft")
+                tty.send("\x1b[27ux")
+                tty.wait("draftx!")
+                tty.send("\x1bn\x12file a.ts")
+                tty.wait("View a.ts")
+                tty.send("\r")
+                tty.wait("Captured · a.ts")
+                tty.wait("Esc browse")
+                tty.send("iy")
+                tty.wait("draftxy!")
+                tty.send("\x15\x0b")
+                self.assertNotIn(b"replacement_outside_workspace", tty.log)
+        self.assertFalse(self.requests)
+        self.assertFalse(self.opened.exists())
+        self.assertFalse(self.copied.exists())
+
     def test_tool_group_jump_toggles_without_consuming_draft(self):
         self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
         log = fixture(self, [("read", {"path": f"file-{i}.txt"}, f"hidden body {i}") for i in range(3)])
@@ -264,7 +300,7 @@ class JumpTests(Harness):
             tty.wait("answer_1 = 1")
             self.assertNotIn(b"replaced_after_read", tty.log)
             tty.send("q")
-            tty.wait("NORMAL")
+            tty.wait("BROWSE")
             tty.send("i check\r")
             tty.wait("Done ✓")
         self.assertFalse(self.opened.exists())
@@ -306,7 +342,7 @@ class JumpTests(Harness):
             tty.resize(38, 24)
             tty.wait("↳ { break; }")
             tty.send("\x1b")
-            tty.wait("NORMAL")
+            tty.wait("BROWSE")
             tty.send("i still\r")
             tty.wait("Done ✓")
         self.assertNotIn(b"never_visible", tty.log)
@@ -363,14 +399,14 @@ class JumpTests(Harness):
             tty.send("\x1bns")
             tty.wait("Type label")
             tty.send("\x1b")
-            tty.wait("NORMAL")
+            tty.wait("BROWSE")
             tty.send("s")
             tty.wait("Type label")
             self.release.set()
             tty.wait("Read beta.py")
             tty.wait("No visible targets")
             tty.send("ayq")
-            tty.wait("NORMAL")
+            tty.wait("BROWSE")
             tty.send("i")
         self.assertFalse(self.copied.exists())
 

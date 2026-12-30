@@ -111,7 +111,9 @@ class AgentSettings(Tree):
             tty.send("/Model\r")
             tty.wait("Parent model")
             # Even the direct Save shortcut must pause for a tier change.
-            tty.send("/lab/demo\x13")
+            tty.send("/lab/demo")
+            tty.wait("Resets tier. Review before saving.")
+            tty.send("\x13")
             tty.wait("Ultrafast mode turned off")
             tty.wait("lab/demo")
             tty.wait("Esc discard")
@@ -410,6 +412,30 @@ class AgentSettings(Tree):
             tty.wait_editor()
         self.assertFalse((self.agent / "pi-subagents.json").exists())
 
+    def test_model_picker_compares_effective_effort_before_role_save(self):
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal(
+                    "--no-session", "--approve", columns=columns, rows=24) as tty:
+                tty.send("/subagents profiles explorer\r")
+                tty.wait("Role default · low")
+                tty.send("\r")
+                tty.wait("✓ Parent model")
+                tty.wait("Follows parent · now lab/demo")
+                tty.wait("Effort low")
+                tty.wait("Enter set draft · Ctrl+S save role")
+                self.assertEqual(row_of(tty, "demo-alpha via lab"), row_of(tty, "Effort off"))
+                tty.send("jj")
+                tty.wait("Fixed · 128k context · images")
+                tty.send("\r")
+                tty.wait("Session · Unsaved")
+                tty.wait("lab/demo-alpha")
+                tty.wait("Role default · off")
+                tty.send("\x13")
+                tty.wait("Saved explorer · Session only")
+                tty.wait_editor(24)
+        self.assertFalse((self.agent / "pi-subagents.json").exists())
+        self.assertFalse((self.cwd / ".blood-pi/pi-subagents.json").exists())
+
     def test_profile_draft_marks_a_fixed_model_and_clears_when_inheritance_returns(self):
         for columns in (38, 104):
             with self.subTest(columns=columns), self.terminal(
@@ -550,8 +576,7 @@ class AgentSettings(Tree):
                 tty.send("\r")
                 tty.wait("Parent model")
                 tty.wait("! Shell commands may change files.")
-                tty.wait("Follow the parent at launch.")
-                tty.wait("lab/demo.")
+                tty.wait("Follows parent · now lab/demo")
                 tty.send("/lab/demo-alpha\r")
                 tty.wait("Fallback 1")
                 tty.wait("! Shell commands may change files.")
@@ -593,7 +618,9 @@ class AgentSettings(Tree):
             tty.send("\r")
             tty.wait("Auto-compact disabled · Global")
             self.assertFalse(json.loads((self.agent / "settings.json").read_text())["compaction"]["enabled"])
-            tty.send("j\r")
+            tty.send("j")
+            tty.wait("Edit a draft. Save the role")
+            tty.send("\r")
             tty.wait("Subagent profiles")
             tty.send("\r")
             tty.wait("explorer · Session draft")
@@ -649,6 +676,25 @@ class AgentSettings(Tree):
             tty.send("q")
             tty.wait_editor(24)
         self.assertEqual(local.read_bytes(), before)
+
+    def test_custom_limit_keeps_save_scope_and_reload_timing_until_confirmation(self):
+        original = {"version": 6, "nesting": {"maxDepth": 4}}
+        global_file = self.configure("subagents", original)
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("/settings max depth\r")
+            tty.wait("Session · Levels")
+            tty.send("\r")
+            tty.wait("Using configured settings.")
+            tty.send("\t")
+            tty.wait("✓ Custom…")
+            tty.wait("Apply with /reload.")
+            tty.send("\r")
+            tty.wait("Save global · Max depth")
+            tty.send("\x1b")
+            tty.wait("Settings · All")
+            tty.send("q")
+            tty.wait_editor(24)
+        self.assertEqual(json.loads(global_file.read_text()), original)
 
     def test_inherit_shows_saved_scope_and_only_removes_its_override(self):
         global_file = self.configure("subagents", {"version": 6, "nesting": {"maxDepth": 4}})

@@ -42,7 +42,7 @@ test "recovery control clicks follow reflow, scroll and header offsets" {
     }
 }
 
-test "recovery guide stays under actions, outside hit targets and visible when focused" {
+test "recovery guide has separate targets for confirmation, navigation, help and return" {
     let theme = Theme.load("cosmic", .TrueColor, false)?
     let keys = Bindings.load()
     for columns in [38u64, 104] {
@@ -59,10 +59,22 @@ test "recovery guide stays under actions, outside hit targets and visible when f
         let controls = chat.recovery.issues[0].controls.clone()
         let y = controls[2].row + 1 - v.top
         assert plain(rows[y]).contains("Details")
-        assert plain(rows[y + 1]).contains("Esc edit") && plain(rows[y + 1]).contains("? more")
-        if columns == 38 { assert plain(rows[y - 2]).contains("› Retry now     Enter") }
-        else { assert plain(rows[y + 1]).contains("Enter retry") }
+        let tail = if columns == 38 { 2u64 } else { 1u64 }
+        assert plain(rows[y + 1]).starts_with(" ERROR    Enter retry now")
+        assert plain(rows[y + tail]).contains("Esc draft   ? more")
+        assert plain(rows[y + tail]).contains("j/k move")
+        if columns == 38 { assert !plain(rows[y - 2]).contains("Enter") }
         assert !chat.point_issue(v, controls[2].left, y + 1)
+        assert chat.recovery.press(v, 9, y + 1, .None) == .Some(.Stay)
+        assert chat.recovery.press(v, 10, y + 1, .None) == .Some(.Confirm)
+        assert chat.recovery.press(v, 24, y + 1, .None) == .Some(.Confirm)
+        assert chat.recovery.press(v, 25, y + 1, .None) == .Some(.Stay)
+        assert chat.recovery.press(v, columns - 19, y + tail, .None) == .Some(.Back)
+        assert chat.recovery.press(v, columns - 8, y + tail, .None) == .Some(.Stay)
+        assert chat.recovery.press(v, columns - 2, y + tail, .None) == .Some(.Help)
+        let motion = if columns == 38 { 1u64 } else { 36u64 }
+        assert chat.recovery.press(v, motion, y + tail, .None) == .Some(.Next)
+        assert chat.recovery.press(v, motion + 2, y + tail, .None) == .Some(.Previous)
         assert chat.recovery.return_hint(v, theme, size, keys).is_empty()
         chat.recovery.toggle_help()
         v.follow = false
@@ -70,15 +82,24 @@ test "recovery guide stays under actions, outside hit targets and visible when f
         chat.guide_issue(theme, size, keys)
         chat.layout(theme, columns)
         let help = v.render(mut chat, ["header"], theme, size, "always")
-        assert plain(help[y + 1]).contains("Esc back") && plain(help[y + 1]).contains("? less")
-        assert plain(help[y + 2]).contains("y copy error")
+        let last = controls[2].row + 1 - v.top
+        assert plain(help[last + 1]).starts_with(" ERROR    Enter switch model")
+        assert plain(help[last + tail]).contains("Esc close help   ? less")
+        assert plain(help[last + tail + 1]).contains("y copy error")
+        let copy = if columns == 38 { 1u64 } else { 10u64 }
+        assert chat.recovery.press(v, copy, last + tail + 1, .None) == .Some(.Copy)
+        assert chat.recovery.press(v, copy + 15, last + tail + 1, .None) == .Some(.Up)
+        assert chat.recovery.press(v, copy + 22, last + tail + 1, .None) == .Some(.Down)
         if columns == 38 {
-            assert plain(help[y - 1]).contains("› Switch model  Enter")
+            assert plain(help[last - 1]).contains("› Switch model")
             assert controls[0].right == chat.recovery.issues[0].controls[1].right
-        } else { assert plain(help[y + 1]).contains("Enter switch") }
+        }
         assert chat.recovery.button == 1 && chat.recovery.more
         v.scroll(true, 6)
-        assert plain(chat.recovery.return_hint(v, theme, size, keys)).contains("Enter return")
+        assert plain(chat.recovery.return_hint(v, theme, size, keys, 4)).contains("Enter return")
+        assert chat.recovery.press(v, 10, v.height, .Some(4)) == .Some(.Reveal)
+        assert chat.recovery.press(v, columns - 1, v.height, .Some(4)) == .Some(.Back)
+        assert chat.recovery.press(v, 10, v.height, .Some(3)).is_none()
         assert chat.recovery.recenter(v)
         let back = v.render(mut chat, ["header"], theme, size, "always")
         assert back.any({ row => plain(row).contains("› Switch model") })
@@ -101,10 +122,25 @@ test "recovery help never offers a remapped confirmation key as a harmless short
         chat.guide_issue(theme, .{ columns, rows: 24 }, keys)
         chat.layout(theme, columns)
         let text = plain(std.text.join(chat.rows, "\n"))
-        assert text.contains("Ctrl+Y") && text.contains("Ctrl+G back") && text.contains("? less")
+        assert text.contains("Ctrl+Y") && text.contains("Ctrl+G close help") && text.contains("? less")
         assert text.contains("h/l move") && text.contains("d details")
         assert !text.contains("j/k move") && !text.contains("y copy") && !text.contains("Ctrl+U/D scroll")
     }
+}
+
+test "recovery does not advertise a retry key as a safe exit or an unavailable confirm" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let chat = Chat.new()
+    chat.recovery.live = true
+    chat.issue(Issue { key: "check", title: "Request failed", actions: [.Retry, .Details] })
+    assert chat.focus_latest_issue()
+    let keys = Bindings.load(std.json.Value.parse(r#"{"app.recovery.focus":"enter","tui.select.confirm":["enter","escape"]}"#)?)
+    let hints = chat.recovery_hints(theme, .{ columns: 38, rows: 24 }, keys)
+    let text = plain(std.text.join(hints, "\n"))
+    assert text.contains("Esc retry now") && text.contains("Ctrl+C draft") && !text.contains("Enter")
+    let disabled = Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":[]}"#)?)
+    chat.guide_issue(theme, .{ columns: 38, rows: 24 }, disabled)
+    assert !chat.recovery.hits.any({ hit => hit.action == .Confirm })
 }
 
 test "recovery fits narrow splits and covers the entire remapped confirmation key" {
@@ -123,12 +159,15 @@ test "recovery fits narrow splits and covers the entire remapped confirmation ke
         for row in rows { assert width(plain(row)) <= columns }
         if columns < 20 { continue }
         let output = plain(std.text.join(rows, "\n"))
-        std.test.assert_msg(output.contains("Ctrl+Y") && output.contains("Esc edit"), "Missing action at $columns: $output")
+        std.test.assert_msg(output.contains("Ctrl+Y") && output.contains("Esc draft"), "Missing action at $columns: $output")
         if columns == 38 {
-            let hit = chat.recovery.issues[0].controls[0]
-            assert !chat.point_issue(v, hit.right, hit.row)
-            assert chat.point_issue(v, hit.right - 2, hit.row)
-            assert chat.recovery.button == 0
+            let y = chat.recovery.issues[0].controls[2].row + 1
+            assert chat.recovery.press(v, 9, y, .None) == .Some(.Stay)
+            for x in 10..26 { assert chat.recovery.press(v, x, y, .None) == .Some(.Confirm) }
+            assert chat.recovery.press(v, 26, y, .None) == .Some(.Stay)
+            chat.move_button(false)
+            assert chat.recovery.press(v, 10, y, .None) == .Some(.Stay)
+            chat.move_button(true)
         }
     }
 }

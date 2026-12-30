@@ -103,7 +103,7 @@ class AgentBubbles(Tree):
             tty.send("\x1bo")
             tty.wait("Preview")
             tty.wait("Retry tests  Running retry cases")
-            tty.send("2")
+            tty.send("2\r")
             tty.until(lambda: "dev (Dev)" in content(self.roots[-1]), "blocking answer delivered")
             tty.wait("Done ✓")
 
@@ -124,7 +124,7 @@ class AgentBubbles(Tree):
             tty.wait("still writing")
             tty.send(click(7, row_of(tty, "Answer", history=True)))
             tty.wait("Preview")
-            tty.send("2")
+            tty.send("2\r")
             # Closing the form also repaints prior "Done" messages. Wait
             # for the actual tool result before inspecting the next turn.
             tty.until(lambda: "dev (Dev)" in content(self.roots[-1]), "blocking answer delivered")
@@ -161,12 +161,12 @@ class AgentBubbles(Tree):
             report = row_of(tty, "1 report ›")
             resume = row_of(tty, "+O Resume")
             self.assertEqual(report, row_of(tty, "Esc interrupt"))
-            self.assertEqual(resume, row_of(tty, "? Refresh"))
-            self.assertEqual(resume, row_of(tty, "Waiting"))
+            self.assertEqual(resume, row_of(tty, "? Refresh · Scout"))
+            self.assertEqual(report, row_of(tty, "Waiting"))
             self.assertEqual(resume, report + 1)
-            # The interrupt hint and trailing status are inert. The subject
-            # inside the highlighted reminder reopens this exact request.
-            tty.send(click(30, report) + click(35, resume) + click(2, resume))
+            # Both the waiting status and interrupt shortcut are inert.
+            # The name inside the decision opens the form, not the report.
+            tty.send(click(17, report) + click(30, report) + click(15, resume))
             tty.wait("? Refresh · Scout asks")
             tty.wait("Preview only  Main branch")
             tty.wait("Draft held")
@@ -177,7 +177,7 @@ class AgentBubbles(Tree):
             # the whole draft. Wait for its newly sized row instead.
             tty.wait("│    Keep this!".ljust(38) + "│")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
-            for label in ("? Refresh", "1 report ›", "+O Resume",
+            for label in ("? Refresh · Scout", "1 report ›", "+O Resume",
                           "Esc interrupt", "Waiting", "First line", "Second line"):
                 self.assertIn(label, screen)
             for label in ("ask user Refresh", "Waiting for input", "? 1 ·", "Scout asks", "/ask-user", "✓ Scout", "1 to review", "+O Resume question"):
@@ -202,7 +202,7 @@ class AgentBubbles(Tree):
             self.assertIn("1 report to review ›".encode(), screen)
             self.assertIn(b"+O Resume", screen)
             self.assertNotIn(b"+O Resume question", screen)
-            self.assertIn(b"? Refresh  ", screen)
+            self.assertIn("? Refresh · Scout  ".encode(), screen)
             self.assertEqual(row_of(tty, "Waiting for you"), row_of(tty, "Esc interrupt"))
             self.assertEqual(row_of(tty, "1 report to review ›"), row_of(tty, "Esc interrupt"))
             self.assertNotEqual(row_of(tty, "Waiting for you"), row_of(tty, "? Refresh"))
@@ -218,7 +218,7 @@ class AgentBubbles(Tree):
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
             self.assertNotIn(b"to resume", screen)
             self.assertNotIn(b"+O Resume", screen)
-            tty.send("2")
+            tty.send("2\r")
             tty.until(lambda: "dev (Dev)" in content(self.roots[-1]), "resumed answer delivered")
             self.assertNotIn("Keep this!", content(self.roots[-1]))
             tty.wait("Keep this!")
@@ -247,6 +247,7 @@ class AgentBubbles(Tree):
             self.assertNotIn(b"Needs your input", screen)
             tty.send("\x1a")
             tty.wait("Ctrl+Q Resume")
+            self.assertEqual(row_of(tty, "Ctrl+Q Resume"), row_of(tty, "? Branch · Scout"))
             tty.send("\x11")
             tty.wait("Preview")
             tty.wait("waiting for reply")
@@ -258,7 +259,7 @@ class AgentBubbles(Tree):
             tty.wait("Branch")
             tty.send("u")
             tty.wait("Scout asks")
-            tty.send("1")
+            tty.send("1\r")
             tty.until(lambda: "main (Main)" in content(self.roots[-1]), "async answer delivered")
             tty.wait("Done ✓")
 
@@ -284,6 +285,7 @@ class AgentBubbles(Tree):
             tty.wait("Ctrl+R → Resume")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
             self.assertEqual(screen.count("Ctrl+R → Resume".encode()), 1)
+            self.assertEqual(row_of(tty, "Ctrl+R → Resume"), row_of(tty, "? Branch · Scout"))
             self.assertNotIn(b"/ask-user", screen)
             self.assertNotIn(b"+O Resume", screen)
             tty.send("\x12")
@@ -314,7 +316,7 @@ class AgentBubbles(Tree):
             tty.wait("Preview")
             tty.wait("Draft held")
             self.assertNotIn(b"to resume", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
-            tty.send("1")
+            tty.send("1\r")
             tty.until(lambda: "main (Main)" in content(self.roots[-1]), "answer delivered")
             tty.wait("main draft")
             tty.send("\x15")
@@ -341,6 +343,7 @@ class AgentBubbles(Tree):
             tty.wait("2 to review")
             tty.resize(38, 24)
             tty.wait("+O Resume")
+            self.assertEqual(row_of(tty, "+O Resume"), row_of(tty, "? Branch · Scout"))
             self.assertNotIn("Pilot · Finding".encode(), terminal.CONTROL.sub(b"", tty.log))
             self.assertNotIn("Ctrl+R → Resume".encode(), terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertNotIn("Ctrl+R → /ask-user".encode(), terminal.CONTROL.sub(b"", tty.log[tty.start:]))
@@ -355,7 +358,7 @@ class AgentBubbles(Tree):
             tty.wait("Scout asks")
             tty.wait("Preview")
             self.assertNotIn("Pilot · Finding".encode(), terminal.CONTROL.sub(b"", tty.log))
-            tty.send("2")
+            tty.send("2\r")
             tty.until(lambda: "dev (Dev)" in content(self.roots[-1]), "correct question answered")
             tty.wait("Pilot · Finding")
             tty.wait("Release is ready.")
@@ -395,7 +398,7 @@ class AgentBubbles(Tree):
             tty.wait("ask user Branch")
             tty.send("i/ask-user\r")
             tty.wait("Preview")
-            tty.send("1")
+            tty.send("1\r")
             tty.until(lambda: "main (Main)" in content(self.roots[-1]), "answer delivered after deferral")
             tty.wait("Done ✓")
 
@@ -427,7 +430,7 @@ class AgentBubbles(Tree):
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
             for label in ("ask user Branch", "questionnaire await", "+O Resume", "/ask-user"):
                 self.assertNotIn(label, screen)
-            tty.send("2")
+            tty.send("2\r")
             tty.until(lambda: "delivery status waiter" in content(self.roots[-1]), "async tool resumed")
             tty.wait("Done ✓")
 
@@ -438,7 +441,7 @@ class AgentBubbles(Tree):
             tty.send("inspect\r")
             tty.wait("Preview")
             tty.wait("Which branch?")
-            tty.send("2")
+            tty.send("2\r")
             tty.wait("Done ✓")
             screen = terminal.CONTROL.sub(b"", tty.log).decode(errors="replace")
             self.assertNotIn("Scout · Finding", screen)

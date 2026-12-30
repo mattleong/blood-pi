@@ -84,7 +84,7 @@ class BrowseActions(Harness):
                 tap(tty, "Shift+Enter", history=True)
                 tty.wait("1/2")
                 tap(tty, "Esc browse", history=True)
-                tty.wait("NORMAL")
+                tty.wait("BROWSE")
                 tty.send("/never-matches")
                 tty.wait("No matches")
                 tap(tty, "Draft  drft", history=True)
@@ -100,7 +100,7 @@ class BrowseActions(Harness):
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("\x1b[200~first\nlast!\x1b[201~\x1b[D")
                 tty.wait("last!")
-                for mode, marker, char in [("", "NORMAL", "1"), ("v", "SELECT", "2"), ("s", "JUMP", "3")]:
+                for mode, marker, char in [("", "BROWSE", "1"), ("v", "SELECT", "2"), ("s", "JUMP", "3")]:
                     tty.send("\x1bn" + mode)
                     tty.wait(marker)
                     tap(tty, "Draft  first…", history=True)
@@ -132,7 +132,7 @@ class BrowseActions(Harness):
                 actions = interaction.label_cell(tty, "Ctrl+R actions")
                 tty.send("\ta")
                 tty.wait("draft")
-                self.assertNotIn(b"NORMAL", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+                self.assertNotIn(b"BROWSE", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\x7f")
                 tty.wait("drft")
                 self.assertEqual(interaction.label_cell(tty, "Esc browse", history=True), browse)
@@ -144,7 +144,7 @@ class BrowseActions(Harness):
                 # The narrow renderer need not repaint an unchanged guide.
                 # Use the original screen coordinates, even during feedback.
                 tty.send(interaction.click(*browse))
-                tty.wait("NORMAL")
+                tty.wait("BROWSE")
                 tty.send("ia")
                 tty.wait("draft")
                 self.assertNotIn(b"Esc browse", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
@@ -185,7 +185,7 @@ class BrowseActions(Harness):
             with self.subTest(columns=columns), self.terminal("--session", str(log), "--approve",
                     columns=columns, rows=24, ready="End of items") as tty:
                 tty.send("held\x1b[27u")
-                tty.wait("NORMAL")
+                tty.wait("BROWSE")
                 self.assertNotIn(b"Enter expand", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\r")
                 tap(tty, "? more", history=True, offset=-1)
@@ -226,7 +226,7 @@ class BrowseActions(Harness):
                 tap(tty, badge.group(), history=True, offset=0)
                 tty.wait("READ")
                 tap(tty, "Esc browse", offset=8)
-                tty.wait("NORMAL")
+                tty.wait("BROWSE")
                 tap(tty, "Esc draft", offset=6)
                 tty.send(" safely")
                 tty.wait("held safely")

@@ -130,6 +130,14 @@ class Driver:
 
         self.until(complete, f"complete frame containing {text!r}", timeout, poll=False)
 
+    def painted_rows(self):
+        """Latest complete paints on a fixed-size screen, including retained rows."""
+        end = self.log.rindex(b"\x1b[?2026l")
+        frame = self.log[:end].rsplit(b"\x1b[2J", 1)[-1]
+        paints = re.findall(rb"\x1b\[(\d+);1H\x1b\[2K(.*?)(?=\x1b\[\d+;\d+H|\x1b_G|$)", frame, re.S)
+        rows = {int(y): CONTROL.sub(b"", row).decode(errors="replace") for y, row in paints}
+        return "\n".join(rows[y] for y in sorted(rows))
+
     def until(self, predicate, label, timeout=7, poll=True):
         """Drain the PTY even while waiting for a nonterminal event."""
         end = time.monotonic() + timeout

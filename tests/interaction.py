@@ -238,7 +238,7 @@ class Interaction(Harness):
             tty.send("jk/draft")
             tty.wait("jk/draft")
             tty.send("\x1bn")
-            tty.wait("NORMAL")
+            tty.wait("BROWSE")
             tty.send("?")
             tty.wait("h prev prompt")
             tty.wait("l next prompt")
@@ -648,7 +648,7 @@ class Interaction(Harness):
             tty.wait("keep typed")
             self.assertNotIn(b"x remove", tty.log[tty.start:])
             tty.send("\x1bn")
-            tty.wait("NORMAL")
+            tty.wait("BROWSE")
             tty.send("\x1ba")
             tty.wait("x remove")
             tty.send("i here")
@@ -970,6 +970,33 @@ class Interaction(Harness):
                 tty.wait_editor(rows)
         self.assertFalse(self.requests)
 
+    def test_empty_palette_centers_once_and_browse_search_restores_the_previous_choice(self):
+        self.settings({"quietStartup": True})
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal(
+                "--no-session", columns=columns, rows=rows, ready="Ctrl+R actions"
+            ) as tty:
+                tty.send("\x12")
+                query = row_of(tty, "▏ Type to search")
+                self.assertGreater(query, 2)
+                self.assertLess(query, rows // 2)
+                tty.send("theme\x1b[B")
+                tty.wait_frame("› Syntax theme")
+                self.assertEqual(row_of(tty, "/ theme▏"), query)
+                tty.send("\x1bn")
+                tty.wait("BROWSE")
+                tty.wait("/ theme · i edit")
+                tty.send("/model")
+                tty.wait_frame("/ model▏")
+                tty.send(click(*label_cell(tty, "Esc restore")))
+                tty.wait_frame("› Syntax theme")
+                self.assertEqual(row_of(tty, "/ theme · i edit"), query)
+                tty.send("i")
+                tty.wait_frame("/ theme▏")
+                tty.send("\x1b[27u")
+                tty.wait_editor(rows)
+        self.assertFalse(self.requests)
+
     def test_settings_filter_and_guide_keep_the_search_and_first_choice_in_place(self):
         for columns, rows in ((38, 24), (104, 28)):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
@@ -1068,10 +1095,10 @@ class Interaction(Harness):
             tty.wait("Ctrl+G → Sessions")
             tty.send("\x07")
             tty.wait("› /resume")
-            progress = row_of(tty, "1–4 of ")
+            progress = row_of(tty, "1–7 of ")
             self.assertEqual(progress, row_of(tty, "Ctrl+G → Agents & tools"))
-            tty.send("\x1b[B" * 4)
-            self.assertEqual(row_of(tty, "2–5 of "), progress)
+            tty.send("\x1b[B" * 7)
+            self.assertEqual(row_of(tty, "2–8 of "), progress)
             tty.send(click(*label_cell(tty, "▏ Type to search actions", history=True)) + "/")
             tty.wait("/ ▏ Search actions")
             tty.send("quote lines")
