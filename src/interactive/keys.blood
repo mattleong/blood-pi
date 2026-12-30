@@ -66,14 +66,13 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
         if event.button == .Hover {
             if p.local_row(event.y) is .Some(row) {
                 if std.mem.take(mut p.palette) is .Some(menu) {
-                    if menu.hover(row) { p.dirty = true }
+                    if menu.hover(row, event.x) { p.dirty = true }
                     p.palette = .Some(move menu)
-                }
-                if std.mem.take(mut p.popup) is .Some(popup) {
-                    if popup.menu.hover(row) { p.dirty = true }
+                } else if std.mem.take(mut p.popup) is .Some(popup) {
+                    if popup.menu.hover(row, event.x) { p.dirty = true }
                     p.popup = .Some(move popup)
-                }
-                if !p.completion.menu.visible.is_empty() && p.completion.menu.hover(row) { p.dirty = true }
+                } else if p.inspector.is_none() && !p.completion.menu.visible.is_empty() &&
+                    p.completion.menu.hover(row, event.x) { p.dirty = true }
             }
             p.hover_image(event, now)
             p.hover_text(event, now)
@@ -114,6 +113,7 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
     if p.build.notice != .Hidden && build_key(mut p, input) is .Some(action) { return action }
     if input is .Mouse(event) {
         if !p.full { return .None }
+        if event.button is .Left | .Up | .Down { p.browse.tool = .None }
         if event.button == .Left {
             if p.chat.point_issue(p.viewport, event.x, event.y) { return activate_issue(mut p) }
             p.chat.unfocus()
@@ -121,6 +121,7 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
         if event.y >= p.block_start && event.button is .Left | .Right &&
                 p.strip.hit(event.x, event.y - p.block_start + p.block_cut) is .Some((index, remove)) {
             if index < p.chat.gallery.drafts.len() {
+                p.browse = tui.Browse {}
                 if remove && event.button == .Left { p.remove_image(index) }
                 else { p.image_focus = .Some(index) }
             }
@@ -129,8 +130,9 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
         if event.button == .Left { p.image_focus = .None }
         if event.button == .Right {
             if p.local_row(event.y) is .Some(row) && row >= p.editor_row && row < p.editor_row + p.editor_rows {
+                p.browse = tui.Browse {}
                 start_paste(mut p, .All)
-            } else if !p.transcript_menu(event) { start_paste(mut p, .TextOnly) }
+            } else if !p.transcript_menu(event) && !p.browse.active { start_paste(mut p, .TextOnly) }
             return .None
         }
         if p.local_row(event.y) is .Some(row) {
@@ -162,11 +164,31 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
     if key == "eof" { return .Quit }
     if p.full && p.viewport.handle(input, p.keys) { return .None }
     if issue_key(mut p, input) is .Some(action) { return action }
-    if !p.full && p.keys.matches("app.navigation", key) { let _ = p.chat.next_issue(false); return .None }
-    if p.full && p.browse.handle(mut p.viewport, p.chat, input, p.keys) {
+    if !p.full && p.keys.matches("app.navigation", key) {
+        if p.chat.next_issue(true) {
+            p.image_focus = .None
+            p.completion.close()
+        }
+        return .None
+    }
+    if p.browse.active && busy && p.keys.matches("app.interrupt", key) && !(p.browse.more && key == "escape") {
+        return .Abort
+    }
+    if p.full && p.browse.handle(mut p.viewport, mut p.chat, input, p.keys) {
+        p.last_escape = 0
+        p.last_clear = 0
         p.image_focus = .None
         p.completion.close()
         return .None
+    }
+    // In Normal mode only shared commands can run. A remapped editor
+    // action, follow-up or paste must never operate on a hidden caret.
+    if p.browse.active {
+        if p.keys.matches("app.attachments", key) && p.image_key(key) {
+            p.browse = tui.Browse {}
+            return .None
+        }
+        return p.command_key(key) ?? .None
     }
     if input is .Paste(_) { p.image_focus = .None }
     if p.image_key(key) { return .None }
@@ -177,8 +199,13 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
         return .None
     }
     if p.keys.matches("app.exit", key) && p.editor.text.is_empty() && p.chat.gallery.drafts.is_empty() { return .Quit }
+    if p.completion.active() && p.keys.matches("completion.cancel", key) {
+        p.completion.close()
+        p.last_clear = 0
+        p.last_escape = 0
+        return .None
+    }
     if p.keys.matches("app.interrupt", key) {
-        if p.completion.active() { p.completion.close(); return .None }
         if busy { return .Abort }
         if p.editor.text.starts_with("!") { clear_editor(mut p); return .None }
         if !p.viewport.follow { p.viewport.bottom(); return .None }
@@ -208,28 +235,42 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
         return submit_input(mut p, false)
     }
     if p.keys.matches("app.message.dequeue", key) { return .RestoreQueue }
+    if p.command_key(key) is .Some(action) { return action }
+    if p.editor.handle(input, p.keys, p.editor_cells, p.size.rows) {
+        p.completion.edited(p.editor, p.source, input, p.keys)
+    }
+    else if input is .Key(name) | .RepeatKey(name) { return .Shortcut(name.clone()) }
+    .None
+}
+
+priv fn Panel.command_key(mut p: Panel, key: str) -> Option<UserAction> needs { std.sys.Clock, std.sys.Env, std.sys.Fs, clipboard.Reader } {
     if p.keys.matches("app.tools.expand", key) {
+        let guide_only = p.chat.rows.is_empty() && !p.header.compact.is_empty() && !p.browse.active
         p.chat.toggle_all()
-        p.confirm(if p.chat.expanded { "Tool output: expanded" } else { "Tool output: collapsed" })
-        return .None
+        if !guide_only {
+            p.confirm(if p.chat.expanded { "Tool output: expanded" } else { "Tool output: collapsed" })
+        }
+        return .Some(.None)
     }
     if p.keys.matches("app.thinking.toggle", key) {
         p.chat.hide_thinking = !p.chat.hide_thinking
         p.chat.invalidate()
-        return .Command("toggle-thinking")
+        return .Some(.Command("toggle-thinking"))
     }
-    if p.keys.matches("app.editor.external", key) { return .External }
-    if p.keys.matches("app.clipboard.pasteImage", key) { start_paste(mut p, .All); return .None }
-    if p.keys.matches("app.suspend", key) { return .Suspend }
-    if p.keys.matches("app.message.copy", key) { return .Command("copy") }
-    if p.keys.matches("app.palette", key) { return .Command("palette") }
-    if p.keys.matches("app.model.select", key) { return .Command("model") }
-    if p.keys.matches("app.model.cycleForward", key) { return .Command("cycle-model") }
-    if p.keys.matches("app.model.cycleBackward", key) { return .Command("previous-model") }
-    if p.keys.matches("app.thinking.cycle", key) { return .Command("cycle-thinking") }
-    if p.keys.matches("app.thinking.save", key) { return .Command("save-thinking") }
+    if !p.browse.active {
+        if p.keys.matches("app.editor.external", key) { return .Some(.External) }
+        if p.keys.matches("app.clipboard.pasteImage", key) { start_paste(mut p, .All); return .Some(.None) }
+    }
+    if p.keys.matches("app.suspend", key) { return .Some(.Suspend) }
+    if p.keys.matches("app.message.copy", key) { return .Some(.Command("copy")) }
+    if p.keys.matches("app.palette", key) { return .Some(.Command("palette")) }
+    if p.keys.matches("app.model.select", key) { return .Some(.Command("model")) }
+    if p.keys.matches("app.model.cycleForward", key) { return .Some(.Command("cycle-model")) }
+    if p.keys.matches("app.model.cycleBackward", key) { return .Some(.Command("previous-model")) }
+    if p.keys.matches("app.thinking.cycle", key) { return .Some(.Command("cycle-thinking")) }
+    if p.keys.matches("app.thinking.save", key) { return .Some(.Command("save-thinking")) }
     let session = p.keys.action("app.session", key)
-    if session is "new" | "tree" | "fork" | "resume" { return .Command(session) }
+    if session is "new" | "tree" | "fork" | "resume" { return .Some(.Command(session)) }
     let height = std.num.max(1, p.viewport.height)
     let scroll = if p.full { p.keys.action("tui.altScreen", key) } else { "" }
     match scroll {
@@ -244,14 +285,9 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
         "previousPrompt" => p.viewport.move_prompt(p.chat, true),
         "nextPrompt" => p.viewport.move_prompt(p.chat, false),
         "search" => { if p.full { p.completion.close(); p.viewport.start_search() } },
-        _ => {
-            if p.editor.handle(input, p.keys, p.editor_cells, p.size.rows) {
-                p.completion.edited(p.editor, p.source, input, p.keys)
-            }
-            else if input is .Key(name) | .RepeatKey(name) { return .Shortcut(name.clone()) }
-        },
+        _ => return .None,
     }
-    .None
+    .Some(.None)
 }
 
 /// Keep active jobs and transient UI on their usual clocks. Once the
@@ -287,7 +323,10 @@ pub fn Panel.next(mut p: Panel, busy: bool) -> UserAction needs { tui.Console, s
         // A busy read is nonblocking. Include a ready key in this frame
         // instead of first painting the previous editor beneath a token.
         let read_first = busy && !edited && p.paste_ticket == 0
-        if !read_first { p.draw(p.dirty && p.index >= p.pending.len() && (edited || !busy))? }
+        // A disclosure invalidates all later card positions. A following
+        // J/K in the same input batch needs the new positions immediately.
+        let reflow = p.browse.active && p.chat.needs_layout()
+        if !read_first { p.draw(reflow || p.dirty && p.index >= p.pending.len() && (edited || !busy))? }
         let delay = editor_wait(p, busy)
         if p.paste_ticket != 0 {
             if !poll_paste(mut p, busy)? { return .None }

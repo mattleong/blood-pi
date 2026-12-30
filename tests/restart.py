@@ -16,7 +16,7 @@ from interaction import click, drop, row_of
 from subagents import Tree, start
 
 
-F4 = "\x1bOS"
+REVIEW = "\x1br"
 SECOND = os.environ.get("BPI_RESTART_BINARY")
 
 
@@ -228,8 +228,8 @@ class Restart(Harness):
             tty.wait("keep draft")
             deploy(SECOND, target)
             tty.wait("Update ready")
-            tty.wait("F4 review")
-            tty.send(F4)
+            tty.wait("Option+R review" if sys.platform == "darwin" else "Alt+R review")
+            tty.send(REVIEW)
             tty.wait("› Restart")
             tty.send("h")
             tty.wait("› Dismiss")
@@ -249,17 +249,17 @@ class Restart(Harness):
             tty.wait("still editing")
             deploy(SECOND, target)
             tty.wait("Update ready")
-            tty.send(F4 + "l\r")
-            tty.wait("F4 review")
-            tty.send(F4)
+            tty.send(REVIEW + "\x1b[O\x1b[Il\r")
+            tty.wait("Option+R review" if sys.platform == "darwin" else "Alt+R review")
+            tty.send(REVIEW)
             tty.wait("Restart now")
-            tty.send(click(47, row_of(tty, "Restart now", history=True)))
+            tty.send(click(41, row_of(tty, "Restart now", history=True)))
             tty.wait("Session restored")
             tty.wait("still editing")
             tty.send("\x15")
             deploy(BIN, target)
             tty.wait("Update ready")
-            tty.send(F4 + "h\r")
+            tty.send(REVIEW + "h\r")
             settle(tty)
             self.assertNotIn(b"Session restored", tty.log[tty.start:])
             tty.send("/version\r")
@@ -311,7 +311,7 @@ class BusyRestart(Tree):
             tty.wait("Done ✓")
             tty.send("/restart\r")
             tty.wait("Waiting for 1 task")
-            tty.send(F4)
+            tty.send(REVIEW)
             tty.wait_editor()
             tty.send("/restart\r")
             tty.wait("Waiting for 1 task")

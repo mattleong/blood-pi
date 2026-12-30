@@ -35,6 +35,27 @@ priv fn shortened(value: str, cells: u64) -> str {
     "${value[..end].trim_end()}…"
 }
 
+/// Intercom disambiguates peers with the same name by adding a short ID.
+/// Retain that suffix even when the sidebar truncates the name.
+pub fn Item.caption(item: Item, cells: u64) -> str {
+    let name = pi.tui.line(item.title)
+    if item.kind == .Session && pi.tui.width(name) > cells && (try name.rfind(" #")) is .Ok(split) {
+        let suffix = name[split..].clone()
+        let room = remaining(cells, pi.tui.width(suffix))
+        if room > 0 { return "${shortened(name[..split].clone(), room)}$suffix" }
+    }
+    shortened(name, cells)
+}
+
+pub fn Item.access_line(item: Item, cells: u64) -> str {
+    let profile = pi.tui.line(item.profile)
+    if item.access.is_empty() { return shortened(profile, cells) }
+    let suffix = " · ${item.access}"
+    let room = remaining(cells, pi.tui.width(suffix))
+    if profile.is_empty() || room == 0 { return shortened(item.access, cells) }
+    "${shortened(profile, room)}$suffix"
+}
+
 priv fn Item.status_column(item: Item, width: u64, budget: u64, now: u64, interactive: bool) -> str {
     if width < 32 { return "" }
     let elapsed = item.elapsed(now)
@@ -78,10 +99,43 @@ pub fn Item.identities(item: Item, kind: bool) -> Vec<str> {
 
 priv fn labelled(title: str, name: str) -> str { if name.is_empty() { title.clone() } else { "$title · $name" } }
 
+/// A worker supplies the assignment separately when the summary describes
+/// live work. A task's last output line is not an activity label.
+pub fn Item.work(item: Item) -> str {
+    if item.kind != .Agent || item.state != .Running || item.task.is_empty() { return "" }
+    pi.tui.line(pi.plugins.redact(item.summary)).trim()
+}
+
+/// Preserve the actual tool even when the prefix and model cannot fit.
+pub fn brief_work(progress: str, cells: u64) -> str {
+    if progress.starts_with("Running ") && pi.tui.width(progress) > cells { return progress["Running ".len()..].clone() }
+    progress.clone()
+}
+
+priv fn working_label(title: str, progress: str, cells: u64) -> (str, str) {
+    let brief = brief_work(progress, remaining(cells, pi.tui.width(title) + 3))
+    let floor = std.num.min(8, pi.tui.width(title))
+    if cells < floor + 7 { return (shortened(title, cells), "") }
+    let reserve = std.num.min(remaining(cells, floor + 3), std.num.min(18, pi.tui.width(brief)))
+    let name = shortened(title, cells - reserve - 3)
+    let action = shortened(brief, remaining(cells, pi.tui.width(name) + 3))
+    (name, " · $action")
+}
+
 priv fn Item.compact_label(item: Item, cells: u64, timed: bool) -> (str, str) {
     let title = pi.tui.line(item.title)
     if item.in_pane && item.state == .User && pi.tui.width(title) + 20 <= cells { title.push(" · needs your input") }
     let options = item.identities(true)
+    let work = item.work()
+    if !work.is_empty() {
+        let (name, activity) = working_label(title, work, cells)
+        for identity in options {
+            if !identity.is_empty() && pi.tui.width("$name$activity · $identity") <= cells {
+                return (name, "$activity · $identity")
+            }
+        }
+        return (name, activity)
+    }
     let progress = if item.state == .Running { pi.tui.line(item.summary).trim() } else { "" }
     if !progress.is_empty() && std.text.lower(progress) != item.state.label() {
         for name in options {
@@ -166,23 +220,34 @@ pub fn Manager.member(m: Manager, index: u64, cells: u64, now: u64) -> Vec<str> 
     let full = pi.tui.width(guide(path, cells, fold))
     let budget = remaining(cells, full + floor + lead + 2)
     let status = if row.folded { branch_status(row.counts, budget) } else { "" }
-    if status.is_empty() { status = item.status_column(cells, budget, now, true) }
+    let work = item.work()
+    if status.is_empty() {
+        // Keep the name and current action stable as a timer appears.
+        if !work.is_empty() { budget = remaining(cells, full + lead + pi.tui.width(labelled(title, work)) + 2) }
+        status = item.status_column(cells, budget, now, true)
+    }
     let left = if status.is_empty() { cells } else { remaining(cells, pi.tui.width(status) + 2) }
     let edge = guide(path, remaining(left, lead + floor), fold)
     let prefix = "$edge$mark${item.mark(now)} "
     let width = pi.tui.width(prefix)
     let room = remaining(left, width)
+    if !work.is_empty() && room >= 15 {
+        let (name, activity) = working_label(title, work, room)
+        return [with_status("$prefix$name$activity", status, cells)]
+    }
     let options = item.identities(item.kind != row.section || !m.selection.focus.is_empty())
-    for suffix in options {
-        let text = labelled(title, suffix)
-        if pi.tui.width(text) <= room { return [with_status("$prefix$text", status, cells)] }
+    if work.is_empty() {
+        for suffix in options {
+            let text = labelled(title, suffix)
+            if pi.tui.width(text) <= room { return [with_status("$prefix$text", status, cells)] }
+        }
     }
     let head = shortened("$prefix$title", left)
     let lines: Vec<str> = [with_status(head, status, cells)]
     let below = remaining(cells, width)
     if below < 2 || options.is_empty() { return lines }
     let selected = options.find_index { label => pi.tui.width(label) <= below } ?? (options.len() - 1)
-    let identity = shortened(options[selected], below)
+    let identity = if work.is_empty() { shortened(options[selected], below) } else { shortened(brief_work(work, below), below) }
     if !identity.is_empty() {
         let indent = pi.tui.pad(if row.branch && !row.folded { "│" } else { "" }, width)
         lines.push("$indent$identity")

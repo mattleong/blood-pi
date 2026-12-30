@@ -1,5 +1,10 @@
 namespace pi
 
+/// Only an explicit session switch transfers ownership of the composer.
+/// A branch change or settings reload redraws the same conversation.
+@derive(Copy, Eq)
+pub enum DisplayRefresh { Status, Rebuild, Switch }
+
 /// Keep the terminal, editor and scrollback on the owner task. No rendering
 /// state is captured by workers or held across calls back into the agent.
 pub service Display {
@@ -27,7 +32,7 @@ pub service Display {
     fn overwrite(id: str, move diff: pi.previews.WriteReview)
     fn later(move action: UserAction)
     fn resume_input(steering: bool)
-    fn refresh(agent: Agent, reset: bool) fails { Problem }
+    fn refresh(agent: Agent, mode: DisplayRefresh) fails { Problem }
     fn models(agent: Agent)
     fn event(event: Event) fails { Problem }
     fn configure(agent: Agent) fails { Problem }
@@ -45,6 +50,10 @@ pub service Display {
     fn restart_delay(automatic: bool) -> str
     fn build_notice(move update: BuildNotice)
     fn restart_view() -> RestartView
+    fn check_switch(session: Session, target: Option<(str, str)>) fails { Problem }
+    fn draft_owners() -> Vec<(str, str)>
+    fn forget_draft(id: str, file: str)
+    fn has_draft() -> bool
     fn editor() -> str
     fn summarizing(active: bool) fails { Problem }
     fn debug_lines() -> str
@@ -109,9 +118,21 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
     fn restart_view() -> RestartView {
         ui.with { mut p =>
             RestartView { draft: p.editor.save_draft(), colors: p.tty.colors.reports(), images: [d.block.clone() for d in p.chat.gallery.drafts],
-                top: p.viewport.top, follow: p.viewport.follow, expanded: p.chat.expanded, recent: p.recent.clone() }
+                top: p.viewport.top, follow: p.viewport.follow, expanded: p.chat.expanded, recent: p.recent.clone(),
+                drafts: p.drafts.clone() }
         }
     }
+    fn check_switch(session: Session, target: Option<(str, str)>) fails { Problem } {
+        ui.with { mut p => check_session_draft(p, session, target)? }
+    }
+    fn draft_owners() -> Vec<(str, str)> {
+        // One snapshot per list refresh. The picker never reads draft text.
+        ui.with { mut p => [(d.id.clone(), d.file.clone()) for d in p.drafts] }
+    }
+    fn forget_draft(id: str, file: str) {
+        ui.with { mut p => p.drafts.retain { draft => draft.id != id || draft.file != file } }
+    }
+    fn has_draft() -> bool { ui.with { mut p => !p.editor.text.trim().is_empty() || !p.chat.gallery.drafts.is_empty() } }
     fn key_help() -> str { ui.with { mut p => hotkeys(p.keys, p.full) } }
     fn later(move action: UserAction) {
         ui.with { mut p =>
@@ -218,13 +239,14 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
     fn models(agent: Agent) {
         ui.with { mut p => model_completions(agent, mut p.source) }
     }
-    fn refresh(agent: Agent, reset: bool) fails { Problem } {
+    fn refresh(agent: Agent, mode: DisplayRefresh) fails { Problem } {
+        let reset = mode != .Status
         ui.with { mut p =>
             if reset {
                 update_theme(mut p, agent)?
                 p.keys = tui.Bindings.read(agent.config.paths.global("keybindings.json"))
             }
-            sync_panel(mut p, agent, reset)
+            sync_panel(mut p, agent, mode)
             p.chat.servers(agent.mcp)
             if agent.phase == .Idle {
                 if p.chat.report_due { p.chat.complete_reports(session_info(agent)) }
@@ -250,7 +272,7 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
             check_subscription(mut p, agent)
             update_theme(mut p, agent)?
             p.hardware = p.settings.show_hardware_cursor
-            p.header = startup(agent, p.keys)
+            p.header = startup(agent, p.keys, p.full)
             p.terminal_settings()
             p.chat.group_tools = p.settings.group_tool_calls
             p.chat.padding = p.settings.output_pad
@@ -287,8 +309,9 @@ pub layer Display.Local(move ui: std.sync.Mutex<Panel>): Display needs { tui.Con
             let size = p.tty.size()
             p.chat.question_dock(view.tool_call)
             // Wrapped descriptions need a few extra lines on a phone.
-            // Keep the editor and preceding conversation in view.
+            // Leave room for the preceding turn and the compact footer.
             let room = if size.columns < 52 && size.rows >= 20 { size.rows * 3 / 4 } else { size.rows * 3 / 5 }
+            if size.rows >= 22 { room += 1 }
             let dock = tui.Size { columns: size.columns, rows: std.num.max(1, room) }
             let now = std.sys.Clock.now()
             if mount || view.dirty || view.size != dock || size != p.size ||
@@ -486,7 +509,7 @@ pub layer Interaction.Terminal: Interaction needs { Display, Runtime } {
     fn account(agent: Agent) { Display.account(agent) }
     fn provider_start() { Display.provider_start() }
     fn subscription_warning() { Display.subscription_warning() }
-    fn billing(agent: Agent) fails { Problem } { Display.refresh(agent, false)? }
+    fn billing(agent: Agent) fails { Problem } { Display.refresh(agent, .Status)? }
     fn registrations(pool: mcp.Pool) { Display.registrations(pool) }
     fn interrupted_call(server: mcp.Server, id: str, message: str) { Display.interrupted_call(server, id, message) }
     fn preview_writes() -> pi.previews.WritePolicy { Display.preview_writes() }
@@ -535,6 +558,15 @@ pub layer Interaction.Terminal: Interaction needs { Display, Runtime } {
             .Command("restart") => {
                 notice("Restart queued for the end of this turn.")?
                 Display.later(.Command("restart"))
+            },
+            .Pick { kind: "command", value } => {
+                let handled = live_view(mut agent, value, "") catch {
+                    e => { notice(e.message, "error")?; true },
+                }
+                if !handled {
+                    notice("Queued $value for the end of this turn.")?
+                    Display.later(.Pick { kind: "command", value })
+                }
             },
             .Command("palette") => Display.palette(palette(agent), ""),
             .Command("context") => Display.inspect(inspect_context(agent)?),

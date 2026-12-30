@@ -25,7 +25,7 @@ You can build just the host with `make deps && blood build --release` and use `.
 
 ## Work on blood pi from inside blood pi
 
-Start `./bpi --dev` in the checkout and have your agent build the replacement at that path. Press F4, then Enter to restart when the new build is ready. Use `/restart` for a manual restart in any interactive session. Both paths resume your conversation and draft. Use `/version` to check the running build and executable path. [Development and restart](docs/tui.md#development-and-restart) covers automatic restart, recovery and the difference between a checkout and an installed copy.
+Start `./bpi --dev` in the checkout and have your agent build the replacement at that path. Press Alt+R (Option+R on macOS), then Enter to restart when the new build is ready. Use `/restart` for a manual restart in any interactive session. Both paths resume your conversation and draft. Use `/version` to check the running build and executable path. [Development and restart](docs/tui.md#development-and-restart) covers automatic restart, recovery and the difference between a checkout and an installed copy.
 
 ## Upgrade a source installation
 

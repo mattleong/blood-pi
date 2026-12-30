@@ -30,6 +30,32 @@ priv fn block(theme: pi.tui.Theme, line: str, cells: u64) -> str {
     "$rail ${contained(line, cells)} $rail"
 }
 
+/// Only shorten the name. The distinction between interrupting one agent
+/// and stopping a family, process group or draft must survive a resize.
+pub fn Manager.confirmation(mut m: Manager, theme: pi.tui.Theme, columns: u64, cells: u64, limit: u64) -> Vec<str> {
+    let target = m.pending ?? return []
+    let text = pi.tui.line(target.action.confirm)
+    if !target.action.section && m.tree.index.get_view(target.id) is .Some(i) {
+        let name = pi.tui.line(m.tree.items[i].title)
+        if pi.tui.width(name) > cells && (try text.find(name)) is .Ok(at) {
+            text = "${text[..at]}${shortened(name, cells)}${text[at + name.len()..]}"
+        }
+    }
+    let controls = "y Yes · n No"
+    let spans = pi.tui.wrap_ranges(text, cells)
+    if spans.len() >= limit { spans = pi.tui.wrap_ranges(text, cells, false, .Cells) }
+    let rows: Vec<str> = []
+    if cells < pi.tui.width(controls) || spans.len() >= limit {
+        if limit > 1 { rows.push(theme.paint("warning", pi.tui.clip("Resize to confirm", cells))) }
+        rows.push(theme.paint("muted", pi.tui.clip("n cancel", cells)))
+        return rows
+    }
+    for span in spans { rows.push(theme.paint("warning", text[span.start..span.end].trim())) }
+    rows.push(theme.shortcuts(controls, cells))
+    m.confirmation_width = columns
+    rows
+}
+
 priv fn Manager.headline(m: Manager) -> str {
     let count = m.tree.counts.total
     let total = if count == 1 { "1 item" } else { "$count items" }
@@ -53,17 +79,23 @@ priv fn Manager.panes(mut m: Manager, theme: pi.tui.Theme, size: pi.tui.Size, av
     let show_detail = wide || stacked || m.details
     let left = if wide { std.num.min(76, cells * 45 / 100) } else { cells }
     let right = if wide { cells - left - 3 } else { cells }
-    let space = remaining(available, if stacked { 3 } else { 1 })
+    let heading_rows: u64 = if show_detail { 1 } else { 0 }
+    let space = remaining(available, if stacked { 3 } else { heading_rows })
     let top = if stacked { std.num.min(space * 2 / 5, std.num.max(3, m.tree.rows.len() * 2)) }
         else if show_list { space } else { 0 }
     let bottom = if stacked { space - top } else if show_detail { space } else { 0 }
     m.page = std.num.max(1, if m.details { bottom } else { top })
     let map = PaneMap {
-        x: 2, y: rows.len() + 1, width: left, detail_x: if wide { left + 5 } else { 2 },
+        x: 2, y: rows.len() + heading_rows, width: left, detail_x: if wide { left + 5 } else { 2 },
         detail_y: rows.len() + 1 + if stacked { top + 2 } else { 0 }, detail_width: right, detail_height: bottom,
     }
     let list = list_rows(m, theme, left, top, now, mut map.list)
     m.pointer = move map
+    if m.single && show_list && m.inspect() is .Some(i) && !m.tree.items[i].work().is_empty() && list.len() + 7 <= top {
+        list.reserve(top - list.len())
+        while list.len() < top { list.push("") }
+        m.agent_preview(theme, left, now, mut list)
+    }
     let preview = if bottom > 0 { detail_rows(m, theme, right, now) } else { [] }
     m.max_scroll = remaining(preview.len(), bottom)
     m.offset = if m.following { m.max_scroll } else { std.num.min(m.offset, m.max_scroll) }
@@ -78,7 +110,7 @@ priv fn Manager.panes(mut m: Manager, theme: pi.tui.Theme, size: pi.tui.Size, av
     let detail_heading = theme.paint(if m.details { "accent" } else { "muted" }, pi.tui.clip(label, right))
     if wide {
         rows.push(block(theme, "${contained(heading, left)}$separator$detail_heading", cells))
-    } else if show_list { rows.push(block(theme, heading, cells)) }
+    } else if stacked { rows.push(block(theme, heading, cells)) }
     for i in 0..top {
         let line = list.get(i) ?? ""
         if wide {
@@ -100,31 +132,39 @@ pub fn Manager.frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui.Size, now
     let width = size.columns
     let height = size.rows
     m.pointer = PaneMap {}
+    m.confirmation_width = 0
     if width == 0 || height == 0 { return pi.tui.Frame { rows: [] } }
+    if m.pending.is_some() && (width < 24 || height < 10) {
+        return pi.tui.Frame { rows: m.confirmation(theme, width, width, height) }
+    }
     if m.dashboard && !m.help && width >= 12 && height >= 6 { return m.dashboard_frame(theme, size, now, keys) }
     if width < 12 || height < 6 {
         let map = PaneMap { width }
         let rows = list_rows(m, theme, width, height - 1, now, mut map.list)
         m.pointer = move map
-        let title = if m.pending.is_some() { hint(m, keys) } else { m.headline() }
-        rows.insert(0, pi.tui.clip(title, width)) ?? ()
+        rows.insert(0, pi.tui.clip(m.headline(), width)) ?? ()
         return pi.tui.Frame { rows }
     }
     let cells = width - 4
-    let bar = if m.help { "j/k Scroll · ${keys.hint("tui.select.cancel", "Back")} · q Close" } else { hint(m, keys) }
     let hints: Vec<str> = []
-    if m.help || !m.filtering && m.pending.is_none() && m.message.is_empty() {
-        hints = theme.shortcut_rows(bar, cells)
+    if m.pending.is_some() {
+        hints = m.confirmation(theme, width, cells, height - 4)
+    } else if m.help {
+        hints = [theme.shortcuts("j/k scroll · ? back · q close", cells)]
+    } else if !m.filtering && m.message.is_empty() {
+        hints = [controls(theme, hint(m, keys), cells)]
     } else {
+        let bar = hint(m, keys)
         for span in pi.tui.wrap_ranges(bar, cells) {
-            hints.push(theme.paint(if m.pending.is_some() { "warning" } else { "muted" }, bar[span.start..span.end].clone()))
+            hints.push(theme.paint("muted", bar[span.start..span.end].clone()))
         }
     }
-    hints.truncate(std.num.min(hints.len(), std.num.max(1, height / 4)))
+    if m.pending.is_none() { hints.truncate(std.num.min(hints.len(), std.num.max(1, height / 4))) }
     let space = height - hints.len() - 3
     let rows: Vec<str> = [cap(theme, "╭", "╮", width, m.headline())]
     if m.help {
-        let help = help_rows(m, cells, keys)
+        let help = help_rows(m, theme, cells, keys)
+        m.page = space
         m.help_limit = remaining(help.len(), space)
         m.help_offset = std.num.min(m.help_offset, m.help_limit)
         for i in 0..space { rows.push(block(theme, help.get(m.help_offset + i) ?? "", cells)) }

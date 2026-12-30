@@ -13,49 +13,125 @@ pub fn Tooltip.field(mut tip: Tooltip, label: str, value: str, role: str = "uiVa
     tip.fields.push(move row)
 }
 
-/// Use the same cell boundaries as search and selection, including wide
-/// glyphs. Only the temporary frame owns the overlay.
-pub fn Frame.tooltip(mut frame: Frame, tip: Tooltip, theme: Theme, columns: u64, pointer: Mouse) {
-    if columns < 16 || frame.rows.len() < 4 || tip.fields.is_empty() { return }
+priv fn Tooltip.tool_keys(mut tip: Tooltip, click: str, expand: str) {
+    let toggle = if expand.is_empty() { "" } else { line(binding_hint(expand)) }
+    let label = std.num.max(5, width(toggle))
+    for (key, action) in [("Click", click.clone()), (toggle, "Toggle all")] {
+        if key.is_empty() { continue }
+        let row = Rich {}
+        row.add(pad(key, label), "accent")
+        row.add("  $action", "muted")
+        tip.fields.push(move row)
+    }
+}
+
+@derive(Copy)
+pub struct TipSlot {
+    priv x: u64,
+    priv y: u64,
+}
+
+priv fn has_rail(text: str, columns: u64) -> bool {
+    (text.ends_with("│") || text.ends_with("┃") || text.ends_with("█")) && width(text) == columns
+}
+
+priv fn ink_end(text: str, columns: u64) -> u64 {
+    if has_rail(text, columns) { return width(text[..std.text.prev_grapheme(text, text.len())].trim_end()) }
+    width(text.trim_end())
+}
+
+/// A floating preview can obscure a whole line. Never leave a disconnected
+/// piece of a sentence or code on either side of it. Keep the scroll thumb.
+priv fn overlay_row(mut row: str, columns: u64, x: u64, overlay: str) {
+    let text = plain(row)
+    let rail = if has_rail(text, columns) { styled_cells(row, columns - 1, columns) } else { "" }
+    let first = text.len() - text.trim_start().len()
+    if ink_end(text, columns) > x && width(text[..first]) < x + width(plain(overlay)) {
+        row = ""
+    }
+    stamp(mut row, columns, x, overlay)
+    if !rail.is_empty() { stamp(mut row, columns, columns - 1, rail) }
+}
+
+/// Search up to two card heights from the anchor. On narrow grids a
+/// wrapped tool result and its reply can easily fill the first height.
+/// Each row is measured once. Short lines can share a row with the card.
+priv fn tip_slot(frame: Frame, pointer: Mouse, columns: u64, right: u64, height: u64, limit: u64) -> TipSlot {
+    let above = std.num.min(pointer.y, limit)
+    let below = std.num.min(pointer.y + 1, limit)
+    let x = std.num.min(std.num.max(3, pointer.x) - 3, right)
+    let best = TipSlot { x, y: if above >= height { above - height } else { below } }
+    let distance = 2 * height + 1
+    for up in [true, false] {
+        let room = if up { above } else { limit - below }
+        if room < height { continue }
+        let count: u64 = 0
+        let left = x
+        for i in 0..std.num.min(room, height + distance - 1) {
+            let y = if up { above - i - 1 } else { below + i }
+            let end = ink_end(plain(frame.rows[y]), columns)
+            for p in frame.pictures {
+                if y >= p.y && y < p.y + p.rows { end = std.num.max(end, p.x + p.columns) }
+            }
+            if end > right {
+                count = 0
+                left = x
+                continue
+            }
+            if end > left { left = right }
+            count += 1
+            if count == height {
+                best = TipSlot { x: left, y: if up { y } else { y + 1 - height } }
+                distance = i + 1 - height
+                if distance == 0 { return best }
+                break
+            }
+        }
+    }
+    best
+}
+
+/// Keep a live preview in its original slot until the anchor moves. Limit
+/// placement to transcript rows so a footer hover never covers the draft.
+pub fn Frame.tooltip(mut frame: Frame, tip: Tooltip, theme: Theme, columns: u64, pointer: Mouse,
+    room: u64 = std.u64.MAX, pinned: Option<TipSlot> = .None) -> Option<TipSlot> {
+    if columns < 16 || frame.rows.len() < 4 || tip.fields.is_empty() { return .None }
     let title = line(pi.plugins.redact(tip.title))
     let desired = std.num.max(12, width(title) + 2)
     for field in tip.fields { desired = std.num.max(desired, measure(field)) }
     let cells = std.num.min(std.num.min(58, columns - 6), desired)
     if columns - cells < 16 { cells = columns - 6 }
-    if pointer.y >= frame.rows.len() || pointer.x >= columns { return }
-    // Prefer free space on the far side of the content. Never paint the
-    // anchor row or chase the pointer by a cell on each mouse movement.
-    let below = frame.rows.len() - pointer.y - 1
-    let height = std.num.min(std.num.max(pointer.y, below), tip.fields.len() + 2)
-    if height < 3 { return }
-    let top = if pointer.y >= height { pointer.y - height } else { pointer.y + 1 }
+    if pointer.y >= frame.rows.len() || pointer.x >= columns { return .None }
+    let limit = std.num.min(room, frame.rows.len())
+    let below = limit - std.num.min(limit, pointer.y + 1)
+    let height = std.num.min(std.num.max(std.num.min(limit, pointer.y), below), tip.fields.len() + 2)
+    if height < 3 { return .None }
     let right = columns - cells - 6
-    let x = std.num.min(if pointer.x > 3 { pointer.x - 3 } else { 0 }, right)
-    if right > pointer.x + 1 {
-        let free = for i in top..top + height {
-            if width(plain(frame.rows[i]).trim_end()) > right { break false }
-        } else { true }
-        if free { x = right }
-    }
+    let slot = if pinned is .Some(old) && old.y + height <= limit &&
+        (old.y + height <= pointer.y || old.y > pointer.y) { old }
+        else { tip_slot(frame, pointer, columns, right, height, limit) }
+    let top = slot.y
+    let x = std.num.min(slot.x, right)
     let border = theme.paint("border", "│")
     let label = clip(title, cells - 2)
     let fill = std.text.repeat("─", cells - width(label) - 1)
     let head = theme.background("userMessageBg", "${theme.paint("border", "╭─ ")}$BOLD${theme.paint("accent", label)}\x1b[22m${theme.paint("border", " $fill╮")}")
-    stamp(mut frame.rows[top], columns, x, " $head ")
+    overlay_row(mut frame.rows[top], columns, x, " $head ")
     for i in 0..height - 2 {
         let value = tip.fields[i].clipped(theme, cells)
         let pad = std.text.repeat(" ", cells - std.num.min(cells, width(plain(value))))
         let body = theme.background("userMessageBg", "$border $value$pad $border".replace(RESET, "\x1b[22;23;24;29;39m"))
-        stamp(mut frame.rows[top + 1 + i], columns, x, " $body ")
+        overlay_row(mut frame.rows[top + 1 + i], columns, x, " $body ")
     }
     let mark = std.num.clamp(std.num.max(pointer.x, x) - x, 2, cells + 3)
     let arrow = if top + height == pointer.y && pointer.x >= x { "▼" } else { "─" }
     let rule = "╰${std.text.repeat("─", mark - 2)}$arrow${std.text.repeat("─", cells + 3 - mark)}╯"
     let foot = theme.background("userMessageBg", theme.paint("border", rule))
-    stamp(mut frame.rows[top + height - 1], columns, x, " $foot ")
+    overlay_row(mut frame.rows[top + height - 1], columns, x, " $foot ")
     frame.pictures.retain { box =>
         box.x + box.columns <= x || box.x >= x + cells + 6 || box.y + box.rows <= top || box.y >= top + height
     }
+    .Some(slot)
 }
 
 priv fn reference_at(row: str, x: u64) -> str {
@@ -127,8 +203,7 @@ pub fn Viewport.tip(v: Viewport, chat: Chat, paths: pi.Paths, pointer: Mouse) ->
     if heading.starts_with("▸ ") || heading.starts_with("▾ ") {
         if chat.item_at(index) is .Some(group) && !chat.items[group].group.is_empty() {
             let tip = Tooltip { title: "Tool group" }
-            tip.field("Click", if heading.starts_with("▸ ") { "Expand group" } else { "Collapse group" })
-            if !chat.expand_key.is_empty() { tip.field(binding_hint(chat.expand_key), "Toggle all tools", "muted") }
+            tip.tool_keys(if heading.starts_with("▸ ") { "Expand group" } else { "Collapse group" }, chat.expand_key)
             return .Some(move tip)
         }
     }
@@ -144,15 +219,24 @@ pub fn Viewport.tip(v: Viewport, chat: Chat, paths: pi.Paths, pointer: Mouse) ->
         .Running => "Running", .Ok => "Completed", .Error => "Failed", .Cancelled => "Cancelled",
         .Unconfirmed => "Unconfirmed", .Warning => "Warning", .Info => "Info", .Attention => "Needs attention", .Queued => "Queued",
     }
-    if entry.state != .Ok || !plain(row).contains(state) { tip.field("Result", state, entry.state.tone()) }
-    if !summary.facts.is_empty() { tip.field("", std.text.join(summary.facts, " · ")) }
+    let facts = std.text.join(summary.facts, " · ")
+    let result = entry.state != .Ok || !plain(row).contains(state)
+    if result && !facts.is_empty() && width(state) + width(facts) + 9 <= v.columns {
+        let status = Rich {}
+        status.add(state, entry.state.tone())
+        status.add(" · ", "dim")
+        status.add(line(pi.plugins.redact(facts)), "muted")
+        tip.fields.push(move status)
+    } else {
+        if result { tip.field("Result", state, entry.state.tone()) }
+        tip.field("", facts)
+    }
     if chat.policy is .Some(policy) && policy.settings.tool_call_timing {
         if card.duration is .Some(ms) && ms > 0 { tip.field("Duration", pi.previews.milliseconds(ms)) }
         else if entry.elapsed > 0 { tip.field("Elapsed", pi.previews.milliseconds(entry.elapsed)) }
     }
     if tip.fields.is_empty() { return .None }
-    tip.field("Click", "Toggle output", "muted")
-    if !chat.expand_key.is_empty() { tip.field(binding_hint(chat.expand_key), "Toggle all tools", "muted") }
+    tip.tool_keys("Toggle output", chat.expand_key)
     .Some(move tip)
 }
 
@@ -164,11 +248,65 @@ test "hover cards fit the viewport and never expose sensitive fields" {
     for n in 16..91 {
         for x in [0u64, n / 2, n - 1] {
             let frame = Frame { rows: ["", "", "", "", "", ""] }
-            frame.tooltip(tip, theme, n, .{ button: .Hover, x, y: 5 })
+            let _ = frame.tooltip(tip, theme, n, .{ button: .Hover, x, y: 5 })
             let text = plain(std.text.join(frame.rows, "\n"))
             assert !text.contains("hidden") && text.contains("╰") && frame.rows[5].is_empty()
             if x == n - 1 { assert text.contains("▼") }
             for row in frame.rows { assert width(plain(row)) <= n }
         }
     }
+}
+
+test "a narrow hover clears wrapped reads and the reply when there is room below" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let tip = Tooltip { title: "read" }
+    tip.field("", "Completed · 1 line")
+    tip.tool_keys("Toggle output", "ctrl+o")
+    let frame = Frame { rows: [
+        "", "Check refresh", "", "Explored · 2 reads", "read session.ts",
+        "   1 │ export const retryLimit = 2;", "read retry.ts",
+        "   1 │ export const shouldRetry =", "     │ (status: number) => status >=", "     │ 500;",
+        "", "Refresh retries twice on server", "errors. A 401 ends the session", "immediately.",
+        "", "", "", "", "", "my draft",
+    ] }
+    let before = frame.rows.clone()
+    let pointer = Mouse { button: .Hover, x: 4, y: 4 }
+    let slot = frame.tooltip(tip, theme, 38, pointer, 19) ?? fail pi.problem("missing tooltip")
+    assert slot.y == 14
+    for i in 0..14 { assert frame.rows[i] == before[i] }
+    assert plain(frame.rows[15]).contains("Completed") && frame.rows[19] == "my draft"
+}
+
+test "a hover uses nearby free space and stays put when that space fills" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let tip = Tooltip { title: "read" }
+    tip.field("", "Completed")
+    let pointer = Mouse { button: .Hover, x: 4, y: 0 }
+    let long = "A sentence that reaches the right edge."
+    let frame = Frame { rows: ["anchor", long.clone(), "短い", "", "", "my draft"] }
+    let slot = frame.tooltip(tip, theme, 44, pointer, 5) ?? fail pi.problem("missing tooltip")
+    assert slot.y == 2 && slot.x == 26
+    assert frame.rows[1] == long && plain(frame.rows[2]).starts_with("短い")
+    frame.rows = ["anchor", "", long.clone(), long.clone(), "", "my draft"]
+    let next = frame.tooltip(tip, theme, 44, pointer, 5, .Some(slot)) ?? fail pi.problem("missing tooltip")
+    assert next.y == slot.y && next.x == slot.x
+    assert !plain(frame.rows[2]).contains("sentence") && !plain(frame.rows[3]).contains("edge")
+    assert frame.rows[0] == "anchor" && frame.rows[5] == "my draft"
+}
+
+test "a footer tooltip leaves the editor and the transcript scrollbar in place" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let tip = Tooltip { title: "Context" }
+    tip.field("", "10%")
+    let pointer = Mouse { button: .Hover, x: 23, y: 4 }
+    let content = "${std.text.repeat("猫", 11)}a${theme.paint("accent", "┃")}"
+    let frame = Frame { rows: [content.clone(), content.clone(), content.clone(), "draft", "footer"] }
+    let slot = frame.tooltip(tip, theme, 24, pointer, 3) ?? fail pi.problem("missing tooltip")
+    assert slot.y == 0 && frame.rows[3] == "draft" && frame.rows[4] == "footer"
+    for i in 0..3 {
+        let text = plain(frame.rows[i])
+        assert width(text) == 24 && text.ends_with("┃") && !text.contains("猫")
+    }
+    let before = frame.rows.clone()
+    assert frame.tooltip(tip, theme, 24, pointer, 2).is_none() && frame.rows == before
 }

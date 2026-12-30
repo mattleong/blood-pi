@@ -1,0 +1,138 @@
+namespace pi.chrome
+
+/// The compact label is presentation only. Keep exact IDs in the route,
+/// hover details, and model selection. Don't reinterpret custom providers.
+priv fn model_text(data: Footer) -> str {
+    let id = pi.tui.line(data.model)
+    if data.provider is "openai" | "openai-codex" && id.starts_with("gpt-") {
+        let parts = id.split("-")
+        if parts.len() == 3 && parts[2] is "astra" | "luna" | "sol" | "terra" {
+            let family = parts[2]
+            return "${std.text.upper(family[..1])}${family[1..]} ${parts[1]}"
+        }
+    }
+    id
+}
+
+priv fn provider_text(data: Footer) -> str { pi.tui.line(pi.provider_title(data.provider)) }
+
+priv fn menu_context(data: Footer, s: Settings, theme: pi.tui.Theme) -> str {
+    if !s.visible("context") { return "" }
+    let usage = data.usage ?? return ""
+    if usage.context_window == 0 || usage.percent.is_none() { return theme.paint("muted", "ctx ?") }
+    let percent = usage.percent ?? 0.0
+    let pct = percent.max(0.0).min(100.0)
+    let value = theme.paint(pi.tui.capacity_role(pct), "${pct.round().to_u64()}%")
+    "${theme.paint("dim", "ctx ")}$value"
+}
+
+/// Local model servers may identify a model by its absolute filename.
+/// Keep ordinary provider/model identifiers intact, including slashes.
+priv fn menu_name(value: str) -> str {
+    let label = value.trim()
+    if label.starts_with("/") || label.starts_with("~/") { return std.path.file_name(label) ?? "" }
+    label
+}
+
+priv fn menu_route(data: Footer, s: Settings, theme: pi.tui.Theme, cells: u64) -> str {
+    if !s.visible("model") || cells < 3 { return "" }
+    let id = menu_name(model_text(data))
+    let via = menu_name(provider_text(data))
+    if id.is_empty() { return theme.paint("muted", pi.tui.clip(via, cells)) }
+    if via.is_empty() && id == "no-model" { return "" }
+    if via.is_empty() || cells < 7 { return theme.paint("muted", pi.tui.clip(id, cells)) }
+    let name = pi.tui.width(id)
+    let provider = pi.tui.width(via)
+    let join = if name + provider + 5 <= cells { " via " } else { "@" }
+    let room = cells - join.len()
+    let share = std.num.min(provider, std.num.max(room / 2, room_after(room, name)))
+    let model = theme.paint("muted", pi.tui.clip(id, room - share))
+    let host = theme.paint("muted", pi.tui.clip(via, share))
+    "$model${theme.paint("dim", join)}$host"
+}
+
+/// Dialogs have no prompt targets. Reserve the route and context first,
+/// then add whole labels only when they leave breathing room between sides.
+pub fn Footer.menu_rows(data: Footer, s: Settings, repo: Repository, theme: pi.tui.Theme, width: u64) -> Vec<str> {
+    if !s.enabled || width < 8 { return [] }
+    let context = menu_context(data, s, theme)
+    let right = pi.tui.width(pi.tui.plain(context))
+    let room = room_after(width, if right > 0 { right + 2 } else { 0 })
+    let route = menu_route(data, s, theme, room)
+    let used = pi.tui.width(pi.tui.plain(route))
+    let inset = std.num.min(2, room_after(room, used) / 2)
+    let cells = width - inset * 2
+    let spare = room_after(cells, used + right + if right > 0 { 4 } else { 0 })
+    let separator = theme.paint("dim", " · ")
+    let labels: Vec<str> = []
+    let effort = if data.effort is .Some(level) { level.name() } else { "" }
+    let leaf = std.path.file_name(pi.tui.line(data.location)) ?? ""
+    let branch = pi.tui.line(repo.branch).trim()
+    for (key, value) in [("effort", effort), ("location", leaf), ("branch", branch)] {
+        if !s.visible(key) || value.trim().is_empty() { continue }
+        let size = pi.tui.width(value)
+        let cost = size + (if key == "branch" { 2 } else { 0 }) + (if route.is_empty() && labels.is_empty() { 0 } else { 3 })
+        if size > 28 || cost > spare { continue }
+        spare -= cost
+        let text = theme.paint("muted", value)
+        if key == "effort" {
+            if !route.is_empty() { route.push(separator) }
+            route.push(text)
+        } else if key == "branch" { labels.push("${theme.paint("dim", "⎇ ")}$text") }
+        else { labels.push(move text) }
+    }
+    if !route.is_empty() { labels.push(move route) }
+    if labels.is_empty() && context.is_empty() { return [] }
+    let row = align(std.text.join(labels, separator), context, cells)
+    ["${std.text.repeat(" ", inset)}$row"]
+}
+
+test "menu footer fits the route and context before workspace details" {
+    let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+    let data = Footer { provider: "lab", model: "demo", effort: .Some(.Medium), location: "/private/team/project",
+        usage: .Some(pi.ContextUsage { tokens: .Some(1000), context_window: 100000, percent: .Some(1.0) }) }
+    let repo = Repository { branch: "main", modified: 7, added: 132, removed: 4 }
+    let s = Settings {}
+    let wide = pi.tui.plain(data.menu_rows(s, repo, theme, 104)[0])
+    assert wide.starts_with("  project · ⎇ main · demo via lab · medium") && wide.ends_with("ctx 1%")
+    assert pi.tui.width(wide) == 102
+    assert pi.tui.plain(data.menu_rows(s, repo, theme, 38)[0]) == "  demo via lab · medium       ctx 1%"
+    data.model = "/private/team/models/weights.gguf"
+    data.provider = "~/bin/lab"
+    let local = pi.tui.plain(data.menu_rows(s, repo, theme, 104)[0])
+    assert local.contains("weights.gguf via lab") && !local.contains("/")
+    data.model = "claude-sonnet-4-6"
+    data.provider = "anthropic"
+    assert pi.tui.plain(data.menu_rows(s, repo, theme, 38)[0]).contains("claude-sonnet-4-6@Anthropic")
+    data.provider = "openai-codex"
+    data.model = "gpt-6.3-astra"
+    data.usage = .Some(pi.ContextUsage { tokens: .None, context_window: 100000, percent: .None })
+    let narrow = pi.tui.plain(data.menu_rows(s, repo, theme, 38)[0])
+    assert narrow.contains("Astra 6.3") && narrow.contains("OpenAI Codex") && narrow.ends_with("ctx ?")
+    s.hidden = ["model", "branch", "effort"]
+    assert pi.tui.plain(data.menu_rows(s, repo, theme, 38)[0]).trim() == "project                      ctx ?"
+    s.hidden = ["location", "context", "model", "effort"]
+    assert pi.tui.plain(data.menu_rows(s, repo, theme, 38)[0]) == "  ⎇ main"
+    s.hidden.push("branch")
+    assert data.menu_rows(s, repo, theme, 104).is_empty()
+    assert data.menu_rows(Settings { enabled: false }, repo, theme, 104).is_empty()
+    assert (Footer {}).menu_rows(Settings {}, Repository {}, theme, 104).is_empty()
+}
+
+test "menu footer sanitizes Unicode labels and highlights context pressure within one row" {
+    let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+    let data = Footer { provider: "wide provider name", model: "二倍-width 🩸 — 🪐 demo", effort: .Some(.High),
+        location: "/private/home/\x1b[2J项目", usage: .Some(pi.ContextUsage { tokens: .Some(150), context_window: 100, percent: .Some(150.0) }) }
+    let repo = Repository { branch: "fix/🚀\nbug" }
+    for width in 0..160 {
+        let rows = data.menu_rows(Settings {}, repo, theme, width)
+        if width < 8 { assert rows.is_empty(); continue }
+        assert rows.len() == 1 && rows[0].contains(theme.paint("error", "100%"))
+        let text = pi.tui.plain(rows[0])
+        assert pi.tui.width(text) <= width && text.ends_with("ctx 100%")
+        assert !rows[0].contains("\x1b[2J") && !text.contains("private") && !text.contains("\n")
+        if width > 100 { assert text.contains("项目") && text.contains("fix/🚀 bug") }
+    }
+    data.usage = .Some(pi.ContextUsage { tokens: .Some(80), context_window: 100, percent: .Some(80.0) })
+    assert data.menu_rows(Settings {}, repo, theme, 38)[0].contains(theme.paint("warning", "80%"))
+}

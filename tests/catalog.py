@@ -280,7 +280,7 @@ class Refresh(Harness):
         with terminal.TerminalTests.terminal(self, "--no-session", "--approve") as tty:
             self.assertTrue(self.started.wait(2))
             tty.send("/model\r")
-            tty.wait("Only showing models")
+            tty.wait("Models · /login")
             tty.send("catalog-on")
             tty.wait("catalog-on")
             self.release.set()

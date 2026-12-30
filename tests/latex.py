@@ -118,7 +118,7 @@ console.log(JSON.stringify(input.map(row => renderLatex(row.source, row))));
         orphan = "$$\nx_i\n\n| Body | Cost |\n| --- | --- |\n| $x^2$ | $5 |"
         large, small, table, pending, fence = render([
             dict(source=source, width=40), dict(source=source, width=20), dict(source=orphan),
-            dict(source="\\[\nx^2"), dict(source="```text\n$x^2$\n```")], "markdown")
+            dict(source="\\[\nx^2"), dict(source="```text\n$x^2$\n```\n$x^2$")], "markdown")
         self.assertEqual(large, ["∂² u   ∂² u   n   1   1", "──── + ──── = ∑   ── +∫ f(x) dx", "∂ x²   ∂ y²  i=1  i²  0"])
         self.assertEqual(small[0], "\\[")
         self.assertEqual("".join(small[1:-1]), expression)
@@ -126,7 +126,9 @@ console.log(JSON.stringify(input.map(row => renderLatex(row.source, row))));
         self.assertIn("x²", "\n".join(table))
         self.assertIn("┌", "\n".join(table))
         self.assertEqual(pending, ["\\[", "x^2"])
-        self.assertEqual(fence, ["```text", "  $x^2$", "```"])
+        # A styled answer uses the language as its heading. Math stays literal
+        # inside the block and resumes immediately beyond its closing fence.
+        self.assertEqual(fence, ["  text", "  $x^2$", "", "x²"])
 
     def test_resource_limits_fall_back_instead_of_breaking_rendering(self):
         rejected = ["{" * 2048 + "a" + "}" * 2048, r"\sqrt" * 1000, r"\frac12" * 1024, "x" * 18000,

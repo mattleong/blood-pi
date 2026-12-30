@@ -48,64 +48,61 @@ priv fn style_command(cfg: Config, args: str) -> bool needs { std.sys.Stdio, std
     true
 }
 
-priv fn Panel.style_block(mut p: Panel, picker: chrome.Picker, mut menu: tui.Menu, settings: chrome.Settings, help: bool)
+/// Keep the live prompt in a stable slot while moving between layouts.
+/// The status line keeps whole facts when columns are scarce.
+priv fn Panel.preview_notes(p: Panel, size: tui.Size, candidate: bool) -> Vec<str> {
+    let width = size.columns
+    let status = if !p.style.enabled { "Footer hidden" } else if candidate { "Footer preview" } else { "Live footer" }
+    let label = p.theme.paint(if candidate { "accent" } else { "muted" }, tui.clip(" $status", width))
+    if !p.style.enabled { return [label] }
+    let density = if p.style.compact(width) { "compact" } else { "comfortable" }
+    let facts = "$density · $width columns"
+    if width >= tui.width(status) + tui.width(facts) + 5 { label.push(p.theme.paint("dim", " · $facts")) }
+    else if width >= tui.width(status) + tui.width(density) + 5 { label.push(p.theme.paint("dim", " · $density")) }
+    let rows: Vec<str> = [label]
+    if size.rows < 21 || width < 12 { return rows }
+    let missing: Vec<str> = []
+    let hidden: Vec<str> = []
+    for key in chrome.ids() {
+        if !p.style.visible(key) { hidden.push(chrome.label(key)) }
+        else if p.composer.content.omitted.contains(key) { missing.push(chrome.label(key)) }
+    }
+    if p.composer.content.omitted.contains("git.lines") && !p.composer.content.omitted.contains("git") { missing.push("Git line counts") }
+    for (name, entries) in [("Hidden for space", missing), ("Off", hidden)] {
+        if entries.is_empty() { continue }
+        for part in move tui.wrap_facts("$name: ${std.text.join(entries, " · ")}", width - 2) {
+            rows.push(p.theme.paint("dim", " $part"))
+        }
+    }
+    rows
+}
+
+priv fn Panel.style_block(mut p: Panel, picker: chrome.Picker, mut menu: tui.Menu, settings: chrome.Settings)
     needs { tui.Console } fails { Problem } {
     let size = p.tty.size()
-    let width = size.columns
-    let current = menu.current() ?? tui.Choice.item("", "No results")
     p.style = settings.clone()
-    if !picker.options.is_empty() { let _ = p.style.set(picker.options, current.key) ?? () }
+    if !picker.options.is_empty() && menu.current() is .Some(value) { let _ = p.style.set(picker.options, value.key) ?? () }
     p.footer_width = 0
     prepare_composer(mut p, size)
     let area = p.composer.area(p.settings.editor_padding_x)
     let field = tui.EditorWindow { frame: tui.Frame { rows: [""] }, above: 0, below: 0 }
     let preview = p.composer.draw(p.theme, area, field, size.rows)
-    let rows: Vec<str> = [p.theme.paint("accent", tui.clip(" Cosmic UI settings", width)), ""]
-    let filtering = picker.search || menu.search_active
-    let heading = if filtering { "Filter  /${tui.line(menu.query.text)}▏" }
-        else if !picker.options.is_empty() { chrome.label(picker.options) } else { picker.group.clone() }
-    if !heading.is_empty() { rows.push(p.theme.paint("muted", tui.clip(" $heading", width))); rows.push("") }
-    let reserved = 13 + preview.rows.len()
-    let visible = std.num.max(1, std.num.max(size.rows, reserved) - reserved)
-    if menu.visible.is_empty() { rows.push(p.theme.paint("dim", " No matches")) }
-    else { menu.list(p.theme, width, std.num.min(menu.max_rows, visible), mut rows) }
-    let summary = if help {
-        binding_hints(p.keys, [("", "j/k Move"), ("tui.select.confirm", "Change"), ("", "/ Search all groups"),
-            ("tui.select.cancel", "Back"), ("", "q Close"), ("", "? Help")])
-    } else { current.help.clone() }
-    rows.push("")
-    for span in tui.wrap_ranges(summary, std.num.max(width, 3) - 2) {
-        rows.push(p.theme.paint("muted", " ${summary[span.start..span.end]}"))
-    }
-    rows.push("")
-    let density = if p.style.compact(width) { "compact" } else { "comfortable" }
-    let candidate = p.style != settings
-    let status = if !p.style.enabled { "Footer hidden" } else if candidate { "Footer preview" } else { "Live footer below" }
-    rows.push(p.theme.paint("dim", tui.clip("$status · $density · $width columns · ${chrome.layout_name(p.style.layout)}", width)))
-    if p.style.enabled && size.rows >= 22 {
-        let missing: Vec<str> = []
-        let hidden: Vec<str> = []
-        for key in chrome.ids() {
-            if !p.style.visible(key) { hidden.push(chrome.label(key)) }
-            else if p.composer.content.omitted.contains(key) { missing.push(chrome.label(key)) }
-        }
-        if p.composer.content.omitted.contains("git.lines") && !p.composer.content.omitted.contains("git") { missing.push("Git line counts") }
-        for (name, entries) in [("Hidden for space", missing), ("Off", hidden)] {
-            if entries.is_empty() { continue }
-            for part in move tui.wrap_facts("$name: ${std.text.join(entries, " · ")}", width) { rows.push(p.theme.paint("dim", part)) }
+    let extra: Vec<str> = []
+    if size.rows >= 13 {
+        let slot = if !p.style.enabled { 0u64 } else { std.num.max(if size.columns >= 72 { 5 } else { 3 }, preview.rows.len()) }
+        extra = p.preview_notes(size, p.style != settings)
+        extra.truncate(std.num.min(extra.len(), std.num.max(1, size.rows / 6)))
+        if size.rows >= slot + extra.len() + 10 && p.style.enabled {
+            for _ in preview.rows.len()..slot { extra.push("") }
+            extra.append_move(move preview.rows)
         }
     }
-    if !picker.warning.is_empty() { rows.push(p.theme.paint("error", tui.clip(tui.line(picker.warning), width))) }
-    rows.push("")
-    let button = if picker.search { "Reveal" } else if !picker.options.is_empty() { "Select" } else { "Change" }
-    let leave = if !heading.is_empty() { "Back" } else { "Close" }
-    let controls = binding_hints(p.keys, [("", "j/k Move"), ("tui.select.confirm", button), ("", "/ Filter"),
-        ("tui.select.cancel", leave), ("", "? More")])
-    rows.push(p.theme.paint("muted", tui.clip(" $controls", width)))
-    rows.push("")
-    let y = rows.len() - 1
-    if p.style.enabled { rows.append_move(move preview.rows) }
-    p.modal(.{ rows, cursor: .{ y } }, true)?
+    menu.status = picker.warning.clone()
+    menu.status_role = "warning"
+    menu_controls(mut menu, p.keys, size.columns)
+    let rows = menu.rows(p.theme, .{ columns: size.columns, rows: size.rows - extra.len() })
+    rows.append_move(move extra)
+    p.modal(size, .{ rows, cursor: .{ y: 1 }, pointer: p.full }, true)?
 }
 
 pub fn Panel.pick_style(mut p: Panel, cfg: Config, field: str) needs { tui.Console, Runtime } fails { Problem } {
@@ -113,27 +110,25 @@ pub fn Panel.pick_style(mut p: Panel, cfg: Config, field: str) needs { tui.Conso
     picker.options = field.clone()
     let settings = p.style.clone()
     let menu = picker.menu(settings)
-    let help = false
     let redraw = true
     defer { p.style = settings.clone(); p.footer_width = 0; p.dirty = true }
     while !p.exiting {
-        if redraw || p.tty.size() != p.size { p.style_block(picker, mut menu, settings, help)?; redraw = false }
-        let input = p.read(100)? ?? continue
+        if redraw || p.tty.size() != p.size { p.style_block(picker, mut menu, settings)?; redraw = false }
+        let input = p.read(100, true)? ?? continue
+        if input is .Mouse(event) && event.button == .Hover {
+            if p.local_row(event.y) is .Some(row) { redraw = menu.hover(row, event.x) }
+            continue
+        }
         redraw = true
         let key = input.name()
-        let filtering = picker.search || menu.search_active
         picker.warning = ""
-        if key is "ctrl+c" | "eof" || key == "q" && !filtering { return }
-        if help { help = false; continue }
-        if key == "?" && !filtering { help = true; continue }
-        if key == "/" && picker.options.is_empty() && !picker.search {
+        if key is "ctrl+c" | "eof" || key == "q" && menu.browsing() { return }
+        if picker.options.is_empty() && !picker.search && (key is "/" | "i" || p.keys.matches("app.navigation", key)) {
             picker.filter(if menu.current() is .Some(selected) { selected.key.clone() } else { "" })
             menu = picker.menu(settings)
             continue
         }
-        let decision = if key == "space" && !filtering {
-            tui.Decision.Accept { key: (menu.current() ?? continue).key }
-        } else { p.menu_input(mut menu, input) }
+        let decision = p.menu_input(mut menu, input)
         match move decision {
             .Cancel => { if !field.is_empty() || !picker.back() { return } },
             .Accept { key: id, query, .. } => {

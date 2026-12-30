@@ -1,5 +1,6 @@
 """Replay fixed activity trees through the native and sibling widget renderers."""
 import json
+import re
 from pathlib import Path
 import unittest
 from footer_cosmic_reference import COSMIC, VERIFY, lines
@@ -96,6 +97,21 @@ def samples():
                               inspected=["Tests"] if label == "read" else [])
 
 
+def native_status(row, items):
+    # Only adapt the status glyph. Agents use static marks in the widget
+    # and sidebar, while tasks keep the live spinner. Leave titles, routes,
+    # tree guides, action labels, spacing and elapsed times under comparison.
+    match = re.match(r"^[│ ]*(?:[├└]─ )?(?:◎ )?([⠋◌‖⊘⚠✗]) (.*)$", row)
+    if not match:
+        return row
+    mark, label = match.groups()
+    if mark != "✗" and not any(item["kind"] == "agent" and label.split(" · ", 1)[0].rstrip() == item["title"]
+                              for item in items):
+        return row
+    native = {"⠋": "●", "◌": "○", "‖": "○", "⊘": "–", "⚠": "!", "✗": "!"}
+    return row[:match.start(1)] + native[mark] + row[match.end(1):]
+
+
 def transitions():
     inspector = agent("Inspector", profile="reviewer", model="lab/demo", extra="high", started=NOW-18000)
     child = agent("Verify", parent="Inspector", kind="task", summary="Running tests")
@@ -133,7 +149,7 @@ class CosmicActivity(unittest.TestCase):
         self.assertEqual(len(scenarios), len(have))
         for (label, sample), expected, actual in zip(scenarios, want, have):
             with self.subTest(case=label, columns=sample["width"], height=sample["height"]):
-                self.assertEqual(expected, actual)
+                self.assertEqual([native_status(row, sample["items"]) for row in expected], actual)
 
     def test_activity_navigation(self):
         scenarios = list(transitions())

@@ -9,6 +9,13 @@ priv struct RestartView {
     priv follow: bool,
     priv expanded: bool,
     priv recent: Vec<str>,
+    @std.Json(omit_empty) priv drafts: Vec<SessionDraft> = [],
+}
+
+// Ordinary v2 handoffs stay compatible. A build that only knows v2 must
+// never accept a handoff and silently drop its inactive session drafts.
+priv fn RestartView.protocol(view: RestartView) -> str {
+    if view.drafts.is_empty() { RESTART_PROTOCOL } else { RESTART_DRAFTS }
 }
 
 @derive(std.Json)
@@ -40,7 +47,8 @@ priv fn load_restart(args: Args, paths: Paths) -> Option<RestartState> needs { s
     let info = std.sys.Fs.stat(path) ?? fail problem("Missing restart state at $path")
     if info.kind != .File || info.mode & 0o077 != 0 { fail problem("Restart state must be a private file.") }
     let state = std.json.decode<RestartState>(read_text(path)?) ?? fail problem("Invalid restart state at $path")
-    if state.protocol != RESTART_PROTOCOL || state.cwd != paths.cwd || state.file.is_some() != args.options.persist {
+    if state.protocol != state.view.protocol() || !drafts_fit(state.view.drafts) ||
+        state.cwd != paths.cwd || state.file.is_some() != args.options.persist {
         fail problem("Restart state does not match this workspace or session mode.")
     }
     .Some(move state)
@@ -74,6 +82,7 @@ priv fn restore_restart(mut panel: Panel, mut a: Agent, move state: RestartState
     panel.viewport.follow = view.follow
     panel.chat.expanded = view.expanded
     panel.recent = move view.recent
+    panel.drafts = move view.drafts
     a.native.activity.sidebar_hidden = state.sidebar_hidden
     a.native.activity.id = move state.selected
     for item in move state.folded { let _ = a.native.activity.folded.insert(move item) }
@@ -115,17 +124,22 @@ priv fn restart_args(a: Agent, id: str) -> Vec<str> {
 
 priv fn checkpoint(a: Agent, expected: std.sys.Stat) -> Relaunch needs { Runtime, Display } fails { Problem } {
     let path = a.running.path
-    if !validate_build(path, expected) { fail problem("Restart cancelled. Could not verify the blood pi executable.") }
+    let view = Display.restart_view()
+    let protocol = view.protocol()
+    if !validate_build(path, expected, protocol) {
+        if !view.drafts.is_empty() { fail problem("Restart cancelled. Could not verify support for inactive drafts.") }
+        fail problem("Restart cancelled. Could not verify the blood pi executable.")
+    }
     let session = a.session
     if session.saved_size is .Some(size) && session.file is .Some(file) {
         let info = std.sys.Fs.stat(file) ?? fail problem("Cannot reopen the current session.")
         if info.len != size { fail problem("The session changed on disk. Restart cancelled.") }
     }
     let state = RestartState {
-        protocol: RESTART_PROTOCOL, cwd: a.launch_dir.clone(), id: session.header.id.clone(),
+        protocol, cwd: a.launch_dir.clone(), id: session.header.id.clone(),
         file: session.file.clone(), size: session.saved_size, leaf: session.leaf.clone(),
         current_directory: session.current_directory, inline: if session.saved_size.is_none() { session.jsonl() } else { "" },
-        view: Display.restart_view(), sidebar_hidden: a.native.activity.sidebar_hidden,
+        view, sidebar_hidden: a.native.activity.sidebar_hidden,
         selected: a.native.activity.id.clone(), folded: a.native.activity.folded.items(),
     }
     let id = uuid()?

@@ -4,6 +4,7 @@ priv struct Lines {
     rows: Vec<str> = [],
     width: u64,
     focus: u64 = 0,
+    focus_end: u64 = 0,
     x: u64 = 0,
     targets: Vec<(u64, u64)> = [],
     target_width: u64 = 0,
@@ -11,58 +12,77 @@ priv struct Lines {
     preview_end: u64 = 0,
 }
 
-priv fn Lines.add(mut lines: Lines, theme: pi.tui.Theme, role: str, text: str, indent: u64 = 0, hanging: u64 = 0) {
-    let first = std.num.min(indent, lines.width - 1)
+priv fn Lines.add(mut lines: Lines, theme: pi.tui.Theme, role: str, text: str, indent: u64 = 0, hanging: u64 = 0, marker: str = "") {
+    let gutter = pi.tui.width(pi.tui.plain(marker))
+    let marked = gutter > 0 && gutter < lines.width
+    let first = if marked { gutter } else { std.num.min(indent, lines.width - 1) }
     let room = lines.width - first
     let hang = std.num.min(hanging, room - std.num.min(8, room))
-    let prefix = std.text.repeat(" ", first)
+    let prefix = if marked { marker.clone() } else { std.text.repeat(" ", first) }
     let body = pi.tui.plain(text)
     for span in move pi.tui.wrap_ranges(body, room - hang) {
         let content = pi.tui.clip(body[span.start..span.end].trim_end(), room - hang, "")
         lines.rows.push("$prefix${theme.paint(role, content)}")
-        if span.start == 0 && hang != 0 { prefix.push(std.text.repeat(" ", hang)) }
+        if span.start == 0 && (hang != 0 || marked) { prefix = std.text.repeat(" ", first + hang) }
     }
 }
 
-priv fn Lines.tabs(mut l: Lines, theme: pi.tui.Theme, f: Form) {
+priv fn Lines.tabs(mut l: Lines, theme: pi.tui.Theme, f: Form) -> bool {
     let n = f.drafts.len()
     let row = ""
     let used: u64 = 0
     for i in 0..n + 1 {
         let current = i == f.current
-        let done = i < n && f.drafts[i].answer.is_some()
+        let done = i < n && f.drafts[i].ready()
         let title = if i == n { "Review" } else { f.request.questions[i].label() }
         let next = if done { " ✓ $title " } else { " $title " }
         let label = pi.tui.clip(next, std.num.max(l.width, 2) - 1)
         let cells = pi.tui.width(label)
-        if used > 0 && used + 1 + cells > l.width { l.rows.push(move row); row = ""; used = 0 }
+        if used + 1 + cells > l.width { return false }
         let inactive = if done { "success" } else if i == n && f.completed() == n { "accent" } else { "muted" }
         let text = if current { theme.choice(label) } else { theme.paint(inactive, label) }
         row.push(" $text")
         used += 1 + cells
     }
     l.rows.push(move row)
+    true
 }
 
-priv fn Lines.heading(mut l: Lines, theme: pi.tui.Theme, f: Form) {
+/// Keep the current title and progress visible when the choices scroll.
+/// On small screens a single line replaces wrapping tabs.
+priv fn Lines.heading(mut l: Lines, theme: pi.tui.Theme, f: Form, height: u64, rule: str) {
+    if height < 4 || l.width < 4 { return }
     let count = f.drafts.len()
-    l.rows.push(theme.paint("borderMuted", std.text.repeat("─", l.width)))
-    if !f.request.asked_by.is_empty() { l.add(theme, "text", "${caption_label(f.request.asked_by, 48)} asks", 1) }
-    if count == 1 { l.add(theme, "accent", f.request.questions[0].label(), 1) }
-    else {
-        l.tabs(theme, f)
+    if height >= 10 { l.rows.push(rule.clone()) }
+    if height >= 7 && l.width >= 12 && !f.request.asked_by.is_empty() {
+        let asker = caption_label(f.request.asked_by, std.num.min(48, l.width - 6))
+        l.rows.push(" ${theme.paint("muted", "$asker asks")}")
+    }
+    if count == 1 {
+        let title = pi.tui.end_elide(pi.tui.line(f.request.questions[0].title), l.width - 1)
+        l.rows.push(" ${theme.paint("accent", title)}")
+    } else if height >= 14 && l.width >= 52 && l.tabs(theme, f) {
         let position = if f.current == count { "" } else { "Question ${f.current + 1} of $count · " }
         l.add(theme, "dim", "$position${f.completed()} of $count answered", 1)
+    } else {
+        let title = if f.current == count { "Review" } else { "${f.current + 1}/$count  ${pi.tui.line(f.request.questions[f.current].title)}" }
+        let done = if l.width >= 30 && pi.tui.width(title) + 15 <= l.width { "  ${f.completed()}/$count answered" }
+            else if l.width >= 18 { "  ✓ ${f.completed()}/$count" } else { "" }
+        let label = pi.tui.end_elide(title, l.width - 1 - pi.tui.width(done))
+        l.rows.push(" ${theme.paint("accent", label)}${theme.paint("muted", done)}")
     }
-    l.rows.push("")
+    if height >= 14 { l.rows.push("") }
 }
 
-priv fn Lines.option(mut l: Lines, theme: pi.tui.Theme, active: bool, label: str, hang: u64 = 0, role: str = "text") {
+priv fn Lines.option(mut l: Lines, theme: pi.tui.Theme, active: bool, label: str, icon: str = "", role: str = "text") {
     let start = l.rows.len()
     if active { l.focus = start }
     let lead = if active { "› " } else { "  " }
-    l.add(theme, role, "$lead$label", 0, 2 + hang)
+    // Wrap only the label. Its marker occupies the same gutter on each line.
+    let prefix = if l.width > pi.tui.width(icon) + 2 { "$lead$icon" } else { lead.clone() }
+    l.add(theme, role, label, 0, 0, theme.paint(role, prefix))
     if active { for i in start..l.rows.len() { l.rows[i] = theme.choice(pi.tui.plain(l.rows[i])) } }
+    if active { l.focus_end = l.rows.len() }
     l.targets.push((start, l.rows.len()))
 }
 
@@ -70,10 +90,12 @@ priv fn Lines.review(mut l: Lines, theme: pi.tui.Theme, f: Form) {
     for i in 0..f.drafts.len() {
         let d = f.drafts[i]
         let title = f.request.questions[i].label()
-        let value = if d.answer is .Some(a) { a.summary() } else { "Unanswered" }
-        let icon = if d.answer.is_some() { "✓" } else { "?" }
-        l.add(theme, if d.answer.is_some() { "text" } else { "accent" }, "$icon $title: $value", 1, 2)
-        if !d.note.is_empty() { l.add(theme, "dim", "Note: ${d.note}", 3) }
+        let value = if d.buffer is .Some(text) { if text.is_empty() { "Empty draft" } else { "Draft — $text" } }
+            else if d.answer is .Some(a) { a.summary() } else { "Unanswered" }
+        let icon = if d.ready() { "✓" } else { "?" }
+        l.add(theme, if d.ready() { "text" } else { "accent" }, "$icon $title: $value", 1, 2)
+        if d.note_buffer is .Some(text) { l.add(theme, "muted", if text.is_empty() { "Note draft — cleared" } else { "Note draft — $text" }, 3) }
+        else if !d.note.is_empty() { l.add(theme, "dim", "Note: ${d.note}", 3) }
     }
     l.rows.push("")
     let action = if f.completed() == f.drafts.len() { "Submit answers" } else { "Answer next question" }
@@ -81,29 +103,46 @@ priv fn Lines.review(mut l: Lines, theme: pi.tui.Theme, f: Form) {
     l.option(theme, f.cancel, "Cancel")
 }
 
-priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, single: bool) {
+priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, single: bool, height: u64, room: u64) {
     l.add(theme, "text", q.prompt, 1)
-    l.rows.push("")
+    if height >= 12 { l.rows.push("") }
+    // The arrow is focus. A single choice takes effect on confirmation,
+    // so a checkmark only appears after a choice has actually been saved.
+    let multiple = q.mode == .Multiple
     for i in 0..q.choices.len() {
         let item = q.choices[i]
         let checked = d.selected.contains(i)
-        let mark = if q.mode == .Multiple { if checked { "[x]" } else { "[ ]" } } else if checked { "(•)" } else { "( )" }
-        l.option(theme, d.cursor == i, "$mark ${i + 1}. ${item.label}", 7)
-        l.add(theme, "muted", item.description, 6)
+        let mark = if multiple { if checked { "[✓] " } else { "[ ] " } }
+            else if checked { "✓ " } else if !d.selected.is_empty() { "  " } else { "" }
+        let marker = "$mark${i + 1}. "
+        let active = d.cursor == i
+        l.option(theme, active, item.label, marker, if checked { "success" } else { "text" })
+        let indent = if multiple && l.width < 42 { 6 } else { 2 + pi.tui.width(marker) }
+        l.add(theme, "muted", item.description, indent)
+        l.targets[i] = (l.targets[i].0, l.rows.len())
+        if active { l.focus_end = l.rows.len() }
     }
+    // Leave a gap above the actions only after budgeting for both actions,
+    // the optional continue row, the gap above the shortcuts and the rule.
+    let extra: u64 = if multiple { 6 } else { 5 }
+    if !q.choices.is_empty() && room >= l.rows.len() + extra { l.rows.push("") }
     let written = d.answer is .Some(answer) && answer.kind != .Choices
-    let verb = if written { "Edit" } else { "Write" }
     let noun = if q.mode == .Text { "answer" } else { "custom answer" }
-    let label = if written { "$verb $noun" } else if q.mode == .Text { "Write an answer" } else { "Write a custom answer" }
-    if written && d.answer is .Some(a) { label.push(" — ${pi.tui.clip(pi.tui.line(a.text), 48)}") }
-    l.option(theme, d.cursor == q.choices.len(), "✎ $label", 2)
-    if q.mode == .Multiple {
-        let count = if written { "custom answer" } else { "${d.selected.len()} selected" }
-        let next = if single { "Submit" } else { "Continue" }
-        l.option(theme, d.cursor > q.choices.len(), "$next ($count)", 0, if d.answer.is_none() { "dim" } else { "success" })
+    let label = if d.buffer.is_some() { "Resume $noun" } else if written { "Edit $noun" }
+        else if q.mode == .Text { "Write an answer" } else { "Write a custom answer" }
+    let summary = d.buffer.clone() ?? d.saved_text()
+    if !summary.is_empty() { label.push(" — ${pi.tui.end_elide(pi.tui.line(summary), 48)}") }
+    let saved = written && d.buffer.is_none()
+    l.option(theme, d.cursor == q.choices.len(), label, if saved { "✓   " } else { "✎   " }, if saved { "success" } else { "muted" })
+    if multiple {
+        let count = if d.buffer.is_some() { "draft" } else if written { "custom answer" } else { "${d.selected.len()} selected" }
+        let next = if d.buffer.is_some() { "Finish answer" } else if single && d.note_buffer.is_none() { "Submit" } else { "Continue" }
+        l.option(theme, d.cursor > q.choices.len(), "$next ($count)", "", if d.ready() { "success" } else { "muted" })
     }
-    let note = if d.note.is_empty() { "Add a note" } else { "Edit note — ${pi.tui.clip(pi.tui.line(d.note), 48)}" }
-    l.add(theme, if d.note.is_empty() { "dim" } else { "muted" }, "[n] $note", 2, 4)
+    let note = if d.note_buffer.is_some() { "Resume note" } else if d.note.is_empty() { "Add a note" } else { "Edit note" }
+    let value = d.note_buffer.clone() ?? d.note.clone()
+    if !value.is_empty() { note.push(" — ${pi.tui.end_elide(pi.tui.line(value), 48)}") }
+    l.add(theme, "muted", note, 0, 0, "  ${theme.paint("accent", "[n]")} ")
 }
 
 priv fn padded(row: str, cells: u64) -> str {
@@ -113,11 +152,12 @@ priv fn padded(row: str, cells: u64) -> str {
     "$row${std.text.repeat(" ", cells - n)}"
 }
 
-priv fn pane(theme: pi.tui.Theme, q: Question, cursor: u64, width: u64) -> Vec<str> {
+priv fn pane(theme: pi.tui.Theme, q: Question, cursor: u64, width: u64, compact: bool) -> Vec<str> {
     let selected = cursor < q.choices.len() && !q.choices[cursor].preview.is_empty()
-    let inside = std.num.max(1, width - std.num.min(4, width))
+    let inside = std.num.max(1, width - std.num.min(if compact { 2 } else { 4 }, width))
     let header = if selected { "Preview ${pi.tui.line(q.choices[cursor].label)}" } else { "No preview for this choice" }
-    let inner: Vec<str> = [theme.paint(if selected { "accent" } else { "muted" }, header), ""]
+    let inner: Vec<str> = [theme.paint(if selected { "accent" } else { "muted" }, pi.tui.end_elide(header, inside))]
+    if !compact { inner.push("") }
     if selected {
         inner.append_move(pi.tui.markdown(pi.tui.plain(q.choices[cursor].preview), theme, inside))
     } else {
@@ -125,6 +165,7 @@ priv fn pane(theme: pi.tui.Theme, q: Question, cursor: u64, width: u64) -> Vec<s
         empty.add(theme, "dim", "Focus a choice with a preview to compare it here.")
         inner.append_move(move empty.rows)
     }
+    if compact { return [" $row" for row in inner] }
     if width < 6 { return inner }
     let rule = std.text.repeat("─", width - 2)
     let wall = theme.paint("borderMuted", "│")
@@ -134,23 +175,37 @@ priv fn pane(theme: pi.tui.Theme, q: Question, cursor: u64, width: u64) -> Vec<s
     rows
 }
 
-priv fn Lines.question(mut lines: Lines, theme: pi.tui.Theme, f: Form) {
+priv fn Lines.question(mut lines: Lines, theme: pi.tui.Theme, f: Form, height: u64, room: u64) {
     let q = f.request.questions[f.current]
     let d = f.drafts[f.current]
     let preview = q.choices.any { c => !c.preview.is_empty() }
     let split = preview && lines.width >= 92
     let left = Lines { width: if split { lines.width * 48 / 100 } else { lines.width } }
-    left.choices(theme, q, d, f.drafts.len() == 1)
+    left.choices(theme, q, d, f.drafts.len() == 1, height, if preview { 0 } else { room })
     lines.focus = lines.rows.len() + left.focus
+    lines.focus_end = lines.rows.len() + left.focus_end
     lines.target_width = left.width
     for (start, end) in left.targets { lines.targets.push((lines.rows.len() + start, lines.rows.len() + end)) }
     if !split { lines.rows.append_move(std.mem.take(mut left.rows)) }
     if !preview { return }
+    let compact = !split && (lines.width < 52 || room < 15)
+    let selected = d.cursor < q.choices.len() && !q.choices[d.cursor].preview.is_empty()
+    if compact && !selected {
+        // Reserve the same space as a one-line preview when it fits. Moving
+        // down a choice should not move the whole list in the opposite direction.
+        if lines.rows.len() + 3 <= room {
+            lines.rows.push("")
+            let caption = if d.cursor < q.choices.len() { " No preview for this choice" } else { "" }
+            lines.rows.push(theme.paint("dim", pi.tui.clip(caption, lines.width)))
+            lines.rows.push("")
+        }
+        return
+    }
     if !split { lines.rows.push("") }
     let width = if split { lines.width - left.width - 2 } else { lines.width }
-    let right = pane(theme, q, d.cursor, width)
-    if d.cursor < q.choices.len() && !q.choices[d.cursor].preview.is_empty() {
-        lines.preview_start = lines.rows.len() + std.num.min(3, right.len())
+    let right = pane(theme, q, d.cursor, width, compact)
+    if selected {
+        lines.preview_start = lines.rows.len() + std.num.min(if compact { 1 } else { 3 }, right.len())
         lines.preview_end = lines.rows.len() + right.len()
     }
     if !split { lines.rows.append_move(move right); return }
@@ -174,10 +229,14 @@ priv fn number(n: u64) -> str {
 priv fn Lines.input_rows(mut l: Lines, theme: pi.tui.Theme, f: Form, height: u64, hardware: bool) {
     let q = f.request.questions[f.current]
     let note = f.edit == .Note
-    let prompt = if note { "Note for ${q.label()}" } else { q.prompt.clone() }
+    let label = std.num.min(24, std.num.max(l.width, 11) - 10)
+    let prompt = if note { "Note for ${caption_label(q.title, label)}" } else { q.prompt.clone() }
     l.add(theme, "text", prompt, 1)
+    if note && height >= 12 { l.add(theme, "muted", q.prompt, 1) }
     let border = theme.paint("border", std.text.repeat("─", l.width))
-    l.rows.push(border.clone())
+    if f.edit == .Custom && l.width >= 18 {
+        l.rows.push(theme.paint("border", "─ Custom answer ${std.text.repeat("─", l.width - 16)}"))
+    } else { l.rows.push(border.clone()) }
     let field = f.editor.render(l.width, std.num.max(1, height / 3), .{ hardware })
     l.focus = l.rows.len() + field.cursor.y
     l.x = field.cursor.x
@@ -186,7 +245,9 @@ priv fn Lines.input_rows(mut l: Lines, theme: pi.tui.Theme, f: Form, height: u64
     let cap: u64 = if note { 2000 } else { 4000 }
     let n = units(f.editor.value().trim())
     let role = if n * 10 >= cap * 9 { "warning" } else { "dim" }
-    l.add(theme, role, "${number(n)} / ${number(cap)} characters", 1)
+    let count = "${number(n)} / ${number(cap)}"
+    if pi.tui.width(count) + 12 <= l.width { count.push(" characters") }
+    l.add(theme, role, count, 1)
 }
 
 priv fn binding(keys: pi.tui.Bindings, id: str, label: str) -> str {
@@ -202,8 +263,11 @@ priv fn Form.status(f: Form, l: Lines) -> str {
     let range = if l.preview_end > 0 && l.preview_start >= end { "Preview below" }
         else if l.preview_end > 0 && l.preview_end <= f.top { "Preview above" }
         else { "${f.top + 1}–$end of ${l.rows.len()}" }
-    let status = " $range · PgUp/PgDn Scroll"
-    if f.edit == .None && pi.tui.width(status) + 16 < l.width { status.push(" · Home/End Jump") }
+    let status = " $range"
+    if f.edit == .None && l.width < 52 && pi.tui.width(status) + 18 <= l.width { status.push(" · Ctrl+U/D scroll") }
+    else if pi.tui.width(status) + 19 <= l.width { status.push(" · PgUp/PgDn scroll") }
+    else if f.edit != .None && pi.tui.width(status) + 12 <= l.width { status.push(" · PgUp/PgDn") }
+    if f.edit == .None && pi.tui.width(status) + 12 <= l.width { status.push(" · gg/G jump") }
     pi.tui.clip(status, l.width)
 }
 
@@ -214,29 +278,34 @@ pub fn Form.frame(mut f: Form, theme: pi.tui.Theme, size: pi.tui.Size, hardware:
     let height = std.num.max(1, size.rows)
     let lines = Lines { width, target_width: width }
     let editing = f.edit != .None
-    lines.heading(theme, f)
-    f.editor_width = width
-    if editing { lines.input_rows(theme, f, height, hardware) }
-    else if f.current == f.drafts.len() { lines.review(theme, f) }
-    else { lines.question(theme, f) }
+    f.editor_width = std.num.max(2, width) - 1
     let hints = help_rows(f, theme, width, keys)
-    if hints.len() >= height {
-        lines.rows.append_move(move hints)
+    if hints.len() >= height || !f.help && hints.len() > std.num.max(1, height / 3) {
         hints = if height > 1 { [theme.shortcuts(std.text.join(hints_for(f, keys, true), " · "), width)] } else { [] }
     }
     let feedback = Lines { width }
     if !f.error.is_empty() { feedback.add(theme, "warning", pi.tui.line(f.error), 1) }
     let count = std.num.min(feedback.rows.len(), height - hints.len() - 1)
-    let remaining = height - hints.len() - count
+    let rule = theme.paint("borderMuted", std.text.repeat("─", width))
+    let heading = Lines { width }
+    heading.heading(theme, f, height - hints.len() - count, rule)
+    f.header = heading.rows.len()
+    let remaining = height - hints.len() - count - f.header
+    if editing { lines.input_rows(theme, f, height, hardware) }
+    else if f.current == f.drafts.len() { lines.review(theme, f) }
+    else { lines.question(theme, f, height, remaining) }
     let status = lines.rows.len() > remaining && remaining > (if editing { 4 } else { 1 })
     f.height = std.num.min(lines.rows.len(), remaining - (if status { 1 } else { 0 }))
     f.limit = lines.rows.len() - f.height
     if f.follow {
+        let end = std.num.min(lines.focus_end, lines.focus + f.height)
+        if end > 0 && end <= f.height { f.top = 0 }
+        if end > f.top + f.height { f.top = end - f.height }
         if lines.focus < f.top { f.top = lines.focus }
         if lines.focus >= f.top + f.height { f.top = lines.focus + 1 - f.height }
     }
     f.top = std.num.min(f.top, f.limit)
-    let frame = pi.tui.Frame {}
+    let frame = pi.tui.Frame { rows: move heading.rows }
     for i in f.top..f.top + f.height {
         let row = lines.rows[i]
         let plain = pi.tui.plain(row)
@@ -247,9 +316,9 @@ pub fn Form.frame(mut f: Form, theme: pi.tui.Theme, size: pi.tui.Size, hardware:
     for i in 0..count { frame.rows.push(feedback.rows[i].clone()) }
     if remaining > lines.rows.len() + 1 { frame.rows.push("") }
     frame.rows.append_move(move hints)
-    if remaining > lines.rows.len() { frame.rows.push(lines.rows[0].clone()) }
+    if remaining > lines.rows.len() { frame.rows.push(move rule) }
     if editing && f.top <= lines.focus && lines.focus < f.top + f.height {
-        frame.cursor = pi.tui.Cursor { x: std.num.min(width - 1, lines.x), y: lines.focus - f.top, hardware }
+        frame.cursor = pi.tui.Cursor { x: std.num.min(width - 1, lines.x), y: f.header + lines.focus - f.top, hardware }
     }
     f.targets = move lines.targets
     f.target_width = lines.target_width

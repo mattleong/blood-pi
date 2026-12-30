@@ -336,7 +336,7 @@ class TerminalTests(Harness):
             tty.send("\x0e")
             tty.wait("· recent · paths")
             tty.send("re:^fixture-1$")
-            tty.wait("› alpha")
+            tty.wait("›   alpha")
             tty.send("\x12")
             tty.wait("Rename session")
             tty.send("New name\r")
@@ -386,7 +386,8 @@ class TerminalTests(Harness):
             tty.resize(112, 36)
             tty.wait(large[0])
             tty.send("\x0f")
-            tty.wait("to interrupt")
+            tty.wait("interrupt")
+            tty.wait("/hotkeys")
             self.assertIn(large[1].encode(), tty.log)
         self.settings({"quietStartup": True})
         with self.terminal("--no-session", ready="demo") as tty:
@@ -492,7 +493,7 @@ class TerminalTests(Harness):
         with subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, cwd=self.cwd, env=self.env) as proc:
             driver = Driver(proc, master)
             try:
-                driver.wait(ready or ("Resume session" if "--resume" in args else "ctrl+c/ctrl+d"))
+                driver.wait(ready or ("Resume session" if "--resume" in args else "/ commands"))
                 self.assertFalse(termios.tcgetattr(master)[3] & termios.ICANON)
                 yield driver
                 if proc.poll() is None:
@@ -819,7 +820,7 @@ class TerminalTests(Harness):
     def test_keys_commands_resize_and_resume(self):
         with self.terminal() as tty:
             tty.send("/")
-            tty.wait("Select model")
+            tty.wait("Choose a model")
             tty.send("model\r")
             tty.wait("demo-alpha")
             tty.send("\x1b[B\r")
@@ -879,8 +880,9 @@ class TerminalTests(Harness):
             tty.send("\r")
             tty.wait("Bug report exported")
             tty.send("/changelog\r")
-            tty.wait("Native features")
+            tty.wait("Public custom extensions are deferred")
             tty.send("\x1b[5~")
+            tty.wait("Native features")
             tty.wait("What's New")
         debug = self.agent / "bpi-debug.log"
         self.assertEqual(debug.stat().st_mode & 0o777, 0o600)

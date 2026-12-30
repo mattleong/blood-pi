@@ -223,5 +223,128 @@ class TreeTests(Harness):
         self.assertNotIn("Rejected branch", messages)
 
 
+class NormalNavigation(Harness):
+    terminal = terminal.TerminalTests.terminal
+
+    def test_normal_mode_protects_the_draft_and_cursor(self):
+        with self.terminal("--no-session") as tty:
+            tty.send("one two\x1b[D\x1b[D\x1b[D\x1bn")
+            tty.wait("NORMAL")
+            # Delete both ways, clear twice, insert a newline, paste and
+            # submit a follow-up. All belong to the editor, even on repeat.
+            tty.send("\x17\x0b\x03\x03\n\x1b[200~replace\x1b[201~\x1b\r\r\x1b[119;5:2u?")
+            tty.wait("h/l prompts")
+            tty.send("\x1b")
+            tty.wait("j/k scroll")
+            self.assertFalse(self.requests)
+            tty.send("iJ/K? \r")
+            tty.wait("Done ✓")
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0][2]["messages"][-1]["content"][0]["text"], "one J/K? two")
+
+    def test_normal_mode_keeps_global_remaps_without_admitting_remapped_prompts(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({
+            "app.navigation": "alt+m", "app.palette": "ctrl+w", "app.tools.expand": "ctrl+y",
+            "tui.input.submit": "ctrl+e", "app.message.followUp": "ctrl+k",
+        }))
+        with self.terminal("--no-session") as tty:
+            tty.send("keep this\x1bm")
+            tty.wait("NORMAL")
+            tty.send("\x05\x0b\x17")
+            tty.wait("Command palette")
+            tty.send("\x1b")
+            tty.wait("NORMAL")
+            tty.send("\x19")
+            tty.wait("Tool output: expanded")
+            self.assertFalse(self.requests)
+            tty.send("i draft\x05")
+            tty.wait("Done ✓")
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.requests[0][2]["messages"][-1]["content"][0]["text"], "keep this draft")
+
+    def test_normal_mode_interrupt_still_reaches_running_turn(self):
+        self.pause = True
+        for chord, key in (("escape", "\x1b"), ("ctrl+g", "\x07")):
+            with self.subTest(chord=chord):
+                self.request_started.clear()
+                self.release.clear()
+                (self.agent / "keybindings.json").write_text(json.dumps({"app.interrupt": chord}))
+                with self.terminal("--no-session") as tty:
+                    tty.send("running\r")
+                    tty.until(self.request_started.is_set, "model request")
+                    tty.send("pending draft\x1bn?")
+                    tty.wait("Esc close")
+                    tty.send("\x1b")
+                    tty.wait("? help")
+                    tty.send(key)
+                    tty.wait("Aborted")
+                    self.release.set()
+                    tty.send("i kept")
+                    tty.wait("pending draft kept")
+                    tty.send("\x15")
+        self.assertEqual(len(self.requests), 2)
+
+    def test_normal_mode_disabled_global_toggle_leaves_individual_disclosure(self):
+        from preview_cosmic_reference import fixture
+
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.tools.expand": []}))
+        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
+        log = fixture(self, [("read", {"path": "file.txt"}, "hidden answer")])
+        with self.terminal("--session", str(log), "--approve", ready="End of items") as tty:
+            tty.send("\x1bn\x0f?")
+            tty.wait("Enter toggle")
+            hints = terminal.CONTROL.sub(b"", tty.log[tty.start:])
+            for unexpected in (b"Ctrl+O", b"Tool output:", b"hidden answer"):
+                self.assertNotIn(unexpected, hints)
+            tty.send("?K\r")
+            tty.wait("hidden answer")
+            tty.send("q")
+        self.assertFalse(self.requests)
+
+    def test_disclosures_keep_up_with_a_single_burst_of_vim_keys(self):
+        from preview_cosmic_reference import fixture
+
+        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
+        log = fixture(self, [
+            ("read", {"path": f"file-{i}.txt"}, f"first body {i}") for i in range(3)
+        ] + [("bash", {"command": "pwd"}, "next output")])
+        with self.terminal("--session", str(log), "--approve", columns=60, rows=36, ready="End of items") as tty:
+            tty.send("\x1bnJ\rJ\r")
+            tty.wait("first body 2")
+            tty.wait("next output")
+            tty.send("i")
+        self.assertFalse(self.requests)
+
+    def test_normal_mode_guide_and_keyboard_tool_disclosure_at_38_columns(self):
+        from preview_cosmic_reference import fixture
+
+        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
+        log = fixture(self, [
+            ("read", {"path": f"file-{i}.txt"}, f"hidden body {i}") for i in range(3)
+        ] + [("bash", {"command": "pwd"}, "hidden working directory")])
+        with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="End of items") as tty:
+            tty.send("draft\x1bn?")
+            for hint in ("h/l prompts", "[e ]e errors", "gg/G ends", "J/K tools", "Enter toggle",
+                         "Ctrl+O all", "Ctrl+U/D half page", "Ctrl+B/F page"):
+                tty.wait(hint)
+            tty.send("\x1b")
+            tty.wait("j/k scroll")
+            tty.send("J\r")
+            tty.wait("hidden body 2")
+            self.assertNotIn(b"hidden working directory", terminal.CONTROL.sub(b"", tty.log))
+            tty.send("J\r")
+            tty.wait("hidden working directory")
+            tty.send("K\r")
+            tty.wait("▸ Explored")
+            tty.resize(84, 28)
+            tty.wait("hidden working directory")
+            self.assertNotIn(b"hidden body", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("\x0f")
+            tty.wait("Tool output: expanded")
+            tty.wait("hidden body 2")
+            tty.send("i\x15")
+        self.assertFalse(self.requests)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

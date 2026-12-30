@@ -25,6 +25,24 @@ class Keybindings(Harness):
             tty.wait("Done ✓")
         self.assertEqual(self.requests[0][-1]["messages"][-1]["content"][0]["text"], "Zalpha")
 
+    def test_picker_help_tracks_the_resolved_binding_and_filter_mode(self):
+        self.path.write_text(json.dumps({"app.menu.help": "ctrl+y", "app.navigation": "ctrl+q"}))
+        with self.terminal("--no-session", columns=104, rows=28) as tty:
+            tty.send("\x12")
+            tty.wait("Ctrl+Y keys")
+            tty.send("\x19")
+            tty.wait("Ctrl+Q normal")
+            tty.wait("Esc back")
+            self.assertNotIn(b"j/k move", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("\x1b")
+            tty.wait("Ctrl+Y keys")
+            tty.send("\x11?")
+            tty.wait("gg/G first/last")
+            tty.send("?/theme")
+            tty.wait("/ theme")
+            tty.send("\x1b")
+            tty.wait_editor()
+
     def test_guide_shortcuts_and_tui_theme(self):
         from documentation import blocks
         keys, theme = map(json.loads, blocks("tui", "json"))
@@ -38,7 +56,7 @@ class Keybindings(Harness):
             tty.wait("Ctrl+Q")
             self.assertIn(b"38;2;89;197;200m", tty.log)
             tty.send("\x11")
-            tty.wait("Only showing models from configured providers")
+            tty.wait("Models · /login to add providers")
             tty.send("\x1b[B\r")
             tty.wait("Model: demo-alpha")
 
@@ -46,7 +64,7 @@ class Keybindings(Harness):
         self.path.write_text(json.dumps({"expandTools": "ctrl+y", "app.tools.expand": "ctrl+e",
                                         "toggleThinking": "ctrl+h", "unrelated": "alt+d"}))
         with self.terminal("--no-session", columns=120, rows=100) as tty:
-            tty.wait("ctrl+e more")
+            tty.wait("Ctrl+E shortcuts")
             tty.send("/hotkeys\r")
             tty.wait("Keyboard Shortcuts")
             tty.wait("Ctrl+E")
@@ -78,8 +96,8 @@ class Keybindings(Harness):
         self.path.write_text(json.dumps({"app.models.save": "ctrl+y", "tui.select.confirm": "ctrl+t"}))
         with self.terminal("--no-session", rows=40) as tty:
             tty.send("/model\r")
-            tty.wait("Ctrl+Y to set as default")
-            tty.wait("Ctrl+T to select")
+            tty.wait("Ctrl+Y set default")
+            tty.wait("Ctrl+T select")
             tty.send("\x13demo-alpha")
             tty.wait("demo-alpha")
             tty.send("\x19")

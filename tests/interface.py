@@ -88,6 +88,28 @@ class Interface(Harness):
             tty.wait_editor(14)
         self.assertFalse(self.requests)
 
+    def test_palette_opens_activity_mid_turn_and_returns_to_the_same_draft(self):
+        self.pause = True
+        self.settings({"reducedMotion": True})
+        with self.terminal("--no-session", "--approve", columns=64) as tty:
+            tty.send("inspect\r")
+            tty.wait("4 reads")
+            tty.wait("Thinking")
+            tty.send("draft\x12")
+            tty.wait("Command palette")
+            tty.send("/activity\r")
+            tty.wait("Activity")
+            self.assertFalse(self.release.is_set())
+            self.assertNotIn(b"Queued activity", tty.log)
+            tty.send("\x1b")
+            tty.wait("draft")
+            self.release.set()
+            tty.wait("Research complete.")
+            tty.send(" intact")
+            tty.wait("draft intact")
+            tty.send("\x03")
+        self.assertEqual(len(self.requests), 2)
+
     def test_live_stream_context_and_grouping(self):
         self.pause = True
         self.settings({"theme": "cosmic", "reducedMotion": True, "terminal": {"trueColor": True},

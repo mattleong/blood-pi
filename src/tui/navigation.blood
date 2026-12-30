@@ -6,37 +6,142 @@ pub struct Browse {
     pub active: bool = false,
     pub prefix: bool = false,
     pub more: bool = false,
+    pub tool: Option<u64> = .None,
 }
 
-pub fn Browse.hint(b: Browse, theme: Theme, columns: u64, errors: bool = true, expand: str = "") -> str {
-    let text = if b.more {
-        if !errors { "h/l prompts · gg/G ends" }
-        else if columns >= 54 { "h/l prompts · [e ]e errors · gg/G ends" }
-        else { "h/l · [e ]e · gg/G" }
-    } else if columns >= 47 { "j/k scroll · / find · i edit" }
-    else if columns >= 36 { "j/k scroll · / · i edit" }
-    else { "i edit" }
-    if !expand.is_empty() {
-        let toggle = binding_hint(expand, "tools")
-        if !b.more && columns >= 74 { text.push(" · $toggle") }
-        else if b.more && columns < 74 {
-            text = if columns >= 51 { "$text · $toggle" } else { "gg/G · $toggle" }
+/// Reserve room for help even if an unusually long binding crowds the line.
+/// Expand in place on request, with whole actions and space for the draft.
+pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindings, errors: bool = true) -> Vec<str> {
+    let columns = size.columns
+    let label = theme.paint("accent", "$BOLD${clip(" NORMAL ", columns)}\x1b[22m")
+    let room = columns - std.num.min(columns, 8)
+    let tools = chat.policy.is_some() && chat.items.any({ item => item.card is .Some(card) && card.native.is_some() })
+    let all = if !tools && chat.tools.is_empty() { "" } else { keys.hint("app.tools.expand", if columns >= 64 { "all tools" } else { "all" }) }
+    if !b.more || size.rows < 8 {
+        let help = if room < 28 || b.tool.is_some() && room < 33 { "?" } else if b.more { "? less" } else { "? help" }
+        let available = room - std.num.min(room, width(help) + 3)
+        let text = if b.more { if errors { "h/l · [e ]e · gg/G" } else { "h/l prompts · gg/G ends" } }
+            else if b.tool.is_some() { "Enter toggle · J/K tools · i edit" }
+            else if available >= 28 { "j/k scroll · / find · i edit" }
+            else if available >= 19 { "j/k scroll · i edit" } else { "i edit" }
+        if tools && b.tool.is_none() { text.push(" · J/K tools") }
+        if !all.is_empty() { text.push(" · $all") }
+        let row = theme.shortcuts(text, available)
+        let gap = if row.is_empty() { "" } else { theme.paint("dim", " · ") }
+        return ["$label$row$gap${theme.shortcuts(help, room)}"]
+    }
+    let wide = columns >= 68
+    let head = if wide { "/ find · i edit · Esc close" } else { "i edit · Esc close" }
+    let rows: Vec<str> = ["$label${theme.shortcuts(head, room)}"]
+    let indent = if wide { "        " } else { " " }
+    // Keep related shortcuts on the same line and the guide above the
+    // draft. Page keys can share the movement row on wider terminals.
+    let pages = "Ctrl+U/D half page · Ctrl+B/F page"
+    let groups: Vec<str> = []
+    if wide { groups.push("j/k scroll · gg/G ends · $pages") }
+    else { groups.append_move(["j/k scroll · / find · gg/G ends", pages]) }
+    groups.push(if errors { "h/l prompts · [e ]e errors" } else { "h/l prompts" })
+    let cards = if tools { "J/K tools · Enter toggle" } else { "" }
+    if !all.is_empty() { cards.push(if tools { " · $all" } else { all }) }
+    if !cards.is_empty() { groups.push(move cards) }
+    let limit = std.num.min(5, size.rows / 2 - 1)
+    for group in groups {
+        for row in move theme.shortcut_rows(group, columns - std.num.min(columns, indent.len())) {
+            if rows.len() >= limit { return rows }
+            rows.push("$indent$row")
         }
     }
-    theme.mode_hints("NORMAL", columns, text, b.more)
+    rows
 }
 
-pub fn Browse.handle(mut b: Browse, mut v: Viewport, chat: Chat, input: Input, keys: Bindings) -> bool {
+/// A folded run stays a single target when expanded, just as on a click.
+/// Do not walk individual children of a large group on every keystroke.
+priv fn Chat.tool_span(chat: Chat, i: u64) -> (u64, u64) {
+    let start = chat.group_start(i)
+    let end = chat.group_end(i)
+    if chat.grouped(start, end) { (start, end) } else { (i, i + 1) }
+}
+
+/// Offsets include inter-item spacing and may coincide for hidden cards.
+priv fn Chat.tool_row(chat: Chat, i: u64) -> Option<u64> {
+    if i >= chat.offsets.len() || !(chat.items[i].card is .Some(card) && card.native.is_some()) { return .None }
+    let end = chat.offsets.get(i + 1) ?? chat.shells.start ?? chat.rows.len()
+    for row in chat.offsets[i]..end {
+        let text = plain(chat.rows[row]).trim()
+        if !text.is_empty() && !text.starts_with("╭─") { return .Some(row) }
+    }
+    .None
+}
+
+priv fn Browse.move_tool(mut b: Browse, mut v: Viewport, chat: Chat, previous: bool) {
+    if chat.policy.is_none() || chat.offsets.is_empty() || v.height == 0 { return }
+    let boundary = if previous { v.top + v.height - 1 } else { v.top }
+    let row = boundary - std.num.min(boundary, v.header.len())
+    let i = chat.owner_at(row) ?? 0
+    if b.tool is .Some(current) && current < chat.offsets.len() {
+        let (start, end) = chat.tool_span(current)
+        if previous && start == 0 { return }
+        i = if previous { start - 1 } else { end }
+    }
+    while i < chat.offsets.len() {
+        let (start, end) = chat.tool_span(i)
+        if chat.tool_row(start) is .Some(header) {
+            let line = v.header.len() + header
+            b.tool = .Some(start)
+            v.follow = false
+            if line < v.top || line + 1 >= v.top + v.height {
+                let margin = std.num.min(2, v.height / 4)
+                v.top = std.num.min(v.limit(), line - std.num.min(line, margin))
+            }
+            return
+        }
+        if previous && start == 0 { return }
+        i = if previous { start - 1 } else { end }
+    }
+}
+
+/// Highlight the rendered title only. Do not change cached transcript rows,
+/// selections, copy output or the positions used for mouse hit testing.
+pub fn Browse.mark(b: Browse, v: Viewport, chat: Chat, theme: Theme, mut rows: Vec<str>) {
+    let i = b.tool ?? return
+    let header = chat.tool_row(i) ?? return
+    let line = v.header.len() + header
+    if line >= v.top && line < v.top + v.height && line - v.top < rows.len() {
+        let index = line - v.top
+        let title = rows[index]
+        // Replace the outer card background, retaining links and status ink.
+        let first = if title.starts_with("\x1b[48;") { control_limit(title, 0) } else { 0 }
+        // The system theme can lack panel colors until the terminal
+        // reports its background, even with true color enabled.
+        rows[index] = if (theme.bg.get("selectedBg") ?? "").is_empty() { "$REVERSE$title\x1b[27m" }
+            else { theme.focused(title[first..].clone()) }
+    }
+}
+
+pub fn Browse.handle(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Input, keys: Bindings) -> bool {
     let key = input.name()
     let toggle = keys.matches("app.navigation", key)
     if !b.active && !toggle { return false }
     let prefix = std.mem.take(mut b.prefix)
-    if toggle { b.active = !b.active; b.more = false; return true }
-    if key == "?" { b.more = !b.more; return true }
-    if input is .Paste(_) || key == "eof" { b.active = false; return false }
+    if toggle { b = Browse { active: !b.active }; return true }
+    if key == "?" || b.more && key == "escape" { b.more = !b.more; return true }
+    if key is "J" | "K" {
+        b.move_tool(mut v, chat, key == "K")
+        return true
+    }
+    if key == "enter" {
+        if b.tool is .Some(i) && chat.tool_row(i) is .Some(row) {
+            let line = v.header.len() + row
+            if line >= v.top && line < v.top + v.height && chat.toggle_at(row) {
+                v.follow = false
+                if line - v.top > v.height / 2 { v.top = line - v.height / 3 }
+            }
+        }
+        return true
+    }
     let half = std.num.max(1, v.height / 2)
     match key {
-        "i" | "q" | "escape" => b.active = false,
+        "i" | "q" | "escape" => b = Browse {},
         "k" | "up" => v.scroll(true, 1),
         "j" | "down" => v.scroll(false, 1),
         "h" | "left" => v.move_prompt(chat, true),
@@ -49,8 +154,18 @@ pub fn Browse.handle(mut b: Browse, mut v: Viewport, chat: Chat, input: Input, k
         "gg" | "g" | "home" => v.scroll(true, v.top),
         "G" | "end" => v.bottom(),
         "/" => v.start_search(),
-        _ => return input is .Text(_) | .RepeatText(_) || key is "enter" | "backspace" | "delete",
+        _ => {
+            // Expanding all also expands the startup header. Anchor to
+            // the focused item so that it cannot disappear under that text.
+            if keys.matches("app.tools.expand", key) || keys.matches("app.thinking.toggle", key) {
+                if b.tool is .Some(i) && chat.tool_row(i) is .Some(row) {
+                    v.reading = .Some(.{ top: v.top, item: i, line: row - chat.offsets[i] })
+                }
+            } else if !keys.action("tui.altScreen", key).is_empty() { b.tool = .None }
+            return false
+        },
     }
+    b.tool = .None
     true
 }
 
@@ -59,19 +174,119 @@ test "normal mode moves a viewport by prompts, half pages and boundaries without
     let chat = Chat.new()
     let keys = Bindings.load()
     let b = Browse {}
-    assert !b.handle(mut v, chat, .Text("j"), keys)
-    assert b.handle(mut v, chat, .Key("alt+n"), keys) && b.active
-    assert b.handle(mut v, chat, .Text("?"), keys) && b.more && v.top == 40
-    assert b.handle(mut v, chat, .Text("?"), keys) && !b.more && v.top == 40
-    assert b.handle(mut v, chat, .Key("ctrl+d"), keys) && v.top == 44
-    assert b.handle(mut v, chat, .Key("ctrl+u"), keys) && v.top == 40
-    assert b.handle(mut v, chat, .Text("g"), keys) && v.top == 40
-    assert b.handle(mut v, chat, .Text("g"), keys) && v.top == 0
-    assert b.handle(mut v, chat, .Text("G"), keys) && v.follow
-    assert b.handle(mut v, chat, .Text("k"), keys) && v.top == 81
-    assert b.handle(mut v, chat, .Text("j"), keys) && v.top == 82
-    assert b.handle(mut v, chat, .Text("h"), keys) && v.top == 0
-    assert b.handle(mut v, chat, .Text("l"), keys) && v.follow
-    assert b.handle(mut v, chat, .Text("i"), keys) && !b.active
-    assert !b.handle(mut v, chat, .Text("k"), keys)
+    assert !b.handle(mut v, mut chat, .Text("j"), keys)
+    assert b.handle(mut v, mut chat, .Key("alt+n"), keys) && b.active
+    assert b.handle(mut v, mut chat, .Text("?"), keys) && b.more && v.top == 40
+    assert b.handle(mut v, mut chat, .Text("?"), keys) && !b.more && v.top == 40
+    assert b.handle(mut v, mut chat, .Key("ctrl+d"), keys) && v.top == 44
+    assert b.handle(mut v, mut chat, .Key("ctrl+u"), keys) && v.top == 40
+    assert b.handle(mut v, mut chat, .Text("g"), keys) && v.top == 40
+    assert b.handle(mut v, mut chat, .Text("g"), keys) && v.top == 0
+    assert b.handle(mut v, mut chat, .Text("G"), keys) && v.follow
+    assert b.handle(mut v, mut chat, .Text("k"), keys) && v.top == 81
+    assert b.handle(mut v, mut chat, .Text("j"), keys) && v.top == 82
+    assert b.handle(mut v, mut chat, .Text("h"), keys) && v.top == 0
+    assert b.handle(mut v, mut chat, .Text("l"), keys) && v.follow
+    assert b.handle(mut v, mut chat, .Text("i"), keys) && !b.active
+    assert !b.handle(mut v, mut chat, .Text("k"), keys)
+}
+
+test "normal mode focuses whole tool groups and preserves the transcript through reflow" {
+    if !pi.plugins.Plan.base().supports(.ToolPreviews) { return }
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load()
+    let chat = Chat.new()
+    chat.policy = .Some(pi.previews.Policy {})
+    for _ in 0..3 { add_preview(mut chat, "read", r#"{"path":"hello.txt"}"#, "body")? }
+    add_preview(mut chat, "bash", r#"{"command":"pwd"}"#, "working directory")?
+    let area = Size { columns: 38, rows: 12 }
+    chat.layout(theme, area.columns)
+    let v = Viewport.new()
+    let b = Browse { active: true }
+    let rows = v.render(mut chat, ["Title"], theme, area, "never")
+    assert b.handle(mut v, mut chat, .Text("J"), keys) && b.tool == .Some(0)
+    let header = chat.tool_row(0) ?? fail pi.problem("missing group")
+    let original = chat.rows[header].clone()
+    b.mark(v, chat, theme, mut rows)
+    assert rows[header + 1] == theme.focused(original) && chat.rows[header] == original
+    assert b.handle(mut v, mut chat, .Key("enter"), keys) && chat.items[0].toggle == .Some(true)
+    chat.layout(theme, area.columns)
+    let _ = v.render(mut chat, ["Title"], theme, area, "never")
+    assert b.handle(mut v, mut chat, .Text("J"), keys) && b.tool == .Some(3)
+    assert b.handle(mut v, mut chat, .Text("K"), keys) && b.tool == .Some(0)
+    assert b.handle(mut v, mut chat, .Text("?"), keys) && b.more
+    assert b.handle(mut v, mut chat, .Key("escape"), keys) && !b.more && b.tool == .Some(0)
+    assert !b.handle(mut v, mut chat, .Key("ctrl+o"), keys)
+    chat.toggle_all()
+    chat.layout(theme, 55)
+    let more = ["title $i" for i in 0..25]
+    let visible = v.render(mut chat, move more, theme, .{ columns: 55, rows: 8 }, "never")
+    assert visible.any({ row => plain(row).contains("Explored") })
+    assert b.handle(mut v, mut chat, .Text("j"), keys) && b.tool.is_none()
+    assert b.handle(mut v, mut chat, .Key("enter"), keys) && chat.items[0].toggle.is_none()
+}
+
+test "normal mode hints fit, respect remaps and never advertise unavailable controls" {
+    let theme = Theme.load("dark", .TrueColor, false)?
+    if !pi.plugins.Plan.base().supports(.ToolPreviews) { return }
+    let keys = Bindings.load(std.json.Value.parse(r#"{"app.tools.expand":"ctrl+y"}"#)?)
+    let b = Browse { active: true }
+    let chat = Chat.new()
+    chat.policy = .Some(pi.previews.Policy {})
+    add_preview(mut chat, "read", r#"{"path":"hello.txt"}"#, "body")?
+    for cols in 1..130 {
+        let size = Size { columns: cols, rows: 24 }
+        b.more = false
+        let inline = b.hints(theme, size, chat, keys)
+        assert inline.len() == 1 && width(plain(inline[0])) <= cols
+        if cols >= 12 { assert plain(inline[0]).contains("?") }
+        b.more = true
+        let help = b.hints(theme, size, chat, keys)
+        assert help.len() <= 5
+        for row in help { assert width(plain(row)) <= cols }
+        if cols >= 38 {
+            let text = plain(std.text.join(help, "\n"))
+            for command in ["h/l prompts", "[e ]e errors", "gg/G ends", "J/K tools", "Enter toggle", "Ctrl+Y all", "Ctrl+B/F page"] {
+                assert text.contains(command)
+            }
+        }
+    }
+    let size = Size { columns: 38, rows: 24 }
+    let unbound = Bindings.load(std.json.Value.parse(r#"{"app.tools.expand":[]}"#)?)
+    let individual = plain(std.text.join(b.hints(theme, size, chat, unbound), "\n"))
+    assert individual.contains("J/K tools") && !individual.contains(" all")
+    let fallback = Chat.new()
+    add_preview(mut fallback, "read", r#"{"path":"hello.txt"}"#, "body")?
+    let all = plain(std.text.join(b.hints(theme, size, fallback, keys), "\n"))
+    assert all.contains("Ctrl+Y all") && !all.contains("J/K") && !all.contains("Enter toggle")
+    let actions = b.hints(theme, size, Chat.new(), keys, false)
+    let text = plain(std.text.join(actions, "\n"))
+    assert !text.contains("errors") && !text.contains("J/K") && !text.contains("Ctrl+Y")
+}
+
+test "normal mode highlights the title through every preview frame style" {
+    if !pi.plugins.Plan.base().supports(.ToolPreviews) { return }
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load()
+    for mode in ["on", "off", "border"] {
+        let policy = pi.previews.Policy {}
+        policy.settings.tool_call_background = mode.clone()
+        let chat = Chat.new()
+        chat.policy = .Some(move policy)
+        add_preview(mut chat, "read", r#"{"path":"hello.txt"}"#, "body")?
+        chat.layout(theme, 80)
+        let v = Viewport.new()
+        let b = Browse { active: true }
+        let rows = v.render(mut chat, [], theme, .{ columns: 80, rows: 12 }, "never")
+        assert b.handle(mut v, mut chat, .Text("J"), keys) && b.tool == .Some(0)
+        b.mark(v, chat, theme, mut rows)
+        let title = rows.find_index { r => plain(r).contains("hello.txt") } ?? fail pi.problem("missing title")
+        assert rows[title].starts_with(theme.bg.get("selectedBg") ?? "missing")
+        assert !rows[title].contains(theme.bg.get("toolSuccessBg") ?? "missing")
+        assert plain(rows[title]) == plain(chat.rows[title])
+        let fallback = Theme.load("system", .TrueColor, false)?
+        let plain_rows = v.render(mut chat, [], fallback, .{ columns: 80, rows: 12 }, "never")
+        b.mark(v, chat, fallback, mut plain_rows)
+        assert plain_rows[title].starts_with(REVERSE)
+    }
 }

@@ -123,7 +123,7 @@ priv fn paragraph(text: str, theme: Theme, cells: u64, format: MarkdownStyle, pr
 pub enum MarkdownContext { Transcript, Streaming, Notice }
 
 priv fn code_block(rows: Vec<str>, at: u64, theme: Theme, format: MarkdownStyle, cells: u64,
-    context: MarkdownContext, mut out: Vec<str>) -> u64 {
+    context: MarkdownContext, answer: bool, mut out: Vec<str>) -> u64 {
     let heading = rows[at].trim()
     let n: u64 = 3
     while n < heading.len() && heading.byte(n) == heading.byte(0) { n += 1 }
@@ -156,13 +156,28 @@ priv fn code_block(rows: Vec<str>, at: u64, theme: Theme, format: MarkdownStyle,
             .Source => {},
         }
     }
-    out.push(theme.paint("mdCodeBlockBorder", clip(heading, cells)))
     let indent = clip(line(format.indent), cells - 1, "")
+    let room = cells - width(indent)
+    let styled = answer && context != .Notice && lang != "mermaid" && theme.depth != .None &&
+        cells >= 10 && end > at + 1 && (indent.starts_with("  ") || !lang.is_empty())
+    let gutter = indent.clone()
+    if styled {
+        // Paint the existing indentation so selecting code never copies
+        // line numbers or decorative glyphs along with its source.
+        if indent.starts_with("  ") { gutter = "${theme.background("selectedBg", " ")}${indent[1..]}" }
+        if !out.is_empty() && !plain(out[out.len() - 1]).trim().is_empty() { out.push("") }
+        if !lang.is_empty() {
+            let label = end_elide(heading[n..].trim(), room)
+            out.push("$indent${theme.paint("mdCodeBlockBorder", label)}")
+        }
+    } else { out.push(theme.paint("mdCodeBlockBorder", clip(heading, cells))) }
     let painter = Highlighter.new(lang)
     for i in at + 1..end {
-        for code in move painter.line(rows[i]).rows(theme, cells - width(indent), .Cells) { out.push("$indent$code") }
+        for code in move painter.line(rows[i]).rows(theme, room, .Cells) { out.push("$gutter$code") }
     }
-    if end < rows.len() { out.push(theme.paint("mdCodeBlockBorder", clip(fence, cells))) }
+    if styled {
+        if after < rows.len() && !rows[after].trim().is_empty() { out.push("") }
+    } else if end < rows.len() { out.push(theme.paint("mdCodeBlockBorder", clip(fence, cells))) }
     for span in wrap_ranges(warning, cells) {
         if span.end > span.start { out.push(theme.paint("warning", warning[span.start..span.end].clone())) }
     }
@@ -197,7 +212,7 @@ pub fn markdown(text: str, theme: Theme, cells: u64, format: MarkdownStyle = Mar
             continue
         }
         if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            i = code_block(rows, i, theme, format, limit, context, mut out)
+            i = code_block(rows, i, theme, format, limit, context, prose == "text", mut out)
             continue
         } else if trimmed is "---" | "***" | "___" {
             out.push(theme.paint("mdHr", std.text.repeat("─", measure)))
@@ -273,4 +288,31 @@ test "wide layouts constrain prose but preserve source and heading hierarchy" {
     let title = markdown("# Title\n## Subtitle\n### Detail", theme, 70)
     assert title.len() == 5 && title[0].contains("\x1b[4m") && !title[2].contains("\x1b[4m")
     assert title[4].contains(theme.color("uiValue"))
+}
+
+test "styled fenced code keeps source and indentation intact during streaming and after completion" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let source = "    print(\"界\")"
+    let body = "~~~ts\n$source"
+    let stream = markdown(body, theme, 38, .{}, .Streaming)
+    let finished = markdown("$body\n~~~", theme, 38)
+    assert stream == finished && stream.len() == 2
+    assert plain(stream[0]) == "  ts"
+    assert plain(stream[1]) == "  $source"
+    assert stream[1].contains(theme.background("selectedBg", " "))
+    let joined = markdown("Before\n$body\n~~~\nAfter", theme, 38)
+    assert joined.len() == 6 && joined[1].is_empty() && joined[4].is_empty()
+    let wrapped = markdown("~~~\nabcdefghijkl\n~~~", theme, 10)
+    assert wrapped.len() == 2 && plain(wrapped[0]) == "  abcdefgh" && plain(wrapped[1]) == "  ijkl"
+}
+
+test "notices, user prompts and plain terminals keep code delimiters" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let mono = Theme.load("cosmic", .None, false)?
+    let body = "~~~js\n  console.log(1)\n~~~"
+    for block in [markdown(body, mono, 38), markdown(body, theme, 38, .{}, .Transcript, "userMessageText"),
+                  notice_markdown(body, theme, 38)] {
+        assert block.len() == 3 && plain(block[0]) == "~~~js" && plain(block[2]) == "~~~"
+        assert plain(block[1]) == "    console.log(1)"
+    }
 }

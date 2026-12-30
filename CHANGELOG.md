@@ -14,9 +14,11 @@
 
 - Preview Rounded frame (default), Three columns, Side inspector or Single line in `/cosmic-ui settings`. Choose a theme in `/settings`.
 - Ctrl+R finds settings and profiles. Ctrl+S saves a route. `/context` shows usage.
-- Paste images with Ctrl+V and manage previews above the draft with F2.
+- Paste images with Ctrl+V. Press Alt+A to inspect attachments above the draft, use h/l to move and Esc to return to editing. On macOS, use Option for Alt.
+- Use Alt+N for Normal mode, Alt+K for picker shortcuts and Alt+R to review an updated build. No default action requires a function key.
+- Find unsent drafts in saved sessions by the pencil in Resume. Switching sessions or restarting with `/restart` keeps them in the current run.
 - In fullscreen, click picker rows or right-click text to copy or quote it.
-- Track work, expand tools (Ctrl+O) and jump to errors in Normal mode (`[e`, `]e`).
+- Press `?` in Normal mode for shortcuts. Use J/K and Enter for individual tools, Ctrl+O for all tools and `[e` or `]e` to jump to errors.
 - Use `/activity` to manage delegated agents, background tasks, and questions.
 - Open `/subagents` to switch between live agent conversations. Tab hides the compact sidebar. Each agent keeps its own draft.
 - Inspect nested tool previews and review changes in isolated Git worktrees.

@@ -23,6 +23,20 @@ priv fn list_rows(m: Manager, theme: pi.tui.Theme, width: u64, height: u64, now:
             targets.push(i)
             let prefix = if selected && j == 0 { "› " } else { "  " }
             let typeface = if selected { "accent" } else if group || row.history || j > 0 { "muted" } else { "text" }
+            if j == 0 && row.source is .Some(index) {
+                let item = m.tree.items[index]
+                let glyph = item.mark(now)
+                if (try lines[j].find(glyph)) is .Ok(at) {
+                    let text = pi.tui.Rich.new()
+                    text.add(prefix, "accent")
+                    text.add(lines[j][..at], "dim")
+                    text.add(glyph, item.state.role())
+                    text.add(lines[j][at + glyph.len()..], if row.history && !selected { "muted" } else { "text" })
+                    let painted = text.clipped(theme, width)
+                    rows.push(if selected { theme.focused(painted) } else { painted })
+                    continue
+                }
+            }
             let label = pi.tui.clip("$prefix${lines[j]}", width)
             rows.push(if selected { theme.choice(label) } else { theme.paint(typeface, label) })
         }
@@ -36,8 +50,28 @@ priv fn list_rows(m: Manager, theme: pi.tui.Theme, width: u64, height: u64, now:
 priv fn add_lines(mut rows: Vec<str>, text: str, width: u64) {
     for line in pi.tui.plain(text).split("\n") {
         if line.is_empty() { rows.push(""); continue }
-        for span in pi.tui.wrap_ranges(line, width) { rows.push(line[span.start..span.end].clone()) }
+        for span in pi.tui.wrap_ranges(line, width) {
+            let part = line[span.start..span.end]
+            rows.push(if span.start == 0 { part.clone() } else { part.trim_start() })
+        }
     }
+}
+
+/// Reserve the right edge for live state without sacrificing an entire
+/// row for short labels. Long names and waiting messages can use two rows.
+priv fn title_rows(theme: pi.tui.Theme, title: str, status: str, role: str, width: u64, elapsed: str) -> Vec<str> {
+    let label = theme.paint("accent", pi.tui.clip(title, width))
+    if status.is_empty() { return [label] }
+    let title_width = pi.tui.width(title)
+    let split = title_width + 2 + pi.tui.width(status) > width
+    let available = if split { width } else { remaining(width, title_width + 2) }
+    let timed = "$status · $elapsed"
+    // Crossing one second or one minute must not move the whole preview.
+    let text = if !elapsed.is_empty() && pi.tui.width(timed) <= available { timed } else { status.clone() }
+    let mark = theme.paint(role, pi.tui.clip(text, width))
+    if split { return [label, mark] }
+    let total = title_width + pi.tui.width(text)
+    ["$label${std.text.repeat(" ", width - total)}$mark"]
 }
 
 priv fn action_label(actions: Vec<Action>, sections: bool) -> str {
@@ -128,15 +162,28 @@ priv fn detail_rows(m: Manager, theme: pi.tui.Theme, width: u64, now: u64) -> Ve
     let item = m.tree.items[i]
     let ownership = trail(m, i)
     let title = if pi.tui.width(ownership) <= width { ownership } else { pi.tui.line(item.title) }
-    rows.push(theme.paint("accent", pi.tui.clip(title, width)))
     let route = if item.kind == .Agent { item.identities(false)[0].clone() } else { item.route.clone() }
-    if m.dashboard && !route.is_empty() { rows.push(theme.paint("muted", pi.tui.clip(pi.tui.line(route), width))) }
-    else if !route.is_empty() { add_lines(mut rows, route, width) }
-    let state = if item.kind == .Session { item.extra.clone() } else if m.dashboard && item.state == .Parent { m.waiting_on(item) } else { item.state.label() }
-    let status = "${item.mark(now)} $state  ${item.elapsed(now)}"
-    let status_ink = if m.dashboard && item.state == .Parent { "warning" } else { item.state.role() }
-    rows.push(theme.paint(status_ink, pi.tui.clip(status.trim_end(), width)))
     let loaded = m.loaded == item.id
+    if m.dashboard || item.kind == .Agent {
+        let shown = if item.kind == .Session { item.caption(width) } else { title }
+        let in_list = !m.dashboard && !m.pointer.list.is_empty() && !item.work().is_empty()
+        let status = if in_list { "" } else { "${item.mark(now)} ${m.dashboard_status(item)}" }
+        rows.append_move(title_rows(theme, shown, status, item.state.role(), width, item.elapsed(now)))
+        if !route.is_empty() {
+            let notice = loaded && !m.technical && m.detail.sections.any({ s => s.title == "Access" })
+            if !notice && !item.access.is_empty() { route.push(" · ${item.access}") }
+            if item.kind == .Agent && pi.tui.width(route) > width && !item.model.is_empty() {
+                let profile = if notice { shortened(pi.tui.line(item.profile), width) } else { item.access_line(width) }
+                if !profile.is_empty() { rows.push(theme.paint("muted", profile)) }
+                rows.push(theme.paint("muted", shortened(pi.tui.line(item.model), width)))
+            } else { rows.push(theme.paint("muted", pi.tui.clip(pi.tui.line(route), width))) }
+        }
+    } else {
+        let status = "${item.mark(now)} ${item.state.label()}  ${item.elapsed(now)}".trim_end()
+        rows.push(theme.paint("accent", pi.tui.clip(title, width)))
+        if !route.is_empty() { add_lines(mut rows, route, width) }
+        rows.push(theme.paint(item.state.role(), pi.tui.clip(status, width)))
+    }
     if !item.summary.is_empty() && (!loaded || !item.state.live() || item.in_pane) &&
         !m.detail.sections.any({ s => s.body.starts_with(item.summary) }) {
         add_lines(mut rows, pi.plugins.redact(item.summary), width)
@@ -152,42 +199,69 @@ priv fn detail_rows(m: Manager, theme: pi.tui.Theme, width: u64, now: u64) -> Ve
         if row.depth > 0 { add_lines(mut rows, "Ownership  $ownership", width) }
         if loaded { for (name, value) in m.detail.technical { add_lines(mut rows, "$name  $value", width) } }
     }
-    let actions = if m.dashboard { "" } else { action_label(item.actions, false) }
+    let actions = if m.dashboard || item.kind == .Agent { "" } else { action_label(item.actions, false) }
     if !actions.is_empty() { rows.push(""); add_lines(mut rows, actions, width) }
     rows
+}
+
+/// Reserve a predictable escape hatch to the rest of the shortcuts.
+priv fn controls(theme: pi.tui.Theme, actions: str, width: u64) -> str {
+    let help = if width >= 32 { "? help" } else { "?" }
+    let shortcuts = theme.shortcuts(actions, remaining(width, pi.tui.width(help) + 3))
+    if shortcuts.is_empty() { return theme.shortcuts("$actions · $help", width) }
+    "$shortcuts${theme.paint("dim", " · ")}${theme.shortcuts(help, width)}"
 }
 
 priv fn hint(m: Manager, keys: pi.tui.Bindings) -> str {
     let accept = keys.hint("tui.select.confirm")
     let cancel = keys.hint("tui.select.cancel")
     if m.filtering { return "Filter  /${pi.tui.line(m.filter.text)}▏  $accept apply · $cancel clear" }
-    if m.pending is .Some(target) { return "${target.action.confirm}  y Yes · n No" }
     if !m.message.is_empty() { return pi.tui.line(m.message) }
-    let text = if m.details { "j/k scroll · $cancel back" } else { "$accept inspect · / filter" }
+    let text = if m.details { "j/k scroll · $cancel back" } else { keys.hint("tui.select.confirm", "inspect") }
+    if m.inspect() is .Some(i) {
+        let item = m.tree.items[i]
+        if item.actions.find_index({ a => a.key is "u" | "m" }) is .Some(index) {
+            let action = item.actions[index]
+            text.push(" · ${action.key} ${std.text.lower(action.label)}")
+        } else if m.details && item.can_follow() { text.push(if m.following { " · f pause" } else { " · f follow" }) }
+        if item.actions.any({ a => a.key == "o" }) { text.push(" · o open") }
+    }
     if m.tree.counts.input > 0 { text.push(" · w next input") }
-    else { text.push(" · q close") }
-    text.push(" · ? help")
+    if !m.details { text.push(" · / filter · q close") }
     text
 }
 
-priv fn help_rows(m: Manager, width: u64, keys: pi.tui.Bindings) -> Vec<str> {
+priv fn help_rows(m: Manager, theme: pi.tui.Theme, width: u64, keys: pi.tui.Bindings) -> Vec<str> {
     let accept = keys.hint("tui.select.confirm")
     let cancel = keys.hint("tui.select.cancel")
     let sidebar = keys.hint("tui.input.tab")
     let rows: Vec<str> = []
-    if m.dashboard {
-        add_lines(mut rows, "Subagents\n$sidebar   Hide or show sidebar\na   Next item needing attention\n?   Question     •   Review result\n!   Delivery issue     ⚠   Stalled\n$accept / o   Open agent conversation\nAlt+↑↓   Switch conversations\n$cancel   Return to inspector\n", width)
-        if m.sessions.ticket != 0 { add_lines(mut rows, "Sessions\ns   Jump to sessions\n$accept   Open conversation\nm   Message a session\nR   Reply to a message\n[ ]   Earlier or later message\nr   Refresh sessions and receipts\n$cancel   Save draft and return\n", width) }
-    }
-    add_lines(mut rows, "Activity controls\n\n↑↓ j k   Move or scroll\n←→ h l   Fold, expand or inspect\nPgUp PgDn   Move a page\n$accept   Inspect source or toggle section\n/   Filter by name, model or state\nw   Next item needing your input\nz   Focus or restore branch\nt   Technical details\nr   Refresh detail\nf   Follow newest output\n$cancel   Back or clear filter\nq   Close\n", width)
     if !m.tree.rows.is_empty() {
         let row = m.tree.rows[m.current]
-        if row.source is .Some(idx) { add_lines(mut rows, action_label(m.tree.items[idx].actions, false), width) }
+        if row.source is .Some(idx) {
+            let item = m.tree.items[idx]
+            rows.push(theme.paint("accent", item.caption(width)))
+            rows.append_move(theme.shortcut_rows(action_label(item.actions, false), width))
+        }
         for item in m.tree.items {
             if item.kind != row.section { continue }
             let section = action_label(item.actions, true)
-            if !section.is_empty() { add_lines(mut rows, section, width); break }
+            if !section.is_empty() { rows.append_move(theme.shortcut_rows(section, width)); break }
+        }
+        if !rows.is_empty() { rows.push("") }
+    }
+    rows.push(theme.paint("accent", "Navigation"))
+    let enter = if m.dashboard { "Open selected item" } else { "Inspect or toggle section" }
+    add_lines(mut rows, "$accept   $enter\nj/k     Move or scroll\nh/l     Fold, expand or inspect\ng/G     First or last\n/       Filter name, model, state\nw       Next question\nz       Focus or restore branch\nt       Technical details\nf       Follow newest output\nr       Refresh\n$cancel     Back or clear filter\nq       Close\n", width)
+    if m.dashboard {
+        rows.push(theme.paint("accent", "Subagents"))
+        add_lines(mut rows, "$sidebar     Toggle sidebar\na       Next item needing attention\nAlt+↑↓  Switch conversations\n$cancel     Back and keep draft\n\n? Question       • Review result\n! Delivery issue ⚠ Stalled\n", width)
+        if m.sessions.ticket != 0 {
+            rows.push(theme.paint("accent", "Sessions"))
+            add_lines(mut rows, "s       Jump to sessions\nm       Message a session\nR       Reply to a message\n[ ]     Earlier or later message\n", width)
         }
     }
+    rows.push(theme.paint("accent", "Scrolling"))
+    add_lines(mut rows, "Ctrl+U/D    Half page\nCtrl+B/F    Full page\nPgUp/PgDn   Full page", width)
     rows
 }

@@ -204,9 +204,8 @@ class Plugins(Native):
             tty.wait("cancelled")
             tty.send("q")
             tty.wait("Done ✓")
-            end = time.monotonic() + 3
-            while len(self.requests) < 3 and time.monotonic() < end:
-                time.sleep(.01)
+            # Keep draining the terminal while the notification starts a turn.
+            tty.until(lambda: len(self.requests) >= 3, "background task exit notice", timeout=3)
             self.assertEqual(len(self.requests), 3)
             notice = self.requests[-1][2]["messages"][-1]["content"][0]["text"]
             self.assertIn('type="pi-background-task-finished"', notice)
@@ -352,8 +351,8 @@ class Plugins(Native):
             tty.wait("Workspace")
             tty.wait("› Git changes")
             tty.send("\x1b")
-            tty.wait("Filter  /visible:git")
-            tty.wait("Enter Reveal")
+            tty.wait("/ visible:git")
+            tty.wait("Enter reveal")
             tty.send("\r")
             tty.wait("Workspace")
             tty.wait("› Git changes")
@@ -375,7 +374,7 @@ class Plugins(Native):
             tty.send("/cosmic-ui settings\r")
             tty.wait("Footer density")
             tty.send("j\r/compact")
-            tty.wait("Filter  /compact")
+            tty.wait("/ compact")
             tty.wait("Footer preview")
             tty.send("\r")
             tty.wait("Could not save Footer density")
@@ -474,7 +473,8 @@ printf '%s\\n' '{"number":42,"url":"https://example.org/demo/42"}'
             tty.send("\x1b")
             tty.wait("Every project")
             tty.send("\x1b")
-            tty.wait("Done ✓")
+            # The previous reply can remain visible behind this short menu.
+            tty.wait_editor()
             tty.send("/reload\r")
             tty.wait("Reloaded")
             tty.send("/activity\r")

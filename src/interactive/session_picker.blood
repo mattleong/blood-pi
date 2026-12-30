@@ -25,45 +25,88 @@ priv fn session_age(now: i64, modified: i64) -> str {
     "${days / 365}y"
 }
 
-priv fn session_menu(p: SessionPicker, records: Vec<SessionSummary>, current: Option<str>) -> tui.Menu needs { std.sys.Clock } {
+/// Only reveal ancestor names when different workspaces share a name.
+/// A second session in the same project should not lengthen its label.
+priv fn project_labels(rows: Vec<ThreadRow>, records: Vec<SessionSummary>) -> Map<str, str> {
+    let labels: Map<str, str> = Map.new()
+    let paths: Vec<str> = []
+    for row in rows {
+        let path = records[row.index].info.header.cwd
+        if labels.contains(path) { continue }
+        paths.push(path.clone())
+        labels.insert(path.clone(), std.path.file_name(path) ?? path.clone())
+    }
+    loop {
+        let seen: Map<str, u64> = Map.new()
+        for path in paths {
+            let label = labels.get(path) ?? continue
+            seen.insert(label.clone(), (seen.get(label) ?? 0) + 1)
+        }
+        let changed = false
+        for path in paths {
+            let label = labels.get(path) ?? continue
+            if (seen.get(label) ?? 0) < 2 || label.len() >= path.len() { continue }
+            let prefix = path[..path.len() - label.len() - 1]
+            let start = if (try prefix.rfind("/")) is .Ok(i) { i + 1 } else { 0 }
+            labels.insert(path.clone(), path[start..].clone())
+            changed = true
+        }
+        if !changed { return labels }
+    }
+}
+
+priv fn session_picker_name(item: SessionSummary) -> str {
+    if !item.name.is_empty() { item.name.clone() } else if !item.first.is_empty() { item.first.clone() } else { item.info.header.id.clone() }
+}
+
+priv fn session_menu(p: SessionPicker, records: Vec<SessionSummary>, current: Option<str>,
+                     drafts: Vec<(str, str)>) -> tui.Menu needs { std.sys.Clock } {
     let now = milliseconds().to_i64()
     let scope = if p.all { "All sessions" } else { "Resume session" }
     let filter = if p.named { " · named" } else { "" }
     let paths = if p.paths { " · paths" } else { "" }
-    let menu = tui.Menu.new([], "$scope · ${p.order.label()}$filter$paths${p.progress}")
+    let menu = tui.Menu.new([], "$scope · ${p.order.label()}$filter$paths")
     menu.max_rows = 12
     menu.loading = !p.progress.is_empty()
     menu.empty = "No sessions found"
-    menu.order = p.order
+    menu.session_order = .Some(p.order)
     menu.wrap = false
-    menu.hint = p.message.clone()
+    menu.status = p.message.clone()
+    menu.status_role = "warning"
     menu.instructions = [
-        ("tui.input.tab", "scope"), ("", "re:<pattern> regex"), ("", "\"phrase\" exact"),
+        ("tui.select.confirm", "open"), ("tui.input.tab", "scope"), ("", "re:<pattern> regex"), ("", "\"phrase\" exact"),
         ("app.session.toggleSort", "sort"), ("app.session.toggleNamedFilter", "named"),
         ("app.session.togglePath", "paths"), ("app.session.delete", "delete"),
     ]
     if p.rename { menu.instructions.push(("app.session.rename", "rename")) }
+    menu.instructions.push(("tui.select.cancel", "close"))
     menu.shortcuts = [
         ("tui.input.tab", .Projects), ("app.session.toggleSort", .Sort), ("app.session.toggleNamedFilter", .Names),
         ("app.session.togglePath", .Paths), ("app.session.delete", .Delete),
         ("app.session.deleteNoninvasive", .Delete),
     ]
     if p.rename { menu.shortcuts.push(("app.session.rename", .Rename)) }
-    for row in move thread_order(records, p.order == .Threaded, p.all, p.named) {
+    let order = thread_order(records, p.order == .Threaded, p.all, p.named)
+    let projects = if p.all { project_labels(order, records) } else { Map.new<str, str>() }
+    let marked = !drafts.is_empty() || current is .Some(path) && order.any { r => records[r.index].identity == path }
+    for row in move order {
         let item = records[row.index]
         let header = item.info.header
-        let title = if !item.name.is_empty() { item.name.clone() } else if !item.first.is_empty() { item.first.clone() } else { header.id.clone() }
-        let active = if current is .Some(id) && id == item.identity { "● " } else { "" }
-        let help = if p.paths { item.info.path.clone() } else { "${header.cwd} · ${header.id}" }
+        let title = session_picker_name(item)
+        let parked = drafts.any { d => d.0 == header.id && d.1 == item.identity }
+        let marker = if current is .Some(id) && id == item.identity { "● " }
+            else if parked { "✎ " } else if marked { "  " } else { "" }
         let age = session_age(now, item.activity)
-        let location = if p.paths { " ${item.info.path}" } else if p.all { " ${header.cwd}" } else { "" }
-        let compact_detail = if p.paths { "…/${std.path.file_name(item.info.path) ?? item.info.path}" } else {
-            let project = std.path.file_name(header.cwd) ?? header.cwd
-            let unit = if item.count == 1 { "message" } else { "messages" }
-            "$project · ${item.count} $unit · $age"
-        }
+        let project = projects.get(header.cwd) ?? std.path.file_name(header.cwd) ?? header.cwd
+        let file = std.path.file_name(item.info.path) ?? item.info.path
+        let location = if p.paths { " …/$file" } else if p.all { "  $project" } else { "" }
+        let unit = if item.count == 1 { "message" } else { "messages" }
+        let prefix = if parked { "Draft · " } else { "" }
+        let summary = "$prefix$project · ${item.count} $unit · $age"
+        let compact_detail = if p.paths { "…/$file" } else { summary.clone() }
+        let help = if p.paths { item.info.path.clone() } else { summary }
         menu.choices.push(tui.Choice {
-            key: item.info.path.clone(), title: "$active$title", indent: row.prefix.clone(),
+            key: item.info.path.clone(), title: "$marker$title", indent: row.prefix.clone(),
             detail: "${item.count} · $age$location", help, compact_detail,
         })
         menu.sessions.push(tui.SessionFields {
@@ -72,28 +115,44 @@ priv fn session_menu(p: SessionPicker, records: Vec<SessionSummary>, current: Op
         })
     }
     menu.restore(p.query, p.cursor)
+    if !menu.visible.is_empty() { menu.title.push(p.progress) }
     if p.row is .Some(row) && !menu.visible.is_empty() { menu.selected = std.num.min(row, menu.visible.len() - 1) }
     menu
 }
 
-priv fn confirm_session_delete(info: SessionInfo) -> bool needs { Display } fails { Problem } {
-    let menu = tui.Menu.new([tui.Choice.item("delete", "Delete session", info.header.id)], "Delete session?")
+priv fn confirm_session_delete(item: SessionSummary, draft: bool, permanent: bool) -> bool needs { Display } fails { Problem } {
+    let title = if draft { "Delete session and draft?" } else { "Delete session?" }
+    let project = std.path.file_name(item.info.header.cwd) ?? item.info.header.cwd
+    let name = tui.end_elide(tui.line(session_picker_name(item)), 90)
+    let scope = "$name · $project"
+    let options: Vec<tui.Choice> = []
+    if draft || permanent {
+        options.push(tui.Choice { key: "keep", title: if draft { "Keep both" } else { "Keep session" }, scope: scope.clone() })
+    }
+    let action = if permanent { "Permanently delete session" } else { "Move session to trash" }
+    let detail = if draft { "$action and discard draft" } else { action.clone() }
+    options.push(tui.Choice {
+        key: "delete", title: if draft { "Delete both" } else { "Delete session" }, scope, role: "warning", detail,
+    })
+    let menu = tui.Menu.new(move options, title)
     menu.searchable = false
     menu.instructions = [("tui.select.confirm", "to confirm"), ("tui.select.cancel", "to cancel")]
     Display.choose(move menu)? is .Accept { key: "delete", .. }
 }
 
-priv fn remove_session(info: SessionInfo) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Problem } {
+priv fn remove_session(info: SessionInfo, trash: Option<str>) needs { std.sys.Fs, std.sys.Process } fails { Problem } {
     let path = info.path
     let current = session_header(path) ?? fail problem("Session file is unavailable.")
     if current.header.id != info.header.id || current.modified != info.modified {
         fail problem("This session changed while the selector was open. Select it again.")
     }
-    if std.sys.which("trash", .BinaryOnly) is .Some(bin) {
+    if trash is .Some(bin) {
         let cmd = std.sys.command(bin)
         cmd.args = [path.clone()]
         let _ = std.sys.Process.run_status(cmd) ?? fail problem("Cannot move session to trash.")
-        if !(std.sys.Fs.exists(path) ?? true) { return }
+        // A failed trash request never grants permission to unlink the file.
+        if std.sys.Fs.exists(path) ?? true { fail problem("Cannot move session to trash.") }
+        return
     }
     std.sys.Fs.remove(path) catch { e => fail io_problem(e) }
 }
@@ -138,6 +197,7 @@ priv fn after_delete(menu: tui.Menu) -> str {
 priv fn browse_sessions(mut picker: SessionPicker, current: Option<str>, custom: bool, requests: std.sync.Channel<bool>,
                         batches: std.sync.Channel<SessionBatch>) -> PickedSession needs { Runtime, Display } fails { Problem } {
     let store = SessionIndex { all_done: custom }
+    let focus: Option<tui.MenuFocus> = .None
     if picker.all && !custom { let _ = requests.send(true); store.requested = true }
     // Most small folders finish before the first frame.
     if batches.recv_timeout(8_000_000) is .Ok(batch) { store.add(batch) }
@@ -146,7 +206,9 @@ priv fn browse_sessions(mut picker: SessionPicker, current: Option<str>, custom:
     loop {
         store.records.sort_by_key { row => -row.activity }
         picker.progress = store.loading(picker.all)
-        let menu = session_menu(picker, store.records, current)
+        let drafts = Display.draft_owners()
+        let menu = session_menu(picker, store.records, current, drafts)
+        if std.mem.take(mut focus) is .Some(previous) { menu.resume(move previous) }
         picker.message = ""
         picker.row = .None
         let reload = false
@@ -163,10 +225,12 @@ priv fn browse_sessions(mut picker: SessionPicker, current: Option<str>, custom:
             if picker.query != menu.query.text || menu.selected == 0 { picker.cursor = "" }
             else if menu.current() is .Some(row) { picker.cursor = row.key.clone() }
             picker.query = menu.query.text.clone()
+            focus = .Some(menu.take_focus())
             continue
         }
         if choice is .Accept { key, .. } { return .Open(key.clone()) }
         let .Run { op, key, query } = move choice else { return .Cancel }
+        focus = .Some(menu.take_focus())
         picker.query = query
         picker.cursor = key.clone()
         match op {
@@ -185,8 +249,13 @@ priv fn browse_sessions(mut picker: SessionPicker, current: Option<str>, custom:
                 let active = current is .Some(id) && id == store.records[i].identity
                 if op == .Delete {
                     if active { picker.message = "Cannot delete the currently active session"; continue }
-                    if !confirm_session_delete(store.records[i].info)? { continue }
-                    remove_session(store.records[i].info) catch { e => { picker.message = e.message.clone(); continue } }
+                    let id = store.records[i].info.header.id
+                    let file = store.records[i].identity
+                    let draft = drafts.any { d => d.0 == id && d.1 == file }
+                    let trash = std.sys.which("trash", .BinaryOnly)
+                    if !confirm_session_delete(store.records[i], draft, trash.is_none())? { continue }
+                    remove_session(store.records[i].info, trash) catch { e => { picker.message = e.message.clone(); continue } }
+                    if draft { Display.forget_draft(id, file) }
                     picker.cursor = after_delete(menu)
                     let _ = store.records.remove(i) ?? continue
                 } else {
@@ -238,7 +307,7 @@ priv fn resume_picker(mut a: Agent) needs { App } fails { Problem } {
     loop {
         match pick_session(mut picker, a.config, a.session.file)? {
             .Open(path) => { transition(mut a, .Resume(path.clone()))?; return },
-            .RenameActive(name) => { a.rename(name)?; Display.refresh(a, false)? },
+            .RenameActive(name) => { a.rename(name)?; Display.refresh(a, .Status)? },
             .Cancel => return,
         }
     }

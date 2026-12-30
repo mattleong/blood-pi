@@ -8,7 +8,7 @@ import terminal
 class Trust(Harness):
     terminal = terminal.TerminalTests.terminal
     prompt = "Trust project folder?"
-    editor = "ctrl+c/ctrl+d"
+    editor = "/ commands"
 
     def setUp(self):
         super().setUp()

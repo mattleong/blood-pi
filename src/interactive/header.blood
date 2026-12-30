@@ -1,9 +1,10 @@
 namespace pi
 
 priv struct Startup {
-    compact: Vec<str> = [],
-    full: Vec<str> = [],
-    shortcuts: u64 = 0,
+    compact: str = "",
+    actions: Vec<(str, str)> = [],
+    scope: str = "",
+    resources: Vec<str> = [],
     paint: Option<TitleRows> = .None,
 }
 
@@ -14,45 +15,36 @@ priv fn shortcut(keys: tui.Bindings, id: str) -> str {
     if std.os.macos() { label.replace("alt+", "option+") } else { label }
 }
 
-priv fn startup(a: Agent, keys: tui.Bindings) -> Startup {
+priv fn startup(a: Agent, keys: tui.Bindings, full: bool) -> Startup {
     let quiet = a.config.effective.quiet_startup
     if !a.options.verbose && quiet == .Bool(true) { return Startup {} }
     let details = a.options.verbose || quiet != .Str("header")
-    let more = if details { " and loaded resources" } else { "" }
-    let interrupt = shortcut(keys, "app.interrupt")
-    let clear = shortcut(keys, "app.clear")
-    let quit = shortcut(keys, "app.exit")
-    let expand = shortcut(keys, "app.tools.expand")
-    let compact: Vec<str> = [
-        "$interrupt interrupt · $clear/$quit clear/exit · / commands · ! bash · $expand more",
-        "Press $expand to show full startup help$more.",
-    ]
-    let full: Vec<str> = [
-        "$interrupt to interrupt",
-        "$clear to clear",
-        "$clear twice to exit",
-        "$quit to exit (empty)",
-        "${shortcut(keys, "app.suspend")} to suspend",
-        "${shortcut(keys, "tui.editor.deleteToLineEnd")} to delete to end",
-        "${shortcut(keys, "app.thinking.cycle")} to cycle thinking level",
-        "${shortcut(keys, "app.model.cycleForward")}/${shortcut(keys, "app.model.cycleBackward")} to cycle models",
-        "${shortcut(keys, "app.palette")} to open command palette",
-        "${shortcut(keys, "app.model.select")} to select model",
-        "$expand to expand tools",
-        "${shortcut(keys, "app.thinking.toggle")} to expand thinking",
-        "${shortcut(keys, "app.editor.external")} for external editor",
-        "/ for commands",
-        "! to run bash",
-        "!! to run bash (no context)",
-        "${shortcut(keys, "app.message.followUp")} to queue follow-up",
-        "${shortcut(keys, "app.message.dequeue")} to edit all queued messages",
-        "${shortcut(keys, "app.clipboard.pasteImage")} to paste files on macOS, images, or text",
-    ]
-    let shortcuts = full.len()
-    full.push("drop files to attach")
-    let info = "Ask $APP_NAME how to use its tools, configure plugins, or find its docs."
-    compact.push(""); compact.push(info.clone())
-    full.push(""); full.push(info)
+    let head = Startup {
+        compact: binding_hints(keys, [
+            ("", "/ commands"), ("app.palette", "palette"),
+            ("", "! shell"), ("app.tools.expand", "shortcuts"),
+        ]),
+    }
+    // Build the long guide once per session. Use the same labels and
+    // unbinding rules as menus so it stays accurate after a keymap reload.
+    for (action, verb) in [
+        ("app.interrupt", "interrupt"), ("app.clear", "clear · twice to exit"),
+        ("app.palette", "command palette"), ("app.model.select", "select model"),
+        ("app.navigation", if full { "normal mode" } else { "latest error" }), ("app.tools.expand", "toggle details"),
+        ("app.thinking.cycle", "thinking level"), ("app.thinking.toggle", "show thinking"),
+        ("app.model.cycleForward", "next model"), ("app.model.cycleBackward", "previous model"),
+        ("app.editor.external", "external editor"), ("app.message.followUp", "queue follow-up"),
+        ("app.message.dequeue", "edit queue"), ("app.clipboard.pasteImage", "paste or attach"),
+        ("app.attachments", "inspect images"), ("app.suspend", "suspend"), ("app.exit", "exit when empty"),
+        ("tui.editor.deleteToLineEnd", "delete to line end"),
+    ] {
+        let key = keys.hint(action)
+        if !key.is_empty() { head.actions.push((key, verb.clone())) }
+    }
+    head.actions.push(("/", "commands"))
+    head.actions.push(("!", "run shell"))
+    head.actions.push(("!!", "shell outside context"))
+    head.actions.push(("/hotkeys", "all keys"))
     if details && !a.scope.is_empty() {
         let names: Vec<str> = []
         for s in a.scope {
@@ -61,61 +53,53 @@ priv fn startup(a: Agent, keys: tui.Bindings) -> Startup {
             if s.level is .Some(level) { name.push(":${level.name()}") }
             names.push(move name)
         }
-        let text = "Model scope: ${std.text.join(names, ", ")} (${shortcut(keys, "app.model.cycleForward")} to cycle)"
-        compact.push(""); compact.push(text.clone())
-        full.push(""); full.push(text)
+        head.scope = "Model scope · ${std.text.join(names, ", ")}"
     }
     if details {
         if !a.library.project_context.is_empty() {
-            full.push(""); full.push("[Context]")
-            for (path, _) in a.library.project_context { full.push("  ${tui.line(path)}") }
+            head.resources.push(""); head.resources.push("[Context]")
+            for (path, _) in a.library.project_context { head.resources.push("  ${tui.line(path)}") }
         }
         for (kind, label) in [(ResourceKind.Skill, "Skills"), (.Prompt, "Prompts"), (.Theme, "Themes")] {
             let started = false
             for resource in a.library.entries {
                 if resource.kind != kind { continue }
-                if !started { full.push(""); full.push("[$label]"); started = true }
-                full.push("  ${tui.line(resource.path)}")
+                if !started { head.resources.push(""); head.resources.push("[$label]"); started = true }
+                let origin = if resource.path.starts_with("builtin:") { tui.line(resource.name) } else { tui.line(resource.path) }
+                head.resources.push("  $origin")
             }
         }
     }
-    Startup { compact, full, shortcuts }
+    move head
 }
 
-/// Keep a shortcut and its verb together when compact help wraps.
-priv fn help_rows(text: str, cells: u64) -> Vec<str> {
-    let rows: Vec<str> = []
-    let line = ""
-    for item in text.split(" · ") {
-        if !line.is_empty() && tui.width(line) + tui.width(item) + 3 > cells {
-            rows.push(move line)
-            line = ""
+priv fn shortcut_guide(theme: tui.Theme, actions: Vec<(str, str)>, cells: u64, height: u64, mut rows: Vec<str>) {
+    let key_width: u64 = 0
+    let text_width: u64 = 0
+    for (key, verb) in actions {
+        key_width = std.num.max(key_width, tui.width(key))
+        text_width = std.num.max(text_width, tui.width(verb))
+    }
+    let col = key_width + 2 + text_width
+    let split = col * 2 + 6 <= cells
+    // Keep the full reference within reach when only a few keys fit.
+    let count = std.num.min(actions.len(), height * (if split { 2 } else { 1 }))
+    let paired = if split { (count + 1) / 2 } else { count }
+    for i in 0..paired {
+        let row = ""
+        for j in [i, i + paired] {
+            if j >= count { break }
+            let (key, verb) = actions[if j + 1 == count { actions.len() - 1 } else { j }]
+            if !row.is_empty() {
+                row.push(std.text.repeat(" ", col + 6 - tui.width(tui.plain(row))))
+            }
+            let aligned = if col <= cells { tui.pad(key, key_width) } else { key }
+            let sep = if col <= cells { "  " } else { " " }
+            row.push(theme.paint("accent", tui.clip(aligned, cells)))
+            let used = tui.width(aligned) + sep.len()
+            if used < cells { row.push("$sep${theme.paint("muted", tui.end_elide(verb, cells - used))}") }
         }
-        if !line.is_empty() { line.push(" · ") }
-        line.push(item)
-    }
-    rows.push(move line)
-    rows
-}
-
-priv fn shortcut_row(theme: tui.Theme, text: str) -> str {
-    let parts: Vec<str> = []
-    for hint in move text.split(" · ") {
-        let end = hint.find(" ") ?? hint.len()
-        parts.push("${theme.paint("uiValue", hint[..end].clone())}${theme.paint("muted", hint[end..].clone())}")
-    }
-    std.text.join(parts, theme.paint("dim", " · "))
-}
-
-priv fn startup_line(mut rows: Vec<str>, theme: tui.Theme, text: str, cells: u64, gap: str, keys: bool) {
-    for span in tui.wrap_ranges(text, cells) {
-        let row = text[span.start..span.end].clone()
-        if span.start > 0 { row = row.trim_start() }
-        let clipped = tui.clip(row, cells)
-        let paint = if keys && span.start == 0 { shortcut_row(theme, clipped) }
-            else if text.starts_with("[") { theme.paint("accent", clipped) }
-            else { theme.paint("muted", clipped) }
-        rows.push("$gap$paint")
+        rows.push(" $row")
     }
 }
 
@@ -139,17 +123,29 @@ priv fn title_rows(mut p: Panel, size: tui.Size) -> Vec<str> {
 priv fn render_title(p: Panel, size: tui.Size) -> Vec<str> {
     let rows: Vec<str> = []
     rows.push("")
-    let titles = if p.chat.expanded { p.header.full } else { p.header.compact }
     let cells = std.num.max(size.columns, 3) - 2
     let gap = if size.columns > 2 { " " } else { "" }
     rows.append_move(wordmark(p.theme, size, cells, gap))
-    for i in 0..titles.len() {
-        let text = titles[i]
-        if i == 0 && !p.chat.expanded && text.len() > cells {
-            for group in help_rows(text, cells) { startup_line(mut rows, p.theme, group, cells, gap, true) }
-        } else {
-            let keys = if p.chat.expanded { i < p.header.shortcuts } else { i == 0 }
-            startup_line(mut rows, p.theme, text, cells, gap, keys)
+    if size.columns < 3 { return rows }
+    if size.rows >= 12 { rows.push("") }
+    if p.chat.expanded {
+        let used = rows.len() + 6 + std.num.min(5, p.header.resources.len())
+        let height = std.num.max(used + 7, size.rows) - used
+        shortcut_guide(p.theme, p.header.actions, cells, height, mut rows)
+    } else {
+        rows.append_move(["$gap$row" for row in p.theme.shortcut_rows(p.header.compact, cells)])
+    }
+    if !p.header.scope.is_empty() {
+        for span in tui.wrap_ranges(p.header.scope, cells) {
+            rows.push("$gap${p.theme.paint("muted", p.header.scope[span.start..span.end].clone())}")
+        }
+    }
+    if p.chat.expanded {
+        for text in p.header.resources {
+            let role = if text.starts_with("[") { "accent" } else { "muted" }
+            for span in tui.wrap_ranges(text, cells) {
+                rows.push("$gap${p.theme.paint(role, tui.clip(text[span.start..span.end].clone(), cells))}")
+            }
         }
     }
     rows

@@ -6,8 +6,18 @@ pub struct Draft {
     pub selected: Vec<u64> = [],
     pub answer: Option<Answer> = .None,
     pub note: str = "",
-    pub buffer: str = "",
+    // A blank draft can mean the user cleared a previously saved value.
+    @std.Json(omit_empty) pub buffer: Option<str> = .None,
+    @std.Json(omit_empty) pub note_buffer: Option<str> = .None,
     pub visited: bool = false,
+}
+
+pub fn Draft.ready(d: Draft) -> bool {
+    d.answer.is_some() && d.buffer.is_none() && d.note_buffer.is_none()
+}
+
+pub fn Draft.saved_text(d: Draft) -> str {
+    if d.answer is .Some(a) { a.text.clone() } else { "" }
 }
 
 @derive(Copy, Eq, std.Json)
@@ -29,6 +39,7 @@ pub struct Form {
     pub height: u64 = 1,
     pub origin: u64 = 0,
     pub cut: u64 = 0,
+    priv header: u64 = 0,
     priv targets: Vec<(u64, u64)> = [],
     priv target_width: u64 = 0,
     pub limit: u64 = 0,
@@ -48,9 +59,10 @@ pub fn Form.new(move request: Request) -> Form {
 
 priv fn Form.open(mut f: Form, kind: Edit) {
     let d = f.drafts[f.current]
-    let saved = if d.answer is .Some(a) { a.text.clone() } else { "" }
-    let text = match kind { .Note => d.note.clone(), .Text if !d.buffer.is_empty() => d.buffer.clone(), _ => saved }
+    let text = if kind == .Note { d.note_buffer.clone() ?? d.note.clone() } else { d.buffer.clone() ?? d.saved_text() }
     f.edit = kind
+    f.help = false
+    f.top = 0
     f.editor = pi.tui.Editor.new()
     f.editor.reset(text)
     f.follow = true
@@ -69,13 +81,25 @@ priv fn Form.visit(mut f: Form, i: u64) {
 
 pub fn Form.completed(f: Form) -> u64 {
     let n: u64 = 0
-    for d in f.drafts { if d.answer.is_some() { n += 1 } }
+    for d in f.drafts { if d.ready() { n += 1 } }
     n
 }
 
 pub fn Form.submit(mut f: Form) -> Action {
+    if f.edit != .None { return .Stay }
     let answers: Vec<Answer> = []
     for i in 0..f.drafts.len() {
+        if f.drafts[i].buffer.is_some() || f.drafts[i].note_buffer.is_some() {
+            f.visit(i)
+            if f.drafts[i].buffer.is_some() {
+                f.open(if f.request.questions[i].mode == .Text { .Text } else { .Custom })
+                f.error = "Finish your answer before submitting."
+            } else {
+                f.open(.Note)
+                f.error = "Save your note before submitting."
+            }
+            return .Stay
+        }
         let answer = f.drafts[i].answer.clone() ?? {
             f.visit(i)
             f.error = "Answer this question before submitting."
@@ -96,8 +120,14 @@ priv fn Form.advance(mut f: Form) -> Action {
 priv fn Form.input(mut f: Form, key: str, input: pi.tui.Input, keys: pi.tui.Bindings) -> Action needs { pi.tui.Dictionary } {
     let i = f.current
     if key == "escape" || input is .Key(_) && keys.matches("tui.select.cancel", key) {
-        if f.edit == .Text { f.drafts[i].buffer = f.editor.value() }
+        let value = f.editor.value()
+        if f.edit == .Note {
+            f.drafts[i].note_buffer = if value == f.drafts[i].note { .None } else { .Some(move value) }
+        } else {
+            f.drafts[i].buffer = if value == f.drafts[i].saved_text() { .None } else { .Some(move value) }
+        }
         f.edit = .None
+        f.top = 0
         return .Stay
     }
     if keys.matches("app.editor.external", key) { return .External }
@@ -108,14 +138,16 @@ priv fn Form.input(mut f: Form, key: str, input: pi.tui.Input, keys: pi.tui.Bind
     let text = checked(f.editor.value(), f.edit == .Note) catch { e => { f.error = e.message; return .Stay } }
     if f.edit == .Note {
         f.drafts[i].note = text
+        f.drafts[i].note_buffer = .None
         f.edit = .None
+        f.top = 0
         return .Stay
     }
     let q = f.request.questions[i]
     let answer = q.written(text) catch { e => { f.error = e.message; return .Stay } }
     f.drafts[i].answer = .Some(move answer)
     f.drafts[i].selected.clear()
-    f.drafts[i].buffer = ""
+    f.drafts[i].buffer = .None
     f.edit = .None
     f.advance()
 }
@@ -127,6 +159,7 @@ priv fn Form.choose(mut f: Form, index: u64) -> Action {
     let count = q.choices.len()
     if index == count { f.open(.Custom); return .Stay }
     if index > count {
+        if f.drafts[i].buffer.is_some() { f.open(.Custom); return .Stay }
         if f.drafts[i].answer.is_some() { return f.advance() }
         f.error = "Select at least one choice or write a custom answer."
         return .Stay
@@ -137,6 +170,7 @@ priv fn Form.choose(mut f: Form, index: u64) -> Action {
     else if (selected.find_index { n => n == index }) is .Some(j) { let _ = selected.remove(j) ?? return .Stay }
     else { selected.push(index); selected.sort() }
     f.drafts[i].answer = if selected.is_empty() { .None } else { .Some(q.selection(selected) ?? return .Stay) }
+    f.drafts[i].buffer = .None
     f.drafts[i].selected = selected
     if q.mode == .Single { return f.advance() }
     .Stay
@@ -152,6 +186,7 @@ pub fn Form.handle(mut f: Form, input: pi.tui.Input, keys: pi.tui.Bindings) -> A
     if input.repeated() {
         let action = if f.edit == .None { "tui.select.confirm" } else { "tui.input.submit" }
         if keys.matches(action, key) { return .Stay }
+        if key == "escape" || (f.edit == .None || input is .RepeatKey(_)) && keys.matches("tui.select.cancel", key) { return .Stay }
         if f.edit == .None && key.len() == 1 && key.byte(0) >= '1' && key.byte(0) <= '6' { return .Stay }
     }
     f.dirty = true
@@ -162,8 +197,8 @@ pub fn Form.handle(mut f: Form, input: pi.tui.Input, keys: pi.tui.Bindings) -> A
         // Focus only. A click must never send an answer or cancel a form.
         if event.button == .Left && f.edit == .None && event.y >= f.origin && event.x < f.target_width {
             let y = event.y - f.origin + f.cut
-            if y >= f.height { return .Stay }
-            let row = y + f.top
+            if y < f.header || y >= f.header + f.height { return .Stay }
+            let row = y - f.header + f.top
             if f.targets.find_index({ span => row >= span.0 && row < span.1 }) is .Some(i) {
                 f.follow = true
                 if f.current == f.drafts.len() { f.cancel = i == 1 }
@@ -198,7 +233,7 @@ pub fn Form.handle(mut f: Form, input: pi.tui.Input, keys: pi.tui.Bindings) -> A
     if key is "q" | "Q" { return .Stay }
     if key == "b" { return if input.repeated() { .Stay } else { .Hide } }
     if key == "?" { f.help = !f.help; return .Stay }
-    if f.help && keys.matches("tui.select.cancel", key) { f.help = false; return .Stay }
+    if f.help && (key == "escape" || keys.matches("tui.select.cancel", key)) { f.help = false; return .Stay }
     if key == "escape" || !(key is "j" | "k" | "h" | "l" | "n") && keys.matches("tui.select.cancel", key) {
         return .Finish(Outcome {})
     }

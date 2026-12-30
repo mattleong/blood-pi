@@ -1,6 +1,7 @@
 """Session selector sorting, aliases, progressive loading and scope retention."""
 import json
 import os
+import sys
 import time
 import unittest
 
@@ -99,10 +100,48 @@ class Selector(Harness):
         with self.terminal("--resume", *self.scope, columns=38, rows=24) as tty:
             tty.wait("› First")
             tty.wait("project · 1 message · 2m")
+            tty.wait("Esc close")
             tty.send("\x1b[B")
             tty.wait("project · 1 message · 1h")
             tty.send("\x10")
             tty.wait("…/Second.jsonl")
+            tty.send("\x1b")
+            tty.wait("No session selected")
+
+    def test_normal_sort_and_paths_preserve_the_filter_cursor_and_protect_delete(self):
+        paths = [self.add(f"Token{i:02}", i * 120) for i in range(14)]
+        with self.terminal("--resume", *self.scope, columns=104, rows=28) as tty:
+            tty.wait("› Token00")
+            tty.send("Tken\x1b[D\x1b[D\x1b[D\x1bn")
+            tty.wait("NORMAL")
+            tty.send("\x13")
+            tty.wait("recent")
+            tty.send("\x10")
+            tty.wait("paths")
+            tty.send("?")
+            tty.wait("Ctrl+U/D half page")
+            self.assertNotIn(b"Ctrl+D delete", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("?\x04")
+            tty.wait("› Token06")
+            tty.send("io")
+            tty.wait("/ Token")
+            tty.send("\x1b")
+            tty.wait("No session selected")
+            self.assertNotIn(b"Delete session?", tty.log)
+        self.assertTrue(all(p.is_file() for p in paths))
+
+    def test_resume_limits_workspace_names_to_the_shortest_unambiguous_suffix(self):
+        self.add("Local", 140)
+        self.add("Review", 60, cwd=self.dir / "first" / "shared" / "project")
+        self.add("Audit", 40, cwd=self.dir / "second" / "shared" / "project")
+        self.add("Tests", 50, cwd=self.dir / "second" / "shared" / "project")
+        with self.terminal("--resume", *self.scope, columns=104, rows=28) as tty:
+            tty.wait("project · 1 message · 2m")
+            self.assertNotIn(str(self.cwd).encode(), terminal.CONTROL.sub(b"", tty.log))
+            tty.send("\t")
+            tty.wait("first/shared/project")
+            tty.wait("second/shared/project")
+            self.assertNotIn(str(self.dir).encode(), terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")
             tty.wait("No session selected")
 
@@ -159,6 +198,31 @@ class Selector(Harness):
             tty.wait("No session selected")
             tty.shutdown()
 
+    def test_empty_resume_only_offers_actions_available_without_a_selection(self):
+        self.add("Other", 30, cwd=self.dir)
+        with self.terminal("--resume", *self.scope, columns=38, rows=24) as tty:
+            tty.wait("No sessions found")
+            tty.wait("Tab scope")
+            tty.wait("Esc close")
+            tty.wait("Option+K keys" if sys.platform == "darwin" else "Alt+K keys")
+            self.assertNotIn(b"Enter open", terminal.CONTROL.sub(b"", tty.log))
+            tty.send("\r\x1bk")
+            tty.wait("Ctrl+P paths")
+            tty.wait("Esc back")
+            guide = terminal.CONTROL.sub(b"", tty.log[tty.start:])
+            for action in (b"Enter open", b"Ctrl+D delete", b"Ctrl+R rename"):
+                self.assertNotIn(action, guide)
+            tty.send("\x1b[27u\t")
+            tty.wait("› Other")
+            tty.wait("Enter open")
+            tty.send("nothing")
+            tty.wait("No matches")
+            tty.wait("Tab scope")
+            self.assertNotIn(b"(0/0)", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("\x1b")
+            tty.wait("No session selected")
+        self.assertFalse(self.requests)
+
     def test_session_shortcuts_follow_the_keymap_and_never_confirm_on_save(self):
         path = self.add("Raven", 1)
         (self.agent / "keybindings.json").write_text(json.dumps({
@@ -172,9 +236,10 @@ class Selector(Harness):
         with self.terminal(*self.scope, rows=45, columns=56) as tty:
             tty.send("/resume\n")
             tty.wait("› Raven")
+            tty.send("\x1bk")
             tty.wait("Ctrl+T rename")
             tty.wait("Ctrl+W delete")
-            tty.send("\x14")
+            tty.send("\x1bk\x14")
             tty.wait("Ctrl+J to confirm")
             tty.send(" updated\n")
             tty.wait("› Raven updated")
@@ -190,6 +255,29 @@ class Selector(Harness):
             tty.until(lambda: (self.home / "removed").exists(), "confirmed fixture removal")
             tty.send("\x1b[27u")
         self.assertFalse(path.exists())
+
+    def test_permanent_delete_names_the_target_and_starts_on_keep(self):
+        path = self.add("unique-test-id", 1)
+        path.write_text(path.read_text().replace('"name": "unique-test-id"', '"name": "Retry policy"'))
+        original = path.read_bytes()
+        self.env["PATH"] = str(self.dir)
+        with self.terminal(*self.scope, columns=38, rows=24) as tty:
+            tty.send("/resume\r")
+            tty.wait("› Retry policy")
+            tty.send("\x04")
+            tty.wait("Delete session?")
+            tty.wait("Retry policy · project")
+            tty.wait("› Keep session")
+            tty.send("\r")
+            tty.wait("› Retry policy")
+            self.assertEqual(path.read_bytes(), original)
+            tty.send("\x04j")
+            tty.wait("Permanently delete session")
+            tty.send("\x1b")
+            tty.wait("› Retry policy")
+            self.assertEqual(path.read_bytes(), original)
+            tty.send("\x1b")
+            tty.wait_editor(24)
 
     def test_rename_and_delete_retain_adjacent_selection(self):
         self.add("Newest", 1)

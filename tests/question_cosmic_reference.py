@@ -278,8 +278,21 @@ class DialogReference(unittest.TestCase):
                 self.assertEqual(submitted, actual)
                 self.assertEqual(len(expected), len(shown))
                 for reference, row in zip(expected, shown):
-                    # Keep the body, submitted values, key bindings and line
-                    # breaks exact. Only the shortcut captions differ in bpi.
+                    # Direct choices use the menu focus marker, while only
+                    # saved selections carry a check. Compare the full text,
+                    # ordering and focus after translating the indicators.
+                    reference = [re.sub(r"^(› )?\( \) ([1-6]\. )", r"\1\2",
+                                        re.sub(r"^(› )?\[x\] ([1-6]\. )", r"\1[✓] \2", s))
+                                 for s in reference]
+                    # The color renderer uses a language label and a painted
+                    # gutter. Keep the language and every source line under test.
+                    if "│ ```sh │" in reference:
+                        opening = reference.index("│ ```sh │")
+                        closing = reference.index("│ ``` │", opening + 1)
+                        reference[opening] = "│ sh │"
+                        del reference[closing]
+                    if "Note for Branch" in reference:
+                        reference.insert(reference.index("Note for Branch") + 1, "Which branch?")
                     start = next(i for i, s in enumerate(reference) if s.startswith(("↑↓", "Enter Save")))
                     self.assertEqual(reference[:start], row[:start])
                     hints = []

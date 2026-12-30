@@ -12,10 +12,12 @@ priv fn agent_signal(a: Agent, id: str, signal: agents.Signal) -> str needs { ag
     if c.stopping_family { "${c.name} · stopping descendants" } else { "${c.name} · ${c.state.name()}" }
 }
 
-priv fn agent_conversation(mut a: Agent, target: activity.Target) -> agents.Viewer needs { Runtime } fails { Problem } {
+priv fn agent_conversation(mut a: Agent, target: activity.Target, quick: Option<agents.Address> = .None) -> agents.Viewer needs { Runtime } fails { Problem } {
     let found = agents.Supervisor.page(target.owner, target.id, 0, 0) catch { err => fail problem(err.message) }
     let page = move found ?? fail problem("Run not found.")
-    let view = agents.Viewer { card: page.card.clone(), home: a.config.paths.home.clone() }
+    if quick is .Some(address) && address != page.card.address { fail problem("The agent changed. Select the current action.") }
+    let view = agents.Viewer { card: page.card.clone(), home: a.config.paths.home.clone(), quick: quick.is_some() }
+    view.browse.active = target.browsing && !view.quick
     let settings = a.config.effective
     view.configure(settings.terminal, settings.markdown, settings.hide_thinking_block, settings.output_pad)
     view.chat.policy = previews.Policy.for_session(a)
@@ -68,7 +70,8 @@ priv fn step_conversation(mut a: Agent, mut manager: activity.Manager, wait: u64
     match move action {
         .Close | .Hide => {
             save_agent_draft(mut a, view)
-            manager.loaded = ""
+            if view.quick && !view.editor.text.is_empty() { manager.message = "Draft saved · ${view.card.name}" }
+            manager.revision = std.u64.MAX
             manager.refresh_at = 0
             return .Continue
         },
@@ -76,11 +79,18 @@ priv fn step_conversation(mut a: Agent, mut manager: activity.Manager, wait: u64
         .Send(text) => {
             match try agent_user_message(mut a, id, text, view.card.address) {
                 .Ok(label) => {
+                    view.editor.reset()
+                    if view.quick {
+                        save_agent_draft(mut a, view)
+                        manager.message = "${view.card.name} · $label · Queued"
+                        manager.revision = std.u64.MAX
+                        manager.refresh_at = 0
+                        return .Continue
+                    }
                     view.info = ""
                     view.resumed = label == "resumed"
                     view.card.delivery = .Some(.Queued)
                     view.destination = .None
-                    view.editor.reset()
                     view.viewport.follow = true
                 },
                 .Err(err) => view.info = err.message,
@@ -115,26 +125,10 @@ priv fn agent_activity(mut a: Agent, mut manager: activity.Manager, target: acti
             if target.action.key == "u" && !c.card.resumable() || target.action.key == "m" && !c.card.state.receives() {
                 return "The agent changed. Select the current action."
             }
-            let heading = if !c.card.question.is_empty() { "Reply to ${c.card.name} · ${c.card.question}" }
-                else { "${target.action.label} ${c.card.name}" }
-            let initial = ""
-            if a.native.slots.agents.drafts.get_view(id) is .Some(draft) {
-                let field = tui.Editor.new()
-                field.restore_draft(draft.content.clone())
-                initial = field.value()
-                if address != draft.address { heading = "Agent changed. Review draft · $heading" }
-            }
-            let message = Display.ask(heading, initial, false)? ?? return ""
-            let sent = agent_user_message(mut a, id, message, address) catch {
-                err => {
-                    let field = tui.Editor.new()
-                    field.reset(message)
-                    a.native.slots.agents.drafts.insert(id.clone(), agents.Draft { content: field.save_draft(), address })
-                    fail err
-                }
-            }
-            let _ = a.native.slots.agents.drafts.remove(id)
-            "${c.card.name} · $sent · Queued"
+            // Quick replies share the live viewer's editor, draft and
+            // address checks. Only the destination after a send differs.
+            manager.conversation = .Some(std.Box.new(agent_conversation(mut a, target, .Some(address))?))
+            ""
         },
         _ => "That action is no longer available.",
     }

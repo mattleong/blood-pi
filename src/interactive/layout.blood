@@ -15,12 +15,12 @@ priv fn prepare_composer(mut p: Panel, size: tui.Size) {
     p.footer_height = size.rows
 }
 
-/// Menus have no input field to frame. Keep the standalone footer there.
+/// Menus reserve at most one line. The editor owns its own footer.
 priv fn bottom_rows(p: Panel, width: u64, prompt: bool = false) -> Vec<str> {
     if !p.style.enabled { return [] }
-    let lines: Vec<str> = if prompt { [] }
-        else { p.footer.custom.render(p.style, p.repo.probe.repo, p.theme, width, p.caps.links).rows }
-    if !(prompt && p.full) { status_rows(p, width, mut lines) }
+    if !prompt { return p.footer.custom.menu_rows(p.style, p.repo.probe.repo, p.theme, width) }
+    let lines: Vec<str> = []
+    if !p.full { status_rows(p, width, mut lines) }
     lines
 }
 
@@ -56,7 +56,8 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
     }
     if std.mem.take(mut p.palette) is .Some(menu) {
         let reserved = bottom_rows(p, width).len()
-        let rows = menu.palette_rows(p.theme, .{ columns: width, rows: std.num.max(size.rows, reserved) - reserved })
+        menu_controls(mut menu, p.keys, size.columns)
+        let rows = menu.rows(p.theme, .{ columns: width, rows: std.num.max(size.rows, reserved) - reserved })
         p.palette = .Some(move menu)
         return tui.Frame { rows, cursor: .{ y: 1 } }
     }
@@ -106,27 +107,43 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
     }
     if p.build.notice != .Hidden {
         p.build.row = rows.len()
-        rows.push(build_row(mut p.build, p.theme, width))
+        rows.push(build_row(mut p.build, p.theme, width, p.keys))
     }
     prepare_composer(mut p, size)
     let area = p.composer.area(p.settings.editor_padding_x)
     p.chat.image_warning(p.image_input)
     let focused = p.chat.recovery.focused()
     let window = p.editor.prompt(area.cells, size.rows, p.hardware || p.image_focus.is_some() || p.browse.active || focused)
-    if focused { rows.push(p.chat.recovery_hint(p.theme, width)) }
-    else if p.browse.active { rows.push(p.browse.hint(p.theme, width, true, p.chat.tools_hint())) }
+    if focused {
+        if !p.full { rows.append_move(p.chat.recovery_summary(p.theme, size)) }
+        rows.append_move(p.chat.recovery_hints(p.theme, size, p.keys))
+    }
+    else if p.browse.active { rows.append_move(p.browse.hints(p.theme, size, p.chat, p.keys)) }
     let prompt = p.composer.draw(p.theme, area, window, size.rows, p.editor.text.starts_with("!"))
+    let limit = std.num.clamp(p.settings.autocomplete_max_visible, 3, 20)
+    if p.full && !p.completion.menu.visible.is_empty() {
+        // Grow toward the transcript. The editor, caret and attachment
+        // targets remain anchored when suggestions appear and disappear.
+        let reserved = rows.len() + prompt.rows.len() + bottom_rows(p, width, true).len()
+        let keep = if p.chat.gallery.drafts.is_empty() { 0u64 } else { std.num.max(2, size.rows / 3) }
+        let room = size.rows - std.num.min(size.rows, reserved + keep)
+        let height = std.num.min(room, size.rows / 3 + 1)
+        p.completion.list(p.theme, p.keys, .{ columns: width, rows: height }, limit, mut rows)
+    }
     let pictures: Vec<tui.Placement> = []
     if !p.chat.gallery.drafts.is_empty() {
         let reserved = rows.len() + prompt.rows.len() + bottom_rows(p, width, true).len()
         let room = std.num.max(size.rows, reserved + 1) - reserved
         let area = tui.Size { columns: width, rows: std.num.min(room, std.num.max(2, size.rows / 3)) }
         let hint = if p.image_focus.is_some() {
-            let controls = if width < 32 { "←→ · Del" } else if width < 48 { "←→ · Del remove" } else { "←→ move · Delete remove" }
-            binding_hints(p.keys, [("", controls), ("tui.select.cancel", "edit")])
+            let controls = if p.chat.gallery.drafts.len() < 2 { "x remove" }
+                else if width < 40 { "h/l · x remove" } else { "h/l move · x remove" }
+            let back = p.keys.hint("tui.select.cancel", "edit")
+            if back.is_empty() { "$controls · i edit" } else { "$controls · $back" }
         } else {
             let manage = p.keys.hint("app.attachments", "manage")
             if p.image_input { manage }
+            else if manage.is_empty() { "Sends as file path" }
             else if width < 42 { "Path only · $manage" }
             else { "Sends as file path  ·  $manage" }
         }
@@ -141,9 +158,8 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs 
         hardware: p.hardware && p.image_focus.is_none() && !p.browse.active && !focused }
     rows.append_move(move prompt.rows)
     widgets(p, false, width, mut rows)
-    if !p.completion.menu.visible.is_empty() {
-        let limit = std.num.min(std.num.clamp(p.settings.autocomplete_max_visible, 3, 20), size.rows / 3)
-        p.completion.menu.list(p.theme, width, limit, mut rows)
+    if !p.full && !p.completion.menu.visible.is_empty() {
+        p.completion.list(p.theme, p.keys, .{ columns: width, rows: size.rows / 3 + 1 }, limit, mut rows)
     }
     tui.Frame { rows, cursor, pictures }
 }
@@ -161,6 +177,7 @@ priv fn compose(mut p: Panel, size: tui.Size, move block: tui.Frame, prompt: boo
         for row in p.chat.rows { header.push(row.clone()) }
         move header
     }
+    if p.full && prompt { p.browse.mark(p.viewport, p.chat, p.theme, mut rows) }
     let cursor = block.cursor
     p.block_start = rows.len()
     p.block_cut = 0
@@ -239,7 +256,7 @@ pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails
     p.chat.tick(now)
     let frame = panel_frame(mut p, size, now)
     frame.pointer = p.full && p.inspector.is_none() && !p.viewport.searching()
-    p.preview_image(mut frame, now)
+    if has_prompt(p) { p.preview_image(mut frame, now, size.columns) }
     p.preview_text(mut frame, now)
     p.tty.draw(move frame, size, p.chat.gallery)?
     if p.measure {
@@ -251,10 +268,11 @@ pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails
     p.dirty = false
 }
 
-pub fn Panel.modal(mut p: Panel, move block: tui.Frame, preview: bool = false) needs { tui.Console } fails { Problem } {
+/// The frame and its cached size must come from the same measurement.
+/// A resize during layout will then trigger a fresh render on the next tick.
+pub fn Panel.modal(mut p: Panel, size: tui.Size, move block: tui.Frame, preview: bool = false) needs { tui.Console } fails { Problem } {
     p.hover = .None
     p.image_hover = .None
-    let size = p.tty.size()
     let frame = compose(mut p, size, move block, preview)
     p.tty.draw(move frame, size, p.chat.gallery)?
     p.size = size
@@ -273,12 +291,27 @@ pub fn Panel.read(mut p: Panel, wait: u64, hover: bool = false) -> Option<tui.In
         p.index = 0
     }
     if p.pending.is_empty() { return .None }
-    // Collapse adjacent motion reports without skipping presses, drags or keys.
-    while p.pending[p.index] is .Mouse(tui.Mouse { button: .Hover, .. }) {
-        if hover && (p.index + 1 == p.pending.len() || !(p.pending[p.index + 1] is .Mouse(tui.Mouse { button: .Hover, .. }))) { break }
+    // Focus reports are terminal events, never editor input. Returning to
+    // the window must not change a keymap, dismiss a dialog or arm a send.
+    while p.index < p.pending.len() {
+        match p.pending[p.index] {
+            .Focus(false) => {
+                if p.hover.is_some() || p.image_hover.is_some() {
+                    p.hover = .None
+                    p.image_hover = .None
+                    p.dirty = true
+                }
+            },
+            .Focus(true) | .Ignored => {},
+            .Mouse(tui.Mouse { button: .Hover, .. }) => {
+                // Coalesce adjacent hover events, never clicks or drags.
+                if hover && (p.index + 1 == p.pending.len() || !(p.pending[p.index + 1] is .Mouse(tui.Mouse { button: .Hover, .. }))) { break }
+            },
+            _ => break,
+        }
         p.index += 1
-        if p.index == p.pending.len() { return .None }
     }
+    if p.index == p.pending.len() { return .None }
     let key = std.mem.replace(mut p.pending[p.index], .Ignored)
     p.index += 1
     if key is .Key("eof") { p.exiting = true }

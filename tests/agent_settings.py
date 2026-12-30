@@ -275,14 +275,25 @@ class AgentSettings(Tree):
             tty.send("jjl")
             tty.wait("fresh")
             tty.send("\x1b")
-            tty.wait("parent:default · auto")
+            tty.wait("read-only · Parent")
+            self.assertNotIn("Parent · fresh".encode(), tty.log[tty.start:])
             tty.send("\rjjl\x07")
-            tty.wait("parent:default · fresh")
+            tty.wait("read-only · Parent · fresh")
             tty.send("q")
             tty.wait_editor()
             tty.send("/subagents profiles\r")
             tty.wait("explorer *")
             tty.send("q")
+            tty.wait_editor()
+        self.assertFalse((self.agent / "pi-subagents.json").exists())
+
+    def test_narrow_profile_shows_save_and_cancel_together(self):
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("/subagents profiles explorer\r")
+            tty.wait("OpenAI tier")
+            tty.wait("Ctrl+S save")
+            tty.wait("Esc cancel")
+            tty.send("\x1b")
             tty.wait_editor()
         self.assertFalse((self.agent / "pi-subagents.json").exists())
 

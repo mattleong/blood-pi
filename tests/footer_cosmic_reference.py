@@ -32,7 +32,13 @@ for(const {data, repository:r = {}, width, footer = {}} of JSON.parse(readFileSy
     const inputs = {totals:{...data.tokens, cost:data.cost ?? 0},
                     gitStatus:{...r, linesAdded:r.added, linesRemoved:r.removed},
                     pullRequestNumber:r.number};
-    const values = builtinContributions(host, inputs, new Map());
+    // Compact bpi routes include the provider. Give Cosmic that same label
+    // before it measures, sorts, clips and chooses which fields to omit.
+    const values = builtinContributions(host, inputs, new Map()).map(entry => {
+        if (entry.id !== "model" || !host.model?.provider) return entry;
+        if (entry.compactText !== host.model.id) throw new Error("Unexpected Cosmic compact model");
+        return {...entry, compactText:host.model.provider + "/" + entry.compactText};
+    });
     if(data.fast) values.push({kind:"text",id:"openai.fast",region:"identity",text:data.fast,priority:80,decorates:"effort"});
     if(data.routes) values.push({kind:"text",id:"subagents",region:"identity",text:"subagents: "+data.routes,
                                 compactText:"⧉ "+data.routes,priority:70});

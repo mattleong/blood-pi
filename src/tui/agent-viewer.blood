@@ -4,6 +4,8 @@ pub enum ViewAction { Close, Hide, Continue, Send { text: str }, Interrupt }
 
 pub struct Viewer {
     pub destination: Option<Address> = .None,
+    pub confirming: Option<Address> = .None,
+    pub quick: bool = false,
     pub editor: pi.tui.Editor = pi.tui.Editor.new(),
     pub chat: pi.tui.Chat = pi.tui.Chat.new(false, 1),
     pub browse: pi.tui.Browse = pi.tui.Browse {},
@@ -40,6 +42,10 @@ pub fn Viewer.configure(mut view: Viewer, config: pi.TerminalSettings, markdown:
 }
 
 pub fn Viewer.update(mut view: Viewer, move page: Page) needs { std.sys.Fs } {
+    if view.confirming is .Some(address) && address != page.card.address {
+        view.info = ""
+        view.confirming = .None
+    }
     view.chat.preview("")
     if view.received < page.first { view.chat.note("Earlier messages omitted.", "warning") }
     view.received = page.first + page.messages.len()
@@ -50,31 +56,38 @@ pub fn Viewer.update(mut view: Viewer, move page: Page) needs { std.sys.Fs } {
     }
     view.chat.preview(page.stream)
     view.card = page.card
+    // A first response may still be streaming. Omit the meter until
+    // the supervisor reports measured usage for this conversation.
+    if view.card.footer.usage is .Some(usage) && usage.percent.is_none() { view.card.footer.usage = .None }
+    view.card.activity = pi.tui.line(pi.plugins.redact(view.card.activity)).trim()
     view.dirty = true
 }
 
-priv fn dashboard_hints(theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64, sender: str) -> str {
-    let submit = keys.hint("tui.input.submit", sender)
-    let sidebar = keys.hint("tui.input.tab", "sidebar")
-    let switcher = if std.os.macos() { "⌥↑↓ switch" } else { "Alt+↑↓ switch" }
-    theme.shortcuts("$submit · $sidebar · $switcher", width)
+pub fn Viewer.quick_title(view: Viewer) -> str {
+    let action = if view.card.resumable { "Resume" } else if view.card.question.is_empty() { "Message" } else { "Reply to" }
+    "$action ${pi.tui.line(view.card.name)}"
 }
 
 priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64, dashboard: bool) -> str {
     let card = view.card
     let sender = if card.resumable { "resume" } else if card.question.is_empty() { "send" } else { "reply" }
-    if dashboard { return dashboard_hints(theme, keys, width, sender) }
-    let leave = if !view.external { "back" } else if view.writer || card.state.finished() { "close" } else { "stop" }
-    let hints: Vec<str> = [
-        keys.hint("tui.input.submit", sender),
-        keys.hint("tui.select.cancel", if view.external { "hide" } else { "back" }),
-    ]
-    if !view.editor.text.is_empty() { hints.push("Ctrl+C clear") }
-    else if card.state.receives() { hints.push("Ctrl+C interrupt") }
-    if view.external { hints.push("Ctrl+D $leave") }
-    if hints.len() < 4 { hints.push(keys.hint("app.tools.expand", "tools")) }
-    let hint = " ${std.text.join([s.clone() for s in hints if !s.is_empty()], " · ")}"
-    theme.shortcuts(hint, width)
+    let hints: Vec<str> = [keys.hint("tui.input.submit", sender)]
+    if view.quick {
+        let back = if view.editor.text.is_empty() { "back" } else if width < 42 { "save" } else { "keep draft" }
+        hints.push(keys.hint("tui.select.cancel", back))
+        if !view.editor.text.is_empty() { hints.push("Ctrl+C clear") }
+    } else if dashboard {
+        hints.push(keys.hint("tui.input.tab", "sidebar"))
+        hints.push(if std.os.macos() { "⌥↑↓ switch" } else { "Alt+↑↓ switch" })
+        hints.push(keys.hint("app.navigation", "normal"))
+    } else {
+        hints.push(keys.hint("tui.select.cancel", if view.external { "hide" } else { "back" }))
+        if !view.editor.text.is_empty() { hints.push("Ctrl+C clear") }
+        else if card.state.receives() { hints.push("Ctrl+C interrupt") }
+        if view.external && view.editor.text.is_empty() { hints.push(if view.writer || card.state.finished() { "Ctrl+D close" } else { "Ctrl+D stop" }) }
+        if hints.len() < 4 { hints.push(keys.hint("app.tools.expand", "tools")) }
+    }
+    theme.shortcuts(std.text.join([s.clone() for s in hints if !s.is_empty()], " · "), width)
 }
 
 pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, hardware: bool,
@@ -83,15 +96,25 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let card = view.card
     let dashboard = !heading.is_empty()
     let name = if card.name.is_empty() { "Agent" } else { card.name.clone() }
-    let title = if !dashboard { " $name · ${card.profile}" } else { " $heading" }
+    let title = if dashboard { " $heading" } else if view.quick { " ${view.quick_title()}" } else { " $name · ${card.profile}" }
     let status = card.state.display()
-    let owner = if waiting.is_empty() { status.label() } else { waiting }
+    let owner = if !waiting.is_empty() { waiting.clone() }
+        else if status == .Running && !card.activity.is_empty() {
+            pi.activity.brief_work(card.activity, width - std.num.min(width, 3))
+        } else { status.label() }
     let state = "${status.glyph()} $owner"
-    let access = if card.footer.read_only { "read-only" } else { "writer" }
+    let access = card.footer.agent_access()
     let details = " · ${pi.tui.line(card.profile)} · $access"
     let inline = dashboard && size.rows > 3 && pi.tui.width(title) + pi.tui.width(state) + pi.tui.width(details) + 3 <= header_room
+    let show_access = view.quick && !inline && size.rows > 3 && width >= 24
+    if show_access {
+        let suffix = " · $access"
+        let spare = width - std.num.min(width, pi.tui.width(suffix))
+        if pi.tui.width(title) > spare { title = " ${pi.tui.line(name)}" }
+        title = "${pi.tui.clip(title, spare)}$suffix"
+    }
     let focus: pi.tui.EditorFocus = if view.browse.active { .Navigation } else { .Recipient }
-    let composer = if inline && card.footer.read_only {
+    let composer = if (inline || show_access) && card.footer.read_only {
         // The access label has moved into the header. Keep writer-only
         // repository actions out of the read-only workspace row.
         let footer = card.footer.clone()
@@ -103,7 +126,9 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     view.editor_left = area.left
     view.editor_right = width - composer.side
     let hide_cursor = hardware || view.browse.active || view.viewport.searching()
-    let height = std.num.max(4, size.rows) - 3
+    let hints: Vec<str> = if view.browse.active { view.browse.hints(theme, size, view.chat, keys, false) }
+        else if width > 1 { [" ${view.hints(theme, keys, width - 1, dashboard)}"] } else { [""] }
+    let height = std.num.max(hints.len() + 3, size.rows) - hints.len() - 2
     let field = view.editor.prompt(area.cells, height, hide_cursor)
     let prompt = composer.draw(theme, area, field, height)
     let rows: Vec<str> = []
@@ -117,22 +142,29 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     if composer.shape == .Bare || card.footer.model == "no-model" { facts.push(card.route.clone()) }
     if !inline && card.tokens > 0 { facts.push("${pi.plugins.display_tokens(card.tokens)} tokens") }
     let instruction = if !view.info.is_empty() { view.info.clone() }
+        else if view.quick && !card.question.is_empty() { card.question.clone() }
         else if card.delivery is .Some(stage) { if view.resumed { "resumed · ${stage.label()}" } else { "Message · ${stage.label()}" } }
         else if !card.question.is_empty() && !dashboard { card.question.clone() }
         else if !card.error.is_empty() { card.error.clone() }
-        else if !dashboard && !card.activity.is_empty() { card.activity.clone() }
+        else if !dashboard && status != .Running && !card.activity.is_empty() { card.activity.clone() }
         else { std.text.join(facts, " · ") }
     let show_status = !inline || !instruction.is_empty()
-    let reserved = rows.len() + prompt.rows.len() + if show_status { 2 } else { 1 }
+    let reserved = rows.len() + prompt.rows.len() + hints.len() + if show_status { 1 } else { 0 }
     let room = std.num.max(size.rows, reserved) - reserved
     view.chat.layout(theme, width, room)
     let start = rows.len()
     if room > 0 {
-        rows.append_move(view.viewport.render(mut view.chat, [], theme, .{ columns: width, rows: room }, "auto"))
+        let lines = view.viewport.render(mut view.chat, [], theme, .{ columns: width, rows: room }, "auto")
+        view.browse.mark(view.viewport, view.chat, theme, mut lines)
+        rows.append_move(move lines)
     }
     if size.rows >= 2 && show_status {
         let text = pi.tui.line(instruction)
-        if inline {
+        if view.confirming.is_some() {
+            rows.push(theme.paint("warning", pi.tui.clip(" $text", width)))
+        } else if view.quick && !card.question.is_empty() && view.info.is_empty() {
+            rows.push(theme.paint("warning", pi.tui.clip(" ? $text", width)))
+        } else if inline {
             let ink = if !card.error.is_empty() { "error" } else if card.delivery is .Some(stage) { stage.role() } else { "muted" }
             rows.push(theme.paint(ink, pi.tui.clip(" $text", width)))
         } else if dashboard {
@@ -143,7 +175,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
             let ink = if view.info.is_empty() && card.delivery is .Some(stage) { stage.role() } else { "muted" }
             rows.push("${theme.paint(role, pi.tui.clip(state, width))}${theme.paint(ink, pi.tui.clip(tail, room))}")
         } else {
-            let label = " ${status.glyph()} ${status.label()}"
+            let label = " $state"
             if !text.is_empty() { label.push(" · $text") }
             rows.push(theme.paint(status.role(), pi.tui.clip(label, width)))
         }
@@ -155,7 +187,8 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     cursor.y += view.editor_top
     rows.append_move(move prompt.rows)
     if rows.len() < size.rows {
-        rows.push(if view.browse.active { view.browse.hint(theme, width, false, view.chat.tools_hint()) } else { view.hints(theme, keys, width, dashboard) })
+        hints.truncate(std.num.min(hints.len(), size.rows - rows.len()))
+        rows.append_move(move hints)
     }
     let pictures = view.chat.gallery.visible(view.viewport.top, std.num.min(room, view.viewport.height), start)
     view.size = size
@@ -181,22 +214,27 @@ pub fn Viewer.point(mut view: Viewer, x: u64, y: u64) {
 pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Bindings) -> ViewAction needs { pi.tui.Dictionary } {
     if view.editor.text.is_empty() { view.destination = .None }
     let key = input.name()
+    if input.repeated() && keys.matches("tui.input.submit", key) { return .Continue }
+    let confirming = std.mem.take(mut view.confirming)
     view.info = ""
     view.resumed = false
     view.dirty = true
     if input is .Mouse(event) {
+        view.browse.tool = .None
         if event.button == .Up { view.viewport.scroll(true, 3) }
         if event.button == .Down { view.viewport.scroll(false, 3) }
         return .Continue
     }
     if key == "eof" { return .Close }
-    if view.viewport.handle(input, keys) || view.browse.handle(mut view.viewport, view.chat, input, keys) { return .Continue }
+    if view.viewport.handle(input, keys) || view.browse.handle(mut view.viewport, mut view.chat, input, keys) { return .Continue }
     if key != "ctrl+c" && keys.matches("tui.select.cancel", key) {
         return if view.external { .Hide } else { .Close }
     }
     if key == "ctrl+d" && view.editor.text.is_empty() { return .Close }
     if key == "ctrl+c" {
+        if view.browse.active && !view.editor.text.is_empty() { return .Continue }
         if !view.editor.text.is_empty() { view.editor.reset() }
+        else if view.quick { return .Close }
         else if view.card.state.receives() { return .Interrupt }
         else { return .Close }
     } else if keys.matches("app.tools.expand", key) { view.chat.toggle_all() }
@@ -205,16 +243,20 @@ pub fn Viewer.handle(mut view: Viewer, input: pi.tui.Input, keys: pi.tui.Binding
     else if keys.matches("tui.select.pageDown", key) { view.viewport.scroll(false, view.viewport.height) }
     else if keys.matches("tui.altScreen.top", key) { view.viewport.scroll(true, view.viewport.top) }
     else if keys.matches("tui.altScreen.bottom", key) { view.viewport.bottom() }
+    else if view.browse.active { return .Continue }
     else if keys.matches("tui.input.submit", key) {
         let text = view.editor.value().trim()
-        if text == "/hide" { return .Hide }
-        if text == "/close" { return .Close }
+        if !view.quick && text == "/hide" { return .Hide }
+        if !view.quick && text == "/close" { return .Close }
         if !text.is_empty() {
             if !view.card.state.receives() && !view.card.resumable {
                 view.info = "Message kept. This run cannot receive input yet."
-            } else if view.destination is .Some(address) && address != view.card.address {
-                view.destination = .Some(view.card.address)
-                view.info = "Agent changed. ${view.card.address.prompt()}? Enter to confirm"
+            } else if view.destination is .Some(address) && address != view.card.address && confirming != .Some(view.card.address) {
+                // Consent belongs to this exact state and one subsequent
+                // submit. Esc, an edit or a new assignment invalidates it.
+                view.confirming = .Some(view.card.address)
+                let verb = if view.card.resumable { "resume" } else if view.card.question.is_empty() { "send" } else { "reply" }
+                view.info = "Agent changed · ${keys.hint("tui.input.submit", "to $verb")}"
             } else { return .Send(text) }
         }
     } else {

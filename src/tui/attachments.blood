@@ -9,6 +9,31 @@ pub struct DraftImage {
     priv filename: str = "",
 }
 
+/// Keep only the original attachment and its display name while a session
+/// is inactive. Recreate the bounded thumbnail when the user returns.
+@derive(std.Json)
+pub struct StoredImage {
+    priv block: pi.ai.Block,
+    priv filename: str,
+}
+
+priv fn attachment_bytes(block: pi.ai.Block, filename: str) -> u64 {
+    if block is .Image { data, mime_type } { data.len() + mime_type.len() + filename.len() } else { 0 }
+}
+
+pub fn DraftImage.bytes(image: DraftImage) -> u64 { attachment_bytes(image.block, image.filename) }
+pub fn StoredImage.bytes(image: StoredImage) -> u64 { attachment_bytes(image.block, image.filename) }
+
+pub fn DraftImage.store(move image: DraftImage) -> StoredImage {
+    StoredImage { block: image.block, filename: image.filename }
+}
+
+pub fn StoredImage.restore(move image: StoredImage) -> DraftImage {
+    let draft = DraftImage.restore(move image.block)
+    draft.filename = image.filename
+    draft
+}
+
 priv fn thumbnail(bytes: [u8]) -> Option<Picture> {
     let pixels = image.decode(bytes, image.Caps.default()) ?? return .None
     let w = pixels.w.to_u64()
@@ -62,6 +87,17 @@ pub fn Strip.hit(s: Strip, x: u64, y: u64) -> Option<(u64, bool)> {
     .Some((s.first + item, y == s.top && col >= s.step - 4))
 }
 
+priv fn draft_title(theme: Theme, step: u64, index: u64, pixels: bool, chosen: bool) -> str {
+    let ink = if chosen { "borderAccent" } else { "borderMuted" }
+    let label = if step >= 13 { "Image ${index + 1}" } else { "#${index + 1}" }
+    let title = if chosen && step >= 16 { " › $label" } else { " $label" }
+    let row = theme.paint(ink, if pixels { "╭" } else { "[" })
+    row.push(theme.paint(if chosen { "accent" } else { "uiValue" }, pad(title, step - 6)))
+    row.push(theme.paint(if chosen { "error" } else { "muted" }, " × "))
+    row.push(theme.paint(ink, if pixels { "╮" } else { "]" }))
+    row
+}
+
 /// Keep the focused card in view even when the terminal shrinks. All cards
 /// reserve the same cells, so moving focus never changes editor geometry.
 pub fn Gallery.strip(g: Gallery, theme: Theme, size: Size, focus: Option<u64>, hint: str,
@@ -87,15 +123,8 @@ pub fn Gallery.strip(g: Gallery, theme: Theme, size: Size, focus: Option<u64>, h
             let chosen = focus == .Some(index)
             let ink = if chosen { "borderAccent" } else { "borderMuted" }
             let draft = g.drafts[index]
-            let label = if step >= 13 { "Image ${index + 1}" } else { "#${index + 1}" }
             if y == 0 {
-                let left = if pixels { "╭" } else { "[" }
-                let right = if pixels { "╮" } else { "]" }
-                row.push(theme.paint(ink, left))
-                let title = if chosen && step >= 16 { " › $label" } else { " $label" }
-                row.push(theme.paint(if chosen { "accent" } else { "uiValue" }, pad(title, step - 6)))
-                row.push(theme.paint(if chosen { "error" } else { "muted" }, " × "))
-                row.push(theme.paint(ink, right))
+                row.push(draft_title(theme, step, index, pixels, chosen))
             } else if y + 1 == strip.height {
                 row.push(theme.paint(ink, "╰$bar╯"))
             } else {
@@ -121,9 +150,13 @@ pub fn Gallery.strip(g: Gallery, theme: Theme, size: Size, focus: Option<u64>, h
         let draft = g.drafts[active]
         let details = if draft.preview is .Some(pic) { "${draft.description} ${pic.width}×${pic.height}" } else { "Preview unavailable" }
         let status = if total > 1 { "${active + 1}/$total · " } else { "" }
-        let with_details = "$status$details  ·  $hint"
-        let line = if width(with_details) < size.columns { with_details } else { "$status$hint" }
-        rows.push(theme.paint("muted", clip(" $line", size.columns)))
+        let separator = if hint.is_empty() { "" } else { "  ·  " }
+        let budget = size.columns - std.num.min(1, size.columns)
+        let prefix = if width("$status$details$separator$hint") <= budget { "$status$details$separator" }
+            else if width(status) < budget { status.clone() } else { "" }
+        let left = theme.paint("muted", prefix)
+        let right = theme.shortcuts(hint, budget - width(prefix))
+        if size.columns > 0 { rows.push(" $left$right") }
     }
     strip
 }
@@ -136,45 +169,51 @@ pub fn Frame.add_drafts(mut frame: Frame, move pictures: Vec<Placement>, start: 
     }
 }
 
-/// Float a second placement of the thumbnail above its card. Paint only
-/// into the finished frame so dismissal reveals the latest transcript.
-pub fn Frame.preview_draft(mut frame: Frame, gallery: Gallery, theme: Theme, columns: u64, top: u64, index: u64) -> bool {
-    if columns < 16 || top < 4 || top > frame.rows.len() { return false }
+/// Hover keeps every thumbnail under the pointer. Explicit inspection can
+/// use a single visible card's rows for the preview, retaining its close
+/// button. Only this frame changes, never the draft or transcript layout.
+pub fn Frame.preview_draft(mut frame: Frame, gallery: Gallery, theme: Theme, columns: u64, top: u64, index: u64,
+    inspect: Strip = Strip {}) -> bool {
+    let replace = inspect.count == 1 && inspect.height > 1 && inspect.step >= 9
+    let end = if replace { top + inspect.height - 1 } else { top }
+    if columns < 16 || end < 4 || end > frame.rows.len() || replace && end == frame.rows.len() { return false }
     let i = frame.pictures.find_index { item => item.draft && item.index == index } ?? return false
     let card = frame.pictures[i]
     let .Some(pic) = gallery.drafts[index].preview else { return false }
-    let box = scaled_size(pic, std.num.min(88, columns - 6), gallery.cells, std.num.min(26, top - 2))
+    let box = scaled_size(pic, std.num.min(88, columns - 6), gallery.cells, std.num.min(26, end - 2))
     if box.columns <= card.columns && box.rows <= card.rows { return false }
 
     let file = gallery.drafts[index].filename
-    let name = if file.is_empty() { "Image ${index + 1}" } else { file.clone() }
+    let name = if !file.is_empty() { file.clone() } else if replace { gallery.drafts[index].description.clone() }
+        else { "Image ${index + 1}" }
     let detail = " · ${pic.width}×${pic.height} "
     let ideal = std.num.min(48, width(name) + width(detail) + 5)
     let span = std.num.min(columns - 2, std.num.max(ideal, box.columns + 4))
-    // Clear slivers of transcript at the edges on small terminals.
-    let isolate = columns - span < 16 || columns < 48
     let center = card.x + card.columns / 2
-    let left = std.num.clamp(std.num.max(center, span / 2) - span / 2, 1, columns - span - 1)
-    let y = top - box.rows - 2
-    let title = if width(detail) + 9 <= span { " ${clip(name, span - width(detail) - 5)}$detail" }
-        else { " ${clip(name, span - 6)} " }
-    let line = std.text.repeat("─", span - width(title) - 3)
-    let heading = "╭─$title${line}╮"
-    let side = theme.paint("accent", "│")
+    let left = if columns - span < 16 || columns < 48 { (columns - span) / 2 }
+        else { std.num.clamp(std.num.max(center, span / 2) - span / 2, 1, columns - span - 1) }
+    let y = end - box.rows - 2
+    let title = if width(detail) + 9 <= span {
+        " ${theme.paint("accent", clip(name, span - width(detail) - 5))}${theme.paint("muted", detail)}"
+    } else { " ${theme.paint("accent", clip(name, span - 6))} " }
+    let line = std.text.repeat("─", span - width(plain(title)) - 3)
+    let heading = "${theme.paint("border", "╭─")}$title${theme.paint("border", "${line}╮")}"
+    let side = theme.paint("border", "│")
     let body = "$side${std.text.repeat(" ", span - 2)}$side"
-    let tip = std.num.clamp(center - left, 1, span - 2)
+    let tip = std.num.clamp(std.num.max(center, left) - left, 1, span - 2)
     let foot = "╰${std.text.repeat("─", tip - 1)}▼${std.text.repeat("─", span - tip - 2)}╯"
-    let header = theme.background("userMessageBg", theme.paint("accent", heading))
-    let middle = " ${theme.background("userMessageBg", body)} "
-    let footer = theme.background("userMessageBg", theme.paint("accent", foot))
-    if isolate { for row in y..top { frame.rows[row] = "" } }
-    stamp(mut frame.rows[y], columns, left - 1, " $header ")
-    for row in y + 1..top - 1 { stamp(mut frame.rows[row], columns, left - 1, middle) }
-    stamp(mut frame.rows[top - 1], columns, left - 1, " $footer ")
+    if replace {
+        for row in top..end { frame.rows[row] = "" }
+        frame.rows[end] = " ${draft_title(theme, inspect.step, index, false, true)} "
+    }
+    overlay_row(mut frame.rows[y], columns, left - 1, " $heading ")
+    for row in y + 1..end - 1 { overlay_row(mut frame.rows[row], columns, left - 1, " $body ") }
+    overlay_row(mut frame.rows[end - 1], columns, left - 1, " ${theme.paint("border", foot)} ")
     // A native image can cover text regardless of the order of writes.
     // Omit intersecting placements until the next unobscured frame.
     for item in move std.mem.take(mut frame.pictures) {
-        if item.y < top && item.y + item.rows > y && (isolate || item.x <= left + span && item.x + item.columns >= left) { continue }
+        if replace && item.draft && item.index == index { continue }
+        if item.y < end && item.y + item.rows > y && item.x <= left + span && item.x + item.columns >= left { continue }
         frame.pictures.push(move item)
     }
     frame.pictures.push(Placement {

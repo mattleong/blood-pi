@@ -61,6 +61,113 @@ test "destructive confirmations track the assignment but survive streaming outpu
     }
 }
 
+test "Activity requires an explicit yes with the full consequence on screen" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let keys = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":"ctrl+g"}"#)?)
+        let worker = example("agent-1", .Agent, .Running)
+        worker.title = std.text.repeat("Inspector 顾问 ", 30)
+        worker.actions.push(.{ key: "i", label: "Interrupt", confirm: "Interrupt ${worker.title}? Its subagents keep running." })
+        for dashboard in [false, true] {
+            let m = Manager { dashboard, selection: Selection {} }
+            m.update([worker.clone()], .Some(.Agent), true)
+            let _ = m.key(.RepeatText("i"), keys, 38)
+            assert m.pending.is_none()
+            let _ = m.key(.Text("i"), keys, 38)
+            let _ = m.key(.Text("y"), keys, 38)
+            assert m.pending.is_some()
+            for columns in [24u64, 38, 57, 69, 70, 80, 128] {
+                let frame = m.frame(theme, .{ columns, rows: 14 }, 0, keys)
+                assert frame.rows.len() == 14
+                for row in frame.rows { assert pi.tui.width(pi.tui.plain(row)) <= columns }
+                let screen = pi.tui.plain(std.text.join(frame.rows, "\n"))
+                assert screen.contains("Interrupt") && screen.contains("running.") && screen.contains("y Yes · n No")
+                let _ = m.key(.Key("enter"), keys, columns)
+                let _ = m.key(.Key("ctrl+g"), keys, columns)
+                let _ = m.key(.RepeatText("y"), keys, columns)
+                assert m.pending.is_some() && m.confirmation_width == columns
+            }
+            let tiny = m.frame(theme, .{ columns: 8, rows: 3 }, 0, keys)
+            assert tiny.rows.len() <= 3 && m.confirmation_width == 0
+            let _ = m.key(.Text("y"), keys, 8)
+            assert m.pending.is_some()
+            let _ = m.frame(theme, .{ columns: 38, rows: 16 }, 0, keys)
+            let action = m.key(.Text("y"), keys, 38)
+            assert action is .Invoke(t) && t.action.key == "i" && t.id == worker.id
+        }
+    }
+}
+
+test "the dashboard preview keeps real activity private and leaves results unread" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let keys = pi.tui.Bindings.load()
+        let worker = example("Auditor", .Agent, .Running)
+        worker.task = "Inspect the cache"
+        worker.summary = "bash · git log"
+        worker.model = "lab/demo"
+        let m = Manager { dashboard: true, selection: Selection {} }
+        m.update([worker.clone()], .Some(.Agent), true)
+        let detail = Detail {}
+        detail.section("Recent activity", "Reading logs\nAPI_KEY=secret")
+        m.install(worker.id, 1, move detail)
+        let phone = pi.tui.Size { columns: 38, rows: 24 }
+        let screen = pi.tui.plain(std.text.join(m.frame(theme, phone, 0, keys).rows, "\n"))
+        assert screen.contains("lab/demo") && screen.contains("Inspect the cache") && screen.contains("bash · git log")
+        assert screen.contains("[REDACTED]") && !screen.contains("secret")
+        worker.state = .Done
+        m.update([worker.clone()])
+        let _ = m.frame(theme, phone, 0, keys)
+        assert worker.needs_review(m.selection.seen)
+        let peer = example("An identical remote session name #abc123", .Session, .Running)
+        assert peer.caption(18).ends_with("… #abc123") && pi.tui.width(peer.caption(18)) <= 18
+        let w = Widget.collect([example("decision", .Question, .User)], Set.new(), 0)
+        assert pi.tui.plain(w.attention(theme, 38, 0, 0)).contains("/ask-user")
+    }
+}
+
+test "worker actions survive small live rows while model, task and progress stay in the inspector" {
+    provide { pi.tui.SystemDictionary } {
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let keys = pi.tui.Bindings.load()
+        let worker = example("Token audit", .Agent, .Running)
+        worker.task = "Review the token cache."
+        worker.summary = "Running codemode"
+        worker.model = "provider/long-model-name"
+        worker.profile = "explorer"
+        worker.access = "read-only"
+        worker.started = 100
+        for columns in [24u64, 38, 57, 104] {
+            let line = pi.tui.plain(worker.widget_line(theme, [], columns, 100))
+            assert line.contains("codemode") && pi.tui.width(line) <= columns
+        }
+        let detail = Detail {}
+        detail.section("Task", worker.task)
+        detail.section("Recent activity", "Checking the refresh path.\n→ codemode")
+        let m = manager([worker.clone()])
+        m.install(worker.id, 1, detail.clone())
+        let mobile = m.frame(theme, .{ columns: 38, rows: 24 }, 200, keys)
+        assert m.pointer.list.len() == 2
+        let text = pi.tui.plain(std.text.join(mobile.rows, "\n"))
+        assert text.contains("Token audit · codemode") && text.contains("provider/long-model-name")
+        assert text.contains("Review the token cache.") && text.contains("Checking the refresh path.")
+        assert !text.contains("→ codemode")
+        assert text.contains("Edit and write disabled.") && text.contains("modify files.")
+        assert !text.contains("\n│ Items")
+        let _ = m.key(.Mouse(.{ button: .Left, x: 4, y: 10 }), keys, 38)
+        assert !m.details && m.selection.id == worker.id
+        let dashboard = Manager { dashboard: true, selection: Selection {} }
+        dashboard.update([worker.clone()], .Some(.Agent), true)
+        dashboard.install(worker.id, 1, move detail)
+        let size = pi.tui.Size { columns: 38, rows: 24 }
+        let early = dashboard.frame(theme, size, 200, keys)
+        let later = dashboard.frame(theme, size, 65200, keys)
+        assert early.rows.any { row => pi.tui.plain(row).contains("Edit and write disabled.") }
+        let task_line = early.rows.find_index { row => row.contains("Review the token cache.") }
+        assert task_line.is_some() && task_line == later.rows.find_index({ row => row.contains("Review the token cache.") })
+    }
+}
+
 test "filters restore the previous selection and open completed matches with their owners" {
     provide { pi.tui.SystemDictionary } {
         let items: Vec<Item> = [example("Audit", .Agent, .Done), example("xray", .Task, .Failed, "Audit"),

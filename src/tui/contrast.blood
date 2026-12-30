@@ -1,0 +1,82 @@
+namespace pi.tui
+
+/// Test the color emitted by the terminal, including 256-color quantization.
+priv fn display_rgb(color: Rgb, depth: Depth) -> Rgb {
+    if depth == .Indexed { indexed_rgb(nearest(color)) } else { color }
+}
+
+/// A small change in lightness can round right back to the original index.
+/// Choose the closest readable cube or gray entry. Indices 0–15 are owned
+/// by the terminal and their RGB values are not known here.
+priv fn readable_index(color: Rgb, backgrounds: Vec<Rgb>) -> u64 {
+    let best = nearest(color)
+    let distance: f64 = 1e9
+    for i in 16..256 {
+        let candidate = indexed_rgb(i)
+        let r = color.r.to_f64() - candidate.r.to_f64()
+        let g = color.g.to_f64() - candidate.g.to_f64()
+        let b = color.b.to_f64() - candidate.b.to_f64()
+        // Penalize hue shifts as well as brightness changes. Pure RGB
+        // distance turns Light's success mark gray on a selection.
+        let cost = r * r + g * g + b * b + (r - g) * (r - g) + (r - b) * (r - b) + (g - b) * (g - b)
+        if cost < distance && readable(candidate, backgrounds) {
+            best = i
+            distance = cost
+        }
+    }
+    best
+}
+
+/// A selected row can already contain status marks and styled tool output.
+/// Compile only the foreground substitutions required on each surface.
+priv fn prepare_panels(mut theme: Theme, palette: std.json.Value) {
+    let vars = pi.wire.field(palette, "vars")
+    let colors = pi.wire.field(palette, "colors")
+    let panels: Vec<Rgb> = []
+    for key in ["selectedBg", "userMessageBg", "customMessageBg", "toolPendingBg", "toolSuccessBg", "toolErrorBg"] {
+        let bg = theme_rgb(pi.wire.field(colors, key), vars) ?? continue
+        let shown = display_rgb(bg, theme.depth)
+        if !panels.contains(shown) { panels.push(shown) }
+    }
+    let screen = theme.screen ?? return
+    for key in ["dim", "success", "warning", "error", "toolDiffAdded", "toolDiffRemoved",
+                "syntaxComment", "syntaxKeyword", "syntaxVariable", "syntaxNumber", "syntaxFunction",
+                "syntaxString", "syntaxType", "mdCodeBlock", "mdCode"] {
+        let rgb = theme_rgb(pi.wire.field(colors, key), vars) ?? continue
+        let ink = display_rgb(rgb, theme.depth)
+        let targets = panels.clone()
+        if key is "toolDiffAdded" | "toolDiffRemoved" {
+            for strong in [true, false] {
+                targets.push(display_rgb(diff_surface(key == "toolDiffAdded", strong, theme.light), theme.depth))
+            }
+        }
+        if readable(ink, targets) && contrast(ink, screen) >= BODY_CONTRAST { continue }
+        let replacement = if theme.depth == .Indexed { Color.Indexed(readable_index(rgb, targets)) }
+            else { Color.True(readable_text(rgb, theme.light, targets)) }
+        let better = ansi(replacement, theme.depth, false)
+        if contrast(ink, screen) < BODY_CONTRAST {
+            theme.fg.insert(key.clone(), better)
+            continue
+        }
+        let original = theme.color(key)
+        for bg in targets {
+            if contrast(ink, bg) >= BODY_CONTRAST { continue }
+            let surface = ansi(.True(bg), theme.depth, true)
+            if theme.panel_ink.get_view(surface) is .Some(pairs) && pairs.any({ pair => pair.0 == original }) { continue }
+            theme.panel_ink.push_entry(surface, (original.clone(), better.clone()))
+        }
+    }
+}
+
+priv fn paint_panel(theme: Theme, color: str, s: str) -> str from {} {
+    // Diff rows inside cards already have their own surface and foreground.
+    if theme.panel_ink.get_view(color) is .Some(pairs) && !s.contains("\x1b[48;") {
+        let row = s.clone()
+        for i in 0..pairs.len() {
+            let (original, better) = pairs[i]
+            if row.contains(original) { row = row.replace(original, better) }
+        }
+        return "$color$row\x1b[49m"
+    }
+    "$color$s\x1b[49m"
+}

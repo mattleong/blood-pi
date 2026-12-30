@@ -1,0 +1,168 @@
+namespace pi.ask
+
+priv fn fixture_form() -> Form {
+    let first = Question { mode: .Single, key: "where", title: "Destination", prompt: "Where should this run?", choices: [
+        Choice { label: "Local", value: "local", description: "Run on this machine" },
+        Choice { label: "Staging", value: "staging", description: "Deploy to staging" },
+    ] }
+    let second = Question { mode: .Text, key: "why", title: "Reason", prompt: "Why?" }
+    Form.new(Request { questions: [first, second] })
+}
+
+test "question pane retains independent empty drafts and rejects premature submit" {
+    provide { pi.tui.SystemDictionary } {
+        let keys = pi.tui.Bindings.load()
+        let remote = fixture_form()
+        let _ = remote.handle(.Text("n"), keys)
+        let _ = remote.handle(.Text("old note"), keys)
+        let _ = remote.handle(.Key("enter"), keys)
+        let _ = remote.handle(.Text("1"), keys)
+        let _ = remote.handle(.Text("old answer"), keys)
+        let _ = remote.handle(.Key("enter"), keys)
+        assert remote.completed() == 2
+        for key in ["n", "enter"] {
+            let _ = remote.handle(.Text("l"), keys)
+            let _ = remote.handle(.Key(key.clone()), keys)
+            let _ = remote.handle(.Key("ctrl+u"), keys)
+            let _ = remote.handle(.Key("escape"), keys)
+            assert remote.handle(.RepeatKey("escape"), keys) is .Stay
+        }
+        let _ = remote.handle(.Text("l"), keys)
+        assert remote.current == 2 && remote.completed() == 0
+        let local = fixture_form()
+        assert (try local.import_revision(remote.snapshot("one", .Submit))) is .Err(_)
+        let snapshot = std.json.encode(remote.snapshot("one", .Save))
+        let restored = std.json.decode<Revision>(snapshot) ?? fail pi.problem("Unreadable draft")
+        assert local.import_revision(move restored)? is .Stay
+        assert local.drafts[0].note_buffer == .Some("") && local.drafts[1].buffer == .Some("")
+        assert local.handle(.Key("enter"), keys) is .Stay
+        assert local.current == 0 && local.edit == .Note && local.editor.value().is_empty()
+        let _ = local.handle(.Key("enter"), keys)
+        assert local.completed() == 1 && local.drafts[0].note.is_empty()
+        let _ = local.handle(.Text("h"), keys)
+        assert local.handle(.Key("enter"), keys) is .Stay
+        assert local.current == 1 && local.edit == .Text && local.editor.value().is_empty()
+    }
+}
+
+test "question header stays above scrolling choices and click targets include descriptions" {
+    provide { pi.tui.SystemDictionary } {
+        let keys = pi.tui.Bindings.load()
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let f = fixture_form()
+        let dock = pi.tui.Size { columns: 38, rows: 14 }
+        for i in 0..20 { f.request.questions[0].choices[0].preview.push("Line $i\n") }
+        let frame = f.frame(theme, dock, false, keys)
+        let y = frame.rows.find_index { line => pi.tui.plain(line).contains("Deploy to staging") } ?? fail pi.problem("Missing description")
+        let _ = f.handle(.Text("G"), keys)
+        let end = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
+        assert end.contains("1/2  Destination") && end.contains("0/2 answered")
+        assert end.contains("Line 19") && end.contains("h/l switch") && end.contains("Esc cancel · ? more")
+        let _ = f.handle(.Key("home"), keys)
+        let _ = f.frame(theme, dock, false, keys)
+        f.origin = 4
+        assert f.handle(.Mouse(.{ button: .Left, x: 12, y: y + 4 }), keys) is .Stay
+        assert f.drafts[0].cursor == 1 && f.completed() == 0
+        assert f.handle(.Mouse(.{ button: .Left, x: 12, y: 5 }), keys) is .Stay
+        assert f.drafts[0].cursor == 1
+    }
+}
+
+test "narrow question previews preserve the choice position and adjacent shortcuts" {
+    provide { pi.tui.SystemDictionary } {
+        let f = fixture_form()
+        let keys = pi.tui.Bindings.load()
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let dock = pi.tui.Size { columns: 38, rows: 18 }
+        f.request.questions[0].choices[0].preview = "**One line**"
+        let first = f.frame(theme, dock, false, keys)
+        let before = pi.tui.plain(std.text.join(first.rows, "\n"))
+        assert before.contains("One line") && before.contains("j/k move · Enter select · h/l switch")
+        assert before.contains("b hide · Esc cancel · ? more")
+        let _ = f.handle(.Text("j"), keys)
+        let second = f.frame(theme, dock, false, keys)
+        let after = pi.tui.plain(std.text.join(second.rows, "\n"))
+        assert !after.contains("One line") && after.contains("› 2. Staging")
+        assert first.rows.len() == second.rows.len()
+        assert f.limit == 0
+    }
+}
+
+test "question editor vertical movement follows its exact painted wrap" {
+    provide { pi.tui.SystemDictionary } {
+        let f = fixture_form()
+        let keys = pi.tui.Bindings.load()
+        let theme = pi.tui.Theme.load("dark", .TrueColor, false)?
+        let dock = pi.tui.Size { columns: 20, rows: 13 }
+        let _ = f.handle(.Text("1"), keys)
+        let _ = f.handle(.Text("1234567890123456789abc"), keys)
+        let field = f.frame(theme, dock, true, keys)
+        assert field.cursor.x == 3
+        let _ = f.handle(.Key("up"), keys)
+        let previous = f.frame(theme, dock, true, keys)
+        assert previous.cursor.y + 1 == field.cursor.y && previous.cursor.x == 3
+    }
+}
+
+test "single choice focus is distinct from a saved answer and obeys the confirmation binding" {
+    provide { pi.tui.SystemDictionary } {
+        let original = fixture_form()
+        let f = Form.new(Request { questions: [original.request.questions[0].clone()] })
+        let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+        let dock = pi.tui.Size { columns: 38, rows: 19 }
+        let keys = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":"ctrl+y","tui.select.cancel":[]}"#)?)
+        let first = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
+        assert first.contains("› 1. Local") && !first.contains("( )") && !first.contains("✓")
+        assert first.contains("Ctrl+Y submit") && !first.contains("Enter submit") && !first.contains("Esc cancel")
+        assert f.handle(.Key("enter"), keys) is .Stay && f.completed() == 0
+        // A pending note temporarily holds the chosen value for confirmation.
+        let _ = f.handle(.Text("n"), keys)
+        let _ = f.handle(.Text("check locally"), keys)
+        let _ = f.handle(.Key("escape"), keys)
+        let pending = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
+        assert pending.contains("Ctrl+Y select") && !pending.contains("Ctrl+Y submit")
+        assert f.handle(.Key("ctrl+y"), keys) is .Stay && f.edit == .Note
+        let _ = f.handle(.Key("enter"), keys)
+        let _ = f.handle(.Text("j"), keys)
+        let changed = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
+        assert changed.contains("  ✓ 1. Local") && changed.contains("›   2. Staging")
+        let .Finish(result) = f.handle(.Key("ctrl+y"), keys) else { fail pi.problem("Missing confirmation") }
+        assert result.answers[0].values == ["staging"] && result.answers[0].note == "check locally"
+    }
+}
+
+test "question hints omit disabled controls and distinguish multiple selections" {
+    provide { pi.tui.SystemDictionary } {
+        let f = fixture_form()
+        let theme = pi.tui.Theme.load("dark", .None, false)?
+        let dock = pi.tui.Size { columns: 80, rows: 24 }
+        let keys = pi.tui.Bindings.load(std.json.Value.parse(r#"{"tui.select.confirm":[]}"#)?)
+        let _ = f.handle(.Text("?"), keys)
+        let first = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
+        assert first.contains("1–2 select") && !first.contains("/1–2") && !first.contains("Enter")
+        f.request.questions[0].mode = .Multiple
+        let _ = f.handle(.Text(" "), keys)
+        let _ = f.handle(.Text("j"), keys)
+        let changed = pi.tui.plain(std.text.join(f.frame(theme, dock, false, keys).rows, "\n"))
+        assert changed.contains("  [✓] 1. Local") && changed.contains("› [ ] 2. Staging")
+        assert changed.contains("Space/1–2 toggle") && !changed.contains("Enter")
+    }
+}
+
+test "a short questionnaire leaves space between its choices actions and shortcuts" {
+    let keys = pi.tui.Bindings.load()
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let q = Question { mode: .Single, key: "retry", title: "Retry policy", prompt: "Which failures should we retry?", choices: [
+        Choice { label: "Transient errors", value: "transient", description: "Retry timeouts and 5xx responses." },
+        Choice { label: "Network errors only", value: "network", description: "Stop on any HTTP response." },
+        Choice { label: "Never retry", value: "none", description: "Return the first error to the caller." },
+    ] }
+    let f = Form.new(Request { questions: [move q] })
+    for (columns, rows) in [(38u64, 19u64), (104, 17)] {
+        let frame = f.frame(theme, .{ columns, rows }, false, keys)
+        let text = pi.tui.plain(std.text.join(frame.rows, "\n"))
+        assert f.limit == 0 && frame.rows.len() <= rows
+        assert text.contains("  2. Network errors only\n     Stop on any HTTP response.")
+        assert text.contains("caller.\n\n  ✎") && text.contains("[n] Add a note\n\n j/k move · Enter submit")
+    }
+}

@@ -7,7 +7,7 @@ import unittest
 
 import terminal
 from interaction import click, hover, row_of
-from subagents import Tree, content, launch, start
+from subagents import Tree, content, launch, start, tools
 
 
 class Activity(Tree):
@@ -60,10 +60,24 @@ class Activity(Tree):
             tty.wait("second draft")
             tty.send("\t")
             tty.wait("blood pi")
+            # Normal mode survives both pointer and keyboard switches. A
+            # navigation sequence must not send either recipient's draft.
+            tty.send("\x1bn?")
+            tty.wait("gg/G ends")
             tty.send(click(6, 3))  # Alpha in the sidebar
             tty.wait("Main › Alpha")
             tty.wait("first draft")
-            tty.send("revised \r")
+            tty.wait("j/k scroll")
+            tty.send("\x1b[1;3B")
+            tty.wait("Main › Beta")
+            tty.wait("second draft")
+            tty.send("J\r?")
+            tty.wait("gg/G ends")
+            self.assertFalse(any("Parent reply:" in content(child) for child in self.children))
+            tty.send("\x1b[1;3A")
+            tty.wait("Main › Alpha")
+            tty.wait("first draft")
+            tty.send("irevised \r")
             tty.wait("completed")
             self.assertIn("Parent reply: first revised draft", content(self.children[-1]))
             self.assertIn("first task", content(self.children[-1]))
@@ -213,8 +227,8 @@ class Activity(Tree):
             tty.send("launch\r")
             tty.wait("Waiter · running")
             self.assertTrue(self.arrived.wait(2))
-            tty.wait("Waiter · explorer")
-            tty.send(hover(4, row_of(tty, "Waiter · explorer", history=True)))
+            tty.wait("Waiter · Thinking")
+            tty.send(hover(4, row_of(tty, "Waiter · Thinking", history=True)))
             caption = row_of(tty, "Click to open the conversation")
             # The spinner changes several times without changing the assignment.
             until = time.monotonic() + .48
@@ -448,6 +462,157 @@ class Activity(Tree):
             tty.wait("cancelled")
             tty.send("q")
             tty.wait("Done ✓")
+
+    def test_read_only_stream_shows_response_and_recent_work_before_model(self):
+        original = self.serve_model
+
+        def stream(peer, request):
+            if "agent_contact_parent" not in tools(request):
+                return original(peer, request)
+            peer.send_response(200)
+            peer.send_header("Content-Type", "text/event-stream")
+            peer.end_headers()
+            peer.chunk({"role": "assistant", "content": "Checking the refresh path."})
+            self.release.wait(8)
+            peer.chunk({}, "stop")
+            peer.event({"id": "chatcmpl-1", "created": 123, "object": "chat.completion.chunk",
+                        "model": "demo", "choices": [],
+                        "usage": {"prompt_tokens": 2048, "completion_tokens": 12, "total_tokens": 2060}})
+            peer.wfile.write(b"data: [DONE]\r\n\r\n")
+
+        self.serve_model = stream
+        self.scripts = [start(launch(name="Token audit", task="Review the token cache."))]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("launch\r")
+            tty.wait("Token audit · Responding")
+            tty.send("/activity\r")
+            tty.wait("Responding")
+            tty.wait("Review the token cache.")
+            tty.wait("Checking the refresh path.")
+            tty.wait("read-only")
+            tty.wait("Edit and write disabled.")
+            tty.wait("modify files.")
+            self.assertNotIn(b"Writing", terminal.CONTROL.sub(b"", tty.log))
+            tty.send("\r")
+            tty.wait("Read-only")
+            tty.wait("Recent activity")
+            tty.resize(104, 28)
+            tty.wait("Responding")
+            tty.wait("Edit and write disabled")
+            self.assertNotIn(b"o Open", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("q")
+            tty.wait_editor()
+            tty.send("/subagents\r")
+            tty.wait("Main › Token audit")
+            tty.send("\r")
+            for columns, rows in ((104, 28), (38, 24)):
+                if columns == 38:
+                    tty.resize(columns, rows)
+                tty.wait("Token audit")
+                tty.wait("● Responding")
+                tty.wait("demo via lab")
+                tty.wait("edit/write off")
+                tty.wait("Enter send")
+                painted = terminal.CONTROL.sub(b"", tty.log[tty.start:])
+                self.assertNotRegex(painted, rb"\b(?:Context|ctx) ")
+                self.assertNotIn("● running".encode(), painted)
+            self.release.set()
+            tty.wait("Enter resume")
+            tty.wait("completed")
+            self.assertRegex(terminal.CONTROL.sub(b"", tty.log[tty.start:]), rb"\b(?:Context|ctx) [^%]*\d+%")
+            tty.send("\x1b")
+            tty.wait("Enter open")
+            tty.send("q")
+
+    def test_quick_reply_keeps_draft_and_caret_across_the_full_conversation(self):
+        self.scripts = [start(launch(name="Scout"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which branch?"}), None]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("start\r")
+            tty.wait("Which branch?")
+            tty.send("/subagents\r")
+            tty.wait("m reply")
+            tty.send("m")
+            tty.wait("Reply to Scout")
+            tty.wait("edit/write off")
+            tty.send("trnk")
+            tty.wait("trnk")
+            tty.send("\x1b[D\x1b[D\x1b")
+            tty.wait("Draft saved")
+            tty.send("\r")
+            tty.wait("trnk")
+            tty.send("u")
+            tty.wait("trunk")
+            tty.send("\x1b")
+            tty.wait("m reply")
+            tty.send("m")
+            tty.wait("trunk")
+            self.assertEqual(len(self.children), 1)
+            tty.send("\r")
+            tty.wait("completed")
+            self.assertIn("Parent reply: trunk", content(self.children[-1]))
+            tty.send("q")
+
+    def test_quick_message_requires_fresh_consent_after_completion_and_back(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({
+            "tui.input.submit": "ctrl+g", "app.navigation": "ctrl+y",
+        }))
+        self.scripts = [start(launch(name="Scout"))]
+        self.wait_children = True
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("start\x07")
+            tty.until(self.arrived.is_set, "Scout request")
+            tty.send("/subagents\x07")
+            tty.wait("m message")
+            tty.send("m")
+            tty.wait("Message Scout")
+            tty.send("inspect more")
+            tty.wait("inspect more")
+            tty.send("\x19")
+            tty.wait("NORMAL")
+            tty.send("x\x07?")
+            tty.wait("Esc close")
+            tty.send("i")
+            tty.wait("Ctrl+G send")
+            self.release.set()
+            tty.wait("Ctrl+G resume")
+            tty.send("\x07")
+            tty.wait("Agent changed · Ctrl+G to resume")
+            tty.send("\x1b")
+            tty.wait("Draft saved")
+            tty.send("u")
+            tty.wait("inspect more")
+            tty.send("\x07")
+            tty.wait("Agent changed · Ctrl+G to resume")
+            self.assertEqual(len(self.children), 1)
+            tty.send("\x07")
+            tty.until(lambda: len(self.children) == 2, "resumed request")
+            self.assertIn("inspect more", content(self.children[-1]))
+            self.assertNotIn("inspect morex", content(self.children[-1]))
+            tty.send("q")
+
+    def test_narrow_interrupt_requires_an_explicit_yes_and_keeps_focus(self):
+        self.scripts = [start(launch(name="Inspector"))]
+        self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Which branch?"})]
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("start\r")
+            tty.wait("Which branch?")
+            tty.send("/subagents\r")
+            tty.wait("m reply")
+            tty.send("i")
+            tty.wait("Interrupt Inspector?")
+            tty.wait("running.")
+            tty.wait("y Yes · n No")
+            tty.send("\rn")
+            tty.wait("m reply")
+            tty.send("i")
+            tty.wait("y Yes · n No")
+            tty.resize(95, 21)
+            tty.wait("Its subagents keep running.")
+            tty.wait("y Yes · n No")
+            tty.send("y")
+            tty.wait("paused")
+            tty.send("q")
 
 
 if __name__ == "__main__":

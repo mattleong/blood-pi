@@ -20,7 +20,7 @@ pub fn Panel.local_row(p: Panel, y: u64) -> Option<u64> {
 pub fn Panel.menu_input(p: Panel, mut menu: tui.Menu, input: tui.Input) -> tui.Decision needs { tui.Dictionary, std.sys.Clock } {
     if input is .Mouse(event) && event.button == .Left {
         let row = p.local_row(event.y) ?? return .Pending
-        return menu.point(row, std.sys.Clock.now())
+        return menu.point(row, std.sys.Clock.now(), event.x)
     }
     menu.handle(input, p.keys, p.size.columns)
 }
@@ -32,6 +32,81 @@ pub fn Panel.choose(mut p: Panel, move menu: tui.Menu) -> tui.Decision needs { t
     }
 }
 
+/// Keep destructive actions and secondary key bindings out of the short
+/// prompt. The same expanded guide is available while editing a filter.
+priv fn menu_controls(mut menu: tui.Menu, keys: tui.Bindings, columns: u64) {
+    if menu.instructions.is_empty() {
+        if !menu.hint.is_empty() { return }
+        if menu.vi && menu.searchable { menu.instructions.push(("", "/ search")) }
+        menu.instructions.push(("tui.select.confirm", "select"))
+        menu.instructions.push(("tui.select.cancel", "back"))
+    }
+    if !menu.searchable {
+        if menu.hint.is_empty() { menu.hint = binding_hints(keys, menu.instructions) }
+        return
+    }
+    let browse = menu.browsing()
+    let empty = menu.visible.is_empty()
+    let bar = menu.instructions.clone()
+    let field = if menu.current() is .Some(row) { menu.adjustable.contains(row.key) } else { false }
+    if browse && field { let _ = bar.insert(1, ("", "h/l change")) ?? () }
+    if menu.vi && menu.search_active {
+        let confirm = bar.find_index { item => item.0 == "tui.select.confirm" }
+        let verb = if confirm is .Some(index) { bar[index].1.clone() } else { "select" }
+        if !menu.more { bar = [("tui.select.confirm", verb), ("tui.select.cancel", "clear")] }
+    }
+    if menu.more {
+        // Esc hides the guide first. In Normal mode Ctrl+D scrolls, even
+        // in Resume where Ctrl+D in the filter would ask to delete.
+        bar.retain { pair =>
+            let (action, _) = pair
+            if action == "tui.select.cancel" { false }
+            else if empty && action is "tui.select.confirm" | "app.session.delete" | "app.session.rename" { false }
+            else if !browse { !action.is_empty() || !menu.vi }
+            else { !keys.matches(action, "ctrl+d") && !keys.matches(action, "ctrl+u") }
+        }
+        // Separate actions, movement and leaving the guide. Keep the
+        // action line recognizable when switching in and out of help.
+        let groups: Vec<str> = [binding_hints(keys, bar)]
+        if browse {
+            if !empty { groups.push("j/k move · gg/G first/last · Ctrl+U/D half page") }
+            groups.push("i edit filter · q back · ? less")
+        } else {
+            groups.push(binding_hints(keys, [("app.navigation", "normal"), ("tui.select.cancel", "back")]))
+        }
+        menu.hint = std.text.join(groups, "\n")
+        return
+    } else if menu.normal {
+        bar = if empty { [("", "/ search"), ("", "q back"), ("", "? more")] }
+            else { [("", "j/k move"), ("", "/ search"), ("", "l select"), ("", "q back"), ("", "? more")] }
+    } else if browse {
+        // On a phone retain both save and cancel. Secondary switches
+        // remain available in the guide.
+        if columns < 42 && bar.len() > 4 && menu.quick_count.is_none() {
+            bar.retain { item => item.0 != "tui.input.tab" }
+        }
+        if columns >= 85 { bar.push(("", "j/k move")) }
+        bar.push(("", "? more"))
+    } else {
+        if menu.palette {
+            bar = [("tui.select.confirm", "select"), ("tui.select.cancel", "close")]
+            bar.push(("app.navigation", "normal"))
+        } else if menu.session_order.is_some() {
+            bar = [("tui.select.confirm", "open"), ("tui.input.tab", "scope")]
+            if columns >= 68 { bar.push(("app.session.toggleSort", "sort")) }
+            bar.push(("tui.select.cancel", "close"))
+        } else if menu.tree {
+            bar.truncate(if columns < 64 { 2 } else { 4 })
+            bar.push(("tui.select.cancel", if menu.query.text.is_empty() { "close" } else { "clear" }))
+        } else if menu.model_picker && menu.clear_query {
+            bar = [("tui.select.confirm", "toggle"), ("app.models.save", "save"), ("tui.select.cancel", "close")]
+        }
+        bar.push(("app.menu.help", "keys"))
+        if empty { bar.retain { item => item.0 != "tui.select.confirm" } }
+    }
+    menu.hint = binding_hints(keys, bar)
+}
+
 pub fn Panel.step_menu(mut p: Panel, mut menu: tui.Menu, wait: u64 = 100) -> tui.Decision needs { tui.Console } fails { Problem } {
     if p.exiting { return .Cancel }
     let size = p.tty.size()
@@ -40,43 +115,16 @@ pub fn Panel.step_menu(mut p: Panel, mut menu: tui.Menu, wait: u64 = 100) -> tui
         if menu.feedback != feedback { menu.feedback = feedback; menu.dirty = true }
     }
     if menu.dirty || size != p.size {
-        if menu.hint.is_empty() {
-            if menu.instructions.is_empty() {
-                if menu.searchable { menu.instructions.push(("", if menu.vi { "/ search" } else { "Type to search" })) }
-                menu.instructions.push(("tui.select.confirm", "select"))
-                menu.instructions.push(("tui.select.cancel", "back"))
-            }
-            menu.hint = binding_hints(p.keys, menu.instructions)
-        }
-        if menu.settings && menu.vi && !menu.instructions.is_empty() {
-            let actions = menu.instructions.clone()
-            if menu.search_active {
-                actions = [("tui.select.confirm", "select"), ("tui.select.cancel", "clear")]
-            } else if !menu.adjustable.is_empty() && menu.current() is .Some(row) && menu.adjustable.contains(row.key) {
-                let _ = actions.insert(1, ("", "h/l change")) ?? ()
-            }
-            if !menu.search_active {
-                if menu.more {
-                    actions.push(("", "j/k move"))
-                    actions.push(("", "gg/G first/last"))
-                    if menu.searchable { actions.push(("", "i edit filter")) }
-                    actions.push(("", "? less"))
-                } else {
-                    if actions.len() > 3 { actions.truncate(3) }
-                    actions.push(("", "? more"))
-                }
-            }
-            menu.hint = binding_hints(p.keys, actions)
-        }
+        menu_controls(mut menu, p.keys, size.columns)
         let reserved = bottom_rows(p, size.columns).len()
         let rows = menu.rows(p.theme, .{ columns: size.columns, rows: std.num.max(reserved + 1, size.rows) - reserved })
-        p.modal(.{ rows, cursor: .{ y: 1 }, pointer: p.full && menu.searchable })?
+        p.modal(size, .{ rows, cursor: .{ y: 1 }, pointer: p.full && menu.searchable })?
         menu.dirty = false
     }
     let input = p.read(wait, true)? ?? return .Pending
     if input is .Mouse(event) {
         if event.button == .Hover {
-            if menu.searchable && p.local_row(event.y) is .Some(row) { menu.dirty = menu.hover(row) }
+            if menu.searchable && p.local_row(event.y) is .Some(row) { menu.dirty = menu.hover(row, event.x) }
             return .Pending
         }
     }
@@ -101,26 +149,37 @@ priv fn step_entry(mut entry: TextEntry, mut p: Panel, wait: u64) -> tui.Decisio
     needs { tui.Console } fails { Problem } {
     if p.exiting { return .Cancel }
     let size = p.tty.size()
+    let columns = size.columns
+    let inset: u64 = if columns >= 16 { 3 } else { 0 }
+    let cells = std.num.max(1, std.num.max(columns, inset + 2) - inset - 1)
     if entry.dirty || size != p.size {
-        let columns = size.columns
-        let line = p.theme.paint("border", std.text.repeat("─", columns))
-        let rows: Vec<str> = [line.clone(), p.theme.paint("accent", tui.clip(tui.line(entry.title), columns)), ""]
-        let field = entry.field.render(columns, std.num.max(1, size.rows / 2), .{ hardware: p.hardware, masked: entry.masked })
+        let line = p.theme.paint("borderMuted", std.text.repeat("─", columns))
+        let title = tui.Rich.new()
+        if inset > 0 { title.add(" ◆ ", "accent", tui.BOLD) }
+        title.add(tui.line(entry.title), "accent", tui.BOLD)
+        let rows: Vec<str> = [line.clone(), title.clipped(p.theme, columns), ""]
+        let field = entry.field.render(cells + 1, std.num.max(1, size.rows / 2), .{ hardware: p.hardware, masked: entry.masked })
         let cursor = field.cursor
         cursor.y += rows.len()
-        rows.append_move(move field.rows)
+        cursor.x += inset
+        let indent = std.text.repeat(" ", inset)
+        let marker = if inset > 0 { p.theme.paint("accent", " › ") } else { "" }
+        for i in 0..field.rows.len() {
+            let lead = if i == 0 { marker } else { indent }
+            rows.push("$lead${field.rows[i]}")
+        }
         rows.push("")
         let hint = binding_hints(p.keys, [("tui.input.submit", "to confirm"), ("tui.select.cancel", "to cancel")])
-        rows.push(p.theme.shortcuts(hint, columns))
+        for part in p.theme.shortcut_rows(hint, columns - inset) { rows.push("$indent$part") }
         rows.push(line)
-        p.modal(.{ rows, cursor })?
+        p.modal(size, .{ rows, cursor })?
         entry.dirty = false
     }
     let input = p.read(wait)? ?? return .Pending
     let key = input.name()
     if key == "eof" || p.keys.matches("tui.select.cancel", key) { return .Cancel }
     if p.keys.matches("tui.input.submit", key) { return .Accept { key: entry.field.value() } }
-    entry.dirty = entry.field.handle(input, p.keys, size.columns)
+    entry.dirty = entry.field.handle(input, p.keys, cells, std.num.max(1, size.rows / 2))
     .Pending
 }
 

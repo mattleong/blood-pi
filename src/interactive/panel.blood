@@ -16,6 +16,50 @@ priv struct Footer {
     priv custom: chrome.Footer = chrome.Footer {},
 }
 
+/// Session IDs can be reused by imports. Match the canonical file as well
+/// before restoring any private draft text or attachments.
+@derive(std.Json)
+priv struct SessionDraft {
+    id: str,
+    file: str,
+    content: tui.ComposerDraft,
+    images: Vec<tui.StoredImage>,
+}
+
+priv fn draft_index(drafts: Vec<SessionDraft>, id: str, file: str) -> Option<u64> {
+    drafts.find_index { d => d.id == id && d.file == file }
+}
+
+// Resuming a draft frees its slot and payload in the same switch.
+priv fn drafts_fit(drafts: Vec<SessionDraft>, extra: u64 = 0, restoring: Option<u64> = .None) -> bool {
+    let count = if extra > 0 { 1u64 } else { 0 }
+    let size = extra
+    for i in 0..drafts.len() {
+        if restoring == .Some(i) { continue }
+        count += 1
+        if count > 16 { return false }
+        let draft = drafts[i]
+        size += draft.content.bytes()
+        for image in draft.images { size += image.bytes() }
+    }
+    size <= 128 * 1024 * 1024
+}
+
+test "inactive drafts have both a payload budget and a count limit" {
+    let drafts: Vec<SessionDraft> = []
+    let limit: u64 = 128 * 1024 * 1024
+    let editor = tui.Editor.new()
+    editor.insert("a")
+    drafts.push(SessionDraft { id: "1", file: "1", content: editor.save_draft(), images: [] })
+    assert drafts_fit(drafts, limit - 1) && !drafts_fit(drafts, limit)
+    assert drafts_fit(drafts, limit, .Some(0)) && !drafts_fit(drafts, limit + 1, .Some(0))
+    for i in 2..17 {
+        drafts.push(SessionDraft { id: "$i", file: "$i", content: editor.save_draft(), images: [] })
+    }
+    assert drafts_fit(drafts) && !drafts_fit(drafts, 1)
+    assert drafts_fit(drafts, 1, .Some(15))
+}
+
 /// Opt-in instrumentation for the alternate benchmark entry point. Never
 /// record editor contents. Timings are drained after the terminal loop.
 @derive(Copy, std.Json)
@@ -108,6 +152,8 @@ pub struct Panel {
     priv block_start: u64 = 0,
     priv block_cut: u64 = 0,
     priv session_id: str = "",
+    priv session_file: str = "",
+    priv drafts: Vec<SessionDraft> = [],
     priv exiting: bool = false,
     priv subscription_shown: bool = false,
     priv title: str = "",
@@ -213,7 +259,7 @@ pub fn Panel.open(a: Agent) -> Panel needs { Interactive } fails { Problem } {
         tty, keys, full, hardware, theme, themes, caps, viewport: tui.Viewport.new(accelerated), source: tui.Completions { paths: a.config.paths.clone() }, settings: settings.clone(), editor: tui.Editor.new(),
         chat: tui.Chat.new(settings.hide_thinking_block, settings.output_pad),
     }
-    sync_panel(mut panel, a, true)
+    sync_panel(mut panel, a, .Rebuild)
     startup_notes(mut panel, a)
     panel
 }
@@ -239,7 +285,63 @@ pub fn Panel.quota(mut p: Panel) {
     p.dirty = true
 }
 
-priv fn sync_panel(mut p: Panel, a: Agent, reset: bool) needs { Runtime } {
+/// Check before retiring the agent. A fresh or ephemeral session has no
+/// saved file the user could return to through /resume.
+priv fn check_session_draft(p: Panel, session: Session, target: Option<(str, str)>) needs { std.sys.Fs } fails { Problem } {
+    if p.paste_ticket != 0 { fail problem("Wait for the paste to finish before switching sessions.") }
+    let bytes = p.editor.draft_bytes()
+    for image in p.chat.gallery.drafts { bytes += image.bytes() }
+    if bytes == 0 { return }
+    if session.saved_size.is_none() || !(std.sys.Fs.exists(session.file ?? "") ?? false) {
+        fail problem("Session not saved. Send or clear this draft before switching sessions.")
+    }
+    let restoring: Option<u64> = if target is .Some((id, file)) {
+        if session.header.id == id && session_identity(session.file ?? "") == file { return }
+        draft_index(p.drafts, id, file)
+    } else { .None }
+    if !drafts_fit(p.drafts, bytes, restoring) {
+        if p.drafts.len() == 16 && restoring.is_none() {
+            fail problem("Draft storage is full. Resume a session with a draft, or send or clear this one.")
+        }
+        fail problem("Draft storage is full. Send or clear this draft before switching sessions.")
+    }
+}
+
+priv fn Panel.reset_composer(mut p: Panel, session: Session, switching: bool) -> Vec<tui.DraftImage> needs { std.sys.Fs } {
+    p.editor.clear_history()
+    let images = std.mem.take(mut p.chat.gallery.drafts)
+    let file = session_identity(session.file ?? "")
+    // A fresh file may have been created through a directory alias since
+    // the last reset. Normalize it again once it exists.
+    let previous = session_identity(p.session_file)
+    // Imported sessions can share IDs. Without a persistent path even
+    // matching IDs cannot establish ownership across explicit switches.
+    let same = p.session_id == session.header.id && previous == file
+    if same && (!switching || !file.is_empty()) { return move images }
+    if !p.editor.text.is_empty() || !images.is_empty() {
+        let stored: Vec<tui.StoredImage> = []
+        for image in move images { stored.push(image.store()) }
+        if p.editor.text.is_empty() { p.editor.reset() }
+        p.drafts.push(SessionDraft {
+            id: p.session_id.clone(), file: previous, content: p.editor.save_draft(), images: stored,
+        })
+    }
+    // Undo, redo and the kill ring belong to the old editor.
+    p.editor = tui.Editor.new()
+    p.last_clear = 0
+    p.last_escape = 0
+    p.session_id = session.header.id.clone()
+    p.session_file = file
+    let index = draft_index(p.drafts, p.session_id, p.session_file) ?? return []
+    let saved = p.drafts.remove(index) ?? return []
+    p.editor.restore_draft(move saved.content)
+    let restored: Vec<tui.DraftImage> = []
+    for image in move saved.images { restored.push(image.restore()) }
+    restored
+}
+
+priv fn sync_panel(mut p: Panel, a: Agent, mode: DisplayRefresh) needs { Runtime } {
+    let reset = mode != .Status
     if reset { cancel_paste(mut p); p.paste_dir = a.config.temp_dir.clone() }
     if reset || a.session.entries.len() != p.titled_count {
         p.titled_count = a.session.entries.len()
@@ -277,20 +379,18 @@ priv fn sync_panel(mut p: Panel, a: Agent, reset: bool) needs { Runtime } {
     p.completion.close()
     p.viewport.bottom()
     p.viewport.clear_selection()
-    let drafts = std.mem.take(mut p.chat.gallery.drafts)
+    let drafts = p.reset_composer(a.session, mode == .Switch)
     p.chat = tui.Chat.new(p.settings.hide_thinking_block, p.settings.output_pad)
+    p.chat.gallery.drafts = move drafts
     p.image_focus = .None
     p.image_hover = .None
     p.hover = .None
     p.last_usage = .None
     p.browse = tui.Browse {}
-    if p.session_id == a.session.header.id { p.chat.gallery.drafts = move drafts }
-    p.session_id = a.session.header.id.clone()
     p.chat.group_tools = p.settings.group_tool_calls
     p.chat.policy = previews.Policy.for_session(a)
     p.terminal_settings()
-    p.header = startup(a, p.keys)
-    p.editor.history.clear()
+    p.header = startup(a, p.keys, p.full)
     let context = a.session.context()
     let costs = charge_history(mut p, a)
     for i in 0..context.messages.len() {

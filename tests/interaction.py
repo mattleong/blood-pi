@@ -81,15 +81,15 @@ class Interaction(Harness):
             tty.send("\x16")
             tty.wait("Image 2")
             tty.wait("BMP 1×1")
-            tty.send("\x1bOQ\x1b[D")
-            tty.wait("Delete remove")
+            tty.send("\x1ba" + "h")
+            tty.wait("x remove")
             tty.resize(34, 18)
             tty.wait("1/2")
             tty.wait("Esc edit")
             tty.send("\x1b[3~")
             tty.wait("\x1b_Ga=d")
             tty.send("\x1b")
-            tty.wait("F2 manage")
+            tty.wait("Option+A manage" if sys.platform == "darwin" else "Alt+A manage")
             tty.send("\x12")
             tty.wait("Command palette")
             tty.send("\x1b")
@@ -143,10 +143,10 @@ class Interaction(Harness):
             tty.wait("Done ✓")
             tty.send(drop(str(first)) + drop(second.as_uri()))
             tty.wait("Image 2")
-            tty.send("\x1bOQ\x1b[3~")
-            tty.wait("Delete remove")
+            tty.send("\x1ba\x1b[3~")
+            tty.wait("x remove")
             tty.send("\x1b")
-            tty.wait("F2 manage")
+            tty.wait("Option+A manage" if sys.platform == "darwin" else "Alt+A manage")
             tty.send("\r")
             tty.until(lambda: len(self.requests) == 2, "single remaining attachment")
             tty.wait("Done ✓")
@@ -335,24 +335,89 @@ class Interaction(Harness):
         self.assertEqual(text["text"], "Review this")
         self.assertEqual(image["type"], "image_url")
 
+    def test_inspection_never_submits_with_a_separate_confirmation_binding(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({
+            "tui.select.confirm": "ctrl+j", "app.attachments": "ctrl+y"
+        }))
+        self.env["PI_IMAGE_PROTOCOL"] = "kitty"
+        self.image.write_bytes(attachments.bitmap())
+        with self.terminal("--no-session", model="lab/demo-alpha", columns=100, rows=26) as tty:
+            tty.send("keep draft\x16")
+            tty.wait("Ctrl+Y manage")
+            for key in ("\r", "\x1b\r", "\x1b[106;5u"):
+                tty.send("\x19")
+                tty.wait("▼")
+                tty.wait(",p=2,q=2,C=1")
+                tty.resize(38, 24)
+                tty.wait("▼")
+                tty.resize(100, 26)
+                tty.wait("▼")
+                tty.send("\x1b[O\x1b[I" + key)
+                tty.wait("Ctrl+Y manage")
+                self.assertFalse(self.requests)
+            tty.send(" intact\r")
+            tty.wait("Done ✓")
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.content()[0]["text"].split("\n\n")[0], "keep draft intact")
+        self.assertEqual(len(self.content()), 2)
+
     def test_keyboard_inspection_switches_previews_and_restores_draft(self):
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             tty.send("keep draft\x16")
             tty.wait("Image 1")
             tty.send("\x16")
             tty.wait("Image 2")
-            tty.send("\x1bOQ")
+            tty.send("\x1ba")
             tty.wait("╭─ Image 2 ")
             tty.wait("▼")
             tty.send("\x1b[D")
             tty.wait("╭─ Image 1 ")
             tty.send("\x1b")
-            tty.wait("F2 manage")
+            tty.wait("Option+A manage" if sys.platform == "darwin" else "Alt+A manage")
             tty.send(" intact\r")
             tty.wait("Done ✓")
         self.assertEqual(len(self.requests), 1)
         self.assertEqual(self.content()[0]["text"], "keep draft intact")
         self.assertEqual(len(self.content()), 3)
+
+    def test_single_card_inspection_reuses_the_upload_and_moves_the_close_target(self):
+        self.env["PI_IMAGE_PROTOCOL"] = "kitty"
+        self.image.write_bytes(attachments.bitmap())
+        with self.terminal("--no-session", model="lab/demo-alpha", columns=38, rows=24) as tty:
+            def preview_height():
+                tag = rb",p=2,q=2,C=1,c=\d+,r=(\d+);"
+                tty.until(lambda: re.search(tag, tty.log[tty.start:]), "enlarged preview")
+                return int(re.search(tag, tty.log[tty.start:])[1])
+
+            tty.send("review 界\x16")
+            card = row_of(tty, "Image 1")
+            tty.wait(",p=1,q=2,C=1")
+            tty.send(hover(7, card + 1))
+            hovered = preview_height()
+            self.assertNotIn(b",p=1,q=2;", tty.log[tty.start:])
+            tty.send("\x1b[<64;5;3M")  # Scroll without clicking the card.
+            tty.wait(",p=2,q=2;")
+            tty.send("\x1ba")
+            tty.wait("▼")
+            tty.wait(",p=1,q=2;")
+            self.assertGreater(preview_height(), hovered)
+            self.assertNotIn(b"\x1b_Ga=t", tty.log[tty.start:])
+            tab = row_of(tty, "Image 1")
+            self.assertGreater(tab, card)
+            tty.send("\x1b")
+            tty.wait(",p=2,q=2;")
+            tty.wait(",p=1,q=2,C=1")
+            self.assertNotIn(b"\x1b_Ga=t", tty.log[tty.start:])
+            self.assertEqual(row_of(tty, "Image 1"), card)
+            tty.send(click(8, card))
+            tty.wait("▼")
+            self.assertEqual(row_of(tty, "Image 1"), tab)
+            tty.send(click(19, tab))
+            tty.wait("\x1b_Ga=d,d=I")
+            self.assertFalse(self.requests)
+            tty.send(" intact\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.content(), [{"type": "text", "text": "review 界 intact"}])
 
     def test_hover_switches_cards_and_closes_on_resize_or_blur(self):
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
@@ -413,7 +478,7 @@ class Interaction(Harness):
                     with self.terminal("--no-session", mode=mode, model="lab/demo-alpha") as tty:
                         tty.send("\x16")
                         tty.wait("Image 1")
-                        tty.wait("F2 manage")
+                        tty.wait("Option+A manage" if sys.platform == "darwin" else "Alt+A manage")
                         self.assertEqual(b"\x1b[?1003h" in tty.log,
                                          mode == "fullscreen")
                         if protocol == "kitty":
@@ -503,6 +568,23 @@ class Interaction(Harness):
         self.assertIn("data:image/png", b["image_url"]["url"])
         self.assertEqual(self.content(1)[0]["text"], f"review {first}\n{self.cwd}/note.txt")
 
+    def test_attachment_focus_has_no_function_key_dependency(self):
+        with self.terminal("--no-session", model="lab/demo-alpha", columns=38) as tty:
+            tty.send("keep\x16")
+            tty.wait("Image 1")
+            tty.send("\x1bOQ typed")
+            tty.wait("keep typed")
+            self.assertNotIn(b"x remove", tty.log[tty.start:])
+            tty.send("\x1bn")
+            tty.wait("NORMAL")
+            tty.send("\x1ba")
+            tty.wait("x remove")
+            tty.send("i here")
+            tty.wait("keep typed here")
+            tty.send("\x1ba" + "x\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.content(), [{"type": "text", "text": "keep typed here"}])
+
     def test_remapped_controls_and_cancel_preserve_the_draft(self):
         (self.agent / "keybindings.json").write_text(json.dumps({
             "app.attachments": "ctrl+y", "tui.select.cancel": "ctrl+t",
@@ -523,6 +605,87 @@ class Interaction(Harness):
         self.assertEqual(self.content()[0]["text"], "draft")
         self.assertEqual(len(self.content()), 2)
 
+    def test_hovering_the_palette_never_changes_the_hidden_slash_selection(self):
+        with self.terminal("--no-session", columns=104, rows=28) as tty:
+            tty.send("/")
+            tty.wait("› /palette")
+            tty.send("\x12")
+            tty.wait("Command palette")
+            tty.send(hover(5, row_of(tty, "/tree", history=True)))
+            tty.wait("› /tree")
+            tty.send("\x1b")
+            tty.wait("› /palette")
+            tty.send("\t")
+            tty.wait("/palette ")
+            tty.send("\x03")
+            tty.wait_editor()
+        self.assertFalse(self.requests)
+
+    def test_window_refocus_never_switches_settings_to_search(self):
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("/settings\r")
+            tty.wait("› Auto-compact")
+            tty.send("\x1b[O\x1b[Ij")
+            tty.wait("› Subagent profiles")
+            tty.send("?\x1b[O\x1b[I")
+            tty.wait("gg/G first/last")
+            tty.send("?q")
+            tty.wait_editor(rows=24)
+
+    def test_suggestions_anchor_the_editor_and_disambiguate_matching_files(self):
+        (self.cwd / "token.ts").write_text("root")
+        nested = self.cwd / "src"
+        nested.mkdir(exist_ok=True)
+        (nested / "token.ts").write_text("nested")
+        for i, width in enumerate((38, 104)):
+            with self.subTest(columns=width), self.terminal("--no-session", rows=24, columns=width) as tty:
+                tty.send("Review 界")
+                anchor = row_of(tty, "Review 界")
+                tty.send(" @tok")
+                path = row_of(tty, "src/token.ts")
+                self.assertLess(path, anchor)
+                self.assertEqual(row_of(tty, "Review 界", history=True), anchor)
+                tty.send(click(6, path))
+                tty.wait("Review 界 src/token.ts ")
+                self.assertEqual(len(self.requests), i)
+                tty.send("\r")
+                tty.wait("Done ✓")
+                self.assertEqual(self.content(i)[0]["text"], "Review 界 src/token.ts")
+
+    def test_autocomplete_never_labels_clear_draft_as_a_dismiss_shortcut(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"tui.select.cancel": "ctrl+c"}))
+        (self.cwd / "token.txt").write_text("nothing")
+        with self.terminal("--no-session", model="lab/demo-alpha", columns=104, rows=28) as tty:
+            tty.send("\x16")
+            tty.wait("Image 1")
+            tty.send("Review @tok")
+            tty.wait("token.txt")
+            tty.wait("Esc close")
+            self.assertNotIn(b"Ctrl+C close", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            tty.send("\x1b")
+            tty.wait("\x1b[?7h")
+            tty.send(" later\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.content()[0]["text"], "Review @tok later")
+        self.assertEqual(len(self.content()), 2)
+
+    def test_narrow_slash_completion_explains_the_focus_and_uses_resolved_keys(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({
+            "tui.input.tab": "ctrl+y", "tui.select.confirm": "ctrl+j"
+        }))
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("/")
+            tty.wait("Ctrl+Y fill")
+            tty.wait("Ctrl+J run")
+            tty.wait("Find commands, settings and models")
+            tty.send("\x1b[B")
+            tty.wait("Inspect token use and compaction")
+            tty.send("\x19")
+            tty.wait("/context ")
+            self.assertFalse(self.requests)
+            tty.send("\x03")
+            tty.wait_editor(rows=24)
+
     def test_clicking_command_completion_only_fills_the_draft(self):
         with self.terminal("--no-session") as tty:
             tty.send("/sett")
@@ -539,9 +702,9 @@ class Interaction(Harness):
             tty.send("\x16")
             tty.wait("Image 1")
             tty.send("\x7f")
-            tty.wait("Delete remove")
+            tty.wait("x remove")
             tty.send("\r")
-            tty.wait("F2 manage")
+            tty.wait("Option+A manage" if sys.platform == "darwin" else "Alt+A manage")
             tty.send("!echo test\r")
             tty.wait("Remove attached images")
             self.assertFalse(self.requests)
@@ -550,6 +713,50 @@ class Interaction(Harness):
         text, image = self.content()
         self.assertEqual(text["text"], "describe")
         self.assertEqual(image["type"], "image_url")
+
+    def test_footer_filter_and_syntax_sample_keep_search_and_help_distinct(self):
+        (self.agent / "keybindings.json").write_text(json.dumps({"app.menu.help": "ctrl+y"}))
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("/cosmic-ui settings\r")
+            tty.wait("OpenAI auto")
+            tty.send("?")
+            tty.wait("gg/G first/last")
+            tty.send("?iGit changes")
+            tty.wait("› Git changes")
+            tty.wait("Ctrl+Y keys")
+            tty.send("\x19")
+            tty.wait("Esc back")
+            tty.send("\x1b")
+            tty.wait("Ctrl+Y keys")
+            tty.send("\r")
+            tty.wait("Workspace")
+            tty.wait("› Git changes")
+            tty.send("q")
+            tty.wait_editor(24)
+            self.assertFalse((self.agent / "extensions/pi-cosmic-ui.json").exists())
+            tty.send("/settings\r")
+            tty.wait("Auto-compact")
+            tty.send("/syntax theme\r")
+            tty.wait("src/main.blood")
+            tty.wait("✓ terminal")
+            tty.send("?")
+            tty.wait("gg/G first/last")
+            tty.send("?/dracula")
+            tty.wait("Ctrl+Y keys")
+            tty.wait("src/main.blood")
+            tty.send("\x19")
+            tty.wait("Esc back")
+            tty.send("\x1b")
+            tty.wait("Ctrl+Y keys")
+            tty.send("\x1b")
+            tty.wait("✓ terminal")
+            tty.send("q")
+            tty.wait("Settings · All")
+            tty.wait("/ syntax theme")
+            tty.wait("› Syntax theme")
+            self.assertFalse((self.agent / "code-previews.json").exists())
+            tty.send("q")
+            tty.wait_editor(24)
 
     def test_plugin_picker_hints_follow_remapped_actions(self):
         (self.agent / "keybindings.json").write_text(json.dumps({
@@ -564,7 +771,7 @@ class Interaction(Harness):
             tty.wait_editor(35)
             tty.send("/cosmic-ui settings\r")
             tty.wait("Cosmic UI settings")
-            tty.wait("Ctrl+Y Change")
-            tty.wait("Ctrl+T Close")
+            tty.wait("Ctrl+Y change")
+            tty.wait("Ctrl+T close")
             tty.send("\x14")
             tty.wait_editor(35)

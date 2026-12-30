@@ -65,13 +65,13 @@ class Appearance(Harness):
     def test_tool_targets_and_shortcuts_can_override_inline_code(self):
         (self.agent / "themes" / "paper.json").write_text(json.dumps({
             "name": "paper",
-            "colors": {"mdCode": "#aabbcc", "toolTarget": "#bbccdd", "uiValue": "#ccddee"},
+            "colors": {"mdCode": "#aabbcc", "toolTarget": "#bbccdd", "accent": "#ccddee"},
         }))
         self.tool = ("read", {"path": "note.txt"})
         with self.terminal("--no-session", "--use-theme", "paper", "--approve") as tty:
             tty.send("open `note.txt`\r")
             tty.wait("Done ✓")
-            self.assertIn(b"\x1b[38;2;204;221;238mctrl+c/ctrl+d", tty.log)
+            self.assertIn(b"\x1b[38;2;204;221;238mCtrl+R", tty.log)
             self.assertIn(b"\x1b[38;2;170;187;204mnote.txt", tty.log)
             self.assertIn(b"\x1b[38;2;187;204;221mnote.txt", tty.log)
 

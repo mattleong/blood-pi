@@ -1,6 +1,6 @@
 # Terminal guide
 
-Start `bpi` in a terminal. Use `/help` for commands, `/hotkeys` for the resolved keyboard shortcuts, and `/settings` for preferences. The [Cosmic guide](cosmic.md) covers Activity, questions and tool previews.
+Start `bpi` in a terminal. The guide uses Alt for the Option key on macOS. Use `/help` for commands, `/hotkeys` for the resolved keyboard shortcuts, and `/settings` for preferences. The [Cosmic guide](cosmic.md) covers Activity, questions and tool previews.
 
 ## Development and restart
 
@@ -8,8 +8,8 @@ Use `/version` for the running build ID, development mode and resolved executabl
 
 - Run `/restart` whenever you want to reopen the same session with the executable at that path. With a draft open, use Ctrl+R and select `/restart` in the command palette.
 - Launch `./bpi --dev` to watch a checkout build. Launching an installed `bpi --dev` watches the installed copy. Your agent needs to put its finished build at the path shown by `/version`. Neither command builds, installs or watches source files.
-- When **Update ready** appears above the editor, press F4 to focus it. On narrow screens this reveals the actions. Move with h/l or the arrow keys, confirm with Enter and return to typing with Escape. In fullscreen you can also click an action. **Later** keeps a small F4 reminder. **Dismiss** hides this offer.
-- Choose `--dev=auto` for automatic restart after a verified change. It waits for a pause in typing and for dialogs, model turns, tools, subagents and background tasks to finish. The notice shows what is holding up the restart, including counts of active agents and tasks. Press F4 to cancel a pending restart. A running or paused task may keep a restart waiting until you resolve it in Activity.
+- When **Update ready** appears above the editor, press Alt+R (`app.build.review`) to focus it. On narrow screens this reveals the actions. Move with h/l or the arrow keys, confirm with Enter and return to typing with Escape. In fullscreen you can also click an action. **Later** keeps a small reminder. **Dismiss** hides this offer.
+- Choose `--dev=auto` for automatic restart after a verified change. It waits for a pause in typing and for dialogs, model turns, tools, subagents and background tasks to finish. The notice shows what is holding up the restart, including counts of active agents and tasks. Press Alt+R to cancel a pending restart. A running or paused task may keep a restart waiting until you resolve it in Activity.
 - Use `/reload` for changes to themes, skills, prompts, context files and keybindings.
 
 Only use development mode with a trusted executable and build directory. The watcher checks that the file has stabilized, rejects links and group- or world-writable files, and runs a compatibility probe on the replacement. These checks catch incomplete or incompatible builds. Anyone who can replace the watched binary can run code as you. Prefer replacing the executable atomically.
@@ -20,7 +20,7 @@ Restart reopens the selected session branch and restores the model, thinking lev
 
 A check mark confirms a successful restart, copy, reload or preference change for about two seconds. A restart shows **Session restored**. Run `/version` to check the build identifier. Repeated confirmations share one count. Consecutive identical informational notices also show a count in the transcript. Warnings and errors stay available for review.
 
-Blood pi writes a private, one-use handoff under `restarts/<id>.json` in the agent directory. It contains your draft and attachments. Saved sessions are reopened from their original file. Fresh sessions and `--no-session` conversations travel inside the handoff, which is deleted on successful restoration. Treat a leftover file as sensitive.
+Blood pi writes a private, one-use handoff under `restarts/<id>.json` in the agent directory. It includes drafts and attachments for the current session and any sessions you switched away from. Saved sessions are reopened from their original file. Fresh sessions and `--no-session` conversations travel inside the handoff, which is deleted on successful restoration. Treat a leftover file as sensitive.
 
 If launch fails after shutdown, use a compatible build in the original working directory with the same profile and launch options and add `--restart-state <id>` using the file name without `.json`. Omit the original prompt, file arguments and session selection flags. Keep `--no-session` if it was in use. A changed session file can prevent recovery. Inspect it before deciding how to continue.
 
@@ -46,7 +46,7 @@ Type `/` to browse commands. Use Tab to complete the selection. Type `@` followe
 | Ctrl+Y, Alt+Y | Yank, then cycle through cuts |
 | Ctrl+− | Undo |
 | Ctrl+V | Paste from the system clipboard |
-| F2 | Move between the editor and attached images |
+| Alt+A | Move between the editor and attached images |
 | Ctrl+X | Copy the latest assistant message |
 | Ctrl+R | Search commands, settings and models |
 | Ctrl+O | Expand or collapse tool results |
@@ -73,10 +73,10 @@ Terminals usually send drops as pasted paths. Pasting just the absolute paths or
 
 On macOS you can also copy files in Finder and press Ctrl+V. Mixed Finder selections insert paths on separate lines. In shell mode, copied paths are quoted as individual arguments.
 
-In fullscreen, hover over a thumbnail to see a larger preview above its card. The preview shows image dimensions and the filename when available. With multiple images, the counter identifies the current attachment. Move away, press Esc or type in your draft to dismiss the preview. Hover requires a terminal that reports pointer movement. You can also press F2 to preview the focused attachment using the keyboard. Both methods need enough space above the card to enlarge the image.
+In fullscreen, hover over a thumbnail to see a larger preview above its card. The preview shows image dimensions and the filename when available. With multiple images, the counter identifies the current attachment. Move away, press Esc or type in your draft to dismiss the preview. Hover requires a terminal that reports pointer movement. Press Alt+A to inspect the image from the keyboard. When one card is visible, the preview can use the card’s space too. Move the pointer over a card to keep its thumbnail and close button available.
 
-- Click **×** to remove a picture in fullscreen. Click the card or press F2 (`app.attachments`) to focus it. Backspace at the beginning of the draft focuses the last card.
-- Move with Left and Right or Tab and Shift+Tab. Delete or Backspace removes the focused image. Esc or Enter returns to the editor.
+- Click **×** to remove a picture in fullscreen. Click the card or press Alt+A (`app.attachments`) to focus it. Backspace at the beginning of the draft focuses the last card.
+- Move with `h` and `l`, Left and Right, or Shift+Tab and Tab. Press `x`, Delete or Backspace to remove the focused image. Press `i`, Esc or Enter to return to the editor.
 - Press Enter in the editor to send with or without text. For a model that accepts images, bpi submits the original through the usual image resizing and validation steps. For text-only models, choose **Choose compatible model** to keep your draft and attachments or **Remove images** to keep just the text. Enter in the editor still sends paths when the strip says **Sends as file path**. Blood pi creates owner-only temporary files only on submission.
 - Remove attachments before running slash or shell commands. Ctrl+C in the editor clears the whole draft, including attachments.
 
@@ -98,6 +98,8 @@ Escape interrupts a streaming model response first. If the command is still runn
 
 In searchable pickers, type to filter, use ↑ and ↓ to move, and Page Up or Page Down to move by the visible list height. Home and End move to the first and last item when the filter is empty. Use Ctrl+Home and Ctrl+End while editing a filter. Enter chooses the highlighted item. Esc backs out. See `/hotkeys` for remapped keys.
 
+When a picker shows **Alt+K keys**, press Alt+K (`app.menu.help`) for shortcuts. The filter stays in place and accepts a literal `?`. Esc closes the guide first. In Normal mode, `?` toggles the guide.
+
 In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
 Press Ctrl+R (`app.palette`) or type `/palette`. Type a few letters, move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`. On narrow screens the palette shows a description below the selected command. The model picker lists `provider/model` with the selected model’s display name below. In `/resume`, check the project, message count and age below the selected session. Ctrl+P switches that line to the session filename. Selecting a core setting focuses its row in Settings. Search for a subagent role, saved set or plugin setting to open its editor directly. Exact command names come first. For example, `context` selects `/context` and `footer context` finds the footer setting. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The five most recent selections appear first when you open the palette again in this process. Use `/resume` to search saved sessions.
@@ -117,7 +119,7 @@ Type `/settings` to browse, or include a search such as `/settings max depth`. T
 
 In normal mode or while navigating a recovery card, press `?` to switch between shortcut hints. This leaves the draft and selected action in place.
 
-In fullscreen chat or a subagent conversation, press Alt+N or F3 (`app.navigation`) to enter Normal mode. The mode line replaces a border or hint. Your draft stays in place. While you edit, letters such as `j` and `k` still type normally.
+In fullscreen chat or a subagent conversation, press Alt+N (`app.navigation`) to enter Normal mode. The mode line replaces a border or hint. Your draft stays in place. While you edit, letters such as `j` and `k` still type normally.
 
 | Normal mode | Action |
 | --- | --- |
@@ -126,17 +128,20 @@ In fullscreen chat or a subagent conversation, press Alt+N or F3 (`app.navigatio
 | Ctrl+F / Ctrl+B | Move down / up one page |
 | `gg` / `G` | Jump to the beginning / latest message |
 | `h` / `l` | Jump to the previous / next prompt |
+| `J` / `K` | Focus the next / previous tool or group |
+| Enter | Expand or collapse the focused tool or group |
+| `?` | Show or hide shortcuts |
 | `[e` / `]e` | Jump to the previous / next active error in the primary conversation |
 | `/` | Find in the transcript. Esc closes search first |
 | `i`, Esc or `q` | Return to editing |
 
-In the command palette and searchable lists, Alt+N or F3 switches between typing and navigation without clearing the filter. In navigation, use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `i` to edit the filter, Enter to select and `q` to go back. In Settings, `/` starts a fresh filter and `h` and `l` adjust values where indicated. In other lists, `l` selects and `h` goes back. A confirmation still requires the confirm key. In the tree and session picker, leave navigation before using editing shortcuts such as Ctrl+D to delete a session.
+In the command palette and searchable lists, Alt+N switches between typing and navigation without clearing the filter. In navigation, use `j`, `k`, `gg`, `G`, Ctrl+D and Ctrl+U to move. Press `i` to edit the filter, Enter to select and `q` to go back. In Settings, `/` starts a fresh filter and `h` and `l` adjust values where indicated. In other lists, `l` selects and `h` goes back. A confirmation still requires the confirm key. In the tree and session picker, leave navigation before using editing shortcuts such as Ctrl+D to delete a session.
 
 ## Recover from errors
 
 A live failure adds controls next to the affected request. Amber marks a recoverable problem and red calls for intervention. You can keep typing. Successful recovery leaves a short green confirmation. Reopening a saved session shows the original record without reactivating old actions.
 
-Click a control in fullscreen, or press Alt+N or F3 followed by `[e` for the most recent error. In regular mode Alt+N or F3 focuses a live error directly. Use `h` and `l` for actions in a row or `j` and `k` for stacked actions. Enter runs the highlighted action. Ctrl+U and Ctrl+D scroll half a page in either layout. With actions in a row, `j` and `k` scroll one line. Use `d` to toggle details, `y` to copy diagnostics and Esc to return to your draft. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
+Click a control in fullscreen, or press Alt+N followed by `[e` for the most recent error. In regular mode Alt+N focuses a live error directly. Use `h` and `l` for actions in a row or `j` and `k` for stacked actions. Enter runs the highlighted action. Ctrl+U and Ctrl+D scroll half a page in either layout. With actions in a row, `j` and `k` scroll one line. Use `d` to toggle details, `y` to copy diagnostics and Esc to return to your draft. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
 
 - **Provider requests** show the automatic retry countdown in the working row. Cancel the wait, switch models, or retry once automatic attempts stop. Signing in leaves retry under your control. A request that never passed the credential check stays in the editor.
 - **Tools** let you inspect failures and expand the recorded output. Blood pi offers **Rerun** only for recognized test commands such as `pnpm test` and `cargo test`. Confirm before running the command in the current workspace. Actions that need an idle agent wait for the turn to finish.
@@ -183,7 +188,11 @@ A colored vertical mark identifies each prompt. On narrow screens the prompt dro
 
 ### Sessions
 
-Use `/name` to label the current session and `/session` to see token usage and costs. `/resume` opens the session selector. Type to search. Ctrl+N filters named sessions, Ctrl+P shows paths, Ctrl+S changes the sort order and Ctrl+R renames a session. Use double quotes to search for a phrase or `re:` for a regular expression. Verify the selected session before deleting it.
+Use `/name` to label the current session and `/session` to see token usage and costs. `/resume` opens the session selector. Type to search. Ctrl+N filters named sessions, Ctrl+P shows paths, Ctrl+S changes the sort order and Ctrl+R renames a session. Use double quotes to search for a phrase or `re:` for a regular expression. Tab changes the search scope. In Normal mode, Ctrl+D moves half a page.
+
+**Switch with a draft open.** Press Ctrl+R in the editor and choose `/resume` or `/new`. In Resume, `●` marks the current session and `✎` marks a session with an unsent draft. When you return to the same saved session, bpi restores its draft, cursor, pasted text and attachments. Each running instance can hold up to 16 inactive drafts totaling 128 MiB. If the current session has no saved file or the limit would be exceeded, send or clear the draft first. `/restart` carries drafts forward. Exiting normally discards them.
+
+**Delete a session.** Press Ctrl+D in the Resume filter and check the session name and workspace. The confirmation warns if deleting would discard a draft. If `trash` is unavailable, keeping the session is the default and the delete option is permanent. If `trash` fails, bpi leaves the session in place.
 
 If the stored working directory has disappeared, choose Continue to work in your current folder with the same session. The original directory remains in its header, so you get the same choice next time. Fork starts a new session in the current directory and preserves the old file. Cancel keeps your current session open.
 
