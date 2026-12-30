@@ -95,6 +95,7 @@ class Interface(Harness):
         with self.terminal("--no-session", "--approve", columns=94) as tty:
             tty.send("inspect\r")
             tty.wait("4 reads")
+            self.assertNotIn(b"Ctrl+O expand", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertIn(b"\x1b[38;2;184;219;255minspect", tty.log)
             self.assertIn(b"\x1b[38;2;170;183;207mExplored", tty.log)
             tty.wait("◆ Thinking")

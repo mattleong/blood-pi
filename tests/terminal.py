@@ -661,7 +661,7 @@ class TerminalTests(Harness):
             self.assertEqual(json.loads((self.agent / "settings.json").read_text())["markdown"]["mermaid"], "off")
             tty.wait("Settings · All")
             tty.send("q")
-            tty.wait_editor(rows=42)
+            tty.wait_editor(rows=52)
 
     def test_subscription_warning_static_stored_and_disabled(self):
         token = "sk-ant-oat-test-fixture"
@@ -989,7 +989,7 @@ echo https://gist.github.com/example/abc
             tty.send("/settings\r")
             tty.wait("Auto-compact")
             tty.send("\r")
-            tty.wait("Saved · Auto-compact")
+            tty.wait("Auto-compact disabled")
             self.assertFalse(json.loads((self.agent / "settings.json").read_text())["compaction"]["enabled"])
             tty.send("\x1b")
             tty.wait_editor()
@@ -1125,7 +1125,7 @@ echo https://gist.github.com/example/abc
             tty.send("\r")
             tty.wait("Done ✓")
             tty.send("\x18")
-            tty.wait("Copied last assistant message")
+            tty.wait("Copied")
         self.assertEqual((self.home / "copied.txt").read_text(), "Done ✓")
         content = self.requests[0][-1]["messages"][-1]["content"]
         text, image = content

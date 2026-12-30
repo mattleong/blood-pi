@@ -101,7 +101,7 @@ class TreeTests(Harness):
             tty.send("\r")
             tty.wait("Navigated to selected point")
             tty.send("\x15/restart\r")
-            tty.wait("Restarted")
+            tty.wait("Session restored")
             tty.send("different answer\r")
             tty.wait("Done ✓")
         history = self.requests[-1][2]["messages"]
@@ -139,7 +139,7 @@ class TreeTests(Harness):
             tty.send("/tree\r")
             tty.wait("Session tree")
             tty.send("historical choice\x18")
-            tty.wait("Copied to clipboard")
+            tty.wait("Copied")
             self.assertEqual((self.home / "copied").read_text(), text)
             tty.send("\x1b")
             tty.wait("Reference image")

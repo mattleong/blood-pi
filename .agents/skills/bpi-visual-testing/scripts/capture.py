@@ -127,9 +127,12 @@ class Terminal:
         if self.scenario == "attachments":
             env["PI_IMAGE_PROTOCOL"] = "kitty"
             self.transcript = h.dir / "terminal.log"
-            # The nested PTY can inherit Rex's initial 80x24 before resize arrives.
-            command = ["/usr/bin/script", "-q", "-t", "0", self.transcript, "/bin/sh", "-c",
-                       'stty cols "$1" rows "$2" || exit 1; shift 2; exec "$@"', "bpi",
+            # Set the nested PTY's grid AND pixel dimensions. Updating just
+            # rows and columns leaves stale pixel counts from the outer PTY.
+            command = ["/usr/bin/script", "-q", "-t", "0", self.transcript, sys.executable, "-c",
+                       "import fcntl,os,struct,sys,termios; w,h=map(int,sys.argv[1:3]); "
+                       "fcntl.ioctl(0,termios.TIOCSWINSZ,struct.pack('HHHH',h,w,w*12,h*24)); "
+                       "os.execv(sys.argv[3],sys.argv[3:])",
                        str(self.cols), str(self.rows), *command]
 
         created = json.loads(self.call(

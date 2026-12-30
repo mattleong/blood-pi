@@ -27,7 +27,7 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     let waiting = if view.card.state == .WaitingForParent && m.tree.index.get_view(view.card.id) is .Some(i) {
         m.waiting_on(m.tree.items[i])
     } else { "" }
-    let body = view.frame(theme, pane, hardware, keys, "$prefix$heading", waiting)
+    let body = view.frame(theme, pane, hardware, keys, "$prefix$heading", waiting, spare)
     if size.rows > 3 && spare >= pi.tui.width(heading) + pi.tui.width(prefix) + 1 && !back.is_empty() {
         body.rows[0] = "${contained(body.rows[0], spare + 1)}${theme.shortcuts(back, pi.tui.width(back))}"
         m.pointer.detail_x = width + spare + 1
@@ -140,7 +140,7 @@ priv fn Manager.agent_line(m: Manager, i: u64, theme: pi.tui.Theme, width: u64) 
         let tint = if item.has_issue(m.selection.seen) { "error" } else if item.stalled { "warning" } else { "accent" }
         let room = remaining(width, pi.tui.width(branch) + 4 + pi.tui.width(badge))
         let name = shortened(pi.tui.line(item.title), room)
-        let ink = if selected { "accent" } else if row.history { "muted" } else { "text" }
+        let ink = if row.history && !selected { "muted" } else { "text" }
         "${theme.paint("dim", branch)}${theme.paint(role, mark)} ${theme.paint(ink, name)}${theme.paint(tint, badge)}"
     } else if row.section == .Session { theme.paint("accent", "Sessions") } else { theme.paint("accent", "◆ Main") }
     let cursor = if selected { theme.paint("accent", "› ") } else { "  " }
@@ -216,11 +216,42 @@ priv fn dashboard_footer(m: Manager, theme: pi.tui.Theme, cells: u64, keys: pi.t
     }
     labels.push(("?", "Help"))
     let actions: Vec<str> = []
-    for (key, label) in labels { if !key.is_empty() { actions.push("$key $label") } }
+    for (key, label) in labels { if !key.is_empty() { actions.push("$key ${std.text.lower(label)}") } }
     for row in theme.shortcut_rows(std.text.join(actions, " · "), remaining(cells, 1)) {
         rows.push(" $row")
     }
     rows
+}
+
+/// Reuse spare rows below the list. A preview is passive and must never
+/// steal a click, load another session or acknowledge an unread result.
+priv fn Manager.agent_preview(m: Manager, theme: pi.tui.Theme, cells: u64, now: u64, mut rows: Vec<str>) {
+    let index = m.inspect() ?? return
+    let item = m.tree.items[index]
+    let start = m.pointer.list.len() + 2
+    if item.kind != .Agent || m.filtering || m.pending.is_some() || cells < 18 || rows.len() < start + 6 { return }
+    let room = cells - 4
+    rows[start] = theme.paint("border", "  ${std.text.repeat("─", room)}")
+    rows[start + 1] = theme.paint("text", "  ${shortened(pi.tui.line(item.title), room)}")
+    let profile = pi.tui.line(item.profile)
+    if !item.access.is_empty() { profile.push(" · ${item.access}") }
+    rows[start + 2] = theme.paint("muted", "  ${shortened(profile, room)}")
+    let working = item.state == .Running && !item.task.is_empty()
+    let text = pi.tui.line(pi.plugins.redact(if working { item.task } else { item.summary }))
+    let spans = pi.tui.wrap_ranges(text, room)
+    let count = std.num.min(std.num.min(4, rows.len() - start - 6), spans.len())
+    for i in 0..count {
+        let span = spans[i]
+        let line = if i + 1 == count { shortened(text[span.start..].clone(), room) } else { text[span.start..span.end].clone() }
+        rows[start + 4 + i] = theme.paint("text", "  $line")
+    }
+    let state = "${item.state.glyph()} ${item.state.label()}"
+    if working && !item.summary.is_empty() && pi.tui.width(item.summary) <= room / 2 {
+        state.push(" · ${pi.tui.line(pi.plugins.redact(item.summary))}")
+    }
+    let elapsed = item.elapsed(now)
+    if !elapsed.is_empty() { state.push(" · $elapsed") }
+    rows[start + count + 5] = theme.paint(item.state.role(), "  ${shortened(state, room)}")
 }
 
 pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui.Size, now: u64, keys: pi.tui.Bindings) -> pi.tui.Frame {
@@ -231,11 +262,12 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
     if width == size.columns {
         m.page = height - 2
         let list = m.with_sidebar(theme, width, .{ columns: width, rows: height - 1 }, pi.tui.Frame {})
-        let open = keys.hint("tui.select.confirm", "Open")
+        m.agent_preview(theme, width, now, mut list.rows)
+        let open = keys.hint("tui.select.confirm", "open")
         let prompt = if m.filtering || m.pending.is_some() || !m.message.is_empty() { hint(m, keys) }
             else if m.tree.rows.is_empty() { if m.filter.text.is_empty() { "No subagents · q Main" } else { "No matches · ${keys.hint("tui.select.cancel", "Clear")}" } }
-            else if width < 35 { "$open · ? Help" }
-            else { "$open · → Inspect · ? Help" }
+            else if width < 35 { "$open · ? help" }
+            else { "$open · l inspect · ? help" }
         if !m.filtering && m.pending.is_none() && m.message.is_empty() && !m.tree.rows.is_empty() {
             list.rows.push(theme.shortcuts(prompt, width))
         } else { list.rows.push(theme.paint(if m.pending.is_some() { "warning" } else { "muted" }, pi.tui.clip(prompt, width))) }
@@ -255,9 +287,9 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
     if composing {
         m.sessions.width = cells - 2
         editor = m.sessions.editor.prompt(m.sessions.width, std.num.min(5, height - 5), true).frame
-        let send = keys.hint("tui.input.submit", "Send")
-        let keep = keys.hint("tui.select.cancel", if cells < 42 { "Save" } else { "Keep draft" })
-        let hint = if m.sessions.submit { "Sending…" } else { "$send · $keep · Ctrl+C Clear" }
+        let send = keys.hint("tui.input.submit", "send")
+        let keep = keys.hint("tui.select.cancel", if cells < 42 { "save" } else { "keep draft" })
+        let hint = if m.sessions.submit { "Sending…" } else { "$send · $keep · Ctrl+C clear" }
         footer = [theme.shortcuts(hint, cells)]
     }
     let space = remaining(height, footer.len() + 2 + editor.rows.len())

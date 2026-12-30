@@ -32,6 +32,18 @@ class ModelPicker(Harness):
     def ui(self, *args):
         return self.terminal("--no-session", "--approve", *args, rows=46, columns=115)
 
+    def test_narrow_list_shows_provider_and_selected_alias_across_resize(self):
+        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+            tty.send("/model\r")
+            tty.wait("Models · /login")
+            tty.wait("lab/demo-alpha")
+            tty.send("alpha")
+            tty.wait("Alpha Display · preview")
+            tty.resize(104, 28)
+            tty.wait("demo-alpha (Alpha Display) · preview [lab]")
+            tty.send("\r")
+            tty.wait("Model: demo-alpha")
+
     def test_direct_reference_requires_exact_available_id(self):
         with self.ui() as tty:
             tty.send(pasted("/model DEMO-BETA"))

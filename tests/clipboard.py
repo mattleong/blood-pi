@@ -141,7 +141,7 @@ return absent & linefeed & pix & linefeed & conv & linefeed & found
                     tty.send("test\r")
                     tty.wait("Done ✓")
                     tty.send("\x18")
-                    tty.wait("Copied last assistant message")
+                    tty.wait("Copied")
                 self.assertEqual((self.home / "copied").read_text(), "Done ✓")
                 self.assertEqual((self.home / "location").read_text().strip(), "/")
                 encoded = base64.b64encode("Done ✓".encode())

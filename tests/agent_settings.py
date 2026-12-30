@@ -403,7 +403,7 @@ class AgentSettings(Tree):
             tty.send("/subagents settings\r")
             tty.wait("Subagents settings")
             tty.send("\r")
-            tty.wait("orchestration")
+            tty.wait("Orchestration")
             tty.send("j\r")
             tty.wait("Session delegation")
             tty.send("\x1b")

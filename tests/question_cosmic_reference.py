@@ -206,12 +206,12 @@ class DialogReference(unittest.TestCase):
             if line == "Test agent asks":
                 rows = [line]
             elif rows:
-                if any(label in line for label in ("Working", "Running ask", "Needs your input")):
-                    if rows[-1] == "----":
-                        rows.pop()
-                    return rows
                 if line:
                     rows.append(line)
+                # A diff frame can omit the unchanged bottom rule. The last
+                # shortcut is present even when the busy row is hidden.
+                if line.lower().endswith(("? more", "? less", "editor · esc back")):
+                    return rows
         return []
 
     def terminal_answers(self, binary, extensions, width):
@@ -235,7 +235,8 @@ class DialogReference(unittest.TestCase):
                     tty.drain(.8)
                 for keys, expected in [
                     (b"check\r", "Use main"), (b"j", "Use test"),
-                    (b"?", "? Less"), (b"?" if extensions else b"\x1b", "? More"),
+                    (b"?", "? Less" if extensions else "? less"),
+                    (b"?", "? More") if extensions else (b"\x1b", "? more"),
                     (b"n", "Note for Branch"),
                     (b"my note", "7 / 2,000"), (b"\r", "Edit note"),
                     (b"1", "0 selected"), (b"2", "1 selected"), (b"1", "2 selected"),
@@ -277,9 +278,18 @@ class DialogReference(unittest.TestCase):
                 self.assertEqual(submitted, actual)
                 self.assertEqual(len(expected), len(shown))
                 for reference, row in zip(expected, shown):
-                    # Blood Pi closes help first. The next frame exercises Esc
-                    # and must match Cosmic's result after toggling help off.
-                    if any("? Less" in line for line in reference):
-                        self.assertEqual(sum("Esc Cancel" in line for line in reference), 1)
-                        reference = [line.replace("Esc Cancel", "Esc Back") for line in reference]
-                    self.assertEqual(reference, row)
+                    # Keep the body, submitted values, key bindings and line
+                    # breaks exact. Only the shortcut captions differ in bpi.
+                    start = next(i for i, s in enumerate(reference) if s.startswith(("↑↓", "Enter Save")))
+                    self.assertEqual(reference[:start], row[:start])
+                    hints = []
+                    for hint in reference[start:]:
+                        hint = hint.replace("↑↓ Move · ", "").replace("↑↓/j/k", "j/k/↑↓")
+                        hint = hint.replace("←→/Tab/⇧Tab/h/l", "h/l/←→/Tab/⇧Tab").replace("←→ Switch", "h/l Switch")
+                        for word in ("Move", "Switch", "Note", "Hide", "Back", "Save", "Newline",
+                                     "Editor", "Toggle", "Submit", "More", "Less"):
+                            hint = hint.replace(" " + word, " " + word.lower())
+                        hint = hint.replace(" Choose", " select")
+                        hint = hint.replace("Esc Cancel", "Esc back" if reference[-1].endswith("? Less") else "Esc cancel")
+                        hints.append(hint)
+                    self.assertEqual(hints, row[start:])

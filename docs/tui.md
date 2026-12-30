@@ -18,7 +18,7 @@ Restart reopens the selected session branch and restores the model, thinking lev
 
 ### Recovery
 
-A check mark confirms a successful restart, copy, reload or preference change for about two seconds. Repeated confirmations share one count. Consecutive identical informational notices also show a count in the transcript. Warnings and errors stay available for review.
+A check mark confirms a successful restart, copy, reload or preference change for about two seconds. A restart shows **Session restored**. Run `/version` to check the build identifier. Repeated confirmations share one count. Consecutive identical informational notices also show a count in the transcript. Warnings and errors stay available for review.
 
 Blood pi writes a private, one-use handoff under `restarts/<id>.json` in the agent directory. It contains your draft and attachments. Saved sessions are reopened from their original file. Fresh sessions and `--no-session` conversations travel inside the handoff, which is deleted on successful restoration. Treat a leftover file as sensitive.
 
@@ -73,7 +73,7 @@ Terminals usually send drops as pasted paths. Pasting just the absolute paths or
 
 On macOS you can also copy files in Finder and press Ctrl+V. Mixed Finder selections insert paths on separate lines. In shell mode, copied paths are quoted as individual arguments.
 
-In fullscreen, hover over a thumbnail to see a larger preview above its card. The preview shows image dimensions and the filename when available. With multiple images, the counter identifies the current attachment. Move away, press Esc or type in your draft to dismiss the preview. The preview needs a terminal that reports pointer movement and enough space above the card to enlarge the image.
+In fullscreen, hover over a thumbnail to see a larger preview above its card. The preview shows image dimensions and the filename when available. With multiple images, the counter identifies the current attachment. Move away, press Esc or type in your draft to dismiss the preview. Hover requires a terminal that reports pointer movement. You can also press F2 to preview the focused attachment using the keyboard. Both methods need enough space above the card to enlarge the image.
 
 - Click **×** to remove a picture in fullscreen. Click the card or press F2 (`app.attachments`) to focus it. Backspace at the beginning of the draft focuses the last card.
 - Move with Left and Right or Tab and Shift+Tab. Delete or Backspace removes the focused image. Esc or Enter returns to the editor.
@@ -100,13 +100,13 @@ In searchable pickers, type to filter, use ↑ and ↓ to move, and Page Up or P
 
 In fullscreen, click a row to focus it or double-click a searchable result to choose it. Confirmation dialogs require a keyboard decision. Click inside the editor to position the cursor. Clicking an autocomplete suggestion fills in the text for review.
 
-Press Ctrl+R (`app.palette`) or type `/palette`. Type a few letters, move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`. Selecting a core setting focuses its row in Settings. Search for a subagent role, saved set or plugin setting to open its editor directly. Exact command names come first. For example, `context` selects `/context` and `footer context` finds the footer setting. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The five most recent selections appear first when you open the palette again in this process. Use `/resume` to search saved sessions.
+Press Ctrl+R (`app.palette`) or type `/palette`. Type a few letters, move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`. On narrow screens the palette shows a description below the selected command. The model picker lists `provider/model` with the selected model’s display name below. In `/resume`, check the project, message count and age below the selected session. Ctrl+P switches that line to the session filename. Selecting a core setting focuses its row in Settings. Search for a subagent role, saved set or plugin setting to open its editor directly. Exact command names come first. For example, `context` selects `/context` and `footer context` finds the footer setting. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The five most recent selections appear first when you open the palette again in this process. Use `/resume` to search saved sessions.
 
 The palette and inspector can open while a response streams. Commands and setting or model changes selected through the palette wait for the turn to finish. The inspector opens immediately.
 
 ## Change a setting
 
-Type `/settings` to browse, or include a search such as `/settings max depth`. The list includes individual settings from enabled plugins, subagent roles and saved profile sets. Tab opens the section picker. Choose **All** to return to the full list. Each section remembers its filter and selection until you close settings. Switches show **On** or **Off**. **Configure ›** opens a group of options.
+Type `/settings` to browse, or include a search such as `/settings max depth`. The list includes individual settings from enabled plugins, subagent roles and saved profile sets. Tab opens the section picker. Choose **All** to browse settings grouped by section. Start typing a search with `/` to see a single ranked list. Each section remembers its filter and selection until you close settings. Switches show **On** or **Off**. **Configure ›** opens a group of options.
 
 - Press `/` to start a new search or `i` to edit the current filter. Spaces work inside a query. Underlines show where your query matches a visible label. You can also find items by their section or internal setting name. Use the arrow keys to pick a match and Enter to edit it. Returning from an editor keeps your filter and selection.
 - While browsing, use `j` and `k` to move. Where the shortcut bar shows **h/l change**, use `h` and `l` or ← and → to cycle values. Core settings save immediately. Enter or Space toggles a switch or opens the available choices.
@@ -136,7 +136,7 @@ In the command palette and searchable lists, Alt+N or F3 switches between typing
 
 A live failure adds controls next to the affected request. Amber marks a recoverable problem and red calls for intervention. You can keep typing. Successful recovery leaves a short green confirmation. Reopening a saved session shows the original record without reactivating old actions.
 
-Click a control in fullscreen, or press Alt+N or F3 followed by `[e` for the most recent error. In regular mode Alt+N or F3 focuses a live error directly. While focused, use `h` and `l` to select an action and Enter to run it. Use `d` to toggle details, `j` and `k` to scroll, `y` to copy diagnostics, and Esc to return to your draft. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
+Click a control in fullscreen, or press Alt+N or F3 followed by `[e` for the most recent error. In regular mode Alt+N or F3 focuses a live error directly. Use `h` and `l` for actions in a row or `j` and `k` for stacked actions. Enter runs the highlighted action. Ctrl+U and Ctrl+D scroll half a page in either layout. With actions in a row, `j` and `k` scroll one line. Use `d` to toggle details, `y` to copy diagnostics and Esc to return to your draft. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
 
 - **Provider requests** show the automatic retry countdown in the working row. Cancel the wait, switch models, or retry once automatic attempts stop. Signing in leaves retry under your control. A request that never passed the credential check stays in the editor.
 - **Tools** let you inspect failures and expand the recorded output. Blood pi offers **Rerun** only for recognized test commands such as `pnpm test` and `cargo test`. Confirm before running the command in the current workspace. Actions that need an idle agent wait for the turn to finish.
@@ -159,7 +159,7 @@ The source bars are shares of the local token estimate. Provider accounting can 
 
 The working row starts with the current operation. Elapsed time and a streaming rate can appear after the first second. A tilde marks a smoothed live estimate. The rate after a response uses reported output tokens. Retry delays count down. File operations show a basename and shell commands keep arguments private. Select **Reduce motion** in `/settings` for a steady marker.
 
-With code previews enabled, three or more consecutive successful inspections, file changes with diffs, matching MCP results or routine CodeMode runs can fold into a single row. A pair of consecutive successful reads also folds once the answer starts. Both filenames appear when space permits. MCP results indicate receipt. Successful agent and background task reports share a summary when they arrive in one batch or in consecutive notices at most one second apart. A reply or other intervening message keeps the reports separate. Errors, warnings, images and incomplete results stay separate. Press Ctrl+O to expand all results, or click a group in fullscreen. Turn off **Group tool calls** in `/settings` to show individual calls. Grouping only changes the display.
+With code previews enabled, three or more consecutive successful inspections, file changes with diffs, matching MCP results or routine CodeMode runs can fold into a single row. A pair of consecutive successful reads also folds once the answer starts. Both filenames appear when space permits. MCP results indicate receipt. Successful agent and background task reports share a summary when they arrive in one batch or in consecutive notices at most one second apart. A reply or other intervening message keeps the reports separate. Errors, warnings, images and incomplete results stay separate. Press Ctrl+O to expand all results, or click a group in fullscreen. Hover over a group or enter Normal mode to see the shortcut when space permits. Turn off **Group tool calls** in `/settings` to show individual calls. Grouping only changes the display.
 
 ## Read equations and diagrams
 

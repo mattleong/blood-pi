@@ -45,7 +45,7 @@ class Split(Tree):
         tty.send("inspect\r")
         tty.wait("Which branch?")
         tty.send("/subagents\r")
-        tty.wait("Open pane")
+        tty.wait("open pane")
         tty.send("p")
         split = self.dir / "split"
         self.until(split.exists, tty)
@@ -91,16 +91,16 @@ class Split(Tree):
     def test_hide_reply_resume_and_parent_exit(self):
         with self.terminal("--no-session", "--approve", columns=142) as tty:
             with self.pane(self.request(tty)) as pane:
-                tty.wait("Hide pane")
+                tty.wait("hide pane")
                 tty.start = len(tty.log)
                 pane.send("trunk")
                 pane.wait("trunk")
                 pane.send("\x1b")
                 self.until((self.dir / "detached").exists, tty)
-                tty.wait("Open pane")
+                tty.wait("open pane")
                 tty.send("p")
                 self.until(lambda: not (self.dir / "detached").exists(), tty)
-                tty.wait("Hide pane")
+                tty.wait("hide pane")
                 pane.send("\r")
                 pane.wait("answered")
                 pane.wait("Enter resume")
@@ -120,7 +120,7 @@ class Split(Tree):
                 self.assertFalse(self.socket_dir.exists())
 
     def ask_in_pane(self, tty, pane, asynchronous_form=False, text=False):
-        tty.wait("Hide pane")
+        tty.wait("hide pane")
         tty.send("q")
         tty.wait("Done ✓")
         q = question("text" if text else "single", title="Deploy", prompt="Where should we deploy?")
@@ -183,7 +183,7 @@ class Split(Tree):
                 self.until(lambda: any("staging only" in content(r) for r in self.roots), tty)
 
     def queue_questions(self, tty, pane):
-        tty.wait("Hide pane")
+        tty.wait("hide pane")
         tty.send("q")
         tty.wait("Done ✓")
         args = [asynchronous(question("text", key, title=key, prompt=prompt), askedBy=owner)
@@ -271,10 +271,10 @@ class Split(Tree):
     def test_closing_writer_keeps_assignment(self):
         with self.terminal("--no-session", "--approve", columns=142) as tty:
             with self.pane(self.request(tty, "worker")) as pane:
-                tty.wait("Close pane")
+                tty.wait("close pane")
                 tty.send("p")
                 pane.shutdown()
-                tty.wait("Open pane")
+                tty.wait("open pane")
                 self.until(lambda: not self.socket_dir.exists())
                 tty.send("m")
                 tty.wait("Reply to")
@@ -303,11 +303,11 @@ class Split(Tree):
             tty.send("inspect\r")
             tty.wait("Which branch?")
             tty.send("/subagents\r")
-            tty.wait("Interrupt")
+            tty.wait("i interrupt")
             tty.send("p")
             tty.send("o")
             tty.wait("Enter reply")
-            self.assertNotIn(b"Open pane", tty.log)
+            self.assertNotIn(b"open pane", tty.log)
             self.assertFalse((self.dir / "split").exists())
             tty.send("\x1b")
             tty.wait("Activity")

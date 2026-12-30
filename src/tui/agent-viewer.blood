@@ -62,7 +62,7 @@ priv fn dashboard_hints(theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64, 
 
 priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, width: u64, dashboard: bool) -> str {
     let card = view.card
-    let sender = if card.resumable { "resume" } else if card.question.is_empty() { "message" } else { "reply" }
+    let sender = if card.resumable { "resume" } else if card.question.is_empty() { "send" } else { "reply" }
     if dashboard { return dashboard_hints(theme, keys, width, sender) }
     let leave = if !view.external { "back" } else if view.writer || card.state.finished() { "close" } else { "stop" }
     let hints: Vec<str> = [
@@ -78,14 +78,26 @@ priv fn Viewer.hints(view: Viewer, theme: pi.tui.Theme, keys: pi.tui.Bindings, w
 }
 
 pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, hardware: bool,
-                    keys: pi.tui.Bindings, heading: str = "", waiting: str = "") -> pi.tui.Frame {
+                    keys: pi.tui.Bindings, heading: str = "", waiting: str = "", header_room: u64 = 0) -> pi.tui.Frame {
     let width = size.columns
     let card = view.card
     let dashboard = !heading.is_empty()
     let name = if card.name.is_empty() { "Agent" } else { card.name.clone() }
     let title = if !dashboard { " $name · ${card.profile}" } else { " $heading" }
     let status = card.state.display()
-    let composer = card.footer.composer(view.style, view.repository, theme, size, view.chat.format.links, if view.browse.active { .Navigation } else { .Recipient })
+    let owner = if waiting.is_empty() { status.label() } else { waiting }
+    let state = "${status.glyph()} $owner"
+    let access = if card.footer.read_only { "read-only" } else { "writer" }
+    let details = " · ${pi.tui.line(card.profile)} · $access"
+    let inline = dashboard && size.rows > 3 && pi.tui.width(title) + pi.tui.width(state) + pi.tui.width(details) + 3 <= header_room
+    let focus: pi.tui.EditorFocus = if view.browse.active { .Navigation } else { .Recipient }
+    let composer = if inline && card.footer.read_only {
+        // The access label has moved into the header. Keep writer-only
+        // repository actions out of the read-only workspace row.
+        let footer = card.footer.clone()
+        footer.read_only = false
+        footer.composer(view.style, pi.chrome.Repository {}, theme, size, view.chat.format.links, focus)
+    } else { card.footer.composer(view.style, view.repository, theme, size, view.chat.format.links, focus) }
     let area = composer.area(0, name)
     view.editor_width = area.cells
     view.editor_left = area.left
@@ -95,29 +107,36 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     let field = view.editor.prompt(area.cells, height, hide_cursor)
     let prompt = composer.draw(theme, area, field, height)
     let rows: Vec<str> = []
-    if size.rows > 3 { rows.push(theme.paint("accent", pi.tui.clip(pi.tui.line(title), width))) }
+    if size.rows > 3 {
+        let header = theme.paint("accent", pi.tui.clip(pi.tui.line(title), width))
+        if inline { header.push("   ${theme.paint(status.role(), pi.tui.line(state))}${theme.paint("muted", details)}") }
+        rows.push(move header)
+    }
     let facts: Vec<str> = []
-    if dashboard && !card.profile.is_empty() { facts.push(card.profile.clone()) }
+    if dashboard && !inline && !card.profile.is_empty() { facts.push(card.profile.clone()) }
     if composer.shape == .Bare || card.footer.model == "no-model" { facts.push(card.route.clone()) }
-    if card.tokens > 0 { facts.push("${pi.plugins.display_tokens(card.tokens)} tokens") }
+    if !inline && card.tokens > 0 { facts.push("${pi.plugins.display_tokens(card.tokens)} tokens") }
     let instruction = if !view.info.is_empty() { view.info.clone() }
         else if card.delivery is .Some(stage) { if view.resumed { "resumed · ${stage.label()}" } else { "Message · ${stage.label()}" } }
         else if !card.question.is_empty() && !dashboard { card.question.clone() }
         else if !card.error.is_empty() { card.error.clone() }
         else if !dashboard && !card.activity.is_empty() { card.activity.clone() }
         else { std.text.join(facts, " · ") }
-    let reserved = rows.len() + prompt.rows.len() + 2
+    let show_status = !inline || !instruction.is_empty()
+    let reserved = rows.len() + prompt.rows.len() + if show_status { 2 } else { 1 }
     let room = std.num.max(size.rows, reserved) - reserved
     view.chat.layout(theme, width, room)
     let start = rows.len()
     if room > 0 {
         rows.append_move(view.viewport.render(mut view.chat, [], theme, .{ columns: width, rows: room }, "auto"))
     }
-    if size.rows >= 2 {
+    if size.rows >= 2 && show_status {
         let text = pi.tui.line(instruction)
-        if dashboard {
-            let owner = if waiting.is_empty() { status.label() } else { waiting }
-            let state = " ${status.glyph()} $owner"
+        if inline {
+            let ink = if !card.error.is_empty() { "error" } else if card.delivery is .Some(stage) { stage.role() } else { "muted" }
+            rows.push(theme.paint(ink, pi.tui.clip(" $text", width)))
+        } else if dashboard {
+            let state = " $state"
             let room = std.num.max(width, pi.tui.width(state)) - pi.tui.width(state)
             let tail = if text.is_empty() { "" } else if pi.tui.width(text) + 3 <= room || !view.info.is_empty() || !card.error.is_empty() || card.delivery.is_some() { " · $text" } else { "" }
             let role = if !waiting.is_empty() { "accent" } else { status.role() }
@@ -136,7 +155,7 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
     cursor.y += view.editor_top
     rows.append_move(move prompt.rows)
     if rows.len() < size.rows {
-        rows.push(if view.browse.active { view.browse.hint(theme, width, false) } else { view.hints(theme, keys, width, dashboard) })
+        rows.push(if view.browse.active { view.browse.hint(theme, width, false, view.chat.tools_hint()) } else { view.hints(theme, keys, width, dashboard) })
     }
     let pictures = view.chat.gallery.visible(view.viewport.top, std.num.min(room, view.viewport.height), start)
     view.size = size

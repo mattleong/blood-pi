@@ -180,7 +180,7 @@ class Plugins(Native):
             tty.send("x")
             tty.wait("process group?")
             tty.send("n")
-            tty.wait("q Close")
+            tty.wait("q close")
             tty.send("xy")
             tty.wait("cancelled")
             tty.send("c")

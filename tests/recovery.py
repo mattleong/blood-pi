@@ -29,6 +29,24 @@ class Recovery(Harness):
         for command in ("pbcopy", "wl-copy"):
             self.executable(command, 'cat > "$HOME/copied"')
 
+    def test_stacked_controls_follow_vim_keys_and_reflow_without_sending(self):
+        self.responses = [(429, "rate limit")]
+        with self.terminal("--no-session", columns=38) as tty:
+            tty.send("check\r")
+            tty.wait("Retry now")
+            tty.send("my draft" + NEXT)
+            tty.wait("j/k")
+            tty.send("j")
+            tty.wait("› Switch model")
+            tty.resize(104, 28)
+            tty.wait("h/l action")
+            tty.send("h")
+            tty.wait("› Retry now")
+            tty.send("i kept")
+            tty.wait("my draft kept")
+            tty.send("\x15")
+        self.assertEqual(len(self.requests), 1)
+
     def test_missing_credentials_restore_the_unsent_prompt(self):
         self.provider({"baseUrl": self.url, "api": "openai-completions", "models": [{"id": "demo"}]})
         with self.terminal("--no-session") as tty:

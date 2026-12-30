@@ -93,6 +93,19 @@ class Selector(Harness):
         self.assertEqual(rows[0]["id"], "10000000")
         self.assertIn("fork here", fork.read_text())
 
+    def test_narrow_session_details_follow_the_highlight_and_path_toggle(self):
+        self.add("First", 120)
+        self.add("Second", 3700)
+        with self.terminal("--resume", *self.scope, columns=38, rows=24) as tty:
+            tty.wait("› First")
+            tty.wait("project · 1 message · 2m")
+            tty.send("\x1b[B")
+            tty.wait("project · 1 message · 1h")
+            tty.send("\x10")
+            tty.wait("…/Second.jsonl")
+            tty.send("\x1b")
+            tty.wait("No session selected")
+
     def test_newest_descendant_drives_group_order_despite_recent_rename(self):
         parent = self.add("Parent", 20000)
         other = self.add("Other", 1500)

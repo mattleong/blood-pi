@@ -4,6 +4,8 @@ pub struct Choice {
     pub key: str,
     pub title: str,
     pub detail: str = "",
+    /// Extra information under the selected row in a single-column picker.
+    pub compact_detail: str = "",
     pub role: str = "text",
     pub indent: str = "",
     pub help: str = "",
@@ -44,11 +46,15 @@ pub struct Menu {
     pub empty: str = "No choices available",
     priv list_top: u64 = 0,
     priv list_first: u64 = 0,
+    priv headers: Vec<u64> = [],
+    /// The All page keeps the frequent fields first, then groups by section.
+    pub quick_count: Option<u64> = .None,
     priv page: u64 = 0,
     priv normal: bool = false,
     priv prefix: bool = false,
     priv click: u64 = 0,
     pub title: str = "",
+    pub short_title: str = "",
     pub hint: str = "",
     pub instructions: Vec<(str, str)> = [],
     pub choices: Vec<Choice> = [],
@@ -87,7 +93,7 @@ pub fn Menu.filter(mut menu: Menu, pattern: str) {
     menu.selected = 0
     menu.visible = if !menu.sessions.is_empty() { filter_sessions(menu.sessions, pattern, menu.order) }
         else if menu.tree { tree_filter(menu.choices, pattern) }
-        else { fuzzy_filter(menu.choices, pattern) }
+        else { fuzzy_filter(menu.choices, pattern, menu.palette || menu.settings) }
     if menu.model_picker && pattern.is_empty() && !menu.visible.is_empty() {
         menu.selected = std.num.min(previous, menu.visible.len() - 1)
     }
@@ -256,9 +262,49 @@ pub fn Menu.start(menu: Menu, max: u64) -> u64 {
 /// the rows. Headers, previews, blank lines and the count are never targets.
 pub fn Menu.list(mut menu: Menu, theme: Theme, width: u64, count: u64, mut rows: Vec<str>) {
     menu.list_top = rows.len()
+    menu.headers.clear()
     menu.list_first = menu.start(count)
     menu.page = if width < 4 { 0 } else { count }
-    rows.append_move(menu.items(theme, width, count))
+    if menu.quick_count.is_some() && menu.query.text.is_empty() && width >= 12 && count >= 3 && !menu.visible.is_empty() {
+        menu.section_list(theme, width, count, mut rows)
+    } else { rows.append_move(menu.items(theme, width, count)) }
+}
+
+priv fn Menu.group_at(menu: Menu, index: u64) -> str {
+    if index < (menu.quick_count ?? 0) { return "Quick access" }
+    menu.choices[menu.visible[index]].section.clone()
+}
+
+/// Count headings as screen rows, never as choices. Repeat a section's
+/// heading when the first visible setting is partway through that group.
+priv fn Menu.section_list(mut menu: Menu, theme: Theme, cells: u64, budget: u64, mut rows: Vec<str>) {
+    let first = std.num.min(menu.list_first, menu.selected)
+    let end = first
+    loop {
+        let used: u64 = 0
+        end = first
+        while end < menu.visible.len() {
+            let cost: u64 = if end == first || menu.group_at(end) != menu.group_at(end - 1) { 2 } else { 1 }
+            if used + cost > budget { break }
+            used += cost
+            end += 1
+        }
+        if end > menu.selected { break }
+        first += 1
+    }
+    menu.list_first = first
+    menu.page = end - first
+    let index = first
+    for row in move menu.items(theme, cells, menu.page, .Some(first)) {
+        if index < end && (index == first || menu.group_at(index) != menu.group_at(index - 1)) {
+            let title = clip(menu.group_at(index), std.num.min(62, cells) - 5)
+            let rule = std.text.repeat("─", std.num.min(62, cells) - 3 - pi.tui.width(title))
+            menu.headers.push(rows.len())
+            rows.push("  ${theme.paint("muted", title)} ${theme.paint("border", rule)}")
+        }
+        rows.push(move row)
+        index += 1
+    }
 }
 
 priv fn Menu.browsing(menu: Menu) -> bool {
@@ -274,8 +320,12 @@ pub fn Menu.hover(mut menu: Menu, y: u64) -> bool {
 }
 
 pub fn Menu.hit(menu: Menu, y: u64) -> Option<u64> {
-    if y < menu.list_top || y >= menu.list_top + menu.page { return .None }
+    if y < menu.list_top || y >= menu.list_top + menu.page + menu.headers.len() { return .None }
     let index = menu.list_first + y - menu.list_top
+    for header in menu.headers {
+        if y == header { return .None }
+        if y > header { index -= 1 }
+    }
     if index < menu.visible.len() { .Some(index) } else { .None }
 }
 
@@ -291,10 +341,14 @@ pub fn Menu.point(mut menu: Menu, y: u64, now: u64) -> Decision {
     .Pending
 }
 
-pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64) -> Vec<str> {
+priv fn Menu.compact_list(menu: Menu, cells: u64) -> bool {
+    cells < 57 && (menu.palette || menu.model_picker || !menu.sessions.is_empty())
+}
+
+pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64, first: Option<u64> = .None) -> Vec<str> {
     if width < 4 || max == 0 { return [] }
     let lines: Vec<str> = []
-    let start = menu.start(max)
+    let start = first ?? menu.start(max)
     let end = std.num.min(start + max, menu.visible.len())
     let title_width: u64 = 0
     let mixed = false
@@ -307,22 +361,25 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64) -> Vec<str> {
         }
     }
     title_width = std.num.min(title_width, width / 2)
+    if menu.quick_count.is_some() { title_width = std.num.min(36, title_width) }
     for i in start..end {
         let choice = menu.choices[menu.visible[i]]
         let marker = if choice.checked == .Some(true) { "✓ " } else if choice.checked.is_some() { "  " } else { "" }
         let lead = if menu.query.text.trim().is_empty() { choice.indent.clone() } else { "" }
-        let title = "$marker$lead${line(choice.title)}"
+        let name = if menu.model_picker && menu.compact_list(width) && choice.model.is_some() { choice.key } else { choice.title }
+        let title = "$marker$lead${line(name)}"
         let row = if i == menu.selected { "› " } else { "  " }
-        let show_detail = (!choice.detail.is_empty() || !choice.section.is_empty()) && width >= title_width + 6
+        let show_detail = !menu.compact_list(width) && (!choice.detail.is_empty() || !choice.section.is_empty()) && width >= title_width + 6
         let shown = if show_detail { pad(title, title_width) } else { clip(title, width - 2) }
         row.push(if (menu.settings || menu.palette || menu.model_picker) && !menu.query.text.is_empty() {
             matched_label(shown, menu.query.text)
         } else { shown.clone() })
-        // Weight and the arrow keep the selection clear even without color.
+        // Keep the arrow even when the theme supplies a background.
         let label = if i == menu.selected { theme.choice(row) }
             else { theme.paint(choice.role, row) }
         if show_detail {
-            let available = width - title_width - 4
+            let align = menu.quick_count.is_some()
+            let available = (if align { std.num.min(width, 62) } else { width }) - title_width - 4
             // A narrow palette shows the selected type in its heading.
             // A page filled with commands already has a slash on each row.
             let kind = width >= 57 && menu.palette && (mixed || choice.section != "Command") && !choice.section.is_empty() && available > pi.tui.width(choice.section) + 12
@@ -331,9 +388,10 @@ pub fn Menu.items(menu: Menu, theme: Theme, width: u64, max: u64) -> Vec<str> {
             let role = if !menu.settings { "muted" }
                 else if detail is "false" | "off" | "disabled" | "Off" { "muted" }
                 else if detail is "true" | "on" | "On" { "success" } else { "uiValue" }
+            if align { label.push(std.text.repeat(" ", room - pi.tui.width(detail))) }
             label.push("  ${theme.paint(role, detail)}")
-            if kind || menu.settings && width >= 56 && !choice.section.is_empty() {
-                let used = title_width + 4 + pi.tui.width(detail) + pi.tui.width(choice.section)
+            if kind || menu.settings && (!align || !menu.query.text.is_empty()) && width >= 56 && !choice.section.is_empty() {
+                let used = title_width + 4 + (if align { room } else { pi.tui.width(detail) }) + pi.tui.width(choice.section)
                 if width >= used + 3 {
                     label.push(std.text.repeat(" ", width - used - 1))
                     label.push(theme.paint("muted", choice.section))
@@ -422,9 +480,14 @@ pub fn Menu.palette_rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     }
     rows.push(menu.search_line(theme, width))
     if tall { rows.push("") }
-    let reserved = rows.len() + if tall { 4 } else { 1 }
+    let compact = menu.compact_list(width) && size.rows >= 7 && width > 4
+    let reserved = rows.len() + (if tall { 4 } else { 1 }) + if compact { 2 } else { 0 }
     let count = std.num.min(menu.max_rows, std.num.max(size.rows, reserved + 1) - reserved)
     menu.list(theme, width, count, mut rows)
+    if compact && menu.current() is .Some(choice) {
+        if rows.len() + 5 < size.rows { rows.push("") }
+        detail_lines(theme, choice.detail, width, 2, mut rows)
+    }
     if tall {
         rows.push("")
         let hint = if menu.normal { " NORMAL · j/k move · / search · l select · q close" } else { " ${menu.hint}" }
@@ -432,6 +495,18 @@ pub fn Menu.palette_rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
         rows.push(move rule)
     }
     rows
+}
+
+priv fn detail_lines(theme: Theme, detail: str, cells: u64, max: u64, mut rows: Vec<str>) {
+    if cells < 4 || detail.is_empty() || max == 0 { return }
+    let text = line(detail)
+    let room = cells - 3
+    let spans = wrap_ranges(text, room)
+    for i in 0..std.num.min(max, spans.len()) {
+        let span = spans[i]
+        let part = if i + 1 == max { clip(text[span.start..].clone(), room) } else { text[span.start..span.end].clone() }
+        rows.push("  ${theme.paint("muted", part)}")
+    }
 }
 
 /// Keep the cursor and shortcut hints in the same place as values change.
@@ -457,7 +532,10 @@ priv fn Menu.form_rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
         rows.push(menu.search_line(theme, width))
     }
     let hints = theme.shortcut_rows(menu.hint, room)
-    let help = if menu.current() is .Some(item) { item.help.clone() } else { "" }
+    let help = if menu.current() is .Some(item) {
+        if menu.quick_count.is_some() && pi.tui.width(item.title) > std.num.min(width / 2, 36) { item.title.clone() }
+        else { item.help.clone() }
+    } else { "" }
     let saved = !menu.feedback.is_empty() && (menu.status.is_empty() || menu.status_role != "warning")
     let message = if saved { menu.feedback.clone() } else if menu.status.is_empty() { help } else { menu.status.clone() }
     let role = if saved { "success" } else if menu.status.is_empty() { "muted" } else { menu.status_role.clone() }
@@ -482,7 +560,11 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let width = size.columns
     let rule = theme.paint("border", std.text.repeat("─", width))
     let rows: Vec<str> = [rule.clone()]
-    if !menu.title.is_empty() { rows.push(""); rows.push(theme.paint("accent", "$BOLD${clip(line(menu.title), width)}\x1b[22m")) }
+    if !menu.title.is_empty() {
+        let title = if !menu.short_title.is_empty() && pi.tui.width(menu.title) > width { menu.short_title } else { menu.title }
+        rows.push("")
+        rows.push(theme.paint("accent", "$BOLD${clip(line(title), width)}\x1b[22m"))
+    }
     for text in scope_rows(menu, size) { rows.push(theme.paint("accent", text)) }
     if menu.searchable && (!menu.vi || menu.search_active || !menu.query.text.is_empty()) {
         rows.push("")
@@ -500,9 +582,18 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let reserved = rows.len() + (if preview { 14 } else { 8 }) + help.len()
     let count = std.num.min(menu.max_rows, std.num.max(size.rows, reserved + 1) - reserved)
     menu.list(theme, width, count, mut rows)
-    if menu.current() is .Some(choice) && !choice.help.is_empty() {
-        rows.push("")
-        rows.push(theme.paint("muted", clip("  ${line(choice.help)}", width)))
+    if menu.current() is .Some(choice) {
+        let compact = menu.compact_list(width)
+        if menu.model_picker && pi.tui.width(if compact { choice.key } else { choice.title }) + 4 > width {
+            rows.push("")
+            detail_lines(theme, choice.key, width, 2, mut rows)
+        } else if compact && !choice.compact_detail.is_empty() {
+            rows.push("")
+            detail_lines(theme, choice.compact_detail, width, 2, mut rows)
+        } else if !choice.help.is_empty() {
+            rows.push("")
+            rows.push(theme.paint("muted", clip("  ${line(choice.help)}", width)))
+        }
     }
     if preview && menu.sample is .Some(sample) && menu.current() is .Some(choice) {
         rows.push("")
@@ -667,8 +758,42 @@ test "palette descriptions retain their space on a phone and for slash commands"
     let menu = Menu.new([Choice { key: "model", title: "/model", section: "Command", detail: "Choose a model" },
         Choice { key: "motion", title: "Motion", section: "Setting", detail: "Reduce motion" }])
     menu.palette = true
-    assert plain(menu.items(theme, 38, 2)[0]).contains("Choose a model")
+    assert !plain(menu.items(theme, 38, 2)[0]).contains("Choose a model")
+    let phone = menu.palette_rows(theme, .{ columns: 38, rows: 16 })
+    assert phone.any { row => plain(row).contains("Choose a model") }
+    assert !phone.any { row => plain(row).contains("Reduce motion") }
     assert !plain(menu.items(theme, 38, 2)[1]).contains("Setting")
     assert plain(menu.items(theme, 90, 2)[1]).contains("Setting")
     assert !plain(menu.items(theme, 90, 1)[0]).contains("Command")
+}
+
+test "section headers do not take clicks and the focus survives every page boundary" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let menu = Menu.new([Choice { key: "$i", title: "Field $i", detail: "On", section: "Group ${i / 3}" } for i in 0..27])
+    menu.quick_count = .Some(4)
+    menu.settings = true
+    menu.vi = true
+    for budget in 3..14 {
+        for i in 0..menu.visible.len() {
+            menu.selected = i
+            let rows: Vec<str> = ["Heading"]
+            menu.list(theme, 38, budget, mut rows)
+            assert rows.len() <= budget + 2
+            assert menu.hit(1).is_none()
+            let focus = rows.find_index { row => plain(row).starts_with("› ") } ?? fail pi.problem("missing focus")
+            assert menu.hit(focus) == .Some(i)
+            for y in 1..rows.len() {
+                let row = plain(rows[y])
+                if row.contains("─") || row.contains("/27)") { assert menu.hit(y).is_none() }
+                else {
+                    let hit = menu.hit(y) ?? fail pi.problem("field not clickable")
+                    assert row.contains("Field $hit ")
+                }
+            }
+        }
+    }
+    menu.restore("field 12", "12")
+    let rows: Vec<str> = []
+    menu.list(theme, 38, 8, mut rows)
+    assert menu.hit(0) == .Some(menu.selected) && menu.headers.is_empty()
 }

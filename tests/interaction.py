@@ -335,6 +335,25 @@ class Interaction(Harness):
         self.assertEqual(text["text"], "Review this")
         self.assertEqual(image["type"], "image_url")
 
+    def test_keyboard_inspection_switches_previews_and_restores_draft(self):
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send("keep draft\x16")
+            tty.wait("Image 1")
+            tty.send("\x16")
+            tty.wait("Image 2")
+            tty.send("\x1bOQ")
+            tty.wait("╭─ Image 2 ")
+            tty.wait("▼")
+            tty.send("\x1b[D")
+            tty.wait("╭─ Image 1 ")
+            tty.send("\x1b")
+            tty.wait("F2 manage")
+            tty.send(" intact\r")
+            tty.wait("Done ✓")
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.content()[0]["text"], "keep draft intact")
+        self.assertEqual(len(self.content()), 3)
+
     def test_hover_switches_cards_and_closes_on_resize_or_blur(self):
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             tty.send("\x16")
@@ -422,6 +441,10 @@ class Interaction(Harness):
             self.assertFalse(self.requests)
             tty.send("\x1b[1;5H")
             tty.wait("› lab/demo ")
+            # Clear the filter so Ctrl+End exercises a full scrolling page
+            # even when search finds only the two relevant models.
+            tty.send("\x15")
+            tty.wait("/context")
             tty.send("\x1b[1;5F")
             tty.until(lambda: re.search(rb"\((\d+)/\1\)", tty.log[tty.start:]), "last result")
             tty.send("\x1b")
