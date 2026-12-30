@@ -20,7 +20,7 @@ pub fn Manager.chat_size(m: Manager, size: pi.tui.Size) -> pi.tui.Size {
 }
 
 pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.tui.Theme,
-                          size: pi.tui.Size, hardware: bool, keys: pi.tui.Bindings) -> pi.tui.Frame {
+                          size: pi.tui.Size, hardware: bool, keys: pi.tui.Bindings, now: u64 = 0) -> pi.tui.Frame {
     if m.direct { return view.frame(theme, size, hardware, keys) }
     m.pointer = PaneMap {}
     m.single = size.columns < SPLIT_AT
@@ -86,7 +86,7 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     // the recipient only if this very assignment and update were painted.
     let stacked = if top > 0 {
         m.with_sidebar(theme, size.columns, .{ columns: size.columns, rows: top - 1 },
-            pi.tui.Frame {}, keys, "", actions)
+            pi.tui.Frame {}, keys, "", actions, now)
     } else { pi.tui.Frame {} }
     let status_above = if top > 0 && m.pointer.named_status && !nested && !view.quick &&
             view.card.state == .Running && m.inspect() is .Some(i) {
@@ -103,7 +103,7 @@ pub fn Manager.chat_frame(mut m: Manager, mut view: pi.agents.Viewer, theme: pi.
     if width > 0 { m.pointer.toggle = .Some((0, width)) }
     else if top > 0 { m.pointer.toggle = .Some((0, size.columns)) }
     else if !prefix.is_empty() { m.pointer.toggle = .Some((0, pi.tui.width(prefix))) }
-    let frame = if top > 0 { move body } else { m.with_sidebar(theme, width, size, move body, keys, "", actions) }
+    let frame = if top > 0 { move body } else { m.with_sidebar(theme, width, size, move body, keys, "", actions, now) }
     if top > 0 {
         // All viewer coordinates remain local, including editor pointer
         // handling and jump labels over a scrolled transcript.
@@ -263,7 +263,7 @@ pub fn Manager.dashboard_status(m: Manager, item: Item) -> str {
 }
 
 priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u64, y: u64,
-                           mut pictures: Vec<pi.tui.Placement>) -> str {
+                           mut pictures: Vec<pi.tui.Placement>, now: u64) -> str {
     let row = m.tree.rows[i]
     let selected = i == m.current
     let label = if row.source is .Some(n) {
@@ -272,19 +272,24 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         let role = item.state.role()
         let branch = guide(row.trail, width / 2, if row.folded { "▸" } else { "" })
         let badge = ""
-        if item.unread > 0 { badge.push(" ${item.unread}") }
+        if item.unread > 0 {
+            badge.push(" ${item.unread}")
+            if pi.tui.width(branch) + pi.tui.width(badge) + pi.tui.width(pi.tui.line(item.title)) + 13 <= width {
+                badge.push(" unread")
+            }
+        }
         if item.has_issue(m.selection.seen) { badge.push(" !") }
         if item.stalled { badge.push(" ⚠") }
         if item.needs_review(m.selection.seen) { badge.push(if width >= 33 { " review" } else { " •" }) }
         // Match Quick switch when the full name and action fit together.
         // A role belongs with the recipient or preview, never in the status column.
-        if width >= 32 && width < 52 && item.kind == .Agent && item.state == .Running &&
+        if width >= 32 && width < 52 && item.kind == .Agent && (item.state is .Running | .Parent) &&
                 branch.is_empty() && badge.is_empty() && pi.tui.width(pi.tui.line(item.title)) +
                 pi.tui.width(m.dashboard_status(item)) + 8 <= width {
             if selected { m.pointer.named_status = true }
             pictures.push(pi.tui.avatar_placement(item.profile, 2, y))
             let cursor = if selected { theme.paint("accent", "› ") } else { "  " }
-            let line = "$cursor${pi.tui.avatar(theme, item.profile)} ${item.phone_lane(theme, width, false)}"
+            let line = "$cursor${pi.tui.avatar(theme, item.profile)} ${item.phone_lane(theme, width, false, now)}"
             return if selected { theme.focused(line) } else { line }
         }
         let tint = if item.has_issue(m.selection.seen) { "error" } else if item.stalled { "warning" } else { "accent" }
@@ -301,6 +306,15 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         let space = remaining(room, pi.tui.width(name))
         let full = !status.is_empty() && pi.tui.width(status) + (if portrait.is_empty() { 3 } else { 1 }) <= space
         if selected && full { m.pointer.named_status = true }
+        // A request for user input and a question parked on a parent
+        // share a glyph. Keep the distinction even on the compact rail.
+        if !full && item.state is .User | .Parent {
+            let word = if item.state == .User { "input" } else if item.parent.is_empty() { "reply" } else { "parent" }
+            if pi.tui.width(word) + (if portrait.is_empty() { 3 } else { 1 }) <= space {
+                status = word
+                full = true
+            }
+        }
         let text = "${theme.paint("dim", branch)}$portrait"
         if portrait.is_empty() { text.push("${theme.paint(role, mark)} ") }
         text.push("${theme.paint(ink, name)}${theme.paint(tint, badge)}")
@@ -309,7 +323,13 @@ priv fn Manager.agent_line(mut m: Manager, i: u64, theme: pi.tui.Theme, width: u
         if full || !portrait.is_empty() {
             let value = if full { status } else { mark }
             let cells = space + if portrait.is_empty() { 0 } else { 2 }
+            let age = if !full && !item.stalled { item.run_age(now) } else { "" }
             let gap = std.num.max(1, remaining(cells, pi.tui.width(value) + 1))
+            if !age.is_empty() && pi.tui.width(age) + 3 <= gap {
+                gap -= pi.tui.width(age) + 1
+                text.push(theme.paint("muted", "${std.text.repeat(" ", gap)}$age"))
+                gap = 1
+            }
             text.push("${std.text.repeat(" ", gap)}${theme.paint(role, value)}")
         }
         text
@@ -340,7 +360,7 @@ priv fn Manager.header_return(m: Manager) -> bool {
 /// Compose with the actual rendered editor. Column offsets also apply to
 /// images and the hardware cursor, never to the editor's wrapping width.
 priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, size: pi.tui.Size, move body: pi.tui.Frame,
-                            keys: pi.tui.Bindings, header: str = "", actions: bool = false) -> pi.tui.Frame {
+                            keys: pi.tui.Bindings, header: str = "", actions: bool = false, now: u64 = 0) -> pi.tui.Frame {
     m.pointer.width = width
     m.pointer.list.clear()
     if width == 0 {
@@ -379,7 +399,7 @@ priv fn Manager.with_sidebar(mut m: Manager, theme: pi.tui.Theme, width: u64, si
                 m.pointer.list.push(i)
                 if actions && m.dashboard && m.tree.rows[i].source.is_none() && m.tree.rows[i].section == .Agent {
                     std.text.repeat(" ", cells)
-                } else { m.agent_line(i, theme, cells, y, mut body.pictures) }
+                } else { m.agent_line(i, theme, cells, y, mut body.pictures, now) }
             } else { std.text.repeat(" ", cells) }
         body.rows[y] = "$line$rail${body.rows[y]}"
     }
@@ -533,7 +553,7 @@ priv fn Manager.agent_work(m: Manager, item: Item, label: str, theme: pi.tui.The
     let reserve: u64 = if second { 2 + gap } else { 0 }
     let at = start
     if m.workspace() && working && !text.is_empty() && space > reserve && pi.tui.width("Task  $text") <= room {
-        rows[at] = "  ${theme.paint("muted", "${pi.tui.BOLD}Task")}  ${theme.paint("text", text)}"
+        rows[at] = "  ${theme.paint("muted", "${pi.tui.BOLD}Task\x1b[22m")}  ${theme.paint("text", text)}"
         at += 1
     } else {
         if !heading.is_empty() && !text.is_empty() && space >= reserve + 2 {
@@ -651,7 +671,7 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
             else { dashboard_footer(m, theme, width - 1, keys, true) }
         if m.pending.is_none() { footer.truncate(std.num.min(footer.len(), std.num.max(1, height / 4))) }
         m.page = height - footer.len() - 1
-        let list = m.with_sidebar(theme, width, .{ columns: width, rows: height - footer.len() }, pi.tui.Frame {}, keys, header)
+        let list = m.with_sidebar(theme, width, .{ columns: width, rows: height - footer.len() }, pi.tui.Frame {}, keys, header, false, now)
         m.agent_preview(theme, width, now, mut list.rows)
         if m.pending.is_some() { for line in footer { list.rows.push(" $line") } }
         else { list.rows.append_move(move footer) }
@@ -712,5 +732,5 @@ pub fn Manager.dashboard_frame(mut m: Manager, theme: pi.tui.Theme, size: pi.tui
         }
     } else { rows.push(theme.paint("border", " ${std.text.repeat("─", cells)}")) }
     rows.append_move(move footer)
-    m.with_sidebar(theme, width, size, pi.tui.Frame { rows, cursor: editor.cursor }, keys, header)
+    m.with_sidebar(theme, width, size, pi.tui.Frame { rows, cursor: editor.cursor }, keys, header, false, now)
 }

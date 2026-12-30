@@ -210,7 +210,7 @@ class DialogReference(unittest.TestCase):
                     rows.append(line)
                 # A diff frame can omit the unchanged bottom rule. The last
                 # shortcut is present even when the busy row is hidden.
-                if line.lower().endswith(("? more", "? less", "editor · esc back")):
+                if line.lower().endswith(("? more", "? less", "editor · esc back", "editor esc back")):
                     return rows
         return []
 
@@ -294,7 +294,8 @@ class DialogReference(unittest.TestCase):
                     if "Note for Branch" in reference:
                         reference.insert(reference.index("Note for Branch") + 1, "Which branch?")
                     start = next(i for i, s in enumerate(reference) if s.startswith(("↑↓", "Enter Save")))
-                    self.assertEqual(reference[:start], row[:start])
+                    body = [re.sub(r"Preview (Main|Dev)", r"Preview only · \1", s) for s in reference[:start]]
+                    self.assertEqual(body, row[:start])
                     hints = []
                     for hint in reference[start:]:
                         hint = hint.replace("↑↓ Move · ", "").replace("↑↓/j/k", "j/k/↑↓")
@@ -305,13 +306,19 @@ class DialogReference(unittest.TestCase):
                         hint = hint.replace(" Choose", " select").replace("b hide", "b later")
                         hint = hint.replace("Esc Cancel", "Esc back" if reference[-1].endswith("? Less") else "Esc cancel")
                         hints.append(hint)
-                    # The native guide also shows the motion and hide keys
-                    # between edits. Keep the exact reference actions and
-                    # order, including the two groups on narrow terminals.
+                    # The primary action leads the native guide. Allow the
+                    # layout to wrap at whole shortcuts while comparing all
+                    # verbs, bindings and the order within the two groups.
+                    actions = [part for hint in hints for part in hint.split(" · ")]
                     if reference[-1].endswith("? More"):
-                        self.assertEqual(len(hints), 1)
-                        actions, closing = hints[0].split(" · Esc cancel")
-                        primary = "j/k move · " + actions
-                        secondary = "b later · Esc cancel request" + closing
-                        hints = [primary, secondary] if width == 57 else [primary + " · " + secondary]
-                    self.assertEqual(hints, row[start:])
+                        actions.insert(1, "j/k move")
+                        cancel = actions.index("Esc cancel")
+                        actions[cancel:cancel + 1] = ["b later", "Esc cancel request"]
+                        self.assertEqual(len(row[start:]), 2 if width == 57 else 1)
+                    elif reference[-1].endswith("? Less"):
+                        actions[0], actions[1] = actions[1], actions[0]
+                    elif "Note for Branch" in reference:
+                        actions[0] = actions[0].replace("Enter save", "Enter save note")
+                    wanted = " ".join(actions).replace("Enter submit", "Enter send answers")
+                    wanted = wanted.replace("⇧Enter newline", "Shift+Enter newline").replace("C-g editor", "Ctrl+G editor")
+                    self.assertEqual(wanted, " ".join(row[start:]))

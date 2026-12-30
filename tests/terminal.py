@@ -120,6 +120,16 @@ class Driver:
 
         self.until(rendered, text, timeout, poll=False)
 
+    def wait_frame(self, text, timeout=7):
+        """Wait through the frame containing text before using its geometry."""
+        needle = text.encode()
+
+        def complete():
+            end = self.log.rfind(b"\x1b[?2026l", self.start)
+            return end >= 0 and needle in CONTROL.sub(b"", self.log[self.start:end])
+
+        self.until(complete, f"complete frame containing {text!r}", timeout, poll=False)
+
     def until(self, predicate, label, timeout=7, poll=True):
         """Drain the PTY even while waiting for a nonterminal event."""
         end = time.monotonic() + timeout

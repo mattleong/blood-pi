@@ -12,6 +12,8 @@ priv struct Lines {
     targets: Vec<(u64, u64)> = [],
     target_width: u64 = 0,
     paired_note: Option<(u64, u64)> = .None,
+    note: Option<(u64, u64)> = .None,
+    inline_preview: bool = false,
     preview_start: u64 = 0,
     preview_end: u64 = 0,
 }
@@ -158,6 +160,22 @@ pub fn Form.short_choice(f: Form, size: pi.tui.Size) -> bool {
         f.request.questions.len() == 1 && f.request.questions[0].mode == .Single
 }
 
+/// A one-line preview belongs with its focused answer. Leave longer Markdown
+/// in the full-width pane and keep its scrolling controls.
+priv fn Lines.preview_choice(mut l: Lines, theme: pi.tui.Theme, item: Choice, indent: u64) {
+    if item.preview.contains("\n") || indent + 22 > l.width { return }
+    let prefix = std.text.repeat(" ", indent)
+    if item.preview.is_empty() {
+        if indent + 26 > l.width { return }
+        l.rows.push("$prefix${theme.paint("dim", "No preview for this choice")}")
+    } else {
+        let body = pi.tui.markdown(pi.tui.plain(item.preview), theme, l.width - indent - 14)
+        if body.len() != 1 || pi.tui.width(pi.tui.plain(body[0])) + indent + 14 > l.width { return }
+        l.rows.push("$prefix${theme.paint("accent", "Preview only")}  ${body[0]}")
+    }
+    l.inline_preview = true
+}
+
 priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, single: bool,
                       height: u64, room: u64, short: bool, focused_only: bool) {
     l.add(theme, "text", q.prompt, if single && l.width >= 14 { 3 } else { 1 })
@@ -177,6 +195,9 @@ priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, 
         let indent = if multiple && l.width < 42 { 6 } else { 2 + pi.tui.width(marker) }
         l.add(theme, "muted", item.description, indent)
         l.targets[i] = (l.targets[i].0, l.rows.len())
+        if active && focused_only && q.choices.any({ c => !c.preview.is_empty() }) {
+            l.preview_choice(theme, item, indent)
+        }
         if active { l.focus_end = l.rows.len() }
     }
     let written = d.answer is .Some(answer) && answer.kind != .Choices
@@ -208,10 +229,17 @@ priv fn Lines.choices(mut l: Lines, theme: pi.tui.Theme, q: Question, d: Draft, 
         l.option(theme, d.cursor > q.choices.len(), "$next ($count)", "", if d.ready() { "success" } else { "muted" })
     }
     let note = if d.note_buffer.is_some() { "Resume note" } else if d.note.is_empty() { "Add a note" } else { "Edit note" }
+    let note_end = 6 + pi.tui.width(note)
     let value = d.note_buffer.clone() ?? d.note.clone()
     if !value.is_empty() { note.push(" — ${pi.tui.end_elide(pi.tui.line(value), 48)}") }
+    let before = l.rows.len()
     l.add(theme, "muted", note, 0, 0, "  ${theme.paint("accent", "[n]")} ")
+    let note_rows = l.rows.len() - before
     l.space_choices(q.choices.len(), room)
+    if note_rows > 0 && l.width > 6 {
+        let row = l.rows.len() - note_rows
+        l.note = .Some((row, std.num.min(note_end, pi.tui.width(pi.tui.plain(l.rows[row])))))
+    }
 }
 
 priv fn padded(row: str, cells: u64) -> str {
@@ -224,7 +252,7 @@ priv fn padded(row: str, cells: u64) -> str {
 priv fn pane(theme: pi.tui.Theme, q: Question, cursor: u64, width: u64, compact: bool) -> Vec<str> {
     let selected = cursor < q.choices.len() && !q.choices[cursor].preview.is_empty()
     let inside = std.num.max(1, width - std.num.min(if compact { 2 } else { 4 }, width))
-    let header = if selected { "Preview ${pi.tui.line(q.choices[cursor].label)}" } else { "No preview for this choice" }
+    let header = if selected { "Preview only · ${pi.tui.line(q.choices[cursor].label)}" } else { "No preview for this choice" }
     let inner: Vec<str> = [theme.paint(if selected { "accent" } else { "muted" }, pi.tui.end_elide(header, inside))]
     if !compact { inner.push("") }
     if selected {
@@ -259,9 +287,10 @@ priv fn Lines.question(mut lines: Lines, theme: pi.tui.Theme, f: Form, height: u
     lines.focus_end = lines.rows.len() + left.focus_end
     lines.target_width = left.width
     lines.paired_note = left.paired_note
+    if left.note is .Some((row, right)) { lines.note = .Some((lines.rows.len() + row, right)) }
     for (start, end) in left.targets { lines.targets.push((lines.rows.len() + start, lines.rows.len() + end)) }
     if !split { lines.rows.append_move(std.mem.take(mut left.rows)) }
-    if !preview { return }
+    if !preview || left.inline_preview { return }
     let compact = !split && (lines.width < 52 || room < 15)
     let selected = d.cursor < q.choices.len() && !q.choices[d.cursor].preview.is_empty()
     // With the whole list visible, a short preview needs no second copy
@@ -282,7 +311,8 @@ priv fn Lines.question(mut lines: Lines, theme: pi.tui.Theme, f: Form, height: u
     let width = if split { lines.width - left.width - 2 } else { lines.width }
     let right = pane(theme, q, d.cursor, width, compact)
     if brief && right.len() == 2 && pi.tui.width(pi.tui.plain(right[1])) + 9 <= width {
-        lines.rows.push(" ${theme.paint("accent", "Preview")} ${right[1]}")
+        let label = if pi.tui.width(pi.tui.plain(right[1])) + 14 <= width { "Preview only" } else { "Preview" }
+        lines.rows.push(" ${theme.paint("accent", label)} ${right[1]}")
         return
     }
     if selected {
@@ -331,14 +361,6 @@ priv fn Lines.input_rows(mut l: Lines, theme: pi.tui.Theme, f: Form, height: u64
     l.add(theme, role, count, 1)
 }
 
-priv fn binding(keys: pi.tui.Bindings, id: str, label: str) -> str {
-    let raw = keys.label(id)
-    if raw.is_empty() { return "" }
-    let first = raw.find("/") ?? raw.len()
-    let key = raw[..first].clone().replace("ctrl+", "C-").replace("alt+", "M-").replace("shift+", "⇧").replace("enter", "Enter")
-    "$key $label"
-}
-
 priv fn Form.status(f: Form, l: Lines) -> str {
     let end = f.top + f.height
     let range = if l.preview_end > 0 && l.preview_start >= end { "Preview below" }
@@ -361,9 +383,9 @@ pub fn Form.frame(mut f: Form, theme: pi.tui.Theme, size: pi.tui.Size, hardware:
     let lines = Lines { width, target_width: width }
     let editing = f.edit != .None
     f.editor_width = std.num.max(2, width) - 1
-    let hints = help_rows(f, theme, width, keys, screen == .Fullscreen)
+    let hints = help_rows(mut f, theme, width, keys, screen == .Fullscreen)
     if hints.len() >= height || !f.help && hints.len() > std.num.max(1, height / 3) {
-        hints = if height > 1 { [theme.shortcuts(std.text.join(hints_for(f, keys, true), " · "), width)] } else { [] }
+        hints = if height > 1 { help_rows(mut f, theme, width, keys, false, true) } else { f.controls.clear(); [] }
     }
     let feedback = Lines { width }
     if !f.error.is_empty() { feedback.add(theme, "warning", pi.tui.line(f.error), 1) }
@@ -397,7 +419,10 @@ pub fn Form.frame(mut f: Form, theme: pi.tui.Theme, size: pi.tui.Size, hardware:
     if status { frame.rows.push(theme.paint("dim", f.status(lines))) }
     for i in 0..count { frame.rows.push(feedback.rows[i].clone()) }
     if remaining > lines.rows.len() + 1 { frame.rows.push("") }
-    map_hints(mut f, hints, frame.rows.len())
+    for control in mut f.controls { control.row += frame.rows.len() }
+    if lines.note is .Some((row, right)) && row >= f.top && row < f.top + f.height {
+        f.controls.push(GuideTarget { row: f.header + row - f.top, left: 2, right, action: .Note })
+    }
     frame.rows.append_move(move hints)
     if closing_rule == .Plain && remaining > lines.rows.len() { frame.rows.push(move rule) }
     if editing && f.top <= lines.focus && lines.focus < f.top + f.height {

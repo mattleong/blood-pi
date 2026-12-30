@@ -384,7 +384,7 @@ class NormalNavigation(Harness):
                     tty.send("\x1b")
                     tty.wait("? more")
                     tty.resize(96, 28)
-                    tty.wait("i edit")
+                    tty.wait("Esc draft")
                     if chord == "escape":
                         self.assertNotIn(b"Esc interrupt", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                         tty.send("\x1b[27u\x1b[27;1:2u typed")
@@ -457,7 +457,7 @@ class NormalNavigation(Harness):
             tty.send("draft\x1bn")
             tty.wait("NORMAL")
             tty.wait("j/k scroll")
-            tty.wait("i edit")
+            tty.wait("Esc draft")
             tty.wait("? more")
             tty.wait("v select lines")
             self.assertNotIn(b"Ctrl+R actions", terminal.CONTROL.sub(b"", tty.log[tty.start:]))

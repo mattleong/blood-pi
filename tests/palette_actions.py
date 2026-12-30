@@ -13,6 +13,49 @@ class PaletteActions(Harness):
     terminal = terminal.TerminalTests.terminal
     serve_model = visual_select.Visual.serve_model
 
+    def test_quote_last_reply_at_the_caret_is_one_undoable_edit(self):
+        self.wrapped_reply = "Alpha\n**Beta**"
+        for width in (38, 104):
+            with self.subTest(width=width), self.terminal("--no-session", columns=width, rows=24) as tty:
+                base = len(self.requests)
+                tty.send("question\r")
+                tty.wait("Beta")
+                # The last text delta precedes the committed reply. The
+                # idle-only draft controls signal that quoting is safe.
+                tty.send("drft\x1b[D\x1b[D")
+                tty.wait("Esc browse")
+                tty.send("\x12")
+                tty.wait("Quote last reply")
+                tty.send(click(*label_cell(tty, "Draft  drft")))
+                tty.send("a")
+                tty.wait("draft")
+                tty.send("\x12quote last\r")
+                tty.wait("> Alpha")
+                tty.wait("> **Beta**")
+                self.assertEqual(len(self.requests), base + 1)
+                tty.send("\x1f-\r")
+                tty.until(lambda: len(self.requests) == base + 2, "user submission after undo")
+                self.assertEqual(self.requests[-1][-1]["messages"][-1]["content"][0]["text"], "dra-ft")
+                tty.wait("Beta")
+
+    def test_quote_last_reply_is_inert_until_the_user_sends(self):
+        self.wrapped_reply = "One\n\nTwo"
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("question\r")
+            tty.wait("Two")
+            tty.send("left-right\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D")
+            tty.wait("Esc browse")
+            tty.send("\x12")
+            tty.wait("Quote last reply")
+            tty.send(click(*label_cell(tty, "Quote last reply")) * 2)
+            tty.wait("> Two")
+            self.assertEqual(len(self.requests), 1)
+            tty.send("now \r")
+            tty.until(lambda: len(self.requests) == 2, "quoted draft")
+            self.assertEqual(self.requests[-1][-1]["messages"][-1]["content"][0]["text"],
+                             "left-\n> One\n> \n> Two\nnow right")
+            tty.wait("Two")
+
     def test_chevron_opens_actions_without_moving_the_caret(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+q"}))
         for width in (38, 104):
@@ -103,9 +146,12 @@ class PaletteActions(Harness):
                 tty.wait("Omega")
                 tty.send("draft\x12")
                 tty.wait("Command palette")
-                tty.send("\t")
                 tty.wait("In this chat")
                 tty.wait("Find in chat")
+                tty.send("\t")
+                tty.wait("› /context")
+                tty.send("\x1b[Z")
+                tty.wait("In this chat")
                 tty.send("quote lines")
                 tty.wait("Copy or quote lines")
                 chord = "Option" if sys.platform == "darwin" else "Alt"
@@ -113,18 +159,18 @@ class PaletteActions(Harness):
                 tty.send("\r")
                 tty.wait("SELECT")
                 tty.wait("Esc draft")
-                tty.wait("i edit")
                 tty.send("kk\r")
                 tty.wait("> Alpha")
                 tty.wait("draft")
                 tty.send("\x12")
-                tty.wait("Recent")
+                tty.wait("In this chat")
+                tty.wait("Quick access")
+                self.assertNotIn(b"Recent", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("jump file")
                 tty.wait("Jump to a visible item")
                 tty.send("\r")
                 tty.wait("Type label")
                 tty.wait("Esc draft")
-                tty.wait("i edit")
                 tty.send("qFollow-up")
                 tty.wait("Follow-up")
                 tty.wait("> Alpha")
@@ -141,20 +187,18 @@ class PaletteActions(Harness):
                 tty.send("drft\x1b[D\x1b[D\x12quote lines\r")
                 tty.wait("SELECT")
                 tty.wait("Esc draft")
-                tty.wait("i edit")
                 tty.send("?")
                 tty.wait("? less")
                 tty.wait("Esc close")
+                tty.wait("i edit")
                 tty.send("\x1b[27u")
                 tty.wait("? more")
                 tty.wait("Esc draft")
-                tty.wait("i edit")
                 tty.send("\x1b[27ua")
                 tty.wait("draft")
                 tty.send("\x12jump file\r")
                 tty.wait("Type label")
                 tty.wait("Esc draft")
-                tty.wait("i edit")
                 tty.send("\x1b[27u-")
                 tty.wait("dra-ft")
                 # Even recent commands shouldn't push local actions off
@@ -317,7 +361,6 @@ class AgentActions(subagents.Tree):
             tty.send("\x12quote lines\r")
             tty.wait("SELECT")
             tty.wait("Esc draft")
-            tty.wait("i edit")
             tty.send("\x1b[27u-")
             tty.wait("dra-ft")
             tty.send("\x7f\x12quote lines\r")

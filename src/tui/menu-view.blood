@@ -399,7 +399,8 @@ priv fn detail_lines(theme: Theme, detail: str, cells: u64, max: u64, mut rows: 
 }
 
 /// Counts and mode names share the right edge of the first column.
-priv fn Menu.heading(menu: Menu, theme: Theme, cells: u64, short: bool, divider: bool = false) -> Vec<str> {
+priv fn Menu.heading(menu: Menu, theme: Theme, cells: u64, short: bool, divider: bool = false,
+                     section: bool = false) -> Vec<str> {
     if cells == 0 { return [] }
     let text = Rich {}
     let title = if !menu.searchable && menu.current() is .Some(choice) && !choice.scope_title.is_empty() {
@@ -429,6 +430,15 @@ priv fn Menu.heading(menu: Menu, theme: Theme, cells: u64, short: bool, divider:
         (!all || menu.selected > 0) && (n > menu.max_rows || !menu.query.text.is_empty()) {
         "(${menu.selected + 1}/$n)"
     } else { "" }
+    if section {
+        let group = line(menu.group_at(menu.selected))
+        let used = width(group) + 3 + if status.is_empty() { 0 } else { width(status) + 2 }
+        if width(text.text) + used > limit {
+            text = Rich {}
+            text.add("◆ Palette", "accent", BOLD)
+        }
+        if width(text.text) + used <= limit { text.add(" · $group", "muted") }
+    }
     if menu.quick_count.is_some() && cells < 88 && !menu.query.text.is_empty() &&
         menu.current() is .Some(field) && !field.section.is_empty() && width(text.text) + width(field.section) + width(status) + 5 <= limit {
         text.add(" · ${field.section}", "muted")
@@ -607,8 +617,12 @@ priv fn Menu.dock_detail(menu: Menu, cells: u64, height: u64, facts: u64) -> boo
 /// selection and toggling the key guide leave the search field in place.
 priv fn Menu.list_capacity(menu: Menu, cells: u64, height: u64, descriptions: bool, compact_frame: bool) -> u64 {
     let n = menu.visible.len()
-    if descriptions { return if n <= 1 { 4 } else if n == 2 { 5 } else { 9 } }
+    if descriptions {
+        if compact_frame && n <= 1 { return if n == 0 { 1 } else { 3 } }
+        return if n <= 1 { 4 } else if n == 2 { 5 } else { 9 }
+    }
     let limit = menu.max_rows
+    if compact_frame && menu.local_actions { return std.num.min(limit, std.num.max(1, n)) }
     if menu.local_actions { limit = std.num.min(limit, std.num.max(3, menu.choices.len())) }
     else if menu.quick_count.is_some() { limit = std.num.min(limit, 17) }
     else if compact_frame {
@@ -690,6 +704,32 @@ pub fn Menu.fits_section_hint(menu: Menu, index: u64, cells: u64) -> bool {
     width(controls.text()) + 2 <= cells && width(line(menu.group_at(index))) + width(shortcut) + 7 <= cells
 }
 
+/// With a conversation open, one section at a time leaves room for the
+/// transcript. Filtering still ranks matches across the entire palette.
+priv fn Menu.chat_section(menu: Menu) -> Option<(u64, u64)> {
+    if !menu.palette || menu.groups != .Headings || !menu.query.text.is_empty() ||
+        menu.selected >= menu.visible.len() || menu.choices[menu.visible[0]].section != "Action" { return .None }
+    let group = menu.group_at(menu.selected)
+    let first = menu.selected
+    let end = first + 1
+    while first > 0 && menu.choices[menu.visible[first - 1]].group == group { first -= 1 }
+    while end < menu.visible.len() && menu.choices[menu.visible[end]].group == group { end += 1 }
+    .Some((first, end))
+}
+
+/// The same section cue sits between two groups or immediately below
+/// a single group. Its target follows the actual, possibly remapped key.
+priv fn Menu.section_rule(menu: Menu, theme: Theme, cells: u64, next: u64) -> Option<(str, u64, GuideRow)> {
+    if !menu.fits_section_hint(next, cells) { return .None }
+    let (shortcut, controls) = menu.section_bar ?? return .None
+    let guide = controls.rows(theme, cells - 2)
+    if guide.len() != 1 { return .None }
+    let title = line(menu.group_at(next))
+    let used = width(title) + width(shortcut) + 4
+    let rule = theme.paint("border", std.text.repeat("─", cells - used))
+    .Some(("${theme.paint("muted", title)} $rule ${theme.shortcuts(shortcut, cells)}", width(shortcut), guide[0].clone()))
+}
+
 /// The first group shares the title when the counter leaves room. Keep the
 /// old label row as a non-clickable gap. The second rule can host its own
 /// shortcut, so a compact palette can retain all six common actions.
@@ -704,22 +744,17 @@ priv fn Menu.palette_sections(mut menu: Menu, theme: Theme, cells: u64, mut rows
     if hints != 2 || menu.headers.len() < 2 { return .None }
     let y = menu.headers[1]
     let next = menu.list_first + y - menu.list_top - 1
-    if rows[y].is_empty() || !menu.fits_section_hint(next, cells) { return .None }
-    let (shortcut, controls) = menu.section_bar ?? return .None
-    let guide = controls.rows(theme, cells - 2)
-    if guide.len() != 1 { return .None }
-    let title = line(menu.group_at(next))
-    let used = width(title) + width(shortcut) + 4
-    let rule = theme.paint("border", std.text.repeat("─", cells - used))
+    if rows[y].is_empty() { return .None }
+    let (label, span, guide) = menu.section_rule(theme, cells, next) ?? return .None
     if !compact {
         rows.insert(y, "") ?? return .None
         for i in 1..menu.headers.len() { menu.headers[i] += 1 }
         menu.headers.insert(1, y) ?? return .None
         y += 1
     }
-    rows[y] = "  ${theme.paint("muted", title)} $rule ${theme.shortcuts(shortcut, cells)}"
-    menu.targets.push(MenuTarget { row: y, left: inset + cells - width(shortcut), end: inset + cells, tap: .Section })
-    .Some(guide[0].clone())
+    rows[y] = "  $label"
+    menu.targets.push(MenuTarget { row: y, left: inset + cells - span, end: inset + cells, tap: .Section })
+    .Some(move guide)
 }
 
 pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
@@ -735,14 +770,16 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let field: Option<QueryField> = .None
     let focus_target: Option<MenuTarget> = .None
     let narrow = cells >= 22 && cells < 57 && height >= 21
-    let compact_frame = cells >= 34 && cells < 57 && height >= 18 && menu.searchable &&
-        (menu.palette || menu.key_guide) && menu.groups == .Headings && !menu.title.is_empty()
+    let compact_frame = cells >= 34 && height >= 18 && menu.searchable && !menu.title.is_empty() &&
+        (cells < 57 && (menu.palette || menu.key_guide) && menu.groups == .Headings ||
+         cells < 88 && menu.palette && menu.local_actions)
+    let section: Option<(u64, u64)> = if compact_frame { menu.chat_section() } else { .None }
     let framed = !compact_frame && height >= 8 && (!menu.searchable || height >= 10)
     let titled = menu.searchable && cells >= 34 && height >= 16 && !menu.title.is_empty()
     let leading: u64 = if framed && !titled { 1 } else { 0 }
     let rule = theme.paint("borderMuted", std.text.repeat("─", width))
     if leading > 0 { rows.push(rule.clone()) }
-    if height >= 4 { rows.append_move(menu.heading(theme, cells, height < 12, titled)) }
+    if height >= 4 { rows.append_move(menu.heading(theme, cells, height < 12, titled, section.is_some())) }
     let grouped = (menu.quick_count.is_some() || menu.groups == .Headings) && cells >= 12
     let filtered = menu.searchable && !menu.query.text.is_empty()
     if !menu.searchable && height >= 6 {
@@ -772,11 +809,17 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     // A heading serves as the separator below search. When a filter
     // removes it, leave the first result at the same vertical position.
     let compact_groups = (compact_frame || narrow && height < 26 && !menu.settings) && grouped && !filtered
-    let spacer = height >= 13 && menu.searchable && (!grouped || filtered || height >= 21 && !compact_groups)
+    let spacer = height >= 13 && menu.searchable && (!grouped || filtered || section.is_some() || height >= 21 && !compact_groups)
     if spacer { rows.push("") }
     let indent = if cells < 30 { "" } else { "  " }
     let key_width = cells - indent.len()
     let help = menu.guide(theme, key_width)
+    if section is .Some((first, end)) && end - first < menu.visible.len() {
+        let next = if end < menu.visible.len() { end } else { 0 }
+        if menu.section_rule(theme, cells, next) is .Some((label, span, controls)) {
+            help = [GuideRow { text: move label, targets: [(key_width - span, key_width, MenuTap.Section)] }, move controls]
+        }
+    }
     let ending: u64 = if framed { 1 } else { 0 }
     let beside = menu.has_aside() && cells >= 88 && height >= 12
     let space = height - std.num.min(height, rows.len() + ending + 1)
@@ -795,7 +838,7 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
         else if !menu.searchable && (!menu.compact_list(cells) || !menu.choices.any { option => !option.detail.is_empty() }) && detail.is_empty() { 0 }
         else if height >= 13 && cells < 68 { 2 } else { 1 }
     let facts = std.num.min(space - hints, detail_limit)
-    let docked = menu.dock_detail(cells, height, facts)
+    let docked = menu.dock_detail(cells, height, facts) || section.is_some() && facts == 2
     // Reserve two rows for the selection. A single-line caption uses
     // its spare row as breathing room above the text. A wrapped caption
     // stays on the same baseline, keeping pointer targets stationary.
@@ -803,16 +846,17 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     let gap: u64 = if !caption && height >= 10 && space > hints + facts { 1 } else { 0 }
     // The second caption line can carry a long shortcut. With a short
     // caption, use that same line for the gap above the controls.
-    let share = compact_groups && menu.palette && facts == 2
+    let share = section.is_none() && compact_groups && menu.palette && facts == 2
     let after: u64 = if !docked && !caption && !share && (menu.searchable || menu.fresh_confirm) && height >= 13 && facts > 0 && space > hints + facts + gap + 1 { 1 } else { 0 }
     // Always reserve the same sample area, including when no choice
     // matches. Preview changes must never move the filter or the list.
     let sample_rows: u64 = if menu.sample.is_some() && cells >= 18 && height >= 15 && space >= hints + facts + gap + after + 6 { 4 } else { 0 }
     // A short profile or action list still has a label and up to two
     // explanatory lines alongside it. These extra rows are never targets.
-    let desired = std.num.max(if beside { 3u64 } else { 1u64 }, menu.list_capacity(cells, height, descriptions, compact_frame))
+    let desired = if section is .Some((first, end)) { std.num.min(4, end - first) }
+        else { std.num.max(if beside { 3u64 } else { 1u64 }, menu.list_capacity(cells, height, descriptions, compact_frame)) }
     // Extra guide lines borrow room from the bottom of the list.
-    let bar: u64 = if !menu.searchable || menu.instructions.is_empty() { hints }
+    let bar: u64 = if section.is_some() || !menu.searchable || menu.instructions.is_empty() { hints }
         else if compact_frame || menu.key_guide && (filtered && cells >= 24 || cells >= 36) || menu.local_actions && cells >= 34 { 1 }
         else if cells < 68 { 2 } else { 1 }
     let base = rows.len() + ending + gap + facts + after + sample_rows
@@ -820,7 +864,8 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
     // The fullscreen compositor suppresses a transcript sliver below
     // four rows. Keep enough for a readable turn above a scrolling list.
     let picker = menu.model_picker || menu.session_order.is_some()
-    let ceiling = if compact_frame { std.num.max(13, height - 10) }
+    let ceiling = if section.is_some() && menu.more { height }
+        else if compact_frame { std.num.max(13, height - 10) }
         else if narrow && menu.searchable && (grouped || picker) { height - 4 } else { height }
     let n = menu.visible.len()
     let extra: u64 = if menu.model_picker && cells >= 22 && menu.groups == .None && !filtered && !menu.loading &&
@@ -843,7 +888,9 @@ pub fn Menu.rows(mut menu: Menu, theme: Theme, size: Size) -> Vec<str> {
         if spacer { rows.push("") }
     }
     let aside_top = rows.len() - heading
-    menu.list(theme, cells, budget, mut rows, false, if compact_frame && share && hints == 2 { .Shared } else { .Separate })
+    let hint: SectionHint = if section is .Some((first, end)) { .Current { first, end } }
+        else if compact_frame && share && hints == 2 { .Shared } else { .Separate }
+    menu.list(theme, cells, budget, mut rows, false, hint)
     if share && menu.palette_sections(theme, cells, mut rows, hints, leading, compact_frame, inset) is .Some(controls) {
         help = [move controls]
         hints = 1
@@ -1124,12 +1171,14 @@ test "menu guides keep key phrases together and local actions retain their short
         let rows = actions.rows(theme, size)
         let first = actions.list_top
         assert rows.len() <= 13 && rows.any { row => plain(row).contains("Type to search actions") }
+        if columns == 38 { assert rows.len() <= 9 && first == 3 }
         assert plain(rows[first]).contains("Copy or quote lines") && plain(rows[first]).contains(route)
         assert plain(rows[first + 1]).contains("Search this conversation")
         assert actions.hit(first + 2) == .Some(2)
         actions.restore("conversation", "")
         let filtered = actions.rows(theme, size)
         let find = if columns == 38 { "Option+N→/" } else { "Option+N → /" }
+        if columns == 38 { assert filtered.len() + 2 <= rows.len() && actions.hit(first) == .Some(0) }
         assert filtered.any { row => plain(row).contains(find) }
         assert !filtered.any { row => plain(row).contains("commands, settings and models") }
         for row in filtered { assert width(plain(row)) <= columns }
@@ -1326,6 +1375,54 @@ test "menu footer taps ignore synthetic labels, discarded actions, stale rows an
     pi.menu_controls(mut menu, keys, 38)
     let _ = menu.rows(theme, .{ columns: 38, rows: 23 })
     assert menu.targets.is_empty()
+}
+
+test "a phone palette keeps half the chat above one navigable section and filters all sections" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let keys = Bindings.load()
+    let menu = Menu.new([Choice {
+        key: "$i", title: "Action $i", detail: "Open this item",
+        section: if i < 5 { "Action" } else { "Command" },
+        group: if i < 5 { "In this chat" } else if i < 8 { "Quick access" } else { "Sessions" },
+    } for i in 0..14], "Command palette")
+    menu.palette = true
+    menu.groups = .Headings
+    menu.max_rows = 11
+    menu.instructions = [("tui.select.confirm", "select"), ("tui.select.cancel", "close")]
+    menu.choices[3].detail = "Uses two lines when the narrow palette wraps"
+    let size = Size { columns: 38, rows: 22 }
+    pi.menu_controls(mut menu, keys, size.columns)
+    let rows = menu.rows(theme, size)
+    assert rows.len() <= 11 && menu.page == 4 && menu.list_top == 5
+    assert plain(rows[0]).contains("Command palette · In this chat") && menu.query_at(1, 3)
+    let rule = rows.len() - 2
+    assert plain(rows[rule]).contains("Quick access") && plain(rows[rule]).ends_with("Tab section")
+    assert menu.hit(rule).is_none() && menu.hit(rule - 1) == .Some(3)
+    assert menu.hover(rule - 1, 5)
+    let wrapped = menu.rows(theme, size)
+    assert wrapped.len() == rows.len() && menu.hit(rule - 1) == .Some(3)
+    assert plain(wrapped[0]).contains("In this chat") && plain(wrapped[0]).contains("(4/14)")
+    assert plain(wrapped[2]).contains("│ Uses two lines") && plain(wrapped[3]).contains("palette wraps")
+    menu.selected = 4
+    let scrolled = menu.rows(theme, size)
+    assert plain(scrolled[rule - 1]).contains("› Action 4") && menu.hit(rule - 1) == .Some(4)
+    assert menu.point(rule, 1, 37) is .Pending && menu.selected == 4
+    assert menu.point(rule, 2, 36) is .Pending && menu.selected == 5
+    let next = menu.rows(theme, size)
+    assert plain(next[0]).contains("Quick access") && menu.hit(menu.list_top) == .Some(5)
+    assert plain(next[next.len() - 2]).contains("Sessions") && menu.page == 3
+    menu.more = true
+    pi.menu_controls(mut menu, keys, size.columns)
+    let guide = menu.rows(theme, size)
+    assert guide.any { row => plain(row).contains("Esc back") }
+    assert menu.page == 3 && menu.hit(menu.list_top) == .Some(5)
+    menu.more = false
+    menu.restore("Action 13", "13")
+    pi.menu_controls(mut menu, keys, size.columns)
+    let hit = menu.rows(theme, size)
+    assert hit.len() <= 8 && plain(hit[menu.list_top]).contains("Action 13")
+    assert !hit.any { row => plain(row).contains("Tab section") }
+    assert menu.query_at(1, 3) && menu.hit(menu.list_top) == .Some(0)
 }
 
 test "short palettes keep ten transcript rows, six actions, control targets and wrapped descriptions" {

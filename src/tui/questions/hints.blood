@@ -1,32 +1,41 @@
 namespace pi.ask
 
-priv fn hints_for(f: Form, keys: pi.tui.Bindings, brief: bool = false) -> Vec<str> {
+priv struct GuideHint {
+    text: str,
+    cells: u64,
+    action: GuideAction,
+}
+
+priv fn add_hint(mut hints: Vec<GuideHint>, text: str, action: GuideAction = .KeyOnly) {
+    if !text.is_empty() { hints.push(GuideHint { text: text.clone(), cells: pi.tui.width(text), action }) }
+}
+
+priv fn hints_for(f: Form, keys: pi.tui.Bindings, brief: bool) -> Vec<GuideHint> {
     let single = f.drafts.len() == 1
-    let parts: Vec<str> = []
+    let parts: Vec<GuideHint> = []
     if f.edit != .None {
-        let action = if single && f.edit != .Note && f.drafts[f.current].note_buffer.is_none() { "submit" } else { "save" }
-        parts.push(binding(keys, "tui.input.submit", action))
+        let action = if f.edit == .Note { "save note" }
+            else if single && f.drafts[f.current].note_buffer.is_none() { "send answer" } else { "save" }
+        add_hint(mut parts, keys.hint("tui.input.submit", action))
         if !brief {
-            parts.push(binding(keys, "tui.input.newLine", "newline"))
-            parts.push(binding(keys, "app.editor.external", "editor"))
+            add_hint(mut parts, keys.hint("tui.input.newLine", "newline"))
+            add_hint(mut parts, keys.hint("app.editor.external", "editor"))
         }
-        parts.push(keys.hint("tui.select.cancel", "back"))
+        add_hint(mut parts, keys.hint("tui.select.cancel", "back"), .Back)
         return parts
     }
     let review = f.current == f.drafts.len()
     let more = f.help && !brief
     let choices: u64 = if review { 0 } else { f.request.questions[f.current].choices.len() }
     let cursor: u64 = if review { 0 } else { f.drafts[f.current].cursor }
-    let move_keys = review || choices > 0
-    if move_keys && !brief { parts.push(if more { "j/k/↑↓ move" } else { "j/k move" }) }
     let toggle = !review && f.request.questions[f.current].mode == .Multiple && cursor < choices
     let submit = single && !review && f.drafts[f.current].note_buffer.is_none()
     let verb = if review {
-        if f.cancel { "cancel" } else if f.completed() == f.drafts.len() { "submit" } else { "answer" }
+        if f.cancel { "cancel" } else if f.completed() == f.drafts.len() { "send answers" } else { "answer" }
     } else if toggle { "toggle" }
-    else if cursor < choices { if submit { "submit" } else { "select" } }
+    else if cursor < choices { if submit { "send answer" } else { "select" } }
     else if f.drafts[f.current].buffer.is_some() { "resume" }
-    else if cursor > choices { if submit { "submit" } else { "continue" } }
+    else if cursor > choices { if submit { "send answer" } else { "continue" } }
     else if f.drafts[f.current].answer is .Some(a) && a.kind != .Choices { "edit" }
     else { "write" }
     let confirm = keys.hint("tui.select.confirm")
@@ -36,70 +45,79 @@ priv fn hints_for(f: Form, keys: pi.tui.Bindings, brief: bool = false) -> Vec<st
         if !action.is_empty() { action.push("/") }
         action.push("1–$choices")
     }
-    if !action.is_empty() { parts.push("$action $verb") }
-    if !brief && !single { parts.push(if more { "h/l/←→/Tab/⇧Tab switch" } else { "h/l switch" }) }
-    let later = "b later"
+    if !action.is_empty() { add_hint(mut parts, "$action $verb") }
+    if !brief && (review || choices > 0) { add_hint(mut parts, if more { "j/k/↑↓ move" } else { "j/k move" }) }
+    if !brief && !single { add_hint(mut parts, if more { "h/l/←→/Tab/⇧Tab switch" } else { "h/l switch" }) }
     if more {
         if cursor >= choices && choices > 0 {
-            let shortcut = if f.request.questions[f.current].mode == .Multiple { "toggle" } else if submit { "submit" } else { "select" }
-            parts.push("1–$choices $shortcut")
+            let shortcut = if f.request.questions[f.current].mode == .Multiple { "toggle" } else if submit { "send answer" } else { "select" }
+            add_hint(mut parts, "1–$choices $shortcut")
         }
-        if !review { parts.push("n note") }
-        parts.push(if f.queued > 0 { "b later, then /activity for queue" } else { "$later (/ask-user to resume)" })
-    } else if !brief { parts.push(later) }
+        if !review { add_hint(mut parts, "n note", .Note) }
+        add_hint(mut parts, if f.queued > 0 { "b later, then /activity for queue" } else { "b later (/ask-user to resume)" }, .Later)
+    } else if !brief { add_hint(mut parts, "b later", .Later) }
     // The one-row fallback can suppress the guide without closing it.
-    let cancel = keys.hint("tui.select.cancel", if f.help { "back" } else { "cancel" })
-    if !cancel.is_empty() { parts.push(cancel) }
-    if !brief { parts.push(if more { "? less" } else { "? more" }) }
+    if f.help { add_hint(mut parts, keys.hint("tui.select.cancel", "back"), .Back) }
+    else { add_hint(mut parts, keys.hint("tui.select.cancel", if brief { "cancel" } else { "cancel request" })) }
+    if !brief { add_hint(mut parts, if more { "? less" } else { "? more" }, if more { .Less } else { .More }) }
     parts
 }
 
-priv fn help_rows(f: Form, theme: pi.tui.Theme, width: u64, keys: pi.tui.Bindings, fullscreen: bool) -> Vec<str> {
-    let cells = std.num.max(1, width) - 1
-    let narrow = width < 52
-    let parts = hints_for(f, keys)
-    let all = std.text.join(parts, " · ")
-    if !f.help && parts.len() >= 3 && parts[parts.len() - 3] == "b later" && pi.tui.width(all) + 8 <= cells {
-        let index = parts.len() - 2
-        parts[index].push(" request")
-        all = std.text.join(parts, " · ")
-    }
-    let rows = theme.shortcut_rows(all, cells)
-    // On phones group movement and answering above hide, cancel and help.
-    // Keep the confirm key visible even when a user remaps it to a long chord.
-    if rows.len() > 1 && parts.find_index({ part => part == "b later" }) is .Some(start) {
-        let tail = std.text.join(parts.slice(start, parts.len()), " · ")
-        if pi.tui.width(tail) <= cells {
-            let first = std.text.join(parts.slice(0, start), " · ")
-            if narrow && fullscreen && first.starts_with("j/k move · ") {
-                let touch = first.replace("j/k move", "j/k or tap to focus")
-                if pi.tui.width(touch) <= cells { first = move touch }
-            }
-            if parts.len() == start + 3 && pi.tui.width(tail) + 8 <= cells {
-                tail = "${parts[start]} · ${parts[start + 1]} request · ? more"
-            }
-            if pi.tui.width(first) > cells && first.starts_with("j/k move · ") {
-                first = std.text.join(parts.slice(1, start), " · ")
-            }
-            rows = theme.shortcut_rows(first, cells)
-            rows.push(theme.shortcuts(tail, cells))
-        }
-    }
-    [" $row" for row in rows]
-}
-
-/// Hit-test only the final, painted shortcuts. A prompt or preview can
-/// contain the same words, and a remap can move a shortcut to a new row.
-priv fn map_hints(mut f: Form, rows: Vec<str>, top: u64) {
+/// Keep the request controls together and the primary action first. Targets
+/// come from the final row layout, never from matching prompt or preview text.
+priv fn help_rows(mut f: Form, theme: pi.tui.Theme, width: u64, keys: pi.tui.Bindings,
+                  fullscreen: bool, brief: bool = false) -> Vec<str> {
     f.controls.clear()
-    if f.edit != .None { return }
-    for i in 0..rows.len() {
-        let row = pi.tui.plain(rows[i])
-        for label in ["b later", "? more", "? less"] {
-            let pos = row.find(label) ?? continue
-            let left = pi.tui.width(row[..pos])
-            f.controls.push(GuideTarget { row: top + i, left, right: left + pi.tui.width(label),
-                action: if label == "? more" { .More } else if label == "? less" { .Less } else { .Later } })
-        }
+    let indent = if brief { 0u64 } else { 1u64 }
+    let cells = width - indent
+    let hints = hints_for(f, keys, brief)
+    if fullscreen && width < 52 && f.drafts.len() == 1 && hints.len() > 1 &&
+            hints[1].text == "j/k move" && hints[0].cells + 20 <= cells {
+        hints[1].text = "j/k · tap to focus"
+        hints[1].cells = pi.tui.width(hints[1].text)
     }
+    let rows: Vec<str> = []
+    let start: u64 = 0
+    while start < hints.len() {
+        if hints[start].cells > cells { start += 1; continue }
+        let end = start + 1
+        let used = hints[start].cells
+        let split: u64 = 0
+        while end < hints.len() && used + 2 + hints[end].cells <= cells {
+            if !f.help && (hints[end].action == .Later || f.edit != .None && end + 2 == hints.len()) { split = end }
+            used += 2 + hints[end].cells
+            end += 1
+        }
+        if split > 0 && end < hints.len() {
+            // Move Later, Cancel and Help (or editor and Back) as a unit.
+            for i in split..end { used -= 2 + hints[i].cells }
+            end = split
+            split = 0
+        }
+        let gap = if used + end - start - 1 <= cells { 3u64 } else { 2u64 }
+        let spare = cells - used - (gap - 2) * (end - start - 1)
+        let row = std.text.repeat(" ", indent)
+        let x = indent
+        for i in start..end {
+            let hint = hints[i]
+            if i > start {
+                let pad = gap + if i == split { spare } else { 0 }
+                row.push(std.text.repeat(" ", pad))
+                x += pad
+            }
+            if hint.action != .KeyOnly {
+                let size = if hint.action == .Later { 7u64 } else { hint.cells }
+                f.controls.push(GuideTarget { row: rows.len(), left: x, right: x + size, action: hint.action })
+            }
+            if hint.text == "j/k · tap to focus" {
+                row.push(theme.paint("accent", "j/k"))
+                row.push(theme.paint("muted", " · tap to focus"))
+            } else { row.push(theme.shortcuts(hint.text, cells)) }
+            x += hint.cells
+        }
+        rows.push(move row)
+        start = end
+        if brief { break }
+    }
+    rows
 }

@@ -10,7 +10,7 @@ import time
 import unittest
 
 import terminal
-from interaction import click, row_of
+from interaction import click, label_cell, row_of
 from questionnaires import question, request, asynchronous
 from subagents import Tree, content, tools
 
@@ -35,7 +35,8 @@ class QuestionUI(Tree):
         self.scripts = [("ask_user", request(retry))]
         with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             tty.send("choose\r")
-            tty.wait("j/k move · Enter submit · b later · Esc cancel request · ? more")
+            tty.wait("Enter send answer   j/k move")
+            self.assertEqual(row_of(tty, "Enter send answer"), row_of(tty, "b later   Esc cancel request   ? more"))
             first = row_of(tty, "Retry timeouts")
             second = row_of(tty, "Network errors only")
             self.assertEqual(second, first + 2)
@@ -48,15 +49,17 @@ class QuestionUI(Tree):
             tty.send("/ask-user\r")
             tty.wait("› 1. Transient errors")
             tty.resize(38, 24)
-            tty.wait("j/k or tap to focus · Enter submit")
-            guide = row_of(tty, "b later · Esc cancel request · ? more")
+            tty.wait_frame("Enter send answer  j/k · tap to focus")
+            guide = row_of(tty, "b later   Esc cancel request   ? more")
+            self.assertEqual(guide, row_of(tty, "Enter send answer") + 1)
             network = row_of(tty, "2. Network errors only")
             self.assertEqual(row_of(tty, "3. Never retry"), network + 1)
             tty.send(click(8, network))
             tty.wait("› 2. Network errors only")
             tty.wait("Stop on any HTTP response.")
             tty.send(click(35, guide))
-            tty.wait("Esc back · ? less")
+            tty.wait("Enter/1–3 send answer")
+            tty.wait("Esc back   ? less")
             tty.wait("Retry timeouts")
             y = row_of(tty, "caller.")
             self.assertEqual(row_of(tty, "Write a custom answer"), y + 2)
@@ -69,7 +72,7 @@ class QuestionUI(Tree):
             # answer focused by tapping the description, even after Esc
             # closes the guide and folds the other two explanations.
             tty.send(click(8, y + 1) + "\x1b")
-            tty.wait("b later · Esc cancel request · ? more")
+            tty.wait("b later   Esc cancel request   ? more")
             self.assertEqual(len(self.roots), 1)
             tty.send("\r")
             tty.wait("Done ✓")
@@ -79,7 +82,8 @@ class QuestionUI(Tree):
         self.scripts = [("ask_user", request())]
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("choose\r")
-            tty.wait("Preview  Main branch")
+            tty.wait("Preview only  Main branch")
+            self.assertEqual(row_of(tty, "Preview only"), row_of(tty, "The default") + 1)
             actions = row_of(tty, "Write a custom answer")
             self.assertEqual(row_of(tty, "[n] Note"), actions)
             tty.send(click(32, actions))
@@ -91,12 +95,42 @@ class QuestionUI(Tree):
             tty.wait("+O Resume")
             tty.send("/ask-user\r")
             tty.wait("Edit note — Keep this checkout")
-            tty.wait("Preview  Main branch")
+            tty.wait("Preview only  Main branch")
             self.assertEqual(len(self.roots), 1)
             tty.send("\r")
             tty.wait("Done ✓")
             self.assertIn("main (Main)", content(self.roots[-1]))
             self.assertIn("Note: Keep this checkout", content(self.roots[-1]))
+            result = next(m["content"] for m in self.roots[-1]["messages"] if m["role"] == "tool")
+            self.assertNotIn("Main branch", result)
+
+    def test_wide_form_tap_targets_preserve_notes_and_only_the_keyboard_can_send(self):
+        self.scripts = [("ask_user", request())]
+        with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
+            tty.send("choose\r")
+            tty.wait("Preview only · Main")
+            send = label_cell(tty, "Enter send answer")
+            cancel = label_cell(tty, "Esc cancel request")
+            note = label_cell(tty, "[n] Add a note")
+            tty.send(click(*send) + click(*cancel) + click(*note))
+            tty.wait("Enter save note")
+            back = label_cell(tty, "Esc back")
+            tty.send("Use this branch")
+            tty.wait("Use this branch")
+            tty.send(click(*back))
+            tty.wait("Resume note — Use this branch")
+            tty.wait("Enter select")
+            self.assertEqual(len(self.roots), 1)
+            tty.send(click(*label_cell(tty, "[n] Resume note")))
+            tty.wait("Enter save note")
+            tty.send("\r")
+            tty.wait("Edit note — Use this branch")
+            tty.wait("Enter send answer")
+            self.assertEqual(len(self.roots), 1)
+            tty.send("\r")
+            tty.wait("Done ✓")
+            self.assertIn("main (Main)", content(self.roots[-1]))
+            self.assertIn("Note: Use this branch", content(self.roots[-1]))
 
     def test_rex_status_question_and_unblock(self):
         self.scripts = [("ask_user", request())]

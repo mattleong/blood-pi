@@ -146,7 +146,7 @@ In a searchable picker, the footer names the highlighted action. When space perm
 
 Click or tap **? more** or **? less** to toggle the guide. Tap a return shortcut such as **Esc back**, **Esc close** or **Esc restore** to follow it. **Tab section** and **Tab scope** work in their displayed positions. These targets follow your remapped keys. Shortcuts for changing, saving, discarding or deleting data are keyboard-only.
 
-Press Ctrl+R (`app.palette`) or type `/palette`. With an empty filter, Tab jumps to the next section and Shift+Tab to the previous one. While editing, recent choices come first, followed by quick access, available chat actions, sessions, agents, tools, settings and models. When transcript actions are available, **Quick access** keeps context, model and settings together. Resume appears in **Sessions** and Activity in **Agents & tools**. In Normal mode, **In this chat** moves to the top. Typing searches every group. The right column shows available shortcuts. If the label and shortcut would collide on a narrow screen, look in the selected action’s description. Move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`.
+Press Ctrl+R (`app.palette`) or type `/palette`. With an empty filter, Tab jumps to the next section and Shift+Tab to the previous one. When there are actions for the current conversation, **In this chat** comes first. **Recent** remembers the last five commands, settings and models you chose. It never keeps file paths or chat actions. **Quick access** keeps context, model and settings together. In a conversation, look for Resume in **Sessions** and Activity in **Agents & tools**. Typing searches every group. The right column shows available shortcuts. If the label and shortcut would collide on a narrow screen, look in the selected action’s description. Move with ↑ and ↓, then press Enter. Try `/palette model` or `/palette group tools`.
 
 On narrow screens, look just below the search field for a description of the highlighted item in longer lists. The vertical line marks this description, which follows the selection as you scroll. In a short palette search, each match has its own description. Click that description to focus the match. Other short lists show the selected description below the choices.
 
@@ -154,7 +154,11 @@ The model picker uses `model via provider` when it fits, with `provider/model` a
 
 Selecting a core setting focuses its row in Settings. Search for a subagent role, saved set or plugin setting to open its editor directly. Exact command names come first. For example, `context` selects `/context` and `footer context` finds the footer setting. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The palette remembers up to five selections until you quit. Use `/resume` to search saved sessions.
 
-Look under **In this chat** for actions you can use right now. Search for `quote lines` to select text, `find in chat` to search, or `jump file` to label visible targets. These actions use the fullscreen transcript. When you cancel a selection or finish a jump, you return to the draft or Normal mode, depending on where you started. Enter on selected lines inserts a quote in your draft. A live agent, draft image or unresolved error adds a shortcut to the relevant controls. Nothing is sent when choosing these actions.
+Look under **In this chat** for actions you can use right now. On screens with room for the draft preview, tap **Draft** to resume at the original cursor. Search for `quote lines` to select text, `find in chat` to search, or `jump file` to label visible targets. These actions use the fullscreen transcript. When you cancel a selection or finish a jump, you return to the draft or Normal mode, depending on where you started. Enter on selected lines inserts a quote in your draft. A live agent, draft image or unresolved error adds a shortcut to the relevant controls. Nothing is sent when choosing these actions.
+
+**Quote last reply** inserts the last completed answer as a Markdown blockquote at the cursor in your current draft. It works in both primary and agent conversations. Undo removes the entire insertion in a single edit. The text is fixed when the menu opens. Thinking, tool output and unfinished responses are excluded. If you open the menu during streaming, reopen it after the turn ends. The shortcut stays hidden in command and shell drafts.
+
+To read a linked source file directly, press Ctrl+R and type its name, such as `session.ts`. Choose **View session.ts:1** to open a read-only snapshot at the referenced line. Esc returns to the draft or Normal mode where you started. Press `i` to edit your draft from either route. The palette offers up to six visible project file links from completed assistant replies when terminal hyperlinks are enabled. It checks the [source preview restrictions](#inspect-a-hover-preview) again when you press Enter. If the reference changes or the file is unavailable, reopen the palette to refresh the choices.
 
 The palette and inspector can open while a response streams. Commands and setting or model changes selected through the palette wait for the turn to finish. Chat actions and the inspector open immediately.
 
@@ -182,9 +186,11 @@ These shortcuts leave the draft unsent. They stay out of attachment and subagent
 
 The badge above the draft shows your mode and the main action. Press or tap **? more** to see the available actions. In Normal mode you can find text, jump to an item or focus a tool. In Select, use the guide to extend the selection. On a narrow screen the guide prioritizes the actions that fit. The keyboard shortcuts below work even when hidden.
 
-**Esc close help** dismisses the guide and keeps your place. **Esc browse** returns to Normal mode. **Esc draft** returns to the composer. To skip the intermediate steps, press or tap **i edit** at the right edge. On a narrow screen it sits directly below **? more**.
+**Esc close help** dismisses the guide and keeps your place. **Esc browse** returns to Normal mode. **Esc draft** returns to the composer. When Esc would take you somewhere else, **i edit** at the right edge takes you straight to the composer. The `i` shortcut also works when only **Esc draft** is shown.
 
-Esc in a file returns to the preview, then to the jump labels, then to the draft or Normal mode. Use `q` in the reader to go straight to the labels. Esc in Normal mode returns to the draft, even during streaming. To stop a running turn from the reader, press `i` then Esc. A separately bound interrupt key such as Ctrl+G still works in Normal mode.
+Esc in a file opened through Jump returns to the preview, then to the jump labels, then to the draft or Normal mode. Use `q` to go straight to the labels. If you opened a source directly from the actions menu, Esc or `q` goes straight back to the draft or Normal mode.
+
+Esc in Normal mode returns to the draft, even during streaming. To stop a running turn from the reader, press `i` then Esc. A separately bound interrupt key such as Ctrl+G still works in Normal mode.
 
 From the primary chat, press Ctrl+R and search for `/hotkeys` to look up shortcuts or `/subagents` to view agents. Press Enter to open the result without replacing your draft. With live agents in Cosmic, `a` opens the switcher directly from Normal mode.
 
@@ -204,14 +210,14 @@ From the primary chat, press Ctrl+R and search for `/hotkeys` to look up shortcu
 | `?` | Show or hide shortcuts |
 | `[e` / `]e` | Jump to the previous / next active error in the primary conversation |
 | `/` | Find in the transcript. Esc closes search first |
+| `i` or `q` | Return to editing |
+| Esc | Close the guide or return to editing without stopping an active turn |
 
 If just one expandable result is visible when you enter Normal mode, look for **Enter expand** or **Enter collapse**. You can inspect that result without moving the transcript first. Until you choose it, `v` still starts on the reply. With multiple visible results, focus one with `J` or `K`, or open actions with Ctrl+R.
 
 On terminals with pointer reporting, tap **? more**, **? less**, **Esc** or **i edit** in the reader controls. You can also tap the visible controls for selecting, copying, quoting, inspecting a file or expanding a tool. A quote remains in the draft of the current conversation. Opening an external link still takes an explicit keypress.
-| `i` or `q` | Return to editing |
-| Esc | Close the guide or return to editing without stopping an active turn |
 
-**Jump to an item.** Press `s` and type the one or two letters shown. A tool toggles in place. An agent opens its conversation. A path or link shows its destination. Press `y` to copy the reference or Esc to return to the labels. Backspace or Esc resets a partial label. Labels stay tied to their original targets through streaming updates. From the labels in Normal mode, press Esc then `s` for a fresh set.
+**Jump to an item.** Press `s` and type the one or two letters shown, or tap the label. On a crowded line, you can tap the underlined reference. A tool toggles in place. An agent opens its conversation. A path or link shows its destination. Press `y` to copy the reference or Esc to return to the labels. Backspace or Esc resets a partial label. Labels stay tied to their original targets through streaming updates. From the labels in Normal mode, press Esc then `s` for a fresh set.
 
 For a source preview, Enter opens a read-only snapshot at the referenced line. Long lines wrap by default. A `↳` in the gutter marks a continuation. Press `w` to toggle wrapping. Scroll by display row with `j`/`k` or the mouse wheel, use the page keys or jump with `gg`/`G`. Pan with `h`/`l`. Press `0` to return to the left edge and restore your wrap setting. The reader shares the [hover preview](#inspect-a-hover-preview) file restrictions and limits each line to 512 bytes. Links open in the browser only when you press Enter with **Enter open** visible. The destination must fit in the preview and pass the URL checks.
 

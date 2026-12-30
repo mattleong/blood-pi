@@ -25,6 +25,79 @@ class JumpTests(Harness):
         for command in ("open", "xdg-open"):
             self.executable(command, 'printf "%s" "$1" > "$HOME/opened"')
 
+    def linked_reply(self, text):
+        def serve(response, *_):
+            response.send_response(200)
+            response.send_header("Content-Type", "text/event-stream")
+            response.end_headers()
+            response.chunk({"role": "assistant", "content": text})
+            response.chunk({}, "stop")
+            response.wfile.write(b"data: [DONE]\r\n\r\n")
+
+        self.serve_model = serve
+        self.settings({"terminal": {"hyperlinks": True}})
+
+    def test_palette_opens_visible_sources_and_returns_to_the_original_reader_or_draft(self):
+        first = self.cwd / "session.ts"
+        first.write_text("first_line\nselected_line\npassword=never_in_palette\n")
+        (self.cwd / "retry.ts").write_text("retry_code\n")
+        self.linked_reply("See session.ts:2 and retry.ts:1.")
+        for columns in (38, 104):
+            with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
+                tty.send("inspect\r")
+                tty.wait("\x1b]8;;" + first.resolve().as_uri())
+                tty.send("draft!\x1b[D\x12file session.ts")
+                tty.wait("View session.ts:2")
+                self.assertNotIn(b"selected_line", tty.log)
+                tty.send("\r")
+                tty.wait("j/k scroll")
+                tty.wait("Esc draft")
+                tty.wait("selected_line")
+                tty.wait("[REDACTED]")
+                tty.send("\x1b[27ux")
+                tty.wait("draftx!")
+                tty.send("\x1bn\x12retry.ts")
+                tty.wait("View retry.ts:1")
+                tty.send("\r")
+                tty.wait("retry_code")
+                tty.wait("Esc browse")
+                tty.send("\x1b[27u")
+                tty.wait("NORMAL")
+                tty.send("\x12retry.ts\r")
+                tty.wait("retry_code")
+                tty.send("iy")
+                tty.wait("draftxy!")
+                tty.send("\x15\x0b")
+                self.assertNotIn(b"never_in_palette", tty.log)
+        self.assertEqual(len(self.requests), 2)
+        self.assertFalse(self.opened.exists())
+        self.assertFalse(self.copied.exists())
+
+    def test_palette_revalidates_the_project_boundary_on_accept_and_never_retargets_enter(self):
+        source = self.cwd / "entry.py"
+        source.write_text("first_version")
+        outside = self.home / "outside.py"
+        outside.write_text("outside_project")
+        self.linked_reply("Read entry.py:1.")
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("inspect\r")
+            tty.wait("\x1b]8;;" + source.resolve().as_uri())
+            tty.send("draft\x12entry.py")
+            tty.wait("View entry.py:1")
+            source.unlink()
+            source.symlink_to(outside)
+            tty.send("\r")
+            tty.wait("File unavailable")
+            source.unlink()
+            source.write_text("unexpected_replacement")
+            tty.send("\r\x12x")
+            tty.wait("draftx")
+            tty.send("\x15")
+            for marker in (b"first_version", b"outside_project", b"unexpected_replacement"):
+                self.assertNotIn(marker, tty.log)
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.opened.exists())
+
     def test_path_preview_copy_and_link_open_require_explicit_keys(self):
         (self.cwd / "probe.py").write_text("at_start = 0\nvisible_at_line_two = 1\n")
         url = "https://example.com/destination"

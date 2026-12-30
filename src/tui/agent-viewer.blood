@@ -32,6 +32,7 @@ pub struct Viewer {
     pub browse: pi.tui.Browse = pi.tui.Browse {},
     pub actions: Option<pi.tui.Menu> = .None,
     pub actions_top: u64 = 0,
+    pub actions_draft: Option<u64> = .None,
     pub viewport: pi.tui.Viewport = pi.tui.Viewport.new(false),
     pub card: ViewCard,
     pub home: str,
@@ -417,6 +418,12 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
         pi.menu_controls(mut menu, keys, width)
         let height = size.rows - std.num.min(size.rows, start)
         let footer = if height >= 12 { card.footer.menu_rows(view.style, view.repository, theme, width) } else { [] }
+        view.actions_draft = .None
+        if height >= 18 && width >= 24 && !view.editor.text.is_empty() &&
+            composer.draft_row(theme, field) is .Some(row) {
+            view.actions_draft = .Some(size.rows - footer.len() - 1)
+            footer.insert(0, move row) ?? ()
+        }
         let rows = menu.rows(theme, .{ columns: width, rows: height - footer.len() })
         rows.append_move(move footer)
         view.actions_top = frame.cover_bottom(move rows)
@@ -429,9 +436,13 @@ pub fn Viewer.frame(mut view: Viewer, theme: pi.tui.Theme, size: pi.tui.Size, ha
 /// no send, interrupt or agent mutation and never consumes a draft.
 priv fn Viewer.open_actions(mut view: Viewer, keys: pi.tui.Bindings) {
     let choices: Vec<pi.tui.Choice> = []
-    pi.transcript_actions(keys, view.browse, view.viewport, mut view.chat, mut choices)
+    let reply = view.chat.reply_for_draft(view.editor)
+    let paths = pi.Paths { cwd: view.card.cwd.clone(), home: view.home.clone(), agent: "" }
+    let sources = pi.tui.source_choices(view.viewport, view.chat, paths)
+    pi.transcript_actions(keys, view.browse, view.viewport, mut view.chat, mut choices, reply.is_some(), move sources)
     if choices.is_empty() { return }
     let menu = pi.tui.Menu.new(move choices, "Actions · ${pi.tui.line(view.card.name)}")
+    menu.reply = move reply
     menu.palette = true
     menu.local_actions = true
     menu.clear_query = true
@@ -440,8 +451,14 @@ priv fn Viewer.open_actions(mut view: Viewer, keys: pi.tui.Bindings) {
 }
 
 priv fn Viewer.action_input(mut view: Viewer, move menu: pi.tui.Menu, input: pi.tui.Input, keys: pi.tui.Bindings)
-    needs { pi.tui.Dictionary, std.sys.Clock } {
+    needs { pi.tui.Dictionary, std.sys.Clock, std.sys.Fs } {
     if keys.matches("app.palette", input.name()) && !input.repeated() { return }
+    if input is .Mouse(event) && event.button == .Left && view.actions_draft == .Some(event.y) {
+        view.browse = pi.tui.Browse {}
+        view.viewport.close_search()
+        view.viewport.clear_selection()
+        return
+    }
     let decision: pi.tui.Decision = if input is .Mouse(event) && event.button is .Left | .Hover {
         if event.y < view.actions_top { .Pending }
         else if event.button == .Hover {
@@ -454,6 +471,17 @@ priv fn Viewer.action_input(mut view: Viewer, move menu: pi.tui.Menu, input: pi.
         .Accept { key, .. } => {
             if key == "chat tool" {
                 view.actions = pi.accept_tool(move menu, mut view.viewport, mut view.chat)
+                return
+            }
+            if key.starts_with("source ") {
+                let paths = pi.Paths { cwd: view.card.cwd.clone(), home: view.home.clone(), agent: "" }
+                view.actions = pi.tui.accept_source(move menu, key, mut view.browse, view.chat, paths)
+                return
+            }
+            if key == "chat quote" && menu.reply is .Some(text) {
+                view.browse = pi.tui.Browse {}
+                view.editor.quote(text)
+                if view.destination.is_none() { view.destination = .Some(view.card.address) }
                 return
             }
             if (try std.text.split_once(key, " ")) is .Ok(pair) && pair.before == "chat" {

@@ -90,6 +90,14 @@ priv fn Bubbles.activate(mut b: Bubbles, later: bool) -> UserAction {
     if later { .None } else { .OpenAgent(update.id) }
 }
 
+/// Capture before opening the palette, which suspends the dock. The queue
+/// validates this exact local request again when the user selects the action.
+pub fn Bubbles.question_target(b: Bubbles) -> Option<(str, QuestionAction)> {
+    if b.question is .Some(q) { return .Some((q.id.clone(), .Answer)) }
+    if b.reminder is .Some(r) { return .Some((r.id.clone(), .Resume)) }
+    .None
+}
+
 pub fn Bubbles.expire(mut b: Bubbles, now: u64) -> bool {
     if b.deadline == 0 || now < b.deadline { return false }
     let _ = b.activate(true)
@@ -149,9 +157,10 @@ priv fn bubble_key(mut p: Panel, input: tui.Input, now: u64) -> Option<UserActio
 }
 
 /// Questions keep the same visual cue when deferred.
-priv fn question_action_hint(theme: tui.Theme, subject: str, hint: str, marked: bool = true) -> str {
+priv fn question_action_hint(theme: tui.Theme, subject: str, hint: str, marked: bool = true, status: str = "") -> str {
     let row = tui.Rich.new()
     if marked { row.add("? $subject", "warning", tui.BOLD) }
+    if !status.is_empty() { row.add(status, "muted") }
     row.add(hint, "accent", tui.BOLD)
     row.clipped(theme, tui.width(row.text))
 }
@@ -192,7 +201,7 @@ priv fn update_status(p: Panel, size: tui.Size) -> UpdateStatus {
     let w = p.activity
     let status = UpdateStatus {}
     if w.review == 1 && w.sole_review == update.id && w.counts.input == 0 {
-        status = UpdateStatus { label: "1 to review", review: true }
+        status = UpdateStatus { label: "Report ready", review: true }
     } else if w.live.len() == 1 && w.failures.is_empty() {
         let item = w.live[0]
         if item.kind == .Agent && item.id == update.id && item.state == .Running && !item.awaited &&
@@ -211,7 +220,7 @@ priv fn update_status(p: Panel, size: tui.Size) -> UpdateStatus {
 }
 
 pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size: tui.Size, now: u64,
-                      mut rows: Vec<str>, status: str = "") {
+                      mut rows: Vec<str>, status: UpdateStatus = UpdateStatus {}) {
     if b.reminder.is_some() {
         // A finding waits in the queue with all of its unread time.
         // Its old click targets must disappear with it.
@@ -250,9 +259,11 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let head = "$icon ${theme.paint(tone, name)}${theme.paint("muted", suffix)}"
     let free = width - 8 - tui.width(name) - tui.width(suffix)
     let fallback = question && keys.hint("app.agent.openUpdate").is_empty()
-    let route = if !question && !status.is_empty() && tui.width(status) + 2 <= free { " $status " }
-        else if fallback && free >= 19 { " Reopen /ask-user " } else if fallback && free >= 13 { " /ask-user " } else { "" }
-    let aside = theme.paint(if question { "muted" } else { "dim" }, route)
+    let palette = if fallback { tui.line(keys.hint("app.palette")) } else { "" }
+    let route = if !question && !status.label.is_empty() && tui.width(status.label) + 2 <= free { " ${status.label} " }
+        else if !palette.is_empty() && tui.width(palette) + 11 <= free { " $palette → Answer " }
+        else if fallback && free >= 13 { " /ask-user " } else { "" }
+    let aside = theme.paint(if question { "muted" } else if status.review { "success" } else { "dim" }, route)
     // Reserve the avatar, "asks" and both margins when height permits.
     // In a short viewport prefer a full prompt to a third row.
     let compact = narrow && size.rows < 18
@@ -318,11 +329,9 @@ priv fn question_resume_hint(p: Panel, room: u64) -> str {
     if tui.width(direct) > room { direct = direct.replace("Option+", "⌥") }
     if !direct.is_empty() && tui.width(direct) <= room { return direct }
     let palette = tui.line(p.keys.hint("app.palette"))
-    if !p.editor.text.is_empty() {
-        let route = "$palette → /ask-user"
-        if !palette.is_empty() && tui.width(route) <= room { return route }
-        return "Resume"
-    }
+    let route = "$palette → Resume"
+    if !palette.is_empty() && tui.width(route) <= room { return route }
+    if !p.editor.text.is_empty() { return "Resume" }
     if room >= 19 { "/ask-user to resume" } else { "/ask-user" }
 }
 
@@ -407,9 +416,13 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
     let hint = tui.clip(route, space)
     let stop = if grouped { "" } else { p.theme.paint("dim", interrupt) }
     if !above && !label.is_empty() && (grouped || interrupt.is_empty()) {
-        // On a phone the action stays at the right edge, independent of
-        // title length. Keep related controls together on a wide screen.
-        if width < 48 { label = tui.pad(label, target.right - 4 - tui.width(hint)) }
+        // Only the current turn actually awaiting this answer is paused.
+        // Never shorten the subject or a custom shortcut to make room.
+        let status = if busy && (folded || root) { "Waiting  " } else { "" }
+        if tui.width(label) + tui.width(hint) + tui.width(status) + 4 > target.right { status = "" }
+        // Keep the action at a stable right edge on the phone.
+        let fixed = 4 + tui.width(status) + tui.width(hint)
+        if width < 48 { label = tui.pad(label, target.right - fixed) }
         if folded && width < 48 && size.rows >= 22 {
             // Only the completed sender and this question occupy the dock.
             // Give the report and keyboard interrupt their own quiet line.
@@ -417,8 +430,8 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
             target.row = rows.len()
             rows.push("")
         }
-        target.right = tui.width(label) + tui.width(hint) + 4
-        rows[target.row] = question_button(p.theme, question_action_hint(p.theme, label, hint))
+        target.right = tui.width(label) + fixed
+        rows[target.row] = question_button(p.theme, question_action_hint(p.theme, label, hint, true, status))
     } else {
         let lead = if above { "   " } else { " " }
         rows[row] = "$lead${question_action_hint(p.theme, label, tui.pad(hint, space), !above)}$stop"
@@ -481,6 +494,21 @@ test "an update counts only painted time and a hover or modal pauses it" {
     assert b.deadline == 9 * UPDATE_TIME
     assert b.activate(false) is .OpenAgent("second")
     assert b.pending.is_empty() && b.end == 0
+}
+
+test "the question action captures the local request before opening a palette" {
+    let b = Bubbles {}
+    b.enqueue(agents.Update { id: "pilot", name: "Pilot", profile: "explorer", text: "Ready." })
+    assert b.question_target().is_none()
+    b.question = .Some(agents.Update { id: "first", name: "Scout", profile: "worker", text: "Continue?" })
+    assert b.question_target() == .Some(("first", QuestionAction.Answer))
+    let _ = b.activate(true)
+    b.reminder = .Some(Reminder { id: "first", row: 0, right: 37, review: false })
+    let target = b.question_target()
+    b.suspend(10)
+    assert b.question_target().is_none() && target == .Some(("first", QuestionAction.Resume))
+    b.reminder = .Some(Reminder { id: "next", row: 0, right: 37, review: false })
+    assert b.question_target() != target && b.pending.len() == 1
 }
 
 test "a reminder removes stale finding targets and preserves its remaining display time" {

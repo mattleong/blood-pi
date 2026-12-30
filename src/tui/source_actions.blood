@@ -1,0 +1,196 @@
+namespace pi.tui
+
+// Check both the offered project-relative name and the canonical name
+// inside preview_source. A symlink must not bypass the latter check.
+priv fn preview_name(name: str) -> bool {
+    if name.starts_with(".") || name.contains("/.") { return false }
+    let lower = std.text.lower(name)
+    !lower.contains("secret") && !lower.contains("credential") && !lower.contains("password") && !lower.contains("auth.json")
+}
+
+// Jump can preview arbitrary text and link destinations. Palette entries
+// require the actual visible label to be an indexed local source link.
+priv fn source_references(chat: Chat, paths: pi.Paths, row: u64) -> Vec<str> {
+    let result: Vec<str> = []
+    if row >= chat.rows.len() || chat.shells.start is .Some(first) && row >= first { return result }
+    let text = chat.rows[row]
+    if !text.contains("\x1b]8;;file:///") { return result }
+    let map = JumpTargets {}
+    map.references(text, 0, 0, chat.columns, chat.format)
+    for tag in map.visible {
+        let .Reference(value) = tag.target else { continue }
+        let uri = chat.format.files.get_view(value) ?? continue
+        // Jump may reserve a blank cell immediately before the label.
+        if link_at(text, tag.x + 1) != uri { continue }
+        let file = file_part(value)
+        let name = if file.starts_with("./") { file[2..].clone() } else { file.clone() }
+        if name.starts_with("/") || name.starts_with("~") || name.contains(":") || name.contains("\\") ||
+            !preview_name(name) || source_language(name) is "" | "env" { continue }
+        let absolute = paths.resolve(file)
+        if !absolute.starts_with("${paths.cwd}/") { continue }
+        let expected = "file://"
+        std.enc.push_percent(mut expected, absolute, .Path)
+        if uri == expected { result.push(value.clone()) }
+    }
+    result
+}
+
+priv fn completed_reply(chat: Chat, item: u64) -> bool {
+    item < chat.items.len() && item < (chat.streaming ?? chat.items.len()) && chat.items[item].kind == .Assistant
+}
+
+/// Only the transcript as it stood before opening the palette. No path
+/// probes, file reads, or guesses based on the user's search query.
+pub fn source_choices(viewport: Viewport, chat: Chat, paths: pi.Paths) -> Vec<Choice> {
+    let choices: Vec<Choice> = []
+    for y in 0..viewport.height {
+        if !viewport.in_chat(y) { continue }
+        let row = viewport.top + y - viewport.header.len()
+        if row >= chat.rows.len() { break }
+        let item = chat.owner_at(row) ?? continue
+        if !completed_reply(chat, item) { continue }
+        for value in source_references(chat, paths, row) {
+            let title = "View $value"
+            if choices.any({ c => c.title == title }) { continue }
+            choices.push(.{ key: "source $item $value", title, section: "Action", group: "In this chat",
+                detail: "Read only", role: "uiValue", tags: "file source open read", verb: "view" })
+            if choices.len() == 6 { return choices }
+        }
+    }
+    choices
+}
+
+// The palette can hide or reflow the row. Recheck the original assistant
+// item and target, never the row that now happens to occupy its position.
+priv fn pinned_source(chat: Chat, paths: pi.Paths, key: str) -> Option<str> {
+    if !key.starts_with("source ") { return .None }
+    let id = std.text.split_once(key["source ".len()..], " ") ?? return .None
+    let item = std.num.parse_u64(id.before) ?? return .None
+    if !completed_reply(chat, item) { return .None }
+    let first = chat.offsets.get(item) ?? return .None
+    let end = chat.offsets.get(item + 1) ?? chat.rows.len()
+    for row in first..end {
+        if source_references(chat, paths, row).contains(id.after) { return .Some(id.after.clone()) }
+    }
+    .None
+}
+
+/// Read one bounded snapshot on explicit acceptance. A stale target
+/// stays in place so a repeated Enter cannot select another action.
+pub fn accept_source(move menu: Menu, key: str, mut browse: Browse, chat: Chat, paths: pi.Paths)
+    -> Option<Menu> needs { std.sys.Fs } {
+    if menu.selected >= menu.visible.len() { return .Some(move menu) }
+    let i = menu.visible[menu.selected]
+    if menu.choices[i].key != key || menu.choices[i].verb != "view" { return .Some(move menu) }
+    if pinned_source(chat, paths, key) is .Some(value) && preview_source(paths, value) is .Some(file) {
+        file.expanded = true
+        browse.begin_jump()
+        browse.labels.direct = true
+        browse.labels.detail = .Some(Peek { value, file: .Some(move file), web: false })
+        .None
+    } else {
+        menu.choices[i].title = "File unavailable · reopen actions"
+        menu.choices[i].role = "warning"
+        menu.choices[i].detail = ""
+        menu.choices[i].verb = ""
+        .Some(move menu)
+    }
+}
+
+test "palette files require a visible indexed project link in a completed assistant reply" {
+    let paths = pi.Paths { cwd: "/work", home: "/me", agent: "/agent" }
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let chat = Chat.new()
+    chat.format.links = true
+    for value in ["private.ts", "session.ts:1", "retry.ts:2", ".keys.ts", "src/.keys.ts", "auth.json",
+                  "secret.ts", "credentials.ts", "password.ts", "local.env", "archive.zip", "alias.ts"] {
+        chat.format.files.insert(value.clone(), "file:///work/${file_part(value)}")
+    }
+    chat.format.files.insert("../escape.ts", "file:///escape.ts")
+    chat.format.files.insert("moved.ts", "file:///other/moved.ts")
+    chat.items = [
+        .{ kind: .User, body: "private.ts" },
+        .{ kind: .Thinking, body: "private.ts" },
+        .{ kind: .Assistant, body: "See session.ts:1 and `retry.ts:2`. Again session.ts:1." },
+        .{ kind: .Assistant, body: ".keys.ts src/.keys.ts auth.json secret.ts credentials.ts password.ts local.env archive.zip" },
+        .{ kind: .Assistant, body: "unindexed.ts moved.ts ../escape.ts [alias.ts](https://example.org/x)" },
+        .{ kind: .Assistant, body: "[alias.ts](session.ts:1) [alias.ts](file:///work/private.ts)" },
+    ]
+    chat.preview("private.ts")
+    chat.layout(theme, 104)
+    let viewport = Viewport { height: chat.rows.len(), columns: 104 }
+    let choices = source_choices(viewport, chat, paths)
+    assert choices.len() == 2 && choices[0].title == "View session.ts:1" && choices[1].title == "View retry.ts:2"
+    assert choices.all { c => c.verb == "view" && c.group == "In this chat" && c.section == "Action" }
+    let menu = Menu.new(move choices)
+    menu.palette = true
+    menu.filter("file retry.ts")
+    assert menu.visible == [1]
+    viewport.top = chat.offsets[3]
+    assert source_choices(viewport, chat, paths).is_empty()
+    viewport.top = 0
+    viewport.height = chat.offsets[2]
+    assert source_choices(viewport, chat, paths).is_empty()
+}
+
+test "palette source selection survives reflow and opens only the selected snapshot" {
+    provide { std.sys.MemFs } {
+        let paths = pi.Paths { cwd: "/work", home: "/me", agent: "/agent" }
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/file.ts", "one\ntwo\npassword=hidden\n")?
+        let theme = Theme.load("cosmic", .TrueColor, false)?
+        let chat = Chat.new()
+        chat.format.links = true
+        let body = "See file.ts:1 and file.ts:2."
+        chat.format.resolve(paths, body)
+        chat.items.push(.{ kind: .Assistant, body })
+        chat.layout(theme, 104)
+        let viewport = Viewport { height: chat.rows.len(), columns: 104 }
+        let menu = Menu.new(source_choices(viewport, chat, paths))
+        assert menu.choices.len() == 2
+        let key = menu.choices[1].key.clone()
+        menu.selected = 1
+        chat.preview("A newer answer is streaming")
+        chat.layout(theme, 38)
+        let browse = Browse {}
+        assert accept_source(move menu, key, mut browse, chat, paths).is_none()
+        assert browse.active && browse.labels.direct && browse.labels.from_draft
+        let detail = browse.labels.detail ?? fail pi.problem("expected direct reader")
+        let file = detail.file ?? fail pi.problem("missing snapshot")
+        assert detail.value == "file.ts:2" && !detail.web && !detail.open
+        assert file.expanded && file.start == 1 && file.top.line == 1
+        std.sys.write_text("/work/file.ts", "replaced")?
+        assert safe_source_line(file, 1) == "two" && safe_source_line(file, 2) == "[REDACTED]"
+    }
+}
+
+test "palette file choices are bounded and stale or forged selections stay inert" {
+    provide { std.sys.MemFs } {
+        let paths = pi.Paths { cwd: "/work", home: "/me", agent: "/agent" }
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/a.ts", "first")?
+        let theme = Theme.load("dark", .None, false)?
+        let chat = Chat.new()
+        chat.format.links = true
+        let body = "a.ts:1 a.ts:2 a.ts:3 a.ts:4 a.ts:5 a.ts:6 a.ts:7"
+        chat.format.resolve(paths, body)
+        chat.items.push(.{ kind: .Assistant, body })
+        chat.layout(theme, 104)
+        let menu = Menu.new(source_choices(.{ height: chat.rows.len(), columns: 104 }, chat, paths))
+        assert menu.choices.len() == 6
+        let key = menu.choices[0].key.clone()
+        let other = menu.choices[1].key.clone()
+        let browse = Browse { active: true }
+        let kept = accept_source(move menu, other, mut browse, chat, paths) ?? fail pi.problem("changed selection")
+        chat.items[0].body = "a.ts:2"
+        chat.invalidate()
+        chat.layout(theme, 104)
+        let stale = accept_source(move kept, key, mut browse, chat, paths) ?? fail pi.problem("replaced target")
+        assert stale.selected == 0 && stale.choices[0].role == "warning" && stale.choices[0].verb.is_empty()
+        chat.items[0].body = "a.ts:1"
+        chat.invalidate()
+        chat.layout(theme, 104)
+        assert accept_source(move stale, key, mut browse, chat, paths).is_some()
+        assert browse.active && !browse.labels.active
+    }
+}

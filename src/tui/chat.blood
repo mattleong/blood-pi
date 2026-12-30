@@ -32,6 +32,7 @@ pub struct Chat {
     priv agent_questions: Vec<QuestionRow> = [],
     priv peers: pi.intercom.Names = pi.intercom.Names.new(),
     priv streaming: Option<u64> = .None,
+    priv last_reply: Option<Span> = .None,
     priv provisional: Map<u64, u64> = Map.new(),
     priv runners: Map<str, str> = Map.new(),
     priv running: Map<str, (u64, u64)> = Map.new(),
@@ -238,9 +239,27 @@ priv fn replay_tool(policy: pi.previews.Policy, args: std.json.Value, result: pi
     chat
 }
 
+/// Pin the completed answer at menu-open time. A new stream or a change
+/// to the transcript cannot replace the text underneath a selection.
+pub fn Chat.reply_for_draft(chat: Chat, editor: Editor) -> Option<str> {
+    let span = chat.last_reply ?? return .None
+    let draft = editor.text.trim_start()
+    if chat.streaming.is_some() || draft.starts_with("!") || draft.starts_with("/") ||
+        span.end > chat.items.len() { return .None }
+    let reply = ""
+    for i in span.start..span.end {
+        let item = chat.items[i]
+        if item.kind != .Assistant { continue }
+        if !reply.is_empty() { reply.push("\n\n") }
+        reply.push(strip_controls(item.body))
+    }
+    if reply.trim().is_empty() { .None } else { .Some(move reply) }
+}
+
 pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
     match message {
         .User { content, .. } => {
+            chat.last_reply = .None
             chat.close_issue("provider", "Previous request left unresolved", false)
             let body = pi.ai.text_content(content)
             let n = content.count { b => b is .Image { .. } }
@@ -263,6 +282,7 @@ pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
                 chat.streaming = .None
                 chat.provisional.clear()
             }
+            let first = chat.items.len()
             for block in a.content {
                 match block {
                     .Text { text, .. } if !text.trim().is_empty() => {
@@ -278,6 +298,8 @@ pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
                     _ => {},
                 }
             }
+            chat.last_reply = if a.stop_reason == .Stop { .Some(Span { start: first, end: chat.items.len() }) }
+                else { .None }
             if a.stop_reason == .Error {
                 if chat.recovery.live { chat.provider_error(a) }
                 else { chat.note(diagnostic(a.error_message), "error") }
@@ -588,6 +610,33 @@ test "incremental assistant content is replaced once at message end" {
     chat.event(.MessageEnd(.Assistant(a)))
     chat.layout(theme, 40)
     assert chat.rows == ["", " Final"]
+}
+
+test "quote last reply captures only committed answer text and rejects executable drafts" {
+    let chat = Chat.new()
+    let editor = Editor.new()
+    let a = pi.ai.Assistant { model: "m", api: "test", provider: "p", timestamp: 1, stop_reason: .Stop,
+        content: [.Thinking { thinking: "private" }, .Text { text: "A\x1b[31m!" }, .Text { text: "B" }] }
+    chat.message(.Assistant(a.clone()))
+    chat.note("unrelated")
+    let pinned = chat.reply_for_draft(editor)
+    assert pinned == .Some("A!\n\nB")
+    for draft in ["  !echo ", "/name "] {
+        editor.reset(draft)
+        assert chat.reply_for_draft(editor).is_none()
+    }
+    editor.reset()
+    chat.preview("live")
+    assert chat.reply_for_draft(editor).is_none()
+    for reason in [pi.ai.Stop.Error, .ToolUse, .Length, .Deferred, .Aborted, .Pending] {
+        a.stop_reason = reason
+        chat.message(.Assistant(a.clone()))
+        assert chat.reply_for_draft(editor).is_none()
+    }
+    a.stop_reason = .Stop
+    chat.message(.Assistant(a.clone()))
+    chat.message(.User { content: [.Text { text: "next" }], timestamp: 2 })
+    assert chat.reply_for_draft(editor).is_none() && pinned == .Some("A!\n\nB")
 }
 
 /// A late subscriber receives a snapshot of an unfinished answer. The next
