@@ -352,13 +352,17 @@ class Interaction(Harness):
             self.assertNotIn(b"Session usage", tty.log[tty.start:])
         self.assertEqual(self.content()[0]["text"], "hello")
 
-    def test_automatic_usage_shares_the_context_hover_without_an_extra_counter(self):
+    def test_auto_usage_shows_desktop_tokens_and_keeps_the_context_hover(self):
         for columns, rows, label in ((38, 24, "ctx "), (104, 28, "Context ")):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
                 tty.send("hello\r")
                 tty.wait_frame("Done ✓")
                 tty.wait_draft("")
-                self.assertNotIn("100 in", tty.painted_rows())
+                self.assertEqual("100 in · 9 out" in tty.painted_rows(), columns == 104)
+                if columns == 104:
+                    tty.send(hover(*label_cell(tty, "100 in", history=True)))
+                    tty.wait_frame("Session usage")
+                    tty.wait("Last turn")
                 tty.send(hover(*label_cell(tty, label, history=True)))
                 tty.wait("Context window")
                 tty.wait("100 in · 9 out")

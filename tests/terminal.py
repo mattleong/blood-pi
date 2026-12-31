@@ -414,6 +414,7 @@ class TerminalTests(Harness):
             tty.resize(112, 36)
             tty.wait(large[0])
             tty.send("\x0f")
+            tty.wait("Esc Esc")
             tty.wait("interrupt")
             tty.wait("/hotkeys")
             tty.wait("browse chat")

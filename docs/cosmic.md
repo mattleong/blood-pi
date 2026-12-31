@@ -125,7 +125,7 @@ Choose **Footer layout** and press Enter. Use `j` and `k` or the arrow keys to p
 
 The primary prompt is `›`. When you enter a subagent conversation, the prompt includes the recipient, for example `Reviewer ›`. The footer follows that agent’s model. The context percentage reflects the latest reported context size. A question mark means no current measurement is available.
 
-With the default **Auto** density, the rounded frame keeps the context percentage visible and groups detailed token counts under it. Hover over the percentage for the session and last turn. Use `/context` for a breakdown. Choose **Comfortable** density to show input and output above the draft when space and subscription limits permit. Hiding the context field also restores the separate counts. Costs, subscription limits and context warnings retain priority.
+With the default **Auto** density, the rounded frame keeps the context percentage visible. At 72 columns or wider, spare space above the draft shows session input and output tokens. The workspace, session name, costs and subscription limits take priority. Hover over the percentage for the session and last turn, or use `/context` for a breakdown. **Comfortable** density also offers token counts on narrow screens when space and subscription limits permit.
 
 Single line leaves out diff counts and subscription windows. In fullscreen, hover over the workspace for Git details or the context percentage for available subscription limits. Narrow windows drop the workspace first to keep the current route visible.
 
