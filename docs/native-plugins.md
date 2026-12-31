@@ -32,7 +32,7 @@ Dispatch follows catalog order, not bit or flag order. A failing hook propagates
 |---|---|
 | Commands | One declaration supplies the menu, completions, RPC discovery and handlers. `view` borrows the display during a turn, `menu` handles interactive commands and `run` is the shared non-modal path. |
 | Settings | Register `preferences` and `edit_preference` together on a command. Settings and the command palette share its stable row keys. The host checks availability again before opening the editor. |
-| Tools | `tools` associates exact names or dynamic matchers with a family, argument preparation, execution and optional renderer. The `tools` hook contributes active declarations. An optional `enabled` predicate can further restrict availability. Neither that predicate nor a renderer grants permission. |
+| Tools | `tools` associates exact names or dynamic matchers with a family, argument preparation, execution and optional renderer. Most plugins add declarations with the `tools` hook. Dynamic catalogs and capability providers can contribute earlier (see [tool selection](#tool-selection)). An optional `enabled` predicate can further restrict availability. Neither that predicate nor a renderer grants permission. |
 | Session | `session_ready` distinguishes fresh sessions, resumes and reloads. `selection_changed` sees the final model and thinking level. `branch_leaving` and `branch_ready` bracket navigation. |
 | Turns | `before_prompt`, `sections` and `turn_inputs` run on real turns, not on passive inspection. `watching` and `notices` participate in the existing session mailbox. |
 | Providers | Hooks can observe provider start, set request options, project a checkpoint, offer compaction, or record the tier of a prepared request. |
@@ -82,6 +82,17 @@ User-facing protocol records keep their Pi field names. For example RPC calls a 
 One publisher serves the current root session. Switching sessions closes the previous control channel, clears its mailbox and gives the replacement a new identity. The publisher retires the old address before it publishes a fresh socket and token. During rapid switches it picks up the latest active session and skips registrations that have already retired. A late request or error from an earlier session cannot reach the replacement mailbox.
 
 On macOS the publisher reads the process start time through `proc_pidinfo` and formats it as the UTC timestamp used by Cosmic. It checks the record size and PID before accepting the timestamp. Linux uses `/proc`. A portable `ps` lookup remains available on macOS if the kernel lookup fails. Only the publisher's own identity is cached. A failed peer lookup alone never causes removal of a live session.
+
+## Tool selection
+
+`src/tools/contributions.blood` assembles a fresh batch on each rebuild. Use the simplest phase that fits:
+
+1. **Sources** (`tool_sources`) append initial declarations and request capabilities. For example, MCP requests `ScriptTools` when automatic script exposure is needed. Requests do not enable plugins. A source can also supply groups of previously discovered names and the action that loaded each group.
+2. **Providers** (`tool_providers`) see the complete list of requests, regardless of catalog order. CodeMode contributes its declaration on request or explicit selection. `Agent.extra_tools()` returns the declarations from these first two phases.
+3. **Registrations** (`tools`) append ordinary plugin tools. With an explicit `--tools` list, initial declarations follow pattern order and registrations follow catalog order. Disabled tool collection skips all three phases.
+4. **Selection and publication** stay with the host. Only a selected discovery action can restore its authorized matches. Exclusions still apply, and discovered names cannot unlock other groups. After `restrict_tools`, the agent replaces its active definitions. A failed selection leaves the previous definitions intact.
+
+A branch loadout change emits `loadout_changed` before collection so sources can restore their own discovery state. A catalog refresh rebuilds without resetting that state. For the system prompt, `tool_guides` records namespaces already described, then `tool_hints` can describe the remainder. Neither grants access.
 
 ## Tool definitions
 

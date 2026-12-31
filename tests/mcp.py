@@ -306,6 +306,20 @@ class McpTests(Harness):
             rpc.call("prompt", message="/mcp wrong")
             self.assertTrue(any("Usage: /mcp," in e.get("message", "") for e in rpc.events))
 
+    def test_script_exposure_requests_a_provider_but_cannot_enable_or_grant_it(self):
+        self.setup_server("codemode")
+        self.tool = None
+        for plugins, flags, expected in [
+            ("mcp,codemode", [], ["codemode"]),
+            ("mcp", [], []),
+            ("codemode", [], []),
+            ("mcp,codemode", ["--exclude-tools", "codemode"], []),
+            ("mcp,codemode", ["--tools", "read"], ["read"]),
+        ]:
+            with self.subTest(plugins=plugins, flags=flags):
+                self.cli("--no-session", "--no-builtin-tools", "--plugins", plugins, *flags, "-p", "hello")
+                self.assertEqual(declarations(self.requests[-1]), expected)
+
     def test_inaccessible_mcp_tools_warn_once_and_respect_opt_out(self):
         self.setup_server("codemode")
         self.tool = None

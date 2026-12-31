@@ -7,7 +7,7 @@ from native import Native
 class Pair(Native):
     def test_contributions_follow_catalog_not_cli_or_bit_order(self):
         for plugins, expected in [
-            ("companion,probe", ["probe_count", "companion_ping"]),
+            ("companion,probe", ["probe_link", "probe_count", "companion_ping"]),
             ("companion", ["companion_ping"]),
             ("probe", ["probe_count"]),
         ]:
@@ -15,6 +15,22 @@ class Pair(Native):
                 event, = self.invoke(expected[-1], {}, "--plugins", plugins, "--no-builtin-tools")
                 self.assertFalse(event["isError"], event)
                 self.assertEqual([t["function"]["name"] for t in self.requests[-1][2]["tools"]], expected)
+
+    def test_requests_are_resolved_before_selection_and_do_not_grant_access(self):
+        for flags, expected in [
+            (("--tools", "companion_ping,read,probe_link,probe_count"),
+             ["read", "probe_link", "probe_count", "companion_ping"]),
+            (("--exclude-tools", "probe_link"), ["read", "bash", "edit", "write", "probe_count", "companion_ping"]),
+            (("--no-tools",), []),
+        ]:
+            with self.subTest(flags=flags):
+                events = self.invoke("probe_link", {}, "--plugins", "probe,companion", *flags)
+                if expected:
+                    event, = events
+                    self.assertEqual(event["isError"], "probe_link" not in expected)
+                else:
+                    self.assertEqual(events, [])  # --no-tools skips execution entirely.
+                self.assertEqual([t["function"]["name"] for t in self.requests[-1][2].get("tools", [])], expected)
 
     def test_reload_reselects_contributors(self):
         self.settings({"bpi": {"plugins": {"probe": True, "companion": True}}})
