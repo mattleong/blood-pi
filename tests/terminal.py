@@ -136,6 +136,17 @@ class Driver:
         self.until(lambda: text in self.painted_rows() and "Esc interrupt" not in self.painted_rows(),
                    f"idle editor containing {text!r}")
 
+    def wait_answers(self, count):
+        """For short transcripts with repeated fixture replies, count settled
+        answers on screen. A delta or a repaint of the previous turn can
+        contain the same words before the current prompt has been handled.
+        """
+        def settled():
+            screen = self.painted_rows()
+            return screen.count("✦\u00a0Done ✓") == count and "Esc interrupt" not in screen
+
+        self.until(settled, f"{count} completed fixture replies")
+
     def painted_rows(self):
         """Latest complete paints on a fixed-size screen, including retained rows."""
         end = self.log.rindex(b"\x1b[?2026l")
@@ -381,7 +392,7 @@ class TerminalTests(Harness):
     def test_transcript_search(self):
         with self.terminal("--no-session") as tty:
             tty.send("before 🍐猫 after\nhere 🍐猫 there\r")
-            tty.wait("Done ✓")
+            tty.wait_answers(1)
             tty.send("draft\x1b[102;6u")
             tty.wait_frame(" Find     Type to search")
             tty.send("🍐猫")
@@ -395,7 +406,7 @@ class TerminalTests(Harness):
             tty.send("\x1b")
             time.sleep(.08)
             tty.send(" retained\r")
-            tty.wait("Done ✓")
+            tty.wait_answers(2)
         self.assertEqual(self.requests[-1][-1]["messages"][-1]["content"][0]["text"], "draft retained")
 
     def test_wordmark_reflows_and_respects_quiet_startup(self):
@@ -452,9 +463,10 @@ class TerminalTests(Harness):
             x, y = label_cell(tty, "v0.0.1", history=True)
             tty.send(f"\x1b[<0;{x};{y}M\x1b[<32;{x+5};{y}M\x1b[<0;{x+5};{y}m")
             tty.wait("\x1b[7m")
-            for prompt in ("first message", "second message", "third message", "fourth message"):
+            prompts = ("first message", "second message", "third message", "fourth message")
+            for turn, prompt in enumerate(prompts, 1):
                 tty.send(prompt + "\r")
-                tty.wait("Done ✓")
+                tty.wait_answers(turn)
             tty.resize(52, 10)
             tty.wait("Done ✓")
             tty.send("\x1b[<64;6;3M")

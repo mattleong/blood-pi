@@ -42,16 +42,16 @@ class Drafts(Harness):
 
     def test_new_after_recalling_two_prompts_has_no_stale_history(self):
         with self.terminal(*self.scope) as tty:
-            for prompt in ("first", "second"):
+            for turn, prompt in enumerate(("first", "second"), 1):
                 tty.send(prompt + "\r")
-                tty.wait("Done ✓")
+                tty.wait_answers(turn)
             tty.send("\x1b[A\x1b[A")
             tty.wait("first")
             self.palette(tty, "new")
             tty.wait_editor()
             tty.send("\x1b[Bnext\r")
             tty.until(lambda: len(self.requests) == 3, "fresh prompt")
-            tty.wait("Done ✓")
+            tty.wait_answers(1)
         self.assertEqual(self.content(), [{"type": "text", "text": "next"}])
 
     def test_branch_rebuild_returns_from_history_to_original_draft(self):

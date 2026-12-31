@@ -5,6 +5,8 @@ priv enum Kind { User, Assistant, Markdown, Thinking, Pending, Success, Error, S
 
 priv struct Bubble {
     priv kind: Kind,
+    priv answer: bool = false,
+    priv continued: bool = false,
     priv failed_test: bool = false,
     priv issue: Option<u64> = .None,
     priv heading: str = "",
@@ -49,6 +51,7 @@ pub struct Chat {
     /// disclosure when resizing, so keep it with the offsets, not the call.
     priv disclosures: Vec<bool> = [],
     priv read_headers: Vec<ReadHeader> = [],
+    priv replies: Vec<ReplyRun> = [],
     priv wraps: Vec<ProseLine> = [],
     priv columns: u64 = 0,
     pub rows: Vec<str> = [],
@@ -90,6 +93,7 @@ pub fn Chat.invalidate(mut chat: Chat, from: u64 = 0) {
     if from == 0 { chat.syntax = .None }
     if from >= chat.offsets.len() { return }
     let start = chat.group_start(from)
+    while start > 0 && start < chat.items.len() && chat.items[start].continued { start -= 1 }
     let first = chat.offsets[start]
     if chat.gallery.positions.find_index({ p => p.y >= first }) is .Some(index) { chat.gallery.positions.truncate(index) }
     while !chat.wraps.is_empty() && chat.wraps[chat.wraps.len() - 1].rows.end > first {
@@ -97,6 +101,9 @@ pub fn Chat.invalidate(mut chat: Chat, from: u64 = 0) {
     }
     while !chat.read_headers.is_empty() && chat.read_headers[chat.read_headers.len() - 1].row >= first {
         let _ = chat.read_headers.pop() ?? break
+    }
+    while !chat.replies.is_empty() && chat.replies[chat.replies.len() - 1].rows.end > first {
+        let _ = chat.replies.pop() ?? break
     }
     chat.rows.truncate(first)
     chat.offsets.truncate(start)
@@ -323,11 +330,16 @@ pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
                 chat.provisional.clear()
             }
             let first = chat.items.len()
+            let answer = a.stop_reason == .Stop && !a.content.any({ block => block is .ToolCall { .. } })
             for block in a.content {
                 match block {
                     .Text { text, .. } if !text.trim().is_empty() => {
-                        chat.items.push(Bubble { kind: .Assistant, body: text.clone() })
-                        chat.reply_boundary(chat.items.len() - 1)
+                        // Keep provider blocks for copy and quoting. Adjacent
+                        // blocks share one marker in the rendered transcript.
+                        let n = chat.items.len()
+                        let continued = n > first && chat.items[n - 1].kind == .Assistant
+                        chat.items.push(Bubble { kind: .Assistant, body: text.clone(), answer, continued })
+                        if !continued { chat.reply_boundary(n) }
                     },
                     .Thinking { thinking, .. } => chat.items.push(Bubble { kind: .Thinking, body: thinking.clone() }),
                     .ToolCall { id, name, arguments, .. } => {
@@ -338,7 +350,7 @@ pub fn Chat.message(mut chat: Chat, message: pi.ai.Message) {
                     _ => {},
                 }
             }
-            chat.last_reply = if a.stop_reason == .Stop { .Some(Span { start: first, end: chat.items.len() }) }
+            chat.last_reply = if answer { .Some(Span { start: first, end: chat.items.len() }) }
                 else { .None }
             if a.stop_reason == .Error {
                 if chat.recovery.live { chat.provider_error(a) }
@@ -499,7 +511,8 @@ priv fn render(item: Bubble, theme: Theme, cells: u64, expanded: bool, gallery: 
             let context: MarkdownContext = if item.kind == .Markdown { .Notice } else if live { .Streaming } else { .Transcript }
             let prose = if item.kind == .User { "userMessageText" } else { "text" }
             let offset = rows.len()
-            rows.append_move(markdown_rows(item.body.trim_end(), theme, cells, format, context, prose, offset, mut wraps))
+            let tone: ReplyTone = if item.kind != .Assistant { .Plain } else if item.answer { .Answer } else { .Progress }
+            rows.append_move(markdown_rows(item.body.trim_end(), theme, cells, format, context, prose, offset, mut wraps, tone))
         },
         _ => {
             let role = match item.kind {
@@ -543,6 +556,8 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
     if chat.needs_layout() { hide_shells(mut chat); chat.revision += 1 }
     let n = chat.inset(columns)
     let gap = std.text.repeat(" ", n)
+    let reply_left = chat.reply_inset(columns)
+    let reply_gap = std.text.repeat(" ", reply_left)
     let room = std.num.max(1, columns - n * 2)
     let empty = std.text.repeat(" ", columns)
     let group_end: u64 = 0
@@ -582,7 +597,8 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
         let images = true
         let margin = n
         let prompt = item.kind == .User && room > 4
-        let available = if prompt { room - 2 } else { room }
+        let reply = item.kind == .Assistant && reply_left > n
+        let available = if prompt || reply { room - 2 } else { room }
         let wraps: Vec<ProseLine> = []
         let output = if item.card is .Some(card) && card.native is .Some(boxed) && chat.policy is .Some(policy) {
             let compact = policy.settings.tool_call_collapsed_style == "compact"
@@ -629,8 +645,24 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
             if prompt { wrap.text = "▎ ${wrap.text}" }
             chat.wraps.push(move wrap)
         }
+        if reply && !output.is_empty() {
+            let first = output.find_index({ line => !line.is_empty() }) ?? output.len()
+            if first < output.len() {
+                let start = chat.rows.len() + first
+                let end = chat.rows.len() + output.len()
+                let count = chat.replies.len()
+                if item.continued && count > 0 && chat.replies[count - 1].rows.end == chat.offsets[i] {
+                    chat.replies[count - 1].rows.end = end
+                    chat.replies[count - 1].rail = item.answer
+                } else {
+                    let rail = item.answer && (end - start >= 5 || end - start >= 3 && item.body.contains("\n"))
+                    chat.replies.push(ReplyRun { rows: .{ start, end }, complete: item.answer, rail })
+                }
+            }
+        }
         for row in move output {
             let text = if prompt { "$gap${theme.paint("accent", "▎")} $row" }
+                else if reply { "$reply_gap$row" }
                 else if margin == 0 { move row } else { "$gap$row" }
             if !bg.is_empty() {
                 let w = width(plain(text))
@@ -655,10 +687,10 @@ test "incremental assistant content is replaced once at message end" {
         usage: pi.ai.Usage {}, assistant_message_event: .TextDelta { content_index: 0, delta: "Stream" },
     })
     chat.layout(theme, 40)
-    assert chat.rows == ["", " Stream"]
+    assert chat.rows == ["", "   Stream"]
     chat.event(.MessageEnd(.Assistant(a)))
     chat.layout(theme, 40)
-    assert chat.rows == ["", " Final"]
+    assert chat.rows == ["", "   Final"]
 }
 
 test "quote last reply preserves Markdown while selected lines use displayed text in one undoable edit" {
@@ -784,7 +816,7 @@ test "prompts, replies and inline accents keep their roles when reflowed" {
     )?)?
     chat.message(.User { content: [.Text { text: "Question **one**\nKey | Value\n--- | ---\nName | Value" }], timestamp: 1 })
     chat.message(.Assistant(pi.ai.Assistant {
-        model: "model", provider: "test", api: "test", timestamp: 2,
+        model: "model", provider: "test", api: "test", timestamp: 2, stop_reason: .Stop,
         content: [.Text { text: "Answer **two** with **`code`** and [docs](https://example.com)" }],
     }))
     for width in [88u64, 38] {

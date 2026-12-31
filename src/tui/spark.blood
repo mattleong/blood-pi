@@ -1,0 +1,138 @@
+namespace pi.tui
+
+/// A half-open run of assistant rows, excluding the gap above the message.
+/// Keep the two cells beside the text empty until the frame is painted.
+/// Search, links and selections then share the exact same coordinates.
+@derive(Copy)
+priv struct ReplyRun {
+    rows: Span,
+    complete: bool,
+    rail: bool,
+}
+
+pub fn Chat.reply_inset(chat: Chat, columns: u64) -> u64 {
+    let left = chat.inset(columns)
+    if columns < 16 { left } else { left + 2 }
+}
+
+priv fn first_reply(chat: Chat, row: u64) -> u64 {
+    std.slice.partition_point(chat.replies.view_of()) { run => run.rows.end <= row }
+}
+
+priv fn reply_row(chat: Chat, row: u64) -> bool {
+    let i = first_reply(chat, row)
+    i < chat.replies.len() && chat.replies[i].rows.start <= row
+}
+
+/// Paint only visible runs, including the middle of an answer when its
+/// opening line has scrolled off screen. Streaming and tool turns use ◇.
+pub fn Chat.paint_replies(chat: Chat, theme: Theme, mut rows: Vec<str>, header: u64, top: u64) {
+    if chat.replies.is_empty() || rows.is_empty() { return }
+    let first = first_reply(chat, top - std.num.min(top, header))
+    let inset = chat.inset(chat.columns)
+    let gap = std.text.repeat(" ", inset)
+    let rail = ""
+    for i in first..chat.replies.len() {
+        let run = chat.replies[i]
+        let start = header + run.rows.start
+        if start >= top + rows.len() { break }
+        let end = if run.rail { header + run.rows.end } else { start + 1 }
+        if end <= top { continue }
+        for y in std.num.max(start, top)..std.num.min(end, top + rows.len()) {
+            let row = y - top
+            if y == start {
+                // A regular space lets terminal renderers center a wide
+                // fallback star across both cells. NBSP reserves the second
+                // cell so the star stays centered over the single-cell rail.
+                let prefix = if run.complete { theme.paint("accent", "✦\u{a0}") } else { theme.paint("muted", "◇ ") }
+                rows[row] = "$gap$prefix${rows[row][inset + 2..]}"
+            } else {
+                if rail.is_empty() { rail = theme.paint("replyRail", "│") }
+                // Adjacent provider blocks can have a blank row between them.
+                rows[row] = if rows[row].is_empty() { "$gap$rail" } else { "$gap$rail${rows[row][inset + 1..]}" }
+            }
+        }
+    }
+}
+
+test "Spark replaces streaming marks, distinguishes tool turns and stays out of copied text" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let chat = Chat.new()
+    let v = Viewport.new()
+    let size = Size { columns: 38, rows: 20 }
+    let a = pi.ai.Assistant { model: "m", api: "test", provider: "p", timestamp: 1,
+        stop_reason: .ToolUse, content: [.Text { text: "Checking." }] }
+    chat.message(.Assistant(a.clone()))
+    chat.preview("Partial")
+    chat.layout(theme, 38)
+    let live = v.render(mut chat, ["Title"], theme, size, "never")
+    assert plain(live[2]) == " ◇ Checking." && plain(live[4]) == " ◇ Partial"
+    a.stop_reason = .Stop
+    a.content = [.Text { text: "All set.\n\n## Tests\n- Passed" }]
+    chat.event(.MessageEnd(.Assistant(a)))
+    chat.layout(theme, 38)
+    let rows = v.render(mut chat, ["Title"], theme, size, "never")
+    assert plain(rows[4]) == " ✦\u{a0}All set." && rows[4].contains(BOLD)
+    assert width(plain(rows[4])) == width(plain(chat.rows[3]))
+    assert plain(rows[5]).trim() == "│" && plain(rows[6]) == " │ Tests"
+    assert rows[6].contains(theme.paint("accent", "Tests"))
+    assert plain(rows[7]) == " │ - Passed"
+    assert chat.reply_for_draft(Editor.new()) == .Some("All set.\n\n## Tests\n- Passed")
+    v.selection.selected = .Some(.{ start: .{ row: 4, column: 0 }, end: .{ row: 7, column: 38 } })
+    assert v.selection(chat) == .Some("All set.\n\nTests\n- Passed")
+    assert !std.text.join(chat.rows, "").contains("✦")
+    v.clear_selection()
+    let tail = v.render(mut chat, [], theme, .{ columns: 38, rows: 3 }, "never")
+    assert plain(tail[0]) == " │ Tests" && plain(tail[1]) == " │ - Passed"
+    chat.invalidate()
+    chat.layout(theme, 104)
+    let wide = v.render(mut chat, [], theme, .{ columns: 104, rows: 20 }, "never")
+    assert plain(wide[3]) == " ✦\u{a0}All set." && chat.replies.len() == 2
+}
+
+test "adjacent provider blocks share one spark and retain their copy boundaries" {
+    let theme = Theme.load("dark", .None, false)?
+    let chat = Chat.new()
+    chat.message(.Assistant(pi.ai.Assistant { model: "m", api: "test", provider: "p", timestamp: 1,
+        stop_reason: .Stop, content: [.Text { text: "First" }, .Text { text: "second" }] }))
+    assert chat.copy_reply("Firstsecond").is_some()
+    assert chat.copy_reply("First\n\nsecond").is_some()
+    for i in 0..2 {
+        chat.invalidate(i)
+        chat.layout(theme, 38)
+        let rows = chat.rows.clone()
+        chat.paint_replies(theme, mut rows, 0, 0)
+        assert plain(rows[1]) == " ✦\u{a0}First" && plain(rows[2]).trim() == "│"
+        assert plain(rows[3]) == " │ second" && chat.replies.len() == 1
+    }
+}
+
+test "Spark fits narrow terminals and never promotes unfinished content" {
+    let theme = Theme.load("dark", .None, false)?
+    for reason in [pi.ai.Stop.Pending, .Length, .Aborted, .Deferred, .ToolUse, .Stop] {
+        let chat = Chat.new()
+        chat.message(.Assistant(pi.ai.Assistant { model: "m", api: "test", provider: "p", timestamp: 1,
+            stop_reason: reason, content: [.Text { text: "Hello" }] }))
+        for columns in [1u64, 8, 15, 16, 38, 104, 16] {
+            chat.layout(theme, columns)
+            let rows = chat.rows.clone()
+            chat.paint_replies(theme, mut rows, 0, 0)
+            for row in rows { assert width(plain(row)) <= columns }
+            let text = plain(std.text.join(rows, "\n"))
+            assert text.contains("✦") == (columns >= 16 && reason == .Stop)
+            assert text.contains("◇") == (columns >= 16 && reason != .Stop)
+            assert !text.contains("│")
+        }
+    }
+}
+
+test "a full width word consumes its separator without changing the logical selection" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let chat = Chat.new()
+    let text = "The client retries twice on server errors."
+    chat.preview(text)
+    chat.layout(theme, 38)
+    assert plain(chat.rows[1]) == "   The client retries twice on server"
+    assert plain(chat.rows[2]) == "   errors."
+    assert chat.wraps.len() == 1 && chat.wraps[0].text == text
+}

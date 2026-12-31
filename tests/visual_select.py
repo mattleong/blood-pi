@@ -34,6 +34,20 @@ class Visual(Harness):
             peer.chunk({"role": "assistant", "content": reply})
         peer.chunk({}, "stop")
 
+    def test_spark_stream_to_answer_and_replay(self):
+        self.pause = True
+        with self.terminal(columns=38, rows=24) as tty:
+            tty.send("prompt\r")
+            tty.wait_frame("◇ Partial")
+            self.release.set()
+            tty.wait_frame("✦\u00a0Partial answer")
+            tty.wait_frame("Quote reply")
+            self.assertNotIn("◇ Partial", tty.painted_rows())
+        with self.terminal("--continue", columns=104, rows=28) as tty:
+            tty.wait_frame("✦\u00a0Partial answer")
+            self.assertNotIn("◇ Partial", tty.painted_rows())
+        self.assertEqual(len(self.requests), 1)
+
     def test_selection_leader_quotes_only_the_parked_selection_at_the_saved_caret(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"leader.selection.quote": "x"}))
         for columns in (38, 104):
@@ -103,7 +117,8 @@ class Visual(Harness):
         self.pause = True
         for columns in (38, 104):
             self.release.clear()
-            self.partial_reply = "x" * (columns - 2)
+            # Fill the line between the two margins and the Spark gutter.
+            self.partial_reply = "x" * (columns - 4)
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=24) as tty:
                 tty.send("prompt\r")
                 tty.wait(self.partial_reply)

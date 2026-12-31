@@ -176,6 +176,8 @@ The model picker uses `model via provider` when it fits, with `provider/model` a
 
 Selecting a core setting focuses its row in Settings. Search for a subagent role, saved set or plugin setting to open its editor directly. Exact command names come first. For example, `context` selects `/context` and `footer context` finds the footer setting. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The palette remembers up to five selections until you quit. Use `/resume` to search saved sessions.
 
+**Spark** marks a finished answer with ✦. A hollow ◇ marks a progress update, a reply still streaming, or an interrupted response. Longer answers have a thin line down the left margin. These marks stay out of search results, copied text and quotes. Terminals narrower than 16 columns use the available space for text.
+
 After a reply finishes in fullscreen, its actions appear in the space below the answer when the composer is empty and nothing else needs attention. The first time there’s room, **Esc Normal** and **Ctrl+R actions** appear above the composer. Both shortcuts are clickable. The reply actions brighten on hover and step aside while a success confirmation is visible. Hover over the answer to reveal them sooner. Typing clears the extra rows without moving the conversation. Hover over the answer to reveal its actions again while drafting.
 
 Tap **Quote reply** to insert its Markdown at the cursor or **Copy** to put it on the clipboard. For part of an answer, tap **Select lines**, tap the line to extend to, then choose **Enter quote** (**↵ quote** on small screens) or **y copy**. If the links are hidden, tap the composer’s `›` to reach these actions in the command palette. Quoting keeps the draft unsent and takes one undo to reverse.
@@ -398,6 +400,7 @@ Save custom JSON files in `themes/` under the agent directory or in `.blood-pi/t
 
 - Set `userMessageText` for prompts, `text` for replies, `mdStrong` for bold phrases and `toolTitle` for tool names.
 - Paths (`toolTarget`) and values such as commands and token counts (`uiValue`) follow `mdCode` unless overridden. Inline code and links keep their own colors inside bold text.
+- The spark and answer headings use `accent`. Use `replyRail` for the vertical line and `activityTarget` for filenames and commands in compact, successful tool summaries. Custom themes default to `dim` and `toolTarget` for these two roles.
 - Set `syntaxMeta` to color shebangs, Python decorators and C preprocessor directives independently of interface descriptions.
 
 For example, save this as `harbor.json`.
