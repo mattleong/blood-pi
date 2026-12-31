@@ -375,18 +375,17 @@ class NormalNavigation(Harness):
                 tty.wait("review.Now")
                 self.assertNotIn(b" Normal   ", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\x1b[27u")
-                tty.wait_frame("Space ▾" if columns == 38 else "Space actions")
-                if columns >= 80:
-                    tty.wait("Enter expand")
-                else:
-                    tty.wait("↵ expand")
+                tty.wait_frame("Enter expand")
+                self.assertNotIn("Space", tty.painted_rows())
+                if columns == 38:
                     tty.wait("i edit ?")
                 self.assertNotIn(b"J/K tools", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
                 tty.send("\r")
                 tty.wait("hidden body 1")
                 if columns == 38:
-                    tty.wait("↵ collapse")
+                    tty.wait("Enter collapse")
                     tty.send("?")
+                    tty.wait("Space actions")
                 tty.wait("Enter collapse")
                 tty.send("i!")
                 tty.wait("review.Now!")

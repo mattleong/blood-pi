@@ -89,29 +89,6 @@ priv fn reader_detail(theme: Theme, path: ReaderPath, cells: u64) -> str {
     "$note${std.text.repeat(" ", gap)}$keys"
 }
 
-/// Keep the highlighted tool's action next to the leader on a phone.
-/// Reserve the longer verb so toggling never moves the menu or exits.
-priv fn compact_tool_keys(theme: Theme, path: ReaderPath, end: u64) -> Option<str> {
-    if path.action != "Normal" || path.shorter.is_empty() ||
-            !(path.extra is "Enter expand" | "Enter collapse") { return .None }
-    let badge = reader_task(theme, path.action)
-    let start = width(plain(badge))
-    if end >= start + width(path.controls) + width("Enter collapse") + 6 { return .None }
-    let leader = "${path.shorter} ▾"
-    let action_width = width("↵ collapse")
-    if start + width(leader) + action_width + 2 > end { leader = path.shorter.clone() }
-    let prefix = start + width(leader)
-    if prefix + action_width + 2 > end { return .None }
-    let label = if path.extra == "Enter expand" { "↵ expand" } else { "↵ collapse" }
-    let gap = std.num.min(3, (end - prefix - width(label)) / 2)
-    let button = if leader == path.shorter { theme.control_key(leader, true) }
-        else { theme.shortcuts(leader, width(leader), true) }
-    let line = "$badge$button${std.text.repeat(" ", gap)}"
-    line.push(theme.shortcuts(label, width(label)))
-    line.push(std.text.repeat(" ", end - prefix - gap - width(label)))
-    .Some(move line)
-}
-
 /// Budget the mode, complete count and real destination before choosing
 /// the action label. Never clip a selection count or a keyboard chord.
 priv fn reader_line(theme: Theme, columns: u64, path: ReaderPath) -> Option<str> {
@@ -122,7 +99,6 @@ priv fn reader_line(theme: Theme, columns: u64, path: ReaderPath) -> Option<str>
         else { "$back$toggle" }
     if width(plain(exits)) >= columns { return .None }
     let end = columns - width(plain(exits)) - 1
-    if compact_tool_keys(theme, path, end) is .Some(line) { return .Some("$line$exits") }
     let note = if path.note.is_empty() { "" } else if path.prompt { "   ${theme.paint("muted", path.note)}" }
         else { "${theme.paint("muted", path.note)} " }
     let context = width(plain(note))
@@ -136,11 +112,8 @@ priv fn reader_line(theme: Theme, columns: u64, path: ReaderPath) -> Option<str>
         else if !primary.contains(" ") { theme.control_key(primary, true) }
         else { "$note${theme.shortcuts(primary, cells, true)}" }
     let remaining = end - stop - context - cells
-    let extra = if path.action == "Normal" && !path.extra.is_empty() && remaining >= width(path.extra) + 6 {
-        "   ${theme.shortcuts(path.extra, width(path.extra))}"
-    } else { "" }
-    let gap = std.text.repeat(" ", remaining - width(plain(extra)))
-    .Some("$badge$task$extra$gap$exits")
+    let gap = std.text.repeat(" ", remaining)
+    .Some("$badge$task$gap$exits")
 }
 
 /// Keep one route to the draft visible. When Escape already goes there,
@@ -294,16 +267,17 @@ priv fn mode_row(theme: Theme, columns: u64, row: ModeRow) -> str {
 priv fn normal_strip(theme: Theme, size: Size, first: str, keys: Bindings, parent: str, more: bool,
                      workspace: bool) -> Vec<str> {
     let cells = size.columns
-    let leader = if workspace { keys.leader_hint("actions") } else { "" }
+    // A focused tool owns the primary action. Keep the leader in help
+    // so both widths can spell out Enter and leave the exit stationary.
+    let leader = if workspace && !first.starts_with("Enter ") { keys.leader_hint("actions") } else { "" }
     let primary = if leader.is_empty() || more { first.clone() } else { leader.clone() }
     if cells >= 37 && width(parent) + 16 < cells && !more {
         // A nested conversation has two destinations. In the main
         // transcript i, Esc and q all return to the same caret.
         let exit = if parent.is_empty() { "i edit" } else { parent.clone() }
-        let extra = if !leader.is_empty() && first.starts_with("Enter ") { first.clone() } else { "" }
         let shorter = if leader.is_empty() { "" } else { keys.leader_hint() }
         return reader_rows(theme, cells, .{ action: "Normal", exit, controls: primary, shorter,
-            extra, one_row: true, edit_in_draft: parent.is_empty() })
+            one_row: true, edit_in_draft: parent.is_empty() })
     }
     let toggle = if more { "? less" } else { "? more" }
     let exit = if more { "Esc close" } else if parent.is_empty() { "i edit" } else { parent.clone() }
@@ -396,7 +370,10 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
     if jump { text.commands.push("s jump to item") }
     if find { text.commands.push("/ find text") }
     if main || surface == .Agent && !chat.rows.is_empty() {
-        let menu = reader_command(keys, "app.palette", "actions", live, errors)
+        // Offer one route to actions. Showing both here would cost
+        // another line of the conversation on a narrow terminal.
+        let leader = if toggle && (main || !parent.is_empty()) { keys.leader_hint("actions") } else { "" }
+        let menu = if leader.is_empty() { reader_command(keys, "app.palette", "actions", live, errors) } else { move leader }
         if !menu.is_empty() { text.commands.push(menu) }
     }
     if main && chat.has_pair() && !reader_reserved(keys, "c", live, errors) { text.commands.push("c compare") }
@@ -751,7 +728,7 @@ test "browsing offers a visible group for Enter without scrolling or changing th
     let heading = chat.tool_row(0) ?? fail pi.problem("missing read heading")
     assert rows[heading] != chat.rows[heading] && plain(rows[heading]) == plain(chat.rows[heading])
     let hints = plain(std.text.join(b.hints(theme, area, chat, Bindings.load()), "\n"))
-    assert hints.contains("Space ▾  ↵ expand") && !hints.contains("J/K tools")
+    assert hints.contains("Enter expand") && !hints.contains("Space") && !hints.contains("J/K tools")
     let off = Bindings.load(std.json.Value.parse(r#"{"app.leader":[]}"#)?)
     assert plain(b.hints(theme, area, chat, off)[0]).contains("Enter expand")
     b = Browse {}
@@ -940,7 +917,10 @@ test "a single focused tool group needs only Enter on a phone" {
     chat.layout(theme, phone.columns)
     let slim = b.hints(theme, phone, chat, keys)
     let text = plain(std.text.join(slim, "\n"))
-    assert slim.len() <= 6 && text.contains("Enter expand")
+    assert slim.len() <= 6 && text.contains("Enter expand") && text.contains("Space actions")
+    let off = Bindings.load(std.json.Value.parse(r#"{"app.leader":[]}"#)?)
+    let fallback = plain(std.text.join(b.hints(theme, phone, chat, off), "\n"))
+    assert fallback.contains("Ctrl+R actions") && !fallback.contains("Space actions")
     assert !text.contains("J/K tools") && !text.contains("Ctrl+O all tools")
     let wide = plain(std.text.join(b.hints(theme, .{ columns: 104, rows: 32 }, chat, keys), "\n"))
     assert wide.contains("J next tool") && wide.contains("Ctrl+O all tools")

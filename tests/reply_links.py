@@ -26,6 +26,7 @@ class ReplyLinks(Harness):
                 tty.send("question\r")
                 tty.wait_frame("Ctrl+W actions")
                 self.assertIn("Quote reply · Copy · Select lines", tty.painted_rows())
+                self.assertNotIn("Insert", tty.painted_rows())
                 self.assertNotIn("Ctrl+R actions", tty.painted_rows())
                 hint = "Esc Normal" if width == 38 else "Ctrl+W actions"
                 tty.send(click(*label_cell(tty, hint, history=True)))
@@ -125,6 +126,32 @@ class ReplyLinks(Harness):
                 tty.until(lambda: len(self.requests) == base + 2, "user submit after undo")
                 self.assertEqual(self.requests[-1][-1]["messages"][-1]["content"][0]["text"], "draft")
                 tty.wait("Two")
+
+    def test_copy_receipt_retires_the_links_and_restores_touch_targets_without_pointer_motion(self):
+        clipboard = visual_select.private_clipboard(self)
+        self.wrapped_reply = "A short reply"
+        for width, reduced in ((38, True), (104, False)):
+            self.settings({"reducedMotion": reduced})
+            with self.subTest(width=width), self.terminal("--no-session", columns=width, rows=24) as tty:
+                base = len(self.requests)
+                tty.send("question\r")
+                tty.wait_frame("Quote reply")
+                quote = label_cell(tty, "Quote reply", history=True)
+                tty.send(click(*label_cell(tty, "Copy ·", history=True)))
+                tty.wait_frame("Copied")
+                self.assertNotIn("Quote reply", tty.painted_rows())
+                self.assertEqual(clipboard.read_text(), self.wrapped_reply)
+                tty.send(click(*quote))
+                tty.until(lambda: "Quote reply" in tty.painted_rows() and "Copied" not in tty.painted_rows(),
+                          "reply actions returned after the receipt", timeout=5)
+                self.assertNotIn("> A short reply", tty.painted_rows())
+                self.assertEqual(quote, label_cell(tty, "Quote reply", history=True))
+                tty.send(click(*quote))
+                tty.wait_frame("> A short reply")
+                self.assertNotIn("Quote reply", tty.painted_rows())
+                tty.send("\x1f")
+                tty.wait_frame("Quote reply")
+                self.assertEqual(len(self.requests), base + 1)
 
     def test_links_yield_to_transcript_content_and_keyboard_quote_is_still_available(self):
         self.wrapped_reply = "\n".join(f"row {n}" for n in range(1, 13))

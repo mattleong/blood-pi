@@ -176,7 +176,7 @@ The model picker uses `model via provider` when it fits, with `provider/model` a
 
 Selecting a core setting focuses its row in Settings. Search for a subagent role, saved set or plugin setting to open its editor directly. Exact command names come first. For example, `context` selects `/context` and `footer context` finds the footer setting. Selecting a prompt or skill inserts its command for editing. Escape returns to your draft. The palette remembers up to five selections until you quit. Use `/resume` to search saved sessions.
 
-After a reply finishes in fullscreen, its actions appear in the space below the answer when the composer is empty and nothing else needs attention. The first time there’s room, **Esc Normal** and **Ctrl+R actions** appear above the composer. Both shortcuts are clickable. Typing clears the extra rows without moving the conversation. Hover over the answer to reveal its actions again while drafting.
+After a reply finishes in fullscreen, its actions appear in the space below the answer when the composer is empty and nothing else needs attention. The first time there’s room, **Esc Normal** and **Ctrl+R actions** appear above the composer. Both shortcuts are clickable. The reply actions brighten on hover and step aside while a success confirmation is visible. Hover over the answer to reveal them sooner. Typing clears the extra rows without moving the conversation. Hover over the answer to reveal its actions again while drafting.
 
 Tap **Quote reply** to insert its Markdown at the cursor or **Copy** to put it on the clipboard. For part of an answer, tap **Select lines**, tap the line to extend to, then choose **Enter quote** (**↵ quote** on small screens) or **y copy**. If the links are hidden, tap the composer’s `›` to reach these actions in the command palette. Quoting keeps the draft unsent and takes one undo to reverse.
 
@@ -204,7 +204,7 @@ Type `/settings` to browse, or include a search such as `/settings max depth`. T
 
 ## Use Vim keys
 
-In fullscreen, **Insert** is the default for composing. Every ordinary letter and space belongs to the draft or active text field. **Esc** from the composer enters **Normal**. Alt+N (`app.navigation`) also works. Press **`i`** to resume typing at the same cursor while reading, selecting lines, choosing a jump label or inspecting a file. Close a search field first. On macOS, Alt is Option.
+In fullscreen, **Insert** is the default for composing. The caret marks the active text field. In a subagent chat, the Insert label helps distinguish the draft from the agent list. Every ordinary letter and space belongs to the draft or active text field. **Esc** from the composer enters **Normal**. Alt+N (`app.navigation`) also works. Press **`i`** to resume typing at the same cursor while reading, selecting lines, choosing a jump label or inspecting a file. Close a search field first. On macOS, Alt is Option.
 
 In the main chat, the rounded composer folds into two lines while you read. The **Draft** line shows a preview and any attachment count. Click it or press `i` to return to the original caret. Your text, attachments and quote formatting stay intact.
 
@@ -265,7 +265,7 @@ From the primary chat, press Ctrl+R and search for `/hotkeys` to look up shortcu
 | `i` or `q` | Return to editing |
 | Esc | Close the guide or return to editing without stopping an active turn |
 
-If just one expandable result is visible when you enter Normal, look for **Enter expand** or **Enter collapse**. On a narrow screen, **Space ▾** opens the action menu and **↵ expand** or **↵ collapse** toggles the tool. Tap either label or use the same keys as on desktop. You can inspect that result without moving the transcript first. Until you choose it, `v` still starts on the reply. With multiple visible results, focus one with `J` or `K`, or open actions with Ctrl+R.
+If just one expandable result is visible when you enter Normal, look for **Enter expand** or **Enter collapse**. Tap the label or press Enter to toggle the tool at either width. Space opens the action menu directly. You can also tap **?** and choose **Space actions**. You can inspect that result without moving the transcript first. Until you choose it, `v` still starts on the reply. With multiple visible results, focus one with `J` or `K`, or open actions with Ctrl+R.
 
 On terminals with pointer reporting, tap **? more**, **? less**, **Esc** or **i edit** in the reader controls. Tap a motion in the guide to move without closing it. For paired keys such as **j/k** or **h/l**, tap the letter for the direction you want. You can also tap the visible controls for selecting, copying, quoting, inspecting a file or expanding a tool. A quote remains in the draft of the current conversation. Opening an external link still takes an explicit keypress.
 

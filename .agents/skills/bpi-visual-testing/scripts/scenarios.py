@@ -715,7 +715,7 @@ def run_scenario(t, h):
     t.send("\x7f")
     t.wait("timeout.!", absent=True)
     t.key("escape")
-    t.snap("tool-focus", "Space" if t.cols < 80 else "Enter expand")
+    t.snap("tool-focus", "Enter expand")
     if t.cols >= 38 and t.rows >= 20:
         t.send(" ")
         t.snap("leader", "Esc close")
