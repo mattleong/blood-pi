@@ -54,7 +54,7 @@ Type `/` to browse commands. Use Tab to complete the selection. Type `@` followe
 | Space in Normal | Open actions for the current view, or type the rest of a shortcut immediately |
 | Ctrl+R | Search chat actions, commands, settings and models |
 | Alt+J | Switch between live agents in fullscreen |
-| Ctrl+O | Expand or collapse tool results. On an empty welcome screen, toggle the shortcut guide independently of tool output |
+| Ctrl+O | Expand or collapse tool results. On the welcome screen, toggle the shortcut guide independently of tool output |
 | Ctrl+T | Toggle thinking block visibility |
 | Shift+Tab | Cycle thinking level |
 | Ctrl+L | Select a model |
@@ -134,7 +134,7 @@ In an agent conversation, Ctrl+R opens actions for that agent’s chat. Tap the 
 
 To inspect one result, choose **Expand 2 reads** or the matching action for the focused tool. With no visible focus, the menu uses the last expandable heading on screen. You can do this while typing in either chat. The action stays attached to that result as new replies arrive. If the group changes, close and reopen the menu to choose again. **Expand all tool details** and Ctrl+O still apply to the whole conversation.
 
-The fullscreen welcome panel clears after the first exchange. While it’s visible, tap **Find actions** for the palette or **Search all shortcuts** for the **Shortcut reference**. Both keep your unsent draft. Tap the **Draft** preview to return to the saved cursor. Ctrl+O shows a short guide sized to the screen. Tap **/hotkeys** there to see every section.
+The fullscreen welcome panel stays visible alongside startup warnings, including disconnected MCP servers. It clears when the conversation begins. While it’s visible, tap **Find actions** for the palette or **Search all shortcuts** for the **Shortcut reference**. Both keep your unsent draft. Tap the **Draft** preview to return to the saved cursor. Ctrl+O shows a short guide sized to the screen. Tap **/hotkeys** there to see every section.
 
 In the main palette, search for `quote lines` and press Enter to select lines. To look up the keys without starting a selection, search for `keys quote` and press Enter. This opens the read-only reference with `quote` already in the search field. You can also type `/hotkeys quote` in the editor or the palette.
 

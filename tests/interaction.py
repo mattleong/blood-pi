@@ -979,6 +979,35 @@ class Interaction(Harness):
                 tty.wait_editor(rows)
         self.assertFalse(self.requests)
 
+    def test_startup_warning_shares_the_welcome_until_the_first_turn(self):
+        server = {"command": str(self.dir / "missing-peer"), "exposure": "direct"}
+        (self.agent / "mcp.json").write_text(json.dumps({"mcpServers": {"offline": server}}))
+        for columns, rows in ((38, 24), (104, 28)):
+            with self.subTest(columns=columns), self.terminal("--no-session", "--approve",
+                    columns=columns, rows=rows, ready="MCP disconnected") as tty:
+                tty.wait_frame("Dismiss")
+                screen = tty.painted_rows()
+                for label in ("█▄▄", "v0.0.1", "/hotkeys", "MCP disconnected", "Reconnect", "Dismiss"):
+                    self.assertIn(label, screen)
+                tty.send(click(*label_cell(tty, "/hotkeys", history=True)))
+                tty.wait_frame("Shortcut reference")
+                tty.send("\x1b[27u")
+                tty.wait_frame("MCP disconnected")
+                tty.send("\x0f")
+                tty.wait_frame("hide this guide")
+                tty.send("\x0f")
+                tty.wait_frame("v0.0.1")
+                tty.send(click(*label_cell(tty, "Dismiss", history=True)))
+                # A narrow terminal ellipsizes the end of the receipt.
+                tty.wait_frame("·  MCP disconnected")
+                self.assertNotIn("Reconnect", tty.painted_rows())
+                self.assertIn("/hotkeys", tty.painted_rows())
+                tty.send("check\r")
+                tty.wait_frame("Done ✓")
+                self.assertNotIn("/hotkeys", tty.painted_rows())
+                self.assertNotIn("█▄▄", tty.painted_rows())
+        self.assertEqual(len(self.requests), 2)
+
     def test_welcome_targets_retire_after_the_first_turn(self):
         with self.terminal("--no-session", columns=38, rows=24) as tty:
             tty.wait_frame("/hotkeys")

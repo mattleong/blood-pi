@@ -426,6 +426,17 @@ class TerminalTests(Harness):
             self.assertNotIn(b"v0.0.1", tty.log)
             self.assertNotIn(b"Ctrl+R actions", CONTROL.sub(b"", tty.log))
 
+    def test_no_model_warning_respects_quiet_startup(self):
+        (self.agent / "models.json").write_text("{}")
+        for quiet in (False, True):
+            self.settings({"quietStartup": quiet})
+            with self.subTest(quiet=quiet), self.terminal("--no-session", model=None) as tty:
+                tty.wait_frame("No models available")
+                screen = tty.painted_rows()
+                self.assertIn("/login", screen)
+                self.assertEqual("/hotkeys" in screen, not quiet)
+                self.assertEqual("█▄▄" in screen, not quiet)
+
     def test_drag_select_and_scrollbar(self):
         from interaction import label_cell
 
@@ -710,10 +721,14 @@ class TerminalTests(Harness):
         opts = ("--no-session",)
         self.settings({"fullscreenExitOutput": "resume-hint"})
         with self.terminal(*opts, model=model, rows=42) as tty:
-            tty.wait(warning)
+            # Clearing the welcome moves the same warning up the screen.
+            # Check each finished frame for visible duplicates.
+            tty.wait_frame(warning)
+            self.assertEqual(tty.painted_rows().count(warning), 1)
+            self.assertIn("/hotkeys", tty.painted_rows())
             tty.send("/name Example\r")
-            tty.wait("Session name: Example")
-        self.assertEqual(CONTROL.sub(b"", tty.log).count(warning.encode()), 1)
+            tty.wait_frame("Session name: Example")
+            self.assertEqual(tty.painted_rows().count(warning), 1)
         self.assertNotIn(token.encode(), tty.log)
         with self.terminal(*opts) as tty:
             pass
