@@ -5,7 +5,7 @@ import unittest
 from cli import Harness
 import terminal
 import previews
-from preview_cosmic_reference import fixture, nested_calls, remote_calls, sample_calls
+from preview_cosmic_reference import background_calls, fixture, nested_calls, remote_calls, sample_calls
 
 
 class Interface(Harness):
@@ -225,6 +225,41 @@ class Interface(Harness):
             tty.wait("End of items")
         self.assertEqual(log.read_bytes(), original)
         self.assertFalse(h.requests)
+
+    def test_command_trail_pairs_only_an_uninterrupted_matching_successful_task(self):
+        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
+        calls = list(background_calls())
+        start = calls[0]
+        waits = [c for c in calls if c[1].get("action") == "wait"]
+        success, failure = waits[:2]
+        snapshot = start[3]["snapshot"]
+        other = (*start[:3], dict(start[3], snapshot=dict(snapshot, id="different")))
+        work = ("codemode", {"code": "update()"}, ["Script completed\nWall time 0.1 seconds\nOutput:\n"],
+                {"calls": [dict(id="a", name="edit", args='{"path":"a.ts"}', status="ok")]})
+        shell = ("bash", {"command": "echo visible"}, "visible")
+        for sequence, folded in [([start, success], True), ([start, work, success], True),
+                                 ([other, work, success], False), ([start, shell, success], False),
+                                 ([start, work, failure], False)]:
+            with self.subTest(sequence=sequence):
+                log = fixture(self, sequence)
+                with self.terminal("--session", log, "--approve", ready="End of items") as tty:
+                    screen = previews.shown(tty)
+                    if folded:
+                        self.assertIn("▸ task Build", screen)
+                        self.assertNotIn("task start", screen)
+                        if work in sequence:
+                            self.assertIn("codemode 1 edit", screen)
+                        tty.send("\x0f")
+                        tty.wait("task start")
+                        tty.wait("task wait")
+                    else:
+                        self.assertIn("task start", screen)
+                        self.assertIn("task wait", screen)
+                        if shell in sequence:
+                            self.assertIn("echo visible", screen)
+                        if failure in sequence:
+                            self.assertIn("Exit 7", screen)
+        self.assertFalse(self.requests)
 
     def test_grouping_can_be_disabled_independently(self):
         self.settings({"theme": "minimal", "groupToolCalls": False})

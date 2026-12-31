@@ -1,0 +1,259 @@
+namespace pi.tui
+
+/// The trail is a projection of a completed call ledger. Live output,
+/// ambiguous records and any issues retain the ordinary call tree.
+priv fn trail_program(e: pi.previews.Entry) -> bool {
+    e.state == .Ok && e.script == .Completed && e.tree.complete() && !e.tree.children.is_empty() &&
+        e.discovery.label.is_empty() && e.shortened.is_none() && e.saved.is_empty() &&
+        !e.tree.children.any({ c => !c.trail })
+}
+
+priv struct Trail {
+    reads: u64 = 0,
+    edits: u64 = 0,
+    writes: u64 = 0,
+    files: Vec<str> = [],
+    known_paths: bool = true,
+    added: u64 = 0,
+    removed: u64 = 0,
+    measured: bool = true,
+}
+
+priv fn Trail.change(mut t: Trail, name: str, path: str, counts: Option<pi.codemode.LineCounts>) {
+    if name == "edit" { t.edits += 1 } else { t.writes += 1 }
+    if path.is_empty() { t.known_paths = false }
+    else if !t.files.contains(path) { t.files.push(path.clone()) }
+    if counts is .Some(delta) {
+        t.added += delta.added
+        t.removed += delta.removed
+    } else { t.measured = false }
+}
+
+priv fn Trail.collect(mut t: Trail, c: pi.previews.Child) {
+    if c.name == "read" { t.reads += 1; return }
+    let path = ""
+    if c.preview is .Some(a) && !(a.partial is "path" | "file_path") {
+        path = pi.wire.text(a.fields, "path", pi.wire.text(a.fields, "file_path"))
+    }
+    t.change(c.name, path, c.changes)
+}
+
+priv fn Trail.operations(t: Trail) -> str {
+    let parts: Vec<str> = []
+    if t.edits > 0 { parts.push(pi.previews.counted(t.edits, "edit")) }
+    if t.writes > 0 { parts.push(pi.previews.counted(t.writes, "write")) }
+    std.text.join(parts, " · ")
+}
+
+priv fn Trail.names(t: Trail, cells: u64) -> str {
+    if !t.known_paths || t.files.is_empty() || t.files.len() > 2 { return "" }
+    let paths = [line(pi.plugins.redact(f)) for f in t.files]
+    let full = std.text.join(paths, ", ")
+    if width(full) <= cells { return full }
+    let names: Vec<str> = []
+    for path in paths {
+        let name = std.path.file_name(path) ?? return ""
+        if name.is_empty() || names.contains(name) { return "" }
+        names.push(name)
+    }
+    let short = std.text.join(names, ", ")
+    if width(short) <= cells { short } else { "" }
+}
+
+priv fn trail_head(open: bool, name: str) -> Rich {
+    let row = Rich {}
+    row.add("${tool_marker(open)} ", "accent")
+    row.add(name, "toolTitle", BOLD)
+    row
+}
+
+priv fn trail_tail(mut row: Rich, cells: u64, text: str, role: str = "muted") {
+    let used = width(row.text) + width(text)
+    if text.is_empty() || used + 2 > cells { return }
+    row.add(std.text.repeat(" ", cells - used))
+    row.add(text, role)
+}
+
+priv fn trail_status(mut row: Rich, cells: u64, time: str) {
+    if !time.is_empty() && width(row.text) + width(time) + 4 <= cells {
+        trail_tail(mut row, cells - width(time) - 1, "✓", "success")
+        row.add(" $time", "muted")
+    } else { trail_tail(mut row, cells, "✓", "success") }
+}
+
+priv fn Trail.delta(t: Trail, mut row: Rich, cells: u64) {
+    if !t.measured || t.edits + t.writes == 0 { return }
+    let plus = "+${t.added}"
+    let minus = " −${t.removed}"
+    let used = width(row.text) + width(plus) + width(minus)
+    if used + 2 > cells { return }
+    row.add(std.text.repeat(" ", cells - used))
+    row.add(plus, "toolDiffAdded")
+    row.add(minus, "toolDiffRemoved")
+}
+
+priv fn Trail.describe(t: Trail, mut row: Rich, cells: u64, direct: bool = false) {
+    let count = t.edits + t.writes
+    if count == 0 { row.add(pi.previews.counted(t.reads, "read"), "muted"); return }
+    let label = t.operations()
+    let room = cells - std.num.min(cells, width(row.text))
+    let reserve = if t.measured { width("+${t.added} −${t.removed}") + 2 } else { 0 }
+    let name_room = room - std.num.min(room, reserve)
+    let names = t.names(name_room)
+    if direct && !names.is_empty() && count == t.files.len() {
+        row.add(names, "activityTarget")
+    } else if direct && t.known_paths {
+        row.add(pi.previews.counted(t.files.len(), "file"), "activityTarget")
+        if count > t.files.len() && width(row.text) + 3 + width(label) <= cells { row.add(" · $label", "muted") }
+    } else {
+        row.add(label, if direct { "muted" } else { "toolTitle" })
+        if !names.is_empty() && t.reads == 0 && width(names) + width(label) + 2 <= name_room { row.add("  $names", "activityTarget") }
+    }
+    if t.reads > 0 {
+        let reads = pi.previews.counted(t.reads, "read")
+        if width(row.text) + 3 + width(reads) <= cells { row.add(" · $reads", "muted") }
+    }
+    t.delta(mut row, cells)
+}
+
+priv fn trail_command(c: pi.previews.Child) -> str {
+    let a = c.preview ?? return ""
+    let command = pi.wire.text(a.fields, "command")
+    if a.partial == "command" { command.push("…") }
+    command
+}
+
+priv fn trail_shell(mut row: Rich, c: pi.previews.Child, cells: u64, timing: bool) {
+    row.add("bash ", "muted")
+    let command = trail_command(c)
+    let room = cells - std.num.min(width(row.text), cells)
+    row.add(clip(command, room), "activityTarget")
+    if timing && c.duration is .Some(ms) && ms >= 1000 { trail_tail(mut row, cells, pi.previews.milliseconds(ms)) }
+}
+
+priv fn command_trail(calls: Vec<pi.previews.Child>, policy: pi.previews.Policy, theme: Theme, cells: u64, time: str) -> Vec<str> {
+    let head = trail_head(false, "codemode")
+    let shells = calls.count { c => c.name == "bash" }
+    let changes = calls.any { c => c.name is "edit" | "write" }
+    // A search plus its reads fits on one line. Never squeeze a mixed
+    // modification or a second command into the same preview.
+    if shells == 0 || shells == 1 && !changes && (calls[0].name == "bash" || calls[calls.len() - 1].name == "bash") {
+        head.add("  ")
+        if calls.len() == 1 && calls[0].name == "read" && calls[0].preview is .Some(a) {
+            head.add("read ", "muted")
+            head.add(pi.wire.text(a.fields, "path", pi.wire.text(a.fields, "file_path")), "activityTarget")
+        } else if shells == 0 {
+            let t = Trail {}
+            for c in calls { t.collect(c) }
+            t.describe(mut head, cells)
+        } else {
+            let last = calls[0].name != "bash"
+            let c = if last { calls[calls.len() - 1] } else { calls[0] }
+            let reads = if calls.len() > 1 { pi.previews.counted(calls.len() - 1, "read") } else { "" }
+            if !reads.is_empty() && width(head.text) + width(reads) + 8 + width(trail_command(c)) > cells {
+                head.add(reads, "muted")
+                trail_status(mut head, cells, time)
+                let row = Rich {}
+                row.add("  └─ ", "dim")
+                trail_shell(mut row, c, cells, false)
+                return [head.clipped(theme, cells), row.clipped(theme, cells)]
+            }
+            if last { head.add("$reads · ", "muted") }
+            trail_shell(mut head, c, cells, false)
+            if !last { trail_tail(mut head, cells, reads) }
+        }
+        trail_status(mut head, cells, time)
+        return [head.clipped(theme, cells)]
+    }
+    head.add(" · ${pi.previews.counted(calls.len(), "call")}", "muted")
+    trail_status(mut head, cells, time)
+    let rows: Vec<str> = [head.clipped(theme, cells)]
+    let i: u64 = 0
+    while i < calls.len() {
+        let row = Rich {}
+        let room = cells - 5
+        if calls[i].name == "bash" {
+            trail_shell(mut row, calls[i], room, policy.settings.tool_call_timing)
+            i += 1
+            let end = i
+            while end < calls.len() && calls[end].name == "read" { end += 1 }
+            if end > i {
+                let reads = pi.previews.counted(end - i, "read")
+                if width(row.text) + width(reads) + 2 <= room {
+                    trail_tail(mut row, room, reads)
+                    i = end
+                }
+            }
+        } else {
+            let t = Trail {}
+            let read = calls[i].name == "read"
+            while i < calls.len() && calls[i].name != "bash" && (calls[i].name == "read") == read {
+                t.collect(calls[i])
+                i += 1
+            }
+            t.describe(mut row, room)
+        }
+        let branch = theme.paint("dim", if i == calls.len() { "  └─ " } else { "  ├─ " })
+        rows.push("$branch${row.clipped(theme, room)}")
+    }
+    rows
+}
+
+pub fn Chat.trail_header(chat: Chat, start: u64, end: u64, open: bool, theme: Theme, cells: u64, p: pi.previews.Policy) -> str {
+    let t = Trail {}
+    let key = chat.items[start].group
+    let task = ""
+    let command = ""
+    let time = ""
+    let direct = ""
+    for i in start..end {
+        let card = chat.items[i].card ?? continue
+        let box = card.native ?? continue
+        let e = box.view()
+        match e.renderer {
+            .Program => { for c in e.tree.children { t.collect(c) } },
+            .Task => {
+                if e.task is .Some(data) && data.view() is .Result(.Wait { wait, .. }) {
+                    let done = wait.snapshot
+                    task = pi.previews.task_name(done.name, done.command)
+                    command = pi.plugins.redact(line(done.command))
+                    if p.settings.tool_call_timing && done.ended_at is .Some(ms) && ms >= done.started_at {
+                        time = pi.previews.milliseconds(ms - done.started_at)
+                    }
+                }
+            },
+            .Write | .Edit => {
+                if direct.is_empty() { direct = e.name.clone() }
+                else if direct != e.name { direct = "changes" }
+                let delta: Option<pi.codemode.LineCounts> = .None
+                if e.diff is .Some(diff) { delta = .Some(pi.codemode.LineCounts.diff(diff)) }
+                else if e.comparison is .New {
+                    delta = .Some(pi.codemode.LineCounts { added: pi.previews.lines_of(pi.wire.text(e.args, "content")), removed: 0 })
+                }
+                t.change(e.name, e.file, delta)
+            },
+            _ => {},
+        }
+    }
+    let title = if key == "task-start" { "task" } else if key == "program-changes" { "codemode + $direct" }
+        else { direct.clone() }
+    let row = trail_head(open, title)
+    row.add(" ")
+    if key == "task-start" {
+        let suffix = if end - start == 3 { " · codemode ${t.operations()}" } else { "" }
+        if end - start == 3 && width(suffix) + 14 > cells {
+            suffix = " · codemode ${pi.previews.counted(t.edits + t.writes, "change")}"
+        }
+        let room = cells - std.num.min(cells, width(row.text) + width(suffix))
+        row.add(clip(task, room), "activityTarget")
+        if !command.is_empty() && task != command && width(task) + width(command) + width(time) + 7 <= room {
+            row.add(" · ", "dim")
+            row.add(command, "activityTarget")
+        }
+        row.add(suffix, "toolTitle")
+        trail_status(mut row, cells, time)
+    } else {
+        t.describe(mut row, cells, true)
+    }
+    row.clipped(theme, cells)
+}

@@ -74,7 +74,22 @@ priv fn batch_finish(mut batch: Batch, mut a: Agent, index: u64, move outcome: t
     if call.name != "read" && a.selected is .Some(i) {
         tools.prepare_tool_images(mut outcome.output.content, a.config.effective.images, a.registry.models[i])
     }
-    if std.mem.take(mut outcome.overwrite) is .Some(diff) { Interaction.overwrite(call.id, move diff) }
+    if std.mem.take(mut outcome.overwrite) is .Some(diff) {
+        if a.tool_parent.is_empty() { Interaction.overwrite(call.id, move diff) }
+        else if !outcome.is_error {
+            // A nested write has no independent transcript card.
+            if diff.evidence is .New {
+                let added = previews.lines_of(wire.text(call.input, "content"))
+                batch.rows[call.row].changes = .Some(codemode.LineCounts { added, removed: 0 })
+            } else if diff.diff is .Some(text) {
+                batch.rows[call.row].changes = .Some(codemode.LineCounts.diff(text))
+            }
+        }
+    }
+    if !a.tool_parent.is_empty() && call.name == "edit" && !outcome.is_error &&
+        outcome.output.details is .Some(details) && details.get_view("diff") is .Some(.Str(text)) && !text.is_empty() {
+        batch.rows[call.row].changes = .Some(codemode.LineCounts.diff(text))
+    }
     a.publish(.ToolExecutionEnd {
         tool_call_id: call.id.clone(), tool_name: call.name.clone(), result: outcome.output.clone(),
         is_error: outcome.is_error, duration_ms, parent_tool_call_id: a.tool_parent.clone(),
@@ -120,8 +135,9 @@ priv fn batch_execute(mut batch: Batch, mut a: Agent) needs { Runtime, Interacti
         if call.outcome.is_some() { continue }
         if tools.Builtin.parse(call.name) is .Some(tool) {
             if tool == .Bash && env.is_none() { env = .Some(shell_environment(a)) }
-            let preview: previews.WritePolicy = if tool == .Write && a.tool_parent.is_empty() && a.config.plugins.supports(.ToolPreviews) {
-                Interaction.preview_writes()
+            let preview: previews.WritePolicy = if tool == .Write && a.config.plugins.supports(.ToolPreviews) {
+                let requested = Interaction.preview_writes()
+                if !a.tool_parent.is_empty() && requested != .Off { .Diff } else { requested }
             } else { .Off }
             let job = Job { index: i, id: call.id.clone(), input: call.input.clone(), tool, preview }
             if tool == .Read && a.selected is .Some(model) {

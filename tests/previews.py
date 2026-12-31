@@ -153,6 +153,42 @@ class Previews(Tree):
         self.assertIn(code, content(self.roots[-1]))
         self.assertNotIn("↳", content(self.roots[-1]))
 
+    def test_command_trail_measures_applied_changes_and_replays_without_disk_access(self):
+        self.config(toolCallTiming=False, toolCallCollapsedStyle="compact")
+        original = self.cwd / "old.txt"
+        original.write_text("private previous value\n")
+        self.scripts = [("codemode", {"code": """
+            await tools.bash({command:"wc -l note.txt"});
+            await tools.read({path:"note.txt"});
+            await tools.edit({path:"note.txt",edits:[{oldText:"a note",newText:"updated"}]});
+            await tools.write({path:"old.txt",content:"new line\\n"});
+            await tools.write({path:"new.txt",content:"a\\nb\\n"});
+            await tools.bash({command:"wc -l new.txt"});
+        """})]
+        with self.terminal("--approve", "--tools", "+codemode", columns=38) as tty:
+            tty.send("start\r")
+            tty.wait("Done ✓")
+            tty.wait("1 edit · 2 writes")
+            tty.wait("+4 −2")
+        session, = (self.agent / "sessions").rglob("*.jsonl")
+        self.assertNotIn("private previous value", session.read_text())
+        for filename in ("note.txt", "new.txt", "old.txt"):
+            (self.cwd / filename).unlink()
+        before = len(self.requests)
+        with self.terminal("--session", session, "--approve", "--tools", "+codemode",
+                           columns=104, rows=55, ready="Done ✓") as tty:
+            tty.wait("wc -l note.txt")
+            tty.wait("1 edit · 2 writes")
+            tty.wait("+4 −2")
+            tty.wait("wc -l new.txt")
+            tty.send("\x0f")
+            tty.wait("write old.txt")
+            tty.wait("write new.txt")
+            tty.send("\x0f")
+            tty.wait("1 edit · 2 writes")
+        self.assertEqual(before, len(self.requests))
+        self.assertFalse(original.exists())
+
     def test_codemode_source_streams_before_execution(self):
         self.config(toolCallCollapsedStyle="compact")
         next_fragment = threading.Event()
@@ -185,12 +221,14 @@ class Previews(Tree):
                 next_fragment.set()
                 tty.wait("return await tools.read")
                 self.assertNotIn("Call details are unavailable", shown(tty))
-                self.assertNotIn("✓ read note.txt", shown(tty))
+                self.assertNotIn("read note.txt", shown(tty))
             finally:
                 next_fragment.set()
                 self.release.set()
-            tty.wait("✓ read note.txt")
-            tty.wait("Done ✓")
+            tty.wait_frame("Done ✓")
+            self.assertRegex(tty.painted_rows(), r"▸ codemode +read note\.txt +✓")
+            tty.send("\x0f")
+            tty.wait("└─ ✓ read note.txt")
             self.assertNotIn("Call details are unavailable", shown(tty))
 
     def test_direct_and_nested_mcp_call_with_progress(self):

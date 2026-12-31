@@ -12,6 +12,7 @@
 
 ### Native features
 
+- With compact tool calls and grouping enabled, Command trail keeps Bash commands visible and folds completed CodeMode file operations, adjacent edits and successful task waits. Expand a trail to inspect the individual calls.
 - Preview Rounded frame (default), Three columns, Side inspector or Single line in `/cosmic-ui settings`. Choose a theme in `/settings`.
 - The first reply text sends a single pulse around the Rounded frame. Copies, model switches and saved settings give brief feedback. Use **Reduce motion** for steady indicators.
 - In Normal mode, `s` labels actions, `v` selects transcript rows for copying or quoting, and `a` shows live agent activity lanes.

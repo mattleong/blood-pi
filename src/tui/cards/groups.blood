@@ -2,19 +2,26 @@ namespace pi.tui
 
 /// Only fold adjacent completed operations with intact evidence. A returned
 /// MCP result is still just a receipt, never proof of a successful mutation.
-priv fn group_key(e: pi.previews.Entry, body: str) -> str {
+priv fn group_key(e: pi.previews.Entry, body: str, compact: bool) -> str {
     if e.state != .Ok || !e.saved.is_empty() || e.shortened.is_some() || e.inline_omission { return "" }
     let key = match e.renderer {
         .Read | .List | .Grep | .Find => "inspection",
         .Edit | .Write if !e.file.is_empty() && e.diff.is_some() => "changes",
+        .Write if compact && !e.file.is_empty() && e.comparison is .New => "changes",
+        .Task if compact => task_group(e),
         .Mcp => { let remote = e.confirmed ?? return ""; "mcp/${remote.server}/${remote.tool}" },
         .Program => {
-            if e.script != .Completed || !e.tree.complete() || e.tree.children.is_empty() ||
-                e.tree.children.any({ child => !child.routine || child.state != .Ok }) { return "" }
-            "program"
+            if compact && trail_program(e) && !e.tree.children.any({ c => c.name == "bash" }) &&
+                e.tree.children.any({ c => c.name is "edit" | "write" }) { "program-changes" }
+            else {
+                if e.script != .Completed || !e.tree.complete() || e.tree.children.is_empty() ||
+                    e.tree.children.any({ child => !child.routine || child.state != .Ok }) { return "" }
+                "program"
+            }
         },
         _ => return "",
     }
+    if key.is_empty() { return "" }
     let summary = e.summary(plain(body))
     if !summary.issues.is_empty() || !(summary.state is .Ok | .Info) { return "" }
     key
@@ -47,6 +54,15 @@ priv fn successful_completion(e: pi.previews.Entry) -> bool {
 pub fn Chat.joins(chat: Chat, i: u64) -> bool {
     let item = chat.items[i]
     let previous = chat.items[i - 1]
+    if previous.group == "task-start" {
+        if item.group == "task-end" { return chat.same_task(i - 1, i) }
+        return item.group == "program-changes" && i + 1 < chat.items.len() &&
+            chat.items[i + 1].group == "task-end" && chat.same_task(i - 1, i + 1)
+    }
+    if item.group == "task-end" {
+        return previous.group == "program-changes" && i >= 2 && chat.items[i - 2].group == "task-start" && chat.same_task(i - 2, i)
+    }
+    if previous.group == "program-changes" { return item.group == "changes" }
     if item.group.is_empty() || item.group != previous.group { return false }
     if item.group != "completed" { return true }
     item.completed_at >= previous.completed_at && item.completed_at - previous.completed_at <= 1000
@@ -66,6 +82,10 @@ pub fn Chat.read_pair(chat: Chat, start: u64, end: u64) -> bool {
 }
 
 pub fn Chat.grouped(chat: Chat, start: u64, end: u64) -> bool {
+    if chat.items[start].group is "changes" | "program-changes" | "task-start" &&
+        chat.policy is .Some(p) && p.settings.tool_call_collapsed_style == "compact" {
+        return end - start >= 2
+    }
     if chat.items[start].group != "completed" { return end - start >= 3 || chat.read_pair(start, end) }
     if end - start >= 2 { return true }
     // The supervisor can already deliver several receipts in one message.
@@ -92,6 +112,13 @@ pub fn Chat.group_end(chat: Chat, index: u64) -> u64 {
 
 pub fn Chat.group_header(mut chat: Chat, start: u64, end: u64, open: bool, theme: Theme, cells: u64) {
     let key = chat.items[start].group
+    if key is "changes" | "program-changes" | "task-start" &&
+        chat.policy is .Some(p) && p.settings.tool_call_collapsed_style == "compact" {
+        let header = chat.trail_header(start, end, open, theme, cells, p)
+        if start == 0 || chat.items[start - 1].card.is_none() { transcript_gap(mut chat.rows) }
+        chat.rows.push(header)
+        return
+    }
     let count = end - start
     let agents: u64 = 0
     let tasks: u64 = 0
