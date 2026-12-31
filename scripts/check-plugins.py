@@ -8,7 +8,36 @@ import subprocess
 import sys
 import tempfile
 
-from compose import PLUGINS, ROOT, compose, load_catalog, read_json
+from compose import PLUGINS, ROOT, Hook, compose, emit_hook, load_catalog, read_json
+
+
+def check_dispatch():
+    for hook, reason in [
+        (Hook('any_true', '() -> str', ''), 'requires bool'),
+        (Hook('first_some', '() -> bool', ''), 'requires Option'),
+        (Hook('single', '() -> bool', ''), 'requires a result and fallback'),
+        (Hook('broadcast', '() -> bool', ''), 'invalid broadcast'),
+        (Hook('collect', '()', ''), 'invalid collect'),
+        (Hook('any_true', '() -> bool', '', 'false'), 'only single'),
+        (Hook('typo', '()', ''), 'unknown dispatch'),
+    ]:
+        try:
+            emit_hook('test', hook, [])
+        except ValueError as error:
+            assert reason in str(error), error
+        else:
+            raise AssertionError(f'Accepted invalid dispatch: {hook}')
+
+    # The fallback must not turn a single bool provider into an any_true query.
+    providers = [{'id': key, 'hooks': {'ready': f'ready_{key}'}} for key in ('A', 'B')]
+    single = Hook('single', '(a: Agent) -> bool', 'a', 'false')
+    assert 'return ready_A(a)' in emit_hook('ready', single, providers[:1])
+    try:
+        emit_hook('ready', single, providers)
+    except ValueError as error:
+        assert 'duplicate provider for hook: ready' in str(error), error
+    else:
+        raise AssertionError('Accepted competing single providers')
 
 
 def check_bad_manifests():
@@ -101,7 +130,7 @@ def exercise_turns(root, case):
     # Reuse the local fake provider; no accounts or external network are needed.
     tests = ROOT / 'tests'
     args = (['-m', 'unittest', 'cli.CliTests.test_turn_with_fragmented_tool_call_and_session_replay']
-            if case == 'core' else [tests / 'fixtures/plugin-probe/turns.py'])
+            if case == 'core' else [tests / 'fixtures' / f'plugin-{case}/turns.py'])
     env = dict(os.environ, PI_TEST_BINARY=str(root / 'bpi'), PYTHONPATH=str(tests))
     subprocess.run([sys.executable, '-B', *args], cwd=tests, check=True, env=env, stdin=subprocess.DEVNULL)
 
@@ -122,14 +151,17 @@ def check(case, catalog, removed):
         shutil.copytree(ROOT / 'src', root / 'src',
                         ignore=lambda path, _: removed if Path(path) == PLUGINS else ())
         plugins = root / 'src/plugins'
-        if case == 'probe':
-            # Start from an empty catalog, so the fixture always owns its bit.
+        if case in ('probe', 'companion'):
+            # Deliberately reverse bit order relative to catalog order.
             assert not remaining
-            fixture = ROOT / 'tests/fixtures/plugin-probe'
-            (plugins / 'probe').mkdir()
-            shutil.copy2(fixture / 'plugin.blood.in', plugins / 'probe/plugin.blood')
-            shutil.copy2(fixture / 'plugin.json', plugins / 'probe/plugin.json')
-            remaining.append({'name': 'probe', 'bit': 31})
+            for name, bit in [('probe', 31), ('companion', 0)]:
+                fixture = ROOT / 'tests/fixtures' / f'plugin-{name}'
+                (plugins / name).mkdir()
+                shutil.copy2(fixture / 'plugin.blood.in', plugins / name / 'plugin.blood')
+                shutil.copy2(fixture / 'plugin.json', plugins / name / 'plugin.json')
+                remaining.append({'name': name, 'bit': bit})
+                if name == case:
+                    break
         (plugins / 'catalog.json').write_text(json.dumps(remaining))
         remaining = load_catalog(plugins)
         (plugins / 'bindings.blood').write_text(compose(remaining))
@@ -143,12 +175,12 @@ def check(case, catalog, removed):
         subprocess.run([blood, 'build', '--dev', '--frozen'], cwd=root, check=True, stdin=subprocess.DEVNULL)
         missing = removed[0] if case.startswith('without-') else 'missing-plugin'
         check_selection(root, remaining, missing)
-        if case in ('core', 'probe'):
+        if case in ('core', 'probe', 'companion'):
             exercise_turns(root, case)
         if case == 'core':
             subprocess.run([blood, 'test', '--frozen'], cwd=root, check=True, stdin=subprocess.DEVNULL)
             exercise_core(root)
-        elif case == 'probe':
+        elif case in ('probe', 'companion'):
             exercise_probe(root)
         else:
             # Verify startup and teardown with the remaining default subscribers.
@@ -158,7 +190,7 @@ def check(case, catalog, removed):
 if __name__ == '__main__':
     catalog = read_json(PLUGINS / 'catalog.json')
     names = [p['name'] for p in catalog]
-    cases = {'core': names, 'probe': names}
+    cases = {'core': names, 'probe': names, 'companion': names}
     cases.update({f'without-{name}': [name] for name in names})
     # A single plugin can exhaust all arms of a generated match, and has no
     # other providers to accidentally satisfy its private dependencies.
@@ -167,5 +199,6 @@ if __name__ == '__main__':
     parser.add_argument('--case', action='append', choices=cases, help='Run only this case (repeatable)')
     args = parser.parse_args()
     check_bad_manifests()
+    check_dispatch()
     for case in args.case or cases:
         check(case, catalog, cases[case])

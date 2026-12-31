@@ -10,7 +10,23 @@ The agent in `src/agent` owns the conversation, tool loop, session transitions a
 
 `make compose` runs `scripts/compose.py` to emit `src/plugins/bindings.blood`. This checked-in file contains the closed IDs, typed dispatch, state slots, service bundles and worker jobs. Blood checks function signatures, ownership, `needs` and `fails`. There is no dynamic lookup of function names, runtime plugin loader or event serialization. `make check` and the standard Make builds reject stale bindings.
 
-`src/plugins/plan.blood` resolves defaults, settings and command-line switches into a session's enabled IDs. Session hooks test the owning bit before entering a subscriber. UI callbacks with no agent borrow an already selected surface. Process shutdown releases resources even after the session has gone away. Broadcast hooks run in catalog order. Boolean queries stop at the first true result; optional results stop at the first handler returning a value. A plugin must decline actions it does not own. Approval, tool admission and journal ordering remain host responsibilities.
+`src/plugins/plan.blood` resolves defaults, settings and command-line switches into a session's enabled IDs. Session hooks test the owning bit before entering a subscriber. UI callbacks with no agent borrow an already selected surface. Process shutdown releases resources even after the session has gone away. Approval, tool admission and journal ordering remain host responsibilities.
+
+## Choosing an extension point
+
+Every new extension point must be an **event**, a **provider** or a **contribution**. Reuse an existing one first. If none fits, reconsider which part of the operation the host should own before adding a hook. Declare the dispatch policy in `HOOKS` in `scripts/compose.py`, not in individual manifests. The policy belongs to the caller's contract, not to the first implementation.
+
+| Kind | Policy | Contract |
+|---|---|---|
+| Event | `broadcast` | Notify all active subscribers, e.g. `session_ready`. No return value. |
+| Contribution | `collect` | All active contributors update a host-owned accumulator, e.g. `tools` or `activity`. No return value or early success. |
+| Provider | `any_true` | Stop at the first `true`, otherwise return `false`, e.g. `busy`. |
+| Provider | `first_some` | Return the first `Some`, otherwise `None`, e.g. `detail`. Decline targets you do not own. |
+| Provider | `single` | At most one compiled provider, e.g. `footer_settings`. Specify the fallback for an absent or inactive provider. |
+
+Dispatch follows catalog order, not bit or flag order. A failing hook propagates the failure immediately. Never rely on a short-circuit query to collect contributions or run cleanup. Test a new shared contract with two subscribers and with each disabled.
+
+## Built-in contributions
 
 | Contribution | How the host uses it |
 |---|---|
@@ -44,10 +60,10 @@ Shared code must not name another plugin's generated ID, worker job or state slo
 - **Optional host interfaces** for operations such as preparing an inherited request or rendering an existing record. A name in `ports` selects the plugin's Blood implementation. With no compiled provider, the composer includes the corresponding `src/plugins/ports/<name>.blood.in` fallback. The fallback must preserve normal host behavior or report that the operation is unavailable. It must not simulate a live service. A compiled provider still has to respect the active session's plan.
 - **Shared records and UI primitives** for stored data. Types under `src/plugins/records/` and display support under `src/tui/` can outlive a live implementation. Rendering old messages cannot create a worker, revive a subscription or grant a tool.
 
-`make check-plugins` uses disposable source trees. It builds and exercises an empty catalog, the probe by itself, and a build with each catalog entry omitted in turn. It also type-checks each built-in alone. These checks include the alternate benchmark and example entry points. To reproduce one case with the Blood toolchain on your path:
+`make check-plugins` uses disposable source trees. It builds and exercises an empty catalog, the probe by itself, a probe and companion together, and a build with each catalog entry omitted in turn. The companion case checks contribution order, independent selection, reload and cleanup. It also type-checks each built-in alone. These checks include the alternate benchmark and example entry points. To reproduce one case with the Blood toolchain on your path:
 
 ```sh
-python3 -B scripts/check-plugins.py --case core
+python3 -B scripts/check-plugins.py --case core --case companion
 python3 -B scripts/check-plugins.py --case without-subagents --case only-subagents
 ```
 

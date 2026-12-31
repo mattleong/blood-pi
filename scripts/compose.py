@@ -16,6 +16,7 @@ CAPABILITIES = ('CustomUI', 'ToolPreviews', 'RemoteTools', 'ScriptTools', 'Route
 
 
 class Hook(NamedTuple):
+    policy: str
     signature: str
     args: str
     fallback: str = ''
@@ -23,101 +24,99 @@ class Hook(NamedTuple):
     public: bool = False
 
 
-# Void hooks broadcast; booleans stop at true, options at the first Some.
-# Other return values require a single provider and an explicit fallback.
 HOOKS = {
-    'session_ready': Hook('(mut a: Agent, origin: SessionOrigin) needs { Runtime }', 'mut a, origin'),
-    'selection_changed': Hook('(mut a: Agent) needs { std.sys.Fs, std.sys.Stdio }', 'mut a'),
-    'activate': Hook('(mut a: Agent) needs { Runtime }', 'mut a'),
-    'tools': Hook('(a: Agent, mut tools: Vec<ai.Tool>)', 'a, mut tools'),
-    'branch_leaving': Hook('(mut a: Agent) needs { Runtime, Interaction } fails { Problem }', 'mut a'),
-    'branch_ready': Hook('(mut a: Agent) needs { Runtime }', 'mut a'),
-    'quiesce': Hook('(mut a: Agent, reloading: bool) needs { Runtime }', 'mut a, reloading'),
-    'sections': Hook('(mut a: Agent, model: ai.Model, mut system: ai.System) needs { Runtime }', 'mut a, model, mut system'),
-    'turn_inputs': Hook('(mut a: Agent, mut prompts: Vec<Prompt>) needs { Runtime }', 'mut a, mut prompts'),
-    'provider_start': Hook('(a: Agent) needs { Interaction }', 'a'),
-    'request_options': Hook('(a: Agent, model: ai.Model, mut transcript: ai.Transcript)', 'a, model, mut transcript'),
-    'route': Hook('(a: Agent, model: ai.Model, mut request: http.Request)', 'a, model, mut request'),
-    'request_prepared': Hook('(mut a: Agent, model: ai.Model, tier: str)', 'mut a, model, tier'),
-    'before_prompt': Hook('(mut a: Agent) needs { Runtime }', 'mut a'),
-    'retire': Hook('(mut a: Agent, next: Option<plugins.Plan>, mut keep: PluginState) needs { Runtime }',
+    'session_ready': Hook('broadcast', '(mut a: Agent, origin: SessionOrigin) needs { Runtime }', 'mut a, origin'),
+    'selection_changed': Hook('broadcast', '(mut a: Agent) needs { std.sys.Fs, std.sys.Stdio }', 'mut a'),
+    'activate': Hook('broadcast', '(mut a: Agent) needs { Runtime }', 'mut a'),
+    'tools': Hook('collect', '(a: Agent, mut tools: Vec<ai.Tool>)', 'a, mut tools'),
+    'branch_leaving': Hook('broadcast', '(mut a: Agent) needs { Runtime, Interaction } fails { Problem }', 'mut a'),
+    'branch_ready': Hook('broadcast', '(mut a: Agent) needs { Runtime }', 'mut a'),
+    'quiesce': Hook('broadcast', '(mut a: Agent, reloading: bool) needs { Runtime }', 'mut a, reloading'),
+    'sections': Hook('collect', '(mut a: Agent, model: ai.Model, mut system: ai.System) needs { Runtime }', 'mut a, model, mut system'),
+    'turn_inputs': Hook('collect', '(mut a: Agent, mut prompts: Vec<Prompt>) needs { Runtime }', 'mut a, mut prompts'),
+    'provider_start': Hook('broadcast', '(a: Agent) needs { Interaction }', 'a'),
+    'request_options': Hook('broadcast', '(a: Agent, model: ai.Model, mut transcript: ai.Transcript)', 'a, model, mut transcript'),
+    'route': Hook('broadcast', '(a: Agent, model: ai.Model, mut request: http.Request)', 'a, model, mut request'),
+    'request_prepared': Hook('broadcast', '(mut a: Agent, model: ai.Model, tier: str)', 'mut a, model, tier'),
+    'before_prompt': Hook('broadcast', '(mut a: Agent) needs { Runtime }', 'mut a'),
+    'retire': Hook('broadcast', '(mut a: Agent, next: Option<plugins.Plan>, mut keep: PluginState) needs { Runtime }',
                    'mut a, next, mut keep'),
-    'watching': Hook('(a: Agent) -> bool', 'a', 'false'),
-    'notices': Hook('(mut a: Agent, mut notices: Vec<Prompt>) needs { Runtime }', 'mut a, mut notices'),
-    'reminder': Hook('(a: Agent) -> Option<Prompt> needs { kernel.Services }', 'a', '.None'),
-    'park': Hook('(mut a: Agent) needs { kernel.Services }', 'mut a'),
-    'activity': Hook('(a: Agent, children: Vec<(str, str)>, mut items: Vec<activity.Item>) needs { Runtime }',
+    'watching': Hook('any_true', '(a: Agent) -> bool', 'a'),
+    'notices': Hook('collect', '(mut a: Agent, mut notices: Vec<Prompt>) needs { Runtime }', 'mut a, mut notices'),
+    'reminder': Hook('first_some', '(a: Agent) -> Option<Prompt> needs { kernel.Services }', 'a'),
+    'park': Hook('broadcast', '(mut a: Agent) needs { kernel.Services }', 'mut a'),
+    'activity': Hook('collect', '(a: Agent, children: Vec<(str, str)>, mut items: Vec<activity.Item>) needs { Runtime }',
                      'a, children, mut items'),
-    'activity_forms': Hook('(a: Agent, mut items: Vec<activity.Item>) needs { Runtime }', 'a, mut items'),
-    'busy': Hook('(a: Agent, include_children: bool) -> bool needs { Runtime }', 'a, include_children', 'false'),
-    'detail': Hook('(a: Agent, item: activity.Item) -> Option<activity.Detail> needs { Runtime }', 'a, item', '.None'),
-    'action': Hook('(mut a: Agent, target: activity.Target) -> Option<str> needs { Runtime } fails { Problem }',
-                   'mut a, target', '.None'),
-    'compaction': Hook('(mut a: Agent, model: ai.Model, context: Context, checkpoint: Option<u64>, '
+    'activity_forms': Hook('collect', '(a: Agent, mut items: Vec<activity.Item>) needs { Runtime }', 'a, mut items'),
+    'busy': Hook('any_true', '(a: Agent, include_children: bool) -> bool needs { Runtime }', 'a, include_children'),
+    'detail': Hook('first_some', '(a: Agent, item: activity.Item) -> Option<activity.Detail> needs { Runtime }', 'a, item'),
+    'action': Hook('first_some', '(mut a: Agent, target: activity.Target) -> Option<str> needs { Runtime } fails { Problem }',
+                   'mut a, target'),
+    'compaction': Hook('first_some', '(mut a: Agent, model: ai.Model, context: Context, checkpoint: Option<u64>, '
                        'instructions: str, tokens: u64) -> Option<CompactionResult> needs { Runtime, Interaction } fails { Problem }',
-                       'mut a, model, context, checkpoint, instructions, tokens', '.None'),
-    'checkpoint': Hook('(a: Agent, model: ai.Model, context: Context, key: Credential, mut transcript: ai.Transcript)',
+                       'mut a, model, context, checkpoint, instructions, tokens'),
+    'checkpoint': Hook('broadcast', '(a: Agent, model: ai.Model, context: Context, key: Credential, mut transcript: ai.Transcript)',
                        'a, model, context, key, mut transcript'),
-    'inherit': Hook('(a: Agent, mut slots: PluginState, speed: openai.Tier)', 'a, mut slots, speed'),
-    'speed_mark': Hook('(a: Agent, model: ai.Model) -> str', 'a, model', '""', public=True),
-    'routes_badge': Hook('(a: Agent) -> str', 'a', '""', public=True),
-    'rename': Hook('(a: Agent, label: str) needs { plugins.Services }', 'a, label'),
-    'saved': Hook('(mut state: NativeState, message: ai.Message) needs { plugins.Services }',
+    'inherit': Hook('broadcast', '(a: Agent, mut slots: PluginState, speed: openai.Tier)', 'a, mut slots, speed'),
+    'speed_mark': Hook('single', '(a: Agent, model: ai.Model) -> str', 'a, model', '""', public=True),
+    'routes_badge': Hook('single', '(a: Agent) -> str', 'a', '""', public=True),
+    'rename': Hook('broadcast', '(a: Agent, label: str) needs { plugins.Services }', 'a, label'),
+    'saved': Hook('broadcast', '(mut state: NativeState, message: ai.Message) needs { plugins.Services }',
                   'mut state, message', plan='state.plan'),
-    'drain': Hook('(mut a: Agent, mut last: Option<ai.Assistant>) needs { Runtime, Interaction } fails { Problem }',
+    'drain': Hook('broadcast', '(mut a: Agent, mut last: Option<ai.Assistant>) needs { Runtime, Interaction } fails { Problem }',
                   'mut a, mut last'),
-    'idle_watching': Hook('(a: Agent) -> bool', 'a', 'false'),
-    'idle_poll': Hook('(mut a: Agent) needs { Runtime, Interaction } fails { Problem }', 'mut a'),
-    'inbox': Hook('(mut a: Agent, mut notices: Vec<Prompt>) needs { Runtime }', 'mut a, mut notices'),
-    'reports': Hook('(mut a: Agent, mut notices: Vec<Prompt>) needs { Runtime } fails { Problem }', 'mut a, mut notices'),
-    'turn_signal': Hook('(state: NativeState, signal: TurnSignal) needs { plugins.Services }',
+    'idle_watching': Hook('any_true', '(a: Agent) -> bool', 'a'),
+    'idle_poll': Hook('broadcast', '(mut a: Agent) needs { Runtime, Interaction } fails { Problem }', 'mut a'),
+    'inbox': Hook('collect', '(mut a: Agent, mut notices: Vec<Prompt>) needs { Runtime }', 'mut a, mut notices'),
+    'reports': Hook('collect', '(mut a: Agent, mut notices: Vec<Prompt>) needs { Runtime } fails { Problem }', 'mut a, mut notices'),
+    'turn_signal': Hook('broadcast', '(state: NativeState, signal: TurnSignal) needs { plugins.Services }',
                         'state, signal', plan='state.plan'),
-    'delivery': Hook('(state: NativeState, remote: bool, change: delivery.Update) needs { plugins.Services }',
+    'delivery': Hook('broadcast', '(state: NativeState, remote: bool, change: delivery.Update) needs { plugins.Services }',
                      'state, remote, change', plan='state.plan'),
-    'observes_reply': Hook('(state: NativeState) -> bool', 'state', 'false', plan='state.plan'),
-    'reply': Hook('(state: NativeState, latest: LatestReply) needs { plugins.Services }',
+    'observes_reply': Hook('any_true', '(state: NativeState) -> bool', 'state', plan='state.plan'),
+    'reply': Hook('broadcast', '(state: NativeState, latest: LatestReply) needs { plugins.Services }',
                   'state, latest', plan='state.plan'),
-    'forms_watching': Hook('(a: Agent) -> bool', 'a', 'false'),
-    'form_visible': Hook('(a: Agent) -> bool', 'a', 'false'),
-    'form_failed': Hook('(a: Agent) -> bool', 'a', 'false'),
-    'form_route': Hook('(mut a: Agent) needs { Runtime }', 'mut a'),
-    'form': Hook('(mut a: Agent, wait: u64, mount: bool) needs { Runtime, Display } fails { Problem }', 'mut a, wait, mount'),
-    'answers': Hook('(mut a: Agent, mut notices: Vec<Prompt>) needs { Runtime }', 'mut a, mut notices'),
-    'connections': Hook('(mut a: Agent, wait: WaitFor, target: str) needs { Runtime, Interaction } fails { Problem }',
+    'forms_watching': Hook('any_true', '(a: Agent) -> bool', 'a'),
+    'form_visible': Hook('any_true', '(a: Agent) -> bool', 'a'),
+    'form_failed': Hook('any_true', '(a: Agent) -> bool', 'a'),
+    'form_route': Hook('broadcast', '(mut a: Agent) needs { Runtime }', 'mut a'),
+    'form': Hook('broadcast', '(mut a: Agent, wait: u64, mount: bool) needs { Runtime, Display } fails { Problem }', 'mut a, wait, mount'),
+    'answers': Hook('collect', '(mut a: Agent, mut notices: Vec<Prompt>) needs { Runtime }', 'mut a, mut notices'),
+    'connections': Hook('broadcast', '(mut a: Agent, wait: WaitFor, target: str) needs { Runtime, Interaction } fails { Problem }',
                         'mut a, wait, target'),
-    'remote_tools': Hook('(a: Agent, mut available: Vec<ai.Tool>) -> bool', 'a, mut available', 'false'),
-    'script_tools': Hook('(a: Agent, automatic: bool, mut available: Vec<ai.Tool>)', 'a, automatic, mut available'),
-    'script_prompt': Hook('(a: Agent, mut system: ai.System, mut listed: Set<str>)', 'a, mut system, mut listed'),
-    'remote_prompt': Hook('(a: Agent, mut system: ai.System, listed: Set<str>)', 'a, mut system, listed'),
-    'radius_server': Hook('(mut a: Agent) needs { App } fails { Problem }', 'mut a'),
-    'model_tools': Hook('(a: Agent, record: bool) -> Option<Vec<ai.Tool>>', 'a, record', '.None'),
-    'script_catalog': Hook('(a: Agent) -> Option<codemode.Catalog>', 'a', '.None'),
-    'manage_remote': Hook('(mut a: Agent, args: str) needs { App } fails { Problem }', 'mut a, args'),
-    'searchable': Hook('(a: Agent, only_deferred: bool, mut list: Vec<mcp.Searchable>)', 'a, only_deferred, mut list'),
-    'script_spaces': Hook('(a: Agent, mut catalog: codemode.Catalog)', 'a, mut catalog'),
-    'indirect': Hook('(a: Agent, name: str) -> bool', 'a, name', 'false'),
-    'script_only': Hook('(a: Agent) -> bool', 'a', 'false'),
-    'restrict_tools': Hook('(a: Agent, mut selected: Vec<ai.Tool>)', 'a, mut selected'),
-    'tool_blocked': Hook('(a: Agent, name: str) -> bool', 'a, name', 'false'),
-    'profiles': Hook('(a: Agent) -> Option<ai.Tool>', 'a', '.None'),
-    'direct_arguments': Hook('(a: Agent, name: str, args: std.json.Value) -> bool', 'a, name, args', 'false'),
+    'remote_tools': Hook('single', '(a: Agent, mut available: Vec<ai.Tool>) -> bool', 'a, mut available', 'false'),
+    'script_tools': Hook('collect', '(a: Agent, automatic: bool, mut available: Vec<ai.Tool>)', 'a, automatic, mut available'),
+    'script_prompt': Hook('collect', '(a: Agent, mut system: ai.System, mut listed: Set<str>)', 'a, mut system, mut listed'),
+    'remote_prompt': Hook('collect', '(a: Agent, mut system: ai.System, listed: Set<str>)', 'a, mut system, listed'),
+    'radius_server': Hook('broadcast', '(mut a: Agent) needs { App } fails { Problem }', 'mut a'),
+    'model_tools': Hook('first_some', '(a: Agent, record: bool) -> Option<Vec<ai.Tool>>', 'a, record'),
+    'script_catalog': Hook('first_some', '(a: Agent) -> Option<codemode.Catalog>', 'a'),
+    'manage_remote': Hook('broadcast', '(mut a: Agent, args: str) needs { App } fails { Problem }', 'mut a, args'),
+    'searchable': Hook('collect', '(a: Agent, only_deferred: bool, mut list: Vec<mcp.Searchable>)', 'a, only_deferred, mut list'),
+    'script_spaces': Hook('collect', '(a: Agent, mut catalog: codemode.Catalog)', 'a, mut catalog'),
+    'indirect': Hook('any_true', '(a: Agent, name: str) -> bool', 'a, name'),
+    'script_only': Hook('any_true', '(a: Agent) -> bool', 'a'),
+    'restrict_tools': Hook('broadcast', '(a: Agent, mut selected: Vec<ai.Tool>)', 'a, mut selected'),
+    'tool_blocked': Hook('any_true', '(a: Agent, name: str) -> bool', 'a, name'),
+    'profiles': Hook('first_some', '(a: Agent) -> Option<ai.Tool>', 'a'),
+    'direct_arguments': Hook('any_true', '(a: Agent, name: str, args: std.json.Value) -> bool', 'a, name, args'),
 
     # These calls have no Agent. Visibility is resolved by the caller or UI settings;
     # shutdown must reach subscribers even after the active plan changes.
-    'pending': Hook('(ticket: u64) -> bool needs { kernel.Services }', 'ticket', 'false', plan=''),
-    'style': Hook('(mut p: Panel, cfg: Config, picker: bool, field: str) needs { Interactive } fails { Problem }',
+    'pending': Hook('any_true', '(ticket: u64) -> bool needs { kernel.Services }', 'ticket', plan=''),
+    'style': Hook('broadcast', '(mut p: Panel, cfg: Config, picker: bool, field: str) needs { Interactive } fails { Problem }',
                   'mut p, cfg, picker, field', plan=''),
-    'reset_style': Hook('(mut p: Panel, cfg: Config) needs { Runtime }', 'mut p, cfg', plan=''),
-    'probe_update': Hook('(mut p: Panel, now: u64) needs { kernel.Services }', 'mut p, now', plan=''),
-    'footer_settings': Hook('(cfg: Config) -> chrome.Settings needs { std.sys.Fs, std.sys.Stdio }', 'cfg',
+    'reset_style': Hook('broadcast', '(mut p: Panel, cfg: Config) needs { Runtime }', 'mut p, cfg', plan=''),
+    'probe_update': Hook('broadcast', '(mut p: Panel, now: u64) needs { kernel.Services }', 'mut p, now', plan=''),
+    'footer_settings': Hook('single', '(cfg: Config) -> chrome.Settings needs { std.sys.Fs, std.sys.Stdio }', 'cfg',
                             'chrome.Settings { enabled: false }', plan='', public=True),
-    'composer': Hook('(data: chrome.Footer, s: chrome.Settings, repo: chrome.Repository, theme: tui.Theme, '
+    'composer': Hook('single', '(data: chrome.Footer, s: chrome.Settings, repo: chrome.Repository, theme: tui.Theme, '
                      'size: tui.Size, links: bool, focus: tui.EditorFocus) -> chrome.Composer',
                      'data, s, repo, theme, size, links, focus',
                      'chrome.Composer { width: size.columns }', plan='', public=True),
-    'mcp_command': Hook('(paths: Paths, args: Vec<str>) -> u8 needs { Interactive } fails { Problem }', 'paths, args',
+    'mcp_command': Hook('single', '(paths: Paths, args: Vec<str>) -> u8 needs { Interactive } fails { Problem }', 'paths, args',
                         'fail problem("MCP support is not installed.")', plan=''),
-    'shutdown_connections': Hook('() needs { Runtime }', '', plan=''),
+    'shutdown_connections': Hook('broadcast', '() needs { Runtime }', '', plan=''),
 }
 
 
@@ -230,30 +229,56 @@ def load_catalog(root=PLUGINS):
     return catalog
 
 
+def validate_policy(name, hook):
+    policy = hook.policy
+    # Validate the declared policy even in builds without any subscribers.
+    result = hook.signature.partition(' -> ')[2].split(' needs ')[0].split(' fails ')[0]
+    if policy == 'single':
+        if not result or not hook.fallback:
+            raise ValueError(f'{name}: single requires a result and fallback')
+    elif hook.fallback:
+        raise ValueError(f'{name}: only single accepts a fallback')
+    elif policy in ('broadcast', 'collect'):
+        if result or (policy == 'collect' and 'mut ' not in hook.args):
+            raise ValueError(f'{name}: invalid {policy} signature')
+    elif policy == 'any_true':
+        if result != 'bool':
+            raise ValueError(f'{name}: any_true requires bool')
+    elif policy == 'first_some':
+        if not result.startswith('Option<'):
+            raise ValueError(f'{name}: first_some requires Option')
+    else:
+        raise ValueError(f'{name}: unknown dispatch policy {policy}')
+
+
 def emit_hook(name, hook, catalog):
+    validate_policy(name, hook)
+    policy = hook.policy
+    subscribers = [(p['id'], p['hooks'][name]) for p in catalog if name in p.get('hooks', {})]
+    if policy == 'single' and len(subscribers) > 1:
+        raise ValueError(f'duplicate provider for hook: {name}')
     visibility = 'pub' if hook.public else 'priv'
     lines = [f'{visibility} fn plugin_{name}{hook.signature} {{']
-    subscribers = [(p['id'], p['hooks'][name]) for p in catalog if name in p.get('hooks', {})]
-    fallback = hook.fallback
-    if fallback not in ('', 'false', '.None') and len(subscribers) > 1:
-        raise ValueError(f'duplicate provider for hook: {name}')
     for owner, fn in subscribers:
         guard = f'{hook.plan}.has(.{owner})' if hook.plan else ''
         call = f'{fn}({hook.args})' + ('?' if ' fails ' in hook.signature else '')
-        if fallback in ('false', '.None'):
+        if policy in ('any_true', 'first_some'):
             condition = f'{guard} && {call}' if guard else call
-            if fallback == 'false':
+            if policy == 'any_true':
                 lines.append(f'    if {condition} {{ return true }}')
             else:
                 lines.append(f'    if {condition} is .Some(value) {{ return .Some(move value) }}')
         elif guard:
-            body = 'return ' + call if fallback else call
+            body = 'return ' + call if policy == 'single' else call
             lines.append(f'    if {guard} {{ {body} }}')
         else:
             lines.append('    ' + call)
-    # An unconditional single provider already supplied the tail expression.
-    if fallback and (hook.plan or not subscribers or fallback in ('false', '.None')):
-        lines.append('    ' + fallback)
+    if policy == 'any_true':
+        lines.append('    false')
+    elif policy == 'first_some':
+        lines.append('    .None')
+    elif policy == 'single' and (hook.plan or not subscribers):
+        lines.append('    ' + hook.fallback)
     return '\n'.join(lines + ['}'])
 
 
