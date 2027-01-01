@@ -136,7 +136,7 @@ class Observations(Tree):
 
 class WorkerLimit(Tree):
     def test_parent_wait_uses_child_deadline(self):
-        self.env["PI_CODEMODE_MAX_WORKERS"] = "1"
+        self.env["VAMPYRE_CODEMODE_MAX_WORKERS"] = "1"
         self.child_steps = [("codemode", {"code": '// @options: {"timeout_ms":100}\nreturn "unreachable"'})]
         _, result = self.code(batch([launch()]))
         self.assertEqual(result["outcome"], "finished")
@@ -147,7 +147,7 @@ class WorkerLimit(Tree):
     def test_waiting_children_share_slot_without_starvation(self):
         # The parent holds one worker. Its children must run their guest
         # scripts one at a time. A directory is an atomic overlap detector.
-        self.env["PI_CODEMODE_MAX_WORKERS"] = "1.5"  # invalid, fall back to 2
+        self.env["VAMPYRE_CODEMODE_MAX_WORKERS"] = "1.5"  # invalid, fall back to 2
         action = "if mkdir owner; then sleep .1; rmdir owner; echo ok; else echo overlap; fi"
         code = "return await tools.bash({command:" + json.dumps(action) + "})"
         self.child_steps = [("codemode", {"code": code})] * 4

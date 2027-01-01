@@ -8,7 +8,7 @@ from cli import BIN, Harness
 from export import payload
 
 
-@unittest.skipUnless(os.getenv("PI_REFERENCE_BINARY"), "set PI_REFERENCE_BINARY for cross-client session tests")
+@unittest.skipUnless(os.getenv("VAMPYRE_REFERENCE_BINARY"), "set VAMPYRE_REFERENCE_BINARY for cross-client session tests")
 class SessionInterop(Harness):
     def turn(self, rpc, prompt):
         rpc.call("prompt", message=prompt)
@@ -56,8 +56,8 @@ class SessionInterop(Harness):
             self.assertEqual(last.call("get_entries")["entries"][:len(updated)], updated)
             self.assertEqual(last.call("get_state")["sessionId"], state["sessionId"])
 
-    def test_pi_session_continued_in_bpi(self):
-        self.round_trip(os.environ["PI_REFERENCE_BINARY"], BIN)
+    def test_pi_session_continued_in_vamp(self):
+        self.round_trip(os.environ["VAMPYRE_REFERENCE_BINARY"], BIN)
 
-    def test_bpi_session_continued_in_pi(self):
-        self.round_trip(BIN, os.environ["PI_REFERENCE_BINARY"])
+    def test_vamp_session_continued_in_pi(self):
+        self.round_trip(BIN, os.environ["VAMPYRE_REFERENCE_BINARY"])

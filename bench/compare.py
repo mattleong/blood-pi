@@ -19,17 +19,17 @@ def verify_build(report, manifest):
     source = manifest.get("inputs", {}).get("source_sha256")
     if not source or report.get("machine", {}).get("source_sha256") != source:
         raise ValueError("checkout digest differs from the training manifest")
-    target = report["cases"].get("bpi", {})
+    target = report["cases"].get("vamp", {})
     outputs = manifest.get("outputs", {})
     # A fresh executable has a different digest on every launch. Its profile
     # and checkout identify the trained release used to produce it.
     if "relink" in report.get("settings", {}).get("suite", []):
-        required = {"profile_sha256": "bpi.profdata"}
+        required = {"profile_sha256": "vamp.profdata"}
     else:
-        artifacts = {"binary_sha256": "bpi", "driver_sha256": "bench-native"}
+        artifacts = {"binary_sha256": "vamp", "driver_sha256": "bench-native"}
         required = {key: name for key, name in artifacts.items() if key in target}
         if not required:
-            raise ValueError("no measured bpi executable or driver digest")
+            raise ValueError("no measured vamp executable or driver digest")
     for key, name in required.items():
         if not outputs.get(name) or target.get(key) != outputs[name]:
             raise ValueError(f"{name} digest differs from the training manifest")
@@ -85,7 +85,7 @@ def datasets(paths, previous):
 
 
 def missing_goals(records):
-    covered = {r["metric"] for r in records if r["case"] == "bpi"}
+    covered = {r["metric"] for r in records if r["case"] == "vamp"}
     return sorted((set(GOALS) | set(V2)) - covered)
 
 
@@ -129,7 +129,7 @@ def main():
     parser.add_argument("--include", nargs="+", type=Path, default=[],
                         help="supplement missing measurements with more files, first value wins")
     parser.add_argument("--require-complete", action="store_true",
-                        help="also fail for unmeasured bpi goals across both target sets")
+                        help="also fail for unmeasured vamp goals across both target sets")
     parser.add_argument("--baseline", nargs="+", type=Path, default=[],
                         help="one or more older runs. Last file wins per case and metric")
     parser.add_argument("--all", action="store_true", help="include metrics without a target")
@@ -138,11 +138,11 @@ def main():
     formatting.add_argument("--json", action="store_true")
     formatting.add_argument("--markdown", action="store_true")
     parser.add_argument("--build", type=Path,
-                        help="verify all current bpi results against an optimized build.json manifest")
+                        help="verify all current vamp results against an optimized build.json manifest")
     parser.add_argument("--require-quiet", action="store_true",
                         help="require passing CPU windows in every input, including the baseline")
     parser.add_argument("--check", action="store_true",
-                        help="exit 1 for any measured bpi regression budget missed")
+                        help="exit 1 for any measured vamp regression budget missed")
     parser.add_argument("--check-v2", action="store_true", help="also enforce measured aspirational v2 goals")
     opt = parser.parse_args()
     if opt.build:
@@ -176,14 +176,14 @@ def main():
     if opt.require_complete:
         missing = missing_goals(entries)
         if missing:
-            print("Unmeasured bpi goals: " + ", ".join(missing), file=sys.stderr)
+            print("Unmeasured vamp goals: " + ", ".join(missing), file=sys.stderr)
             sys.exit(1)
     for enabled, prefix, label in [(opt.check, "", "budget"), (opt.check_v2, "v2_", "v2")]:
         if not enabled:
             continue
-        native = [r for r in entries if r["case"] == "bpi" and prefix + "goal" in r]
+        native = [r for r in entries if r["case"] == "vamp" and prefix + "goal" in r]
         if not native:
-            parser.error(f"No bpi {label} targets to check")
+            parser.error(f"No vamp {label} targets to check")
         if any(not row[prefix + "met"] for row in native):
             sys.exit(1)
 

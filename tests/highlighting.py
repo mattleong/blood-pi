@@ -12,7 +12,7 @@ import terminal
 
 
 def reference():
-    binary = Path(os.environ.get("PI_REFERENCE_BINARY", "")).resolve()
+    binary = Path(os.environ.get("VAMPYRE_REFERENCE_BINARY", "")).resolve()
     for parent in binary.parents:
         root = parent / "@earendil-works"
         if parent.name == "node_modules" and (root / "pi-coding-agent/dist/modes/interactive/theme/theme.js").is_file():
@@ -53,7 +53,7 @@ EXAMPLES = [
 ]
 
 
-@unittest.skipUnless(reference() and os.getenv("BPI_CONTRACT_CHECK"), "requires Pi and rendering contract checker")
+@unittest.skipUnless(reference() and os.getenv("VAMPYRE_CONTRACT_CHECK"), "requires Pi and rendering contract checker")
 class Reference(unittest.TestCase):
     def test_dark_and_light_token_colors(self):
         cases = [dict(language=lang, source=text, theme=theme) for lang, text in EXAMPLES for theme in ("dark", "light")]
@@ -76,7 +76,7 @@ for (const item of JSON.parse(readFileSync(0, 'utf8'))) {
             self.assertEqual(len(rows), len(cases))
             return rows
         wanted = read(["node", "--input-type=module", "-e", script, reference()])
-        actual = read([os.environ["BPI_CONTRACT_CHECK"], "--highlight"])
+        actual = read([os.environ["VAMPYRE_CONTRACT_CHECK"], "--highlight"])
         for case, left, right in zip(cases, wanted, actual):
             with self.subTest(**case):
                 self.assertEqual(list(map(colors, left)), list(map(colors, right)))

@@ -22,8 +22,8 @@ from mock import provider, verify_starts
 from pty_session import environment
 
 ROOT = e2e.ROOT
-BINARY = Path(os.environ.get("PI_TEST_BINARY", ROOT / "bpi")).resolve()
-DRIVER = Path(os.environ.get("BPI_BENCH_DRIVER", ROOT / "build/bench-native")).resolve()
+BINARY = Path(os.environ.get("VAMPYRE_TEST_BINARY", ROOT / "vamp")).resolve()
+DRIVER = Path(os.environ.get("VAMPYRE_BENCH_DRIVER", ROOT / "build/bench-native")).resolve()
 
 
 class Metrics(unittest.TestCase):
@@ -32,8 +32,8 @@ class Metrics(unittest.TestCase):
         old = {"samples": samples}
         new = {"samples": samples, "tui_observer": "dedicated"}
         for before, after in ((old, new), (new, old), (new, new)):
-            prior = {"bpi": run.recompute(before)}
-            rows = list(compare.rows({"cases": {"bpi": after}}, prior))
+            prior = {"vamp": run.recompute(before)}
+            rows = list(compare.rows({"cases": {"vamp": after}}, prior))
             for item in rows:
                 if before == after or item["metric"] == "cancel.ms":
                     self.assertEqual(item["change_pct"], 0)
@@ -87,19 +87,19 @@ with subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdin=subprocess.PIPE
 
     def test_optimized_scorecard_matches_all_measured_programs_and_relinked_profile(self):
         manifest = {"inputs": {"source_sha256": "source"},
-                    "outputs": {"bpi": "app", "bench-native": "driver", "bpi.profdata": "profile"}}
+                    "outputs": {"vamp": "app", "bench-native": "driver", "vamp.profdata": "profile"}}
         for suite, keys in [("startup", {"binary_sha256": "app"}),
                             ("admission", {"driver_sha256": "driver", "binary_sha256": "app"}),
                             ("pressure", {"driver_sha256": "driver"}),
                             ("relink", {"profile_sha256": "profile"})]:
             with self.subTest(suite=suite):
                 report = {"machine": {"source_sha256": "source"}, "settings": {"suite": [suite]},
-                          "cases": {"bpi": keys.copy()}}
+                          "cases": {"vamp": keys.copy()}}
                 compare.verify_build(report, manifest)
                 for key in keys:
-                    with patch.dict(report["cases"]["bpi"], {key: "old"}), self.assertRaises(ValueError):
+                    with patch.dict(report["cases"]["vamp"], {key: "old"}), self.assertRaises(ValueError):
                         compare.verify_build(report, manifest)
-                with patch.dict(report["cases"]["bpi"], {}, clear=True), self.assertRaises(ValueError):
+                with patch.dict(report["cases"]["vamp"], {}, clear=True), self.assertRaises(ValueError):
                     compare.verify_build(report, manifest)
                 report["machine"]["source_sha256"] = "changed"
                 with self.assertRaisesRegex(ValueError, "checkout"):
@@ -110,7 +110,7 @@ with subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdin=subprocess.PIPE
         with tempfile.TemporaryDirectory() as tmp:
             for i, sample in enumerate([{"input.p95.ms": 7}, {"input.p95.ms": .5, "cancel.ms": 1}]):
                 path = Path(tmp) / f"part{i}.json"
-                path.write_text(json.dumps({"schema": 1, "cases": {"bpi": {"samples": [sample]}}}))
+                path.write_text(json.dumps({"schema": 1, "cases": {"vamp": {"samples": [sample]}}}))
                 files.append(path)
             result = list(compare.datasets(files, {}))
         self.assertEqual([(r["median"], r["source"]) for r in result], [(7, "part0.json"), (1, "part1.json")])
@@ -123,7 +123,7 @@ with subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdin=subprocess.PIPE
         sample = {"input.p95.ms": .73}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "baseline.json"
-            path.write_text(json.dumps({"schema": 1, "machine": {}, "cases": {"bpi": {"samples": [sample]}}}))
+            path.write_text(json.dumps({"schema": 1, "machine": {}, "cases": {"vamp": {"samples": [sample]}}}))
             conditions.mark(path, "gaming")
             result, = compare.datasets([path], {})
             self.assertTrue(result["provisional"])
@@ -131,7 +131,7 @@ with subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdin=subprocess.PIPE
             self.assertEqual(result["median"], .73)
             quiet = Path(tmp) / "new.json"
             quiet.write_text(json.dumps({"schema": 1, "machine": conditions.label("quiet"),
-                                         "cases": {"bpi": {"samples": [sample]}}}))
+                                         "cases": {"vamp": {"samples": [sample]}}}))
             row, = compare.datasets([quiet], compare.merge([path]))
             self.assertFalse(row["provisional"])
             self.assertFalse(compare.measured_quiet(quiet))
@@ -158,13 +158,13 @@ with subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdin=subprocess.PIPE
 
     @patch("conditions.sys.stderr")
     def test_quiet_check_requires_both_windows_and_keeps_measured_values(self, stderr):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"BPI_BENCH_LOAD": "unrecorded"}):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"VAMPYRE_BENCH_LOAD": "unrecorded"}):
             for final, label in (([97] * 6, "quiet"), ([97] * 5 + [89], "mixed")):
                 output = Path(tmp) / f"{label}.json"
                 with patch.object(conditions, "idle_samples", side_effect=[[90] * 6, final]):
                     machine = conditions.capture(require_quiet=True)
                     self.assertTrue(machine["provisional"])
-                    result = {"schema": 1, "machine": machine, "cases": {"bpi": [42]}}
+                    result = {"schema": 1, "machine": machine, "cases": {"vamp": [42]}}
                     if label == "quiet":
                         conditions.complete(result, output)
                     else:
@@ -183,13 +183,13 @@ with subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdin=subprocess.PIPE
     @patch("conditions.sys.stderr")
     def test_quiet_check_skips_busy_hosts_and_respects_declared_load(self, stderr):
         with patch.object(conditions, "idle_samples", return_value=[98, 89]) as sample:
-            with patch.dict(os.environ, {"BPI_BENCH_LOAD": "gaming"}):
+            with patch.dict(os.environ, {"VAMPYRE_BENCH_LOAD": "gaming"}):
                 with self.assertRaisesRegex(SystemExit, "competing load"):
                     conditions.capture(require_quiet=True)
                 self.assertTrue(conditions.capture()["provisional"])
                 self.assertIn("gaming", str(stderr.write.call_args_list))
                 sample.assert_not_called()
-            with patch.dict(os.environ, {"BPI_BENCH_LOAD": "quiet"}):
+            with patch.dict(os.environ, {"VAMPYRE_BENCH_LOAD": "quiet"}):
                 with self.assertRaisesRegex(SystemExit, "Skipped"):
                     conditions.capture(require_quiet=True)
             sample.assert_called_once_with(6, 5)
@@ -312,7 +312,7 @@ class EndToEnd(unittest.TestCase):
 
     def test_native_driver_respects_local_transport_selection(self):
         for choice in ("default", "curl"):
-            with self.subTest(choice=choice), patch.dict(os.environ, BPI_LOCAL_HTTP=choice):
+            with self.subTest(choice=choice), patch.dict(os.environ, VAMPYRE_LOCAL_HTTP=choice):
                 with native.driver(DRIVER) as host:
                     _, ids = host.start(1)
                     host.wait(ids)

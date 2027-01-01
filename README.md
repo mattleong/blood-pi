@@ -1,8 +1,8 @@
-# blood pi
+# Vampyre
 
-blood pi is a terminal coding agent written in [Blood](https://blood-lang.org/). Run it with `bpi`. It targets [Pi 1.12.0](https://github.com/earendil-works/pi/tree/99807607b652a36197568751315ed14405b5c9d4) and includes native versions of the [Cosmic Pi](https://github.com/mattleong/cosmic-pi) workflows. [UPSTREAM](UPSTREAM) records the exact reference revisions.
+Vampyre is a terminal coding agent written in [Blood](https://blood-lang.org/). Run it with `vamp`. It supports the session and RPC formats of [Pi 1.12.0](https://github.com/earendil-works/pi/tree/99807607b652a36197568751315ed14405b5c9d4) and includes native versions of the [Cosmic Pi](https://github.com/mattleong/cosmic-pi) workflows. [UPSTREAM](UPSTREAM) records the exact reference revisions.
 
-The Cosmic interface has a live status row, a responsive footer and a shared Activity manager. Press Ctrl+R to search commands, settings and models. Use `/context` to inspect token usage and compaction. `bpi --minimal` turns off optional plugins while keeping the same layout.
+The Cosmic interface has a live status row, a responsive footer and a shared Activity manager. Press Ctrl+R to search commands, settings and models. Use `/context` to inspect token usage and compaction. `vamp --minimal` turns off optional plugins while keeping the same layout.
 
 ## Build and run
 
@@ -10,22 +10,22 @@ The primary development target is Apple silicon macOS. Install Blood 0.0.30 and 
 
 ```sh
 make
-./bpi --version
-./bpi --list-plugins
-./bpi
+./vamp --version
+./vamp --list-plugins
+./vamp
 ```
 
 Use `/login` for an account login or set an API key for a provider. Choose a model with `/model`. Use `/hotkeys` for the active keyboard shortcuts and `/help` for commands. The default tools can read, write and execute commands with your user permissions. Start in a directory you trust.
 
-Install under `~/.local` with `make install` or set `PREFIX` to an absolute path. Put `$PREFIX/bin` on your PATH. The installer puts the binaries, examples, docs and notices together in `$PREFIX/libexec/bpi`. The only command linked into `bin` is `bpi`. A source checkout also works directly. Keep `bpi-js` beside `bpi` for CodeMode.
+Install under `~/.local` with `make install` or set `PREFIX` to an absolute path. Put `$PREFIX/bin` on your PATH. The installer puts the binaries, examples, docs and notices together in `$PREFIX/libexec/vamp`. The only command linked into `bin` is `vamp`. A source checkout also works directly. Keep `vamp-js` beside `vamp` for CodeMode.
 
-For a profile-guided build, run `make optimized` and use `./build/.optimized/bpi`. It trains locally with synthetic conversations and produces a separate benchmark driver. Run `make test-optimized` before `make install-optimized`. See [the training recipe](bench/README.md#profile-guided-build) for prerequisites and how to reproduce measurements.
+For a profile-guided build, run `make optimized` and use `./build/.optimized/vamp`. It trains locally with synthetic conversations and produces a separate benchmark driver. Run `make test-optimized` before `make install-optimized`. See [the training recipe](bench/README.md#profile-guided-build) for prerequisites and how to reproduce measurements.
 
-You can build just the host with `make deps && blood build --release` and use `./bpi --no-plugin codemode`. The isolated CodeMode runtime is built with `make worker`. The agent and its worker run without Node.js or npm. An optional `npm:` resource source or a user-configured MCP server may need them.
+You can build just the host with `make deps && blood build --release` and use `./vamp --no-plugin codemode`. The isolated CodeMode runtime is built with `make worker`. The agent and its worker run without Node.js or npm. An optional `npm:` resource source or a user-configured MCP server may need them.
 
-## Work on blood pi from inside blood pi
+## Work on Vampyre from inside Vampyre
 
-Start `./bpi --dev` in the checkout and have your agent build the replacement at that path. Press Alt+R (Option+R on macOS), then Enter to restart when the new build is ready. Use `/restart` for a manual restart in any interactive session. Both paths resume your conversation and draft. Use `/version` to check the running build and executable path. [Development and restart](docs/tui.md#development-and-restart) covers automatic restart, recovery and the difference between a checkout and an installed copy.
+Start `./vamp --dev` in the checkout and have your agent build the replacement at that path. Press Alt+R (Option+R on macOS), then Enter to restart when the new build is ready. Use `/restart` for a manual restart in any interactive session. Both paths resume your conversation and draft. Use `/version` to check the running build and executable path. [Development and restart](docs/tui.md#development-and-restart) covers automatic restart, recovery and the difference between a checkout and an installed copy.
 
 ## Upgrade a source installation
 
@@ -34,25 +34,25 @@ Use the same prefix and build type as the installation you want to replace. Keep
 ```sh
 make test-optimized
 make install-optimized
-command -v bpi
-bpi --version
-bpi --offline --no-approve --list-plugins
+command -v vamp
+vamp --version
+vamp --offline --no-approve --list-plugins
 ```
 
-For a standard build use `make test` and `make install` instead. If you chose a custom prefix, pass the same `PREFIX` to the install target. Check that `command -v bpi` points to that prefix. The installer updates `bin/bpi` and `libexec/bpi` and leaves your profile in place. Run `bpi -c` from the original workspace to continue a session. See [profiles and trust](docs/configuration.md#profiles-and-trust) before moving credentials or project settings between installations.
+For a standard build use `make test` and `make install` instead. If you chose a custom prefix, pass the same `PREFIX` to the install target. Check that `command -v vamp` points to that prefix. The installer updates `bin/vamp` and `libexec/vamp` and leaves your profile in place. Run `vamp -c` from the original workspace to continue a session. See [profiles and trust](docs/configuration.md#profiles-and-trust) before moving credentials or project settings between installations.
 
 To roll back the program, reinstall the earlier revision under the same prefix. Reinstalling leaves subsequent session and credential changes intact. A rollback across incompatible data formats would also require a compatible profile backup. Protect any backup of `auth.json` as you would your API keys.
 
 ## Try it
 
-blood pi keeps global settings, credentials, and sessions in `~/.blood-pi/agent`. It reads project resources from `.blood-pi/`. Existing `.pi` directories stay separate by default. To use another profile, set `BPI_AGENT_DIR` or pass `--agent-dir PATH`. See [profiles and trust](docs/configuration.md#profiles-and-trust) for how explicit overrides work.
+Vampyre keeps global settings, credentials, and sessions in `~/.vampyre/agent`. It reads project resources from `.vampyre/`. Existing `.pi` directories stay separate by default. To use another profile, set `VAMPYRE_AGENT_DIR` or pass `--agent-dir PATH`. See [profiles and trust](docs/configuration.md#profiles-and-trust) for how explicit overrides work.
 
 ```sh
-bpi --no-session --no-approve
-bpi --tools read,grep,find,ls -p "Explain the test layout."
-bpi -c
-bpi --mode json -p "Review the last change."
-bpi --mode rpc
+vamp --no-session --no-approve
+vamp --tools read,grep,find,ls -p "Explain the test layout."
+vamp -c
+vamp --mode json -p "Review the last change."
+vamp --mode rpc
 ```
 
 `--no-session` keeps the conversation in memory. `--no-approve` skips project resources. `--offline` suppresses automatic remote checks and package fetches. An explicit prompt can still reach the selected model. See [configuration](docs/configuration.md) for isolation, resources, providers and session storage.
@@ -60,11 +60,11 @@ bpi --mode rpc
 ## Choose features
 
 ```sh
-bpi --list-plugins
-bpi --plugins ask-user,subagents
-bpi --plugins mcp,codemode,code-previews
-bpi --no-plugin intercom
-bpi --plugin directory-models
+vamp --list-plugins
+vamp --plugins ask-user,subagents
+vamp --plugins mcp,codemode,code-previews
+vamp --no-plugin intercom
+vamp --plugin directory-models
 ```
 
 The built-ins are statically linked Blood modules. The agent, provider clients, tool execution, session storage and rendering share a process. Subagents use scoped Blood tasks. Shell jobs, MCP servers, optional Rex viewers and the QuickJS guest have separate process lifetimes.
@@ -82,7 +82,7 @@ Pi resource packages can contribute prompts, skills and themes. User-written Typ
 - [Native plugin architecture](docs/native-plugins.md) describes registration, ownership and cleanup.
 - [Embedding](docs/sdk.md) covers the Blood API, JSON events and RPC.
 - [Release readiness](docs/release-readiness.md) records the checks, known limitations and remaining verification gaps for 0.0.1.
-- [M4 Pro results](bench/RESULTS.md) compares blood pi, Pi and Pi + Cosmic and tracks the launch, memory and responsiveness goals.
+- [M4 Pro results](bench/RESULTS.md) compares Vampyre, Pi and Pi + Cosmic and tracks the launch, memory and responsiveness goals.
 - [Benchmark guide](bench/README.md) describes how to run the workloads and compare results over time.
 
 ## Development
@@ -102,15 +102,15 @@ make bench-moonshot # Optimized build, load checks, scale and endurance scorecar
 make bench-idle-day # Separate 24-hour idle run
 ```
 
-Tests use Python 3, loopback model fixtures and temporary profiles. The integration suite uses Git, OpenSSL 3, PTYs and the operating system's command-line tools. Set `PI_REFERENCE_BINARY` to the pinned Pi installation to enable its lock and cross-session interoperability tests. Those tests use a sibling `../cosmic-pi` checkout for the Intercom reference. The benchmark suite has separate, opt-in commands for the upstream comparisons and live-provider tests.
+Tests use Python 3, loopback model fixtures and temporary profiles. The integration suite uses Git, OpenSSL 3, PTYs and the operating system's command-line tools. Set `VAMPYRE_REFERENCE_BINARY` to the pinned Pi installation to enable its lock and cross-session interoperability tests. Those tests use a sibling `../cosmic-pi` checkout for the Intercom reference. The benchmark suite has separate, opt-in commands for the upstream comparisons and live-provider tests.
 
 For a live Pi + Cosmic comparison, use the revisions in [UPSTREAM](UPSTREAM) and an existing checkout with its dependencies installed. This exercises agent discovery, a complete child assignment, report delivery and background tasks through CodeMode. The test checks both model-facing results and saved display data with a local mock provider.
 
 ```sh
-make check-cosmic PI_REFERENCE_BINARY="$(command -v pi)" PI_COSMIC_REFERENCE_DIR="$PWD/../cosmic-pi"
-make bench-reference PI_REFERENCE_BINARY="$(command -v pi)" PI_COSMIC_REFERENCE_DIR="$PWD/../cosmic-pi"
+make check-cosmic VAMPYRE_REFERENCE_BINARY="$(command -v pi)" VAMPYRE_COSMIC_REFERENCE_DIR="$PWD/../cosmic-pi"
+make bench-reference VAMPYRE_REFERENCE_BINARY="$(command -v pi)" VAMPYRE_COSMIC_REFERENCE_DIR="$PWD/../cosmic-pi"
 ```
 
-Run `make` again after changing either executable. `bpi update --self` needs an explicit update command for source builds. Keep the two executables on the same revision.
+Run `make` again after changing either executable. `vamp update --self` needs an explicit update command for source builds. Keep the two executables on the same revision.
 
 See [LICENSE](LICENSE), [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) and [runtime/licenses](runtime/licenses).

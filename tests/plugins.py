@@ -36,14 +36,14 @@ class Plugins(Native):
         builtins = ["read", "bash", "edit", "write"]
         for flags in (["--plugins", "mcp,codemode,llama"], ["--minimal"], ["--no-extensions"]):
             self.assertEqual(self.list_tools(*flags), builtins)
-        self.assertEqual(self.list_tools("--plugins", "pi-background-task"), builtins + ["background_task"])
+        self.assertEqual(self.list_tools("--plugins", "background-task"), builtins + ["background_task"])
         self.assertEqual(self.list_tools("--no-tools"), [])
         self.assertEqual(self.list_tools("--tools", "background_task"), ["background_task"])
         for flags in (["--tools", "-background_task"], ["--exclude-tools", "background*"], ["--no-plugin", "background-task"]):
             self.assertNotIn("background_task", self.list_tools(*flags))
         self.assertIn("Unknown built-in", self.cli("--plugin", "./local.blood", ok=False).stderr)
-        self.env["BPI_PRESET"] = "classic"
-        self.settings({"bpi": {"preset": "classic", "plugins": {"background-task": False}}})
+        self.assertIn("Unknown built-in", self.cli("--plugin", "pi-background-task", ok=False).stderr)
+        self.settings({"vampyre": {"preset": "classic", "plugins": {"background-task": False}}})
         self.assertIn("agent_start", self.list_tools())
         self.assertNotIn("background_task", self.list_tools())
         self.assertNotIn("--preset", self.cli("--help").stdout)
@@ -64,7 +64,7 @@ class Plugins(Native):
         self.settings({"codemode": {"mode": "only"}})
         with self.rpc("--tools", "write,codemode") as rpc:
             rpc.call("get_state")
-            self.settings({"bpi": {"plugins": {"codemode": False}}})
+            self.settings({"vampyre": {"plugins": {"codemode": False}}})
             rpc.call("set_auto_retry", enabled=False)
             call = self.prompt(rpc, "write", {"path": "note.txt", "content": "unapproved"})
             self.settled(rpc)
@@ -92,7 +92,7 @@ class Plugins(Native):
             "subagents": ["subagents"], "llama": ["llama"], "mcp": ["mcp"], "codemode": [],
         }
         for owner, expected in names.items():
-            source = {"llama": "llama.cpp", "mcp": "mcp"}.get(owner, "pi-" + owner)
+            source = {"llama": "llama.cpp", "mcp": "mcp"}.get(owner, owner)
             with self.subTest(owner=owner), self.rpc("--plugins", owner, "--no-session") as rpc:
                 commands = rpc.call("get_commands")["commands"]
                 workflows = ["parallel-review", "review-loop", "gather-context"] if owner == "subagents" else []
@@ -227,7 +227,7 @@ class Plugins(Native):
             self.assertNotIn(raw.encode(), tty.log)
 
     def test_layout_preview_cancel_save_and_reopen(self):
-        config = self.agent / "extensions/pi-cosmic-ui.json"
+        config = self.agent / "extensions/cosmic-ui.json"
         with self.terminal("--approve", "--no-session") as tty:
             tty.wait("╰─ demo via lab · medium")
             tty.wait("│  › ")
@@ -275,7 +275,7 @@ class Plugins(Native):
             tty.send("\r")
             tty.wait("Save location changed")
             self.assertEqual(local.read_bytes(), original)
-            self.assertFalse((self.agent / "extensions/pi-cosmic-ui.json").exists())
+            self.assertFalse((self.agent / "extensions/cosmic-ui.json").exists())
             tty.send("q")
             tty.wait_editor(28)
             tty.send("/cosmic-ui settings\r")
@@ -289,7 +289,7 @@ class Plugins(Native):
             tty.send("j\r")
             tty.wait("Cosmic UI settings · Project")
             self.assertEqual(json.loads(local.read_text())["footer"]["layout"], "columns")
-            self.assertFalse((self.agent / "extensions/pi-cosmic-ui.json").exists())
+            self.assertFalse((self.agent / "extensions/cosmic-ui.json").exists())
             tty.send("q")
             tty.wait_editor(24)
 
@@ -321,7 +321,7 @@ class Plugins(Native):
         with self.terminal("--approve", "--no-session") as tty:
             tty.send("/debug\r")
             tty.wait("Debug log written")
-        debug = (self.agent / "bpi-debug.log").read_text()
+        debug = (self.agent / "vamp-debug.log").read_text()
         transcript = terminal.CONTROL.sub(b"", tty.log.split(b"\x1b[?1049l")[-1]).decode()
         for output in (debug, transcript):
             self.assertEqual(output.count("╰─"), 1)
@@ -363,14 +363,14 @@ class Plugins(Native):
             tty.wait("compact · 180 columns")
             tty.send("\x1b")
             tty.wait("comfortable · 180 columns")
-            self.assertFalse((self.agent / "extensions/pi-cosmic-ui.json").exists())
+            self.assertFalse((self.agent / "extensions/cosmic-ui.json").exists())
             tty.send("/git changes\r")
             tty.wait("Git changes")
             tty.wait("Pull request")
             tty.wait("Enter turn off")
             tty.send("\r")
             tty.wait("Enter turn on")
-            settings = json.loads((self.agent / "extensions/pi-cosmic-ui.json").read_text())
+            settings = json.loads((self.agent / "extensions/cosmic-ui.json").read_text())
             self.assertEqual(settings["footer"]["hidden"], ["git"])
             tty.send("q")
             tty.wait_editor(56)
@@ -444,8 +444,8 @@ printf '%s\\n' '{"number":42,"url":"https://example.org/demo/42"}'
         gh.chmod(0o700)
         self.env.update(PATH=str(fake) + ":" + self.env["PATH"], TERM_PROGRAM="Rex")
         # Only the local stubs above can run as git and gh.
-        self.env.pop("PI_OFFLINE")
-        self.env["PI_SKIP_VERSION_CHECK"] = "1"
+        self.env.pop("VAMPYRE_OFFLINE")
+        self.env["VAMPYRE_SKIP_VERSION_CHECK"] = "1"
         self.settings({"checkForUpdates": False})
         with self.terminal("--approve", "--no-session") as tty:
             tty.resize(180, 56)
@@ -473,7 +473,7 @@ printf '%s\\n' '{"number":42,"url":"https://example.org/demo/42"}'
             for pid in pids:
                 self.assertGreater(pid, 1)
                 os.kill(pid, 0)
-            self.settings({"bpi": {"plugins": {"background-task": False}}})
+            self.settings({"vampyre": {"plugins": {"background-task": False}}})
             tty.send("/reload\r")
             tty.wait("Reloaded")
             for pid in pids:
@@ -505,7 +505,7 @@ printf '%s\\n' '{"number":42,"url":"https://example.org/demo/42"}'
             tty.wait("Custom")
             tty.send("j\r")
             tty.wait("Output per task")
-            path = self.agent / "extensions" / "pi-background-task.json"
+            path = self.agent / "extensions" / "background-task.json"
             self.assertEqual(json.loads(path.read_text())["maxRunning"], 4)
             tty.send("\x1b")
             tty.wait_frame("Every project")

@@ -13,7 +13,7 @@ class Resources(Harness):
 
     def setUp(self):
         super().setUp()
-        self.project = self.cwd / ".blood-pi"
+        self.project = self.cwd / ".vampyre"
         (self.cwd / ".git").mkdir()
         for root, prefix in [(self.project, "p"), (self.agent, "u"), (self.cwd / ".agents", "cp"),
                              (self.home / ".agents", "hu")]:
@@ -46,7 +46,7 @@ class Resources(Harness):
 
     def test_discovery_and_link_cycles(self):
         (self.project / "skills/sub/cycle").symlink_to(self.project / "skills")
-        (self.cwd / ".gitignore").write_text(".blood-pi\n.agents\n")
+        (self.cwd / ".gitignore").write_text(".vampyre\n.agents\n")
         rows = self.commands()
         self.assertEqual([x["name"] for x in rows], [
             "link-me", "other", "pp", "same", "withspace", "pu", "skill:pri", "skill:rem", "skill:p-root",
@@ -92,7 +92,7 @@ class Resources(Harness):
         self.cli("--no-session", "--tools", "codemode", "-p", "hello")
         self.assertNotIn("<available_skills>", self.requests[-1][2]["messages"][0]["content"])
 
-    @unittest.skipUnless(os.getenv("PI_REFERENCE_BINARY"), "set PI_REFERENCE_BINARY for live resource comparisons")
+    @unittest.skipUnless(os.getenv("VAMPYRE_REFERENCE_BINARY"), "set VAMPYRE_REFERENCE_BINARY for live resource comparisons")
     def test_reference(self):
         # Present the same project resource tree under each client's native name.
         original = self.cwd / ".pi"
@@ -107,6 +107,6 @@ class Resources(Harness):
         ]:
             with self.subTest(settings=settings, options=options):
                 self.settings(settings)
-                expected = self.commands(*options, command=os.environ["PI_REFERENCE_BINARY"])
+                expected = self.commands(*options, command=os.environ["VAMPYRE_REFERENCE_BINARY"])
                 paths = json.dumps(expected).replace(str(original), str(self.project))
                 self.assertEqual(self.commands(*options), json.loads(paths))

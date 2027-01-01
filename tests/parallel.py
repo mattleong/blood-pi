@@ -80,9 +80,9 @@ class Parallel(Harness):
         self.assertIn("durationMs", self.results[0])
 
     def test_shell_environment(self):
-        for key in ("PI_SESSION_ID", "PI_SESSION_FILE", "PI_MODEL", "PI_PROVIDER", "PI_REASONING_LEVEL"):
+        for key in ("VAMPYRE_SESSION_ID", "VAMPYRE_SESSION_FILE", "VAMPYRE_MODEL", "VAMPYRE_PROVIDER", "VAMPYRE_REASONING_LEVEL"):
             self.env[key] = "stale"
-        command = 'printf "%s\\n" "$PI_MODEL" "$PI_PROVIDER" "$PI_REASONING_LEVEL" "$PI_SESSION_ID" "$PI_SESSION_FILE"'
+        command = 'printf "%s\\n" "$VAMPYRE_MODEL" "$VAMPYRE_PROVIDER" "$VAMPYRE_REASONING_LEVEL" "$VAMPYRE_SESSION_ID" "$VAMPYRE_SESSION_FILE"'
         text, = self.batch([("bash", {"command": command})], "--thinking", "high")
         model, provider, level, sid, path = text.splitlines()
         self.assertEqual((model, provider, level), ("demo", "lab", "high"))

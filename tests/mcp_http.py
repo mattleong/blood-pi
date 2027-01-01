@@ -363,7 +363,7 @@ class HttpTests(Loopback, Harness):
         self.assertEqual(self.log[0][1].get("mcp-method"), "server/discover")
         self.assertEqual(self.log[1][1].get("mcp-protocol-version"), "2026-07-28")
         self.assertEqual(self.log[1][0]["params"]["_meta"]["io.modelcontextprotocol/clientInfo"],
-                         {"name": "blood pi", "version": "0.0.1"})
+                         {"name": "Vampyre", "version": "0.0.1"})
         self.assertEqual(self.closed, [])
 
 

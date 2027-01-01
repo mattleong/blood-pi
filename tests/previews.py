@@ -41,7 +41,7 @@ class Previews(Tree):
 
     def test_settings_precedence_and_tool_availability(self):
         self.settings({"codePreview": {"readCollapsedLines": 3, "pathIcons": "off"}})
-        local = self.cwd / ".blood-pi"
+        local = self.cwd / ".vampyre"
         local.mkdir(exist_ok=True)
         (local / "settings.json").write_text(json.dumps({"codePreview": {"readCollapsedLines": 7, "wordEmphasis": "smart"}}))
         self.config(untouched={"x": 9}, toolCallTiming=False, readCollapsedLines=0)

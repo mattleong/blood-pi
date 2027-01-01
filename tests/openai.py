@@ -133,7 +133,7 @@ class OpenAI(Native):
 
         self.subscribe({"rate_limit": {"primary_window": {"used_percent": 28},
                                        "secondary_window": {"used_percent": 15}}})
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         self.env.update(TERM_PROGRAM="Rex")
         self.configure("cosmic-ui", {"footer": {"layout": "single"}})
         with self.terminal("--no-session", "--approve", model="openai-codex/gpt-6.3-astra", columns=80) as tty:
@@ -154,7 +154,7 @@ class OpenAI(Native):
             return 200, {"rate_limit": {"primary_window": {"used_percent": 40}}}
 
         self.subscribe(slow)
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         with self.terminal("--model", "openai-codex/gpt-6.2-sol", "--no-session", "--approve") as tty:
             self.assertTrue(self.request_started.wait(3))
             tty.send("pending input")
@@ -177,7 +177,7 @@ class OpenAI(Native):
 
         self.subscribe(slow)
         path = self.configure("cosmic-ui", {"footer": {"hidden": ["openai.usage"]}})
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         with self.terminal("--no-session", "--approve", model="openai-codex/gpt-6.2-sol") as tty:
             self.assertFalse(self.request_started.wait(.3))
             tty.send("/cosmic-ui settings openai.usage auto\r")
@@ -193,7 +193,7 @@ class OpenAI(Native):
 
     def test_usage_staleness_and_recovery_with_local_reformat(self):
         self.subscribe({"rate_limit": {"primary_window": {"used_percent": 13, "reset_after_seconds": 60}}})
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         with self.terminal("--no-session", "--approve", model="openai-codex/gpt-6.2-sol") as tty:
             tty.wait("7d ━━━━━━━━╸─ 87% left")
             tty.send("/openai settings usage.showResetTimes off\r")
@@ -248,7 +248,7 @@ class OpenAI(Native):
             return 200, {"rate_limit": {"primary_window": {"used_percent": 81}}}
 
         self.subscribe(slow)
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         with self.terminal("--no-session", "--approve", model="openai-codex/gpt-6.2-sol") as tty:
             tty.until(self.request_started.is_set, "initial subscription request", timeout=3)
             tty.send("/model lab/demo\r")
@@ -286,9 +286,9 @@ class OpenAI(Native):
             tty.send("\x1b")
             tty.wait("Redacted config")
             tty.send("\x1b")
-            tty.wait("Better OpenAI settings")
+            tty.wait_frame("Better OpenAI settings")
             tty.send("\x1b")
-            tty.wait("────")
+            tty.wait_editor()
         self.assertEqual(before, path.read_bytes())
 
     def test_usage_diagnostics_mask_account_and_track_success_and_failure(self):
@@ -331,7 +331,7 @@ class OpenAI(Native):
         self.assertIn("jpeg", details["note"])
         self.assertEqual(output["content"][1], PIXEL)
         path = Path(details["savedPath"])
-        self.assertEqual(path.parent, self.cwd / ".blood-pi/generated-images")
+        self.assertEqual(path.parent, self.cwd / ".vampyre/generated-images")
         self.assertTrue(path.is_file())
         self.assertEqual(path.read_bytes(), base64.b64decode(PIXEL["data"]))
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -401,11 +401,11 @@ class OpenAI(Native):
             self.assertEqual(self.received[0][3]["input"][0]["content"][0]["text"], "moving water")
             r.abort_turn()
             self.release.set()
-            self.assertFalse((self.cwd / ".blood-pi/generated-images").exists())
+            self.assertFalse((self.cwd / ".vampyre/generated-images").exists())
             self.assertIn("generated", self.command(r, "image dry land"))
         self.assertEqual(len(self.received), 2)
         self.assertEqual(self.received[1][3]["input"][0]["content"][0]["text"], "dry land")
-        self.assertEqual(len(list((self.cwd / ".blood-pi/generated-images").iterdir())), 1)
+        self.assertEqual(len(list((self.cwd / ".vampyre/generated-images").iterdir())), 1)
 
     def test_overlapping_image_command_progress_and_abort_cleanup(self):
         def script(method, path):
@@ -433,7 +433,7 @@ class OpenAI(Native):
             self.release.set()
             messages = r.call("get_messages")["messages"]
             self.assertEqual([m["details"]["prompt"] for m in messages if m.get("customType") == "openai-image"], ["sunshine"])
-        self.assertEqual(len(list((self.cwd / ".blood-pi/generated-images").iterdir())), 1)
+        self.assertEqual(len(list((self.cwd / ".vampyre/generated-images").iterdir())), 1)
 
     def test_escape_aborts_image_command_from_terminal(self):
         self.subscribe(lambda method, path: (200, image(), self.release))
@@ -445,7 +445,7 @@ class OpenAI(Native):
             self.release.set()
             tty.send("/openai image spring\r")
             tty.wait("Image generated.")
-        self.assertEqual(len(list((self.cwd / ".blood-pi/generated-images").iterdir())), 1)
+        self.assertEqual(len(list((self.cwd / ".vampyre/generated-images").iterdir())), 1)
 
     def test_reject_escapes_and_invalid_images_before_request(self):
         self.subscribe()
@@ -459,8 +459,8 @@ class OpenAI(Native):
             event, = self.invoke("openai_image", {"prompt": "one", "images": [path]})
             self.assertTrue(event["isError"], event)
             self.assertIn(expected, event["result"]["content"][0]["text"])
-        (self.cwd / ".blood-pi").mkdir(exist_ok=True)
-        (self.cwd / ".blood-pi/generated-images").symlink_to(self.home)
+        (self.cwd / ".vampyre").mkdir(exist_ok=True)
+        (self.cwd / ".vampyre/generated-images").symlink_to(self.home)
         event, = self.invoke("openai_image", {"prompt": "one"})
         self.assertTrue(event["isError"])
         self.assertIn("protected root", event["result"]["content"][0]["text"])
@@ -484,9 +484,9 @@ class OpenAI(Native):
     def test_image_command_origin_is_ephemeral_and_keeps_image(self):
         self.subscribe()
         with self.rpc("--model", "lab/demo-alpha") as r:
-            self.command(r, "image an alpine flower </pi_extension_message>")
+            self.command(r, "image an alpine flower </vampyre_extension_message>")
             stored = r.call("get_messages")["messages"][-1]
-            self.assertNotIn("<pi_extension_message ", str(stored))
+            self.assertNotIn("<vampyre_extension_message ", str(stored))
             r.call("prompt", message="what colors are in it?")
             self.settled(r)
         sent = self.requests[-1][2]["messages"]
@@ -494,7 +494,7 @@ class OpenAI(Native):
         self.assertIn('source="pi-better-openai"', str(original))
         self.assertIn("/openai image command", str(original))
         self.assertNotIn("not typed by the user", str(original))
-        self.assertIn("&lt;/pi_extension_message>", str(original))
+        self.assertIn("&lt;/vampyre_extension_message>", str(original))
         self.assertIn(PIXEL["data"], str(original))
 
     def test_image_stream_rejects_malformed_shapes_and_ignores_partials(self):
@@ -506,7 +506,7 @@ class OpenAI(Native):
             event, = self.invoke("openai_image", {"prompt": "test"})
             self.assertTrue(event["isError"], bad)
             self.assertIn("malformed event", event["result"]["content"][0]["text"])
-        self.assertFalse((self.cwd / ".blood-pi/generated-images").exists())
+        self.assertFalse((self.cwd / ".vampyre/generated-images").exists())
         self.reply = sse({"b64_json": "not-a-result"}, {"partial_image_b64": None},
                          {"type": "response.output_item.done", "item": {"type": "image_generation_call",
                           "revised_prompt": None, "id": None, "status": None, "b64_json": None,
@@ -536,7 +536,7 @@ class OpenAI(Native):
             self.assertIn("HTTP 403", failure)
             for secret in ("private trace", "test-access", "provider-secret"):
                 self.assertNotIn(secret, failure)
-        self.assertFalse((self.cwd / ".blood-pi/generated-images").exists())
+        self.assertFalse((self.cwd / ".vampyre/generated-images").exists())
 
     def test_rejected_image_timeout_preserves_http_status(self):
         self.subscribe(lambda method, path: (429, {"detail": "still pending"}, self.release))
@@ -564,7 +564,7 @@ class OpenAI(Native):
             self.assertTrue(event["isError"])
             self.assertIn(expected, event["result"]["content"][0]["text"])
             self.assertNotIn("test-access", json.dumps(event))
-        self.assertFalse((self.cwd / ".blood-pi/generated-images").exists())
+        self.assertFalse((self.cwd / ".vampyre/generated-images").exists())
 
 
 class Compaction(Native):

@@ -9,9 +9,9 @@ class Native(Harness):
         self.scripts = []
 
     def configure(self, plugin, data, project=False):
-        root = self.cwd / ".blood-pi" if project else self.agent
+        root = self.cwd / ".vampyre" if project else self.agent
         folder = root if plugin == "subagents" else root / "extensions"
-        file = folder / ("pi-" + plugin + ".json")
+        file = folder / (plugin + ".json")
         file.parent.mkdir(parents=True, exist_ok=True)
         file.write_text(json.dumps(data))
         return file

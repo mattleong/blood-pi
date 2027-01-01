@@ -33,16 +33,16 @@ class Pair(Native):
                 self.assertEqual([t["function"]["name"] for t in self.requests[-1][2].get("tools", [])], expected)
 
     def test_reload_reselects_contributors(self):
-        self.settings({"bpi": {"plugins": {"probe": True, "companion": True}}})
+        self.settings({"vampyre": {"plugins": {"probe": True, "companion": True}}})
         with self.rpc() as rpc:
             rpc.call("prompt", message="/probe")
-            self.settings({"bpi": {"plugins": {"companion": True}}})
+            self.settings({"vampyre": {"plugins": {"companion": True}}})
             rpc.call("prompt", message="/companion")
             self.assertEqual([c["name"] for c in rpc.call("get_commands")["commands"]], ["companion"])
             self.assertFalse(self.prompt(rpc, "companion_ping", {})["isError"])
             self.settled(rpc)
             self.assertNotIn("probe_count", [t["function"]["name"] for t in self.requests[-1][2]["tools"]])
-            self.settings({"bpi": {"plugins": {"probe": True}}})
+            self.settings({"vampyre": {"plugins": {"probe": True}}})
             rpc.call("prompt", message="/companion")
             self.assertEqual([c["name"] for c in rpc.call("get_commands")["commands"]], ["probe"])
             event = self.prompt(rpc, "probe_count", {})

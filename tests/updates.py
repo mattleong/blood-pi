@@ -36,8 +36,8 @@ class Updates(Harness):
             result = self.cli("--mode", "json", "--tools", tools, "--system-prompt", prompt, "--thinking", effort,
                               *args, "Read note.txt" if not index else "Continue")
             events.extend(map(json.loads, result.stdout.splitlines()))
-        if "PI_CAPTURE" in os.environ:
-            (Path(os.environ["PI_CAPTURE"]) / f"updates-{name}.json").write_text(
+        if "VAMPYRE_CAPTURE" in os.environ:
+            (Path(os.environ["VAMPYRE_CAPTURE"]) / f"updates-{name}.json").write_text(
                 json.dumps({"requests": self.requests, "events": events}, ensure_ascii=False))
         messages = [e["message"] for e in events if e["type"] == "message_end" and e["message"]["role"] == "assistant"]
         self.assertEqual(len(self.requests), 4 if not self.events else 5, [m.get("errorMessage") for m in messages])

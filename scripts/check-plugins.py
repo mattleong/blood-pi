@@ -42,7 +42,7 @@ def check_dispatch():
 
 def check_bad_manifests():
     # A typo must fail the build, not silently drop e.g. a cleanup hook.
-    with tempfile.TemporaryDirectory(prefix='bpi-manifest-') as folder:
+    with tempfile.TemporaryDirectory(prefix='vamp-manifest-') as folder:
         root = Path(folder)
         (root / 'catalog.json').write_text('[{"name":"probe","bit":0}]')
         (root / 'probe').mkdir()
@@ -72,7 +72,7 @@ def check_bad_manifests():
 def host(root, *flags, lines=None, check=True):
     # No ambient credentials or profile. RPC gets a finite stream; CLI gets EOF.
     return subprocess.run(
-        [root / 'bpi', '--agent-dir', root / 'profile', '--offline', '--no-approve', *flags],
+        [root / 'vamp', '--agent-dir', root / 'profile', '--offline', '--no-approve', *flags],
         env={'HOME': str(root), 'PATH': os.environ['PATH']}, cwd=root, text=True, timeout=10,
         stdin=subprocess.DEVNULL if lines is None else None, input=lines, capture_output=True, check=check)
 
@@ -131,18 +131,18 @@ def exercise_turns(root, case):
     tests = ROOT / 'tests'
     args = (['-m', 'unittest', 'cli.CliTests.test_turn_with_fragmented_tool_call_and_session_replay']
             if case == 'core' else [tests / 'fixtures' / f'plugin-{case}/turns.py'])
-    env = dict(os.environ, PI_TEST_BINARY=str(root / 'bpi'), PYTHONPATH=str(tests))
+    env = dict(os.environ, VAMPYRE_TEST_BINARY=str(root / 'vamp'), PYTHONPATH=str(tests))
     subprocess.run([sys.executable, '-B', *args], cwd=tests, check=True, env=env, stdin=subprocess.DEVNULL)
 
 
 def check(case, catalog, removed):
     print('Checking composition: ' + case, flush=True)
     remaining = [p for p in catalog if p['name'] not in removed]
-    with tempfile.TemporaryDirectory(prefix='bpi-composition-') as folder:
+    with tempfile.TemporaryDirectory(prefix='vamp-composition-') as folder:
         root = Path(folder)
         for name in ('package.blood', 'package.lock'):
             shutil.copy2(ROOT / name, root)
-        # Blood checks every entry point in the package, not only bpi.main.
+        # Blood checks every entry point in the package, not only vamp.main.
         for directory in ('bench', 'examples'):
             for source in (ROOT / directory).rglob('*.blood'):
                 target = root / source.relative_to(ROOT)

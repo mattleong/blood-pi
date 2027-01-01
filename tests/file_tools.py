@@ -114,9 +114,9 @@ class FileTools(Harness):
             self.assertEqual(output, (f"{key}:2: 🦦word", False, None))
         self.assertEqual(outputs[-1], ("🦦word\n", False, None))
 
-    @unittest.skipUnless(os.getenv("PI_REFERENCE_BINARY"), "set PI_REFERENCE_BINARY for live parity checks")
+    @unittest.skipUnless(os.getenv("VAMPYRE_REFERENCE_BINARY"), "set VAMPYRE_REFERENCE_BINARY for live parity checks")
     def test_reference(self):
-        reference = os.environ["PI_REFERENCE_BINARY"]
+        reference = os.environ["VAMPYRE_REFERENCE_BINARY"]
         self.env["PATH"] += os.pathsep + str(Path.home() / ".pi/agent/bin")
         cases = [("read", dict(path="files/a.txt", **opts)) for opts in (
             {}, dict(offset=3, limit=1), dict(limit=0), dict(limit=-2), dict(offset=0),
@@ -194,8 +194,8 @@ class FileTools(Harness):
         self.assertEqual(outputs["ambiguous"][1], "Å\nÅ\n".encode())
         self.assertTrue(outputs["duplicate"][0][1])
         self.assertTrue(outputs["unchanged"][0][1])
-        if os.getenv("PI_REFERENCE_BINARY"):
-            expected = self.edit_cases(os.environ["PI_REFERENCE_BINARY"])
+        if os.getenv("VAMPYRE_REFERENCE_BINARY"):
+            expected = self.edit_cases(os.environ["VAMPYRE_REFERENCE_BINARY"])
             for key in outputs:
                 with self.subTest(key=key):
                     self.assertEqual(outputs[key], expected[key])

@@ -13,11 +13,11 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = Path(os.environ.get("PI_TEST_BINARY", ROOT / "bpi")).resolve()
+BIN = Path(os.environ.get("VAMPYRE_TEST_BINARY", ROOT / "vamp")).resolve()
 
 
 def check_contract(event):
-    checker = os.environ.get("BPI_CONTRACT_CHECK")
+    checker = os.environ.get("VAMPYRE_CONTRACT_CHECK")
     if not checker or event.get("type") != "tool_execution_end":
         return
     data = event.get("result", {}).get("structuredContent")
@@ -161,7 +161,7 @@ class Harness(unittest.TestCase):
     pi_compat = False
 
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="blood-pi-")
+        temp = tempfile.TemporaryDirectory(prefix="vampyre-")
         self.addCleanup(temp.cleanup)
         self.dir = Path(temp.name).resolve()
         self.agent = self.dir / "agent"
@@ -169,9 +169,12 @@ class Harness(unittest.TestCase):
         self.home = self.dir / "home"
         for directory in (self.agent, self.cwd, self.home):
             directory.mkdir()
-        self.env = dict(HOME=str(self.home), PATH=os.environ["PATH"], PI_OFFLINE="1",
-                        PI_CODING_AGENT_DIR=str(self.agent), TMPDIR=str(self.dir))
-        if os.environ.get("BPI_TEST_TSAN") == "1":
+        self.env = dict(HOME=str(self.home), PATH=os.environ["PATH"], VAMPYRE_OFFLINE="1",
+                        VAMPYRE_AGENT_DIR=str(self.agent), TMPDIR=str(self.dir))
+        if os.environ.get("VAMPYRE_REFERENCE_BINARY"):
+            # The upstream process uses its own variables for the same isolated fixture.
+            self.env.update(PI_CODING_AGENT_DIR=str(self.agent), PI_OFFLINE="1")
+        if os.environ.get("VAMPYRE_TEST_TSAN") == "1":
             # Keep race detection active through shutdown. The default sanitizer
             # wait alone can exceed the RPC shutdown deadline on macOS.
             self.env["TSAN_OPTIONS"] = "halt_on_error=1:atexit_sleep_ms=250"
@@ -201,10 +204,10 @@ class Harness(unittest.TestCase):
     def settings(self, opts):
         # Tests comparing Pi's exact tools, skills or wire declarations need
         # that same feature set, independent of the terminal layout.
-        if self.pi_compat and "bpi" not in opts:
+        if self.pi_compat and "vampyre" not in opts:
             extras = ("ask-user", "background-task", "better-openai", "code-previews",
                       "cosmic-ui", "intercom", "subagents")
-            opts = {**opts, "bpi": {"plugins": dict.fromkeys(extras, False)}}
+            opts = {**opts, "vampyre": {"plugins": dict.fromkeys(extras, False)}}
         (self.agent / "settings.json").write_text(json.dumps(opts))
 
     def cli(self, *args, data="", ok=True):

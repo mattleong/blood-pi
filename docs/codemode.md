@@ -1,21 +1,21 @@
 # CodeMode
 
-CodeMode runs a JavaScript tool body in a separate QuickJS-NG worker. The Blood host owns the model session, tool set and credentials. The worker is launched on demand from `bpi-js` next to the resolved `bpi` binary. It receives a minimal environment, a 256 MiB engine memory limit and a 512 KiB engine stack limit. There is no Node.js module loader, `process` object, built-in `fetch` or ambient host filesystem API.
+CodeMode runs a JavaScript tool body in a separate QuickJS-NG worker. The Blood host owns the model session, tool set and credentials. The worker is launched on demand from `vamp-js` next to the resolved `vamp` binary. It receives a minimal environment, a 256 MiB engine memory limit and a 512 KiB engine stack limit. There is no Node.js module loader, `process` object, built-in `fetch` or ambient host filesystem API.
 
 A script can still use every tool granted to it. Giving it `bash` permits commands with the host user's access. Limit the active tools and check any MCP servers. Scripting isolation alone does not make an untrusted command safe.
 
 ## Enable the tool
 
 ```sh
-bpi --tools +codemode
-bpi --tools read,find,codemode
+vamp --tools +codemode
+vamp --tools read,find,codemode
 ```
 
 The plugin must be enabled. A configured MCP server with CodeMode exposure can also activate the tool. To expose only the CodeMode interface for scriptable tools, set `codemode.mode` to `only` in `settings.json`. Use `codemode.inlineBudget` to include tool signatures in the system prompt. The host keeps model-only actions such as user questions outside the script. Disabled tools stay unavailable.
 
 ## Share workers
 
-By default, two CodeMode scripts can run at once across the sessions and subagents of a bpi host. Use `PI_CODEMODE_MAX_WORKERS` to choose a positive integer limit. Extra calls wait in arrival order. The wait counts toward `timeout_ms` and ends after at most 60 seconds. A parent awaiting a child inside CodeMode still occupies its worker. For a limit of one, launch children through the native `agent_start` tool when they also need CodeMode.
+By default, two CodeMode scripts can run at once across the sessions and subagents of a vamp host. Use `VAMPYRE_CODEMODE_MAX_WORKERS` to choose a positive integer limit. Extra calls wait in arrival order. The wait counts toward `timeout_ms` and ends after at most 60 seconds. A parent awaiting a child inside CodeMode still occupies its worker. For a limit of one, launch children through the native `agent_start` tool when they also need CodeMode.
 
 ## Write a script
 

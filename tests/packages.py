@@ -18,7 +18,7 @@ class Packages(Harness):
         self.pkg = self.dir / "resources"
         self.pkg.mkdir()
         self.cfg = self.agent / "settings.json"
-        self.project = self.cwd / ".blood-pi"
+        self.project = self.cwd / ".vampyre"
         self.project.mkdir()
         (self.pkg / "templates").mkdir()
         (self.pkg / "templates/a.md").write_text("Hello $1")
@@ -63,19 +63,24 @@ class Packages(Harness):
         self.assertIn("does not exist", self.manage("install", "./missing", status=1))
 
     def test_update_selection_without_installing_or_network(self):
-        self.env["PI_OFFLINE"] = "1"
-        self.env["PI_SELF_UPDATE_COMMAND"] = "unreachable"
-        self.assertIn("Skipped blood pi update", self.manage("update", "--force"))
-        self.assertIn("Skipped blood pi update", self.manage("update", "bpi"))
+        self.env["VAMPYRE_OFFLINE"] = "1"
+        self.env["VAMPYRE_SELF_UPDATE_COMMAND"] = "unreachable"
+        self.assertIn("Skipped Vampyre update", self.manage("update", "--force"))
+        self.assertIn("Skipped Vampyre update", self.manage("update", "vamp"))
         pair = self.manage("update", "--extensions", "--self", "--force")
-        self.assertIn("Skipped blood pi update", pair)
+        self.assertIn("Skipped Vampyre update", pair)
         self.assertIn("Skipped package updates", pair)
         text = self.manage("update", "--extension", "self")
-        self.assertNotIn("blood pi update", text)
+        self.assertNotIn("Vampyre update", text)
         self.assertIn("Skipped package updates", text)
         self.assertIn("requires", self.manage("update", "--extension", status=1))
         self.assertIn("single update target", self.manage("update", "--models", "--all", status=1))
         self.assertIn("Unknown option", self.manage("install", "--force", "example", status=1))
+
+    def test_source_update_runs_configured_command_without_an_upstream_feed(self):
+        self.env.pop("VAMPYRE_OFFLINE")
+        self.env["VAMPYRE_SELF_UPDATE_COMMAND"] = "/bin/echo local-update"
+        self.assertIn("local-update", self.manage("update", "--self"))
 
     def test_optional_npm_transport_never_used_by_codemode_or_local_packages(self):
         from codemode import CodeMode
@@ -99,8 +104,8 @@ else:
     assert args[0] == "uninstall"
     shutil.rmtree(path)
 """)
-        self.env.pop("PI_OFFLINE")
-        self.env["PI_SKIP_VERSION_CHECK"] = "1"
+        self.env.pop("VAMPYRE_OFFLINE")
+        self.env["VAMPYRE_SKIP_VERSION_CHECK"] = "1"
         self.settings({"npmCommand": [sys.executable, str(transport), str(log), "--option with spaces"]})
         self.manage("install", "../resources")
         self.assertIn("a", self.commands())
@@ -137,7 +142,7 @@ else:
         def git(*args):
             subprocess.run(["git", *args], cwd=self.pkg, env=self.env, check=True, capture_output=True)
 
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_COUNT="1",
                         GIT_CONFIG_KEY_0=f"url.{self.pkg.as_uri()}.insteadOf", GIT_CONFIG_VALUE_0="https://example.invalid/org/test",
                         GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.invalid",

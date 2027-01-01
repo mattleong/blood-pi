@@ -14,8 +14,8 @@ class PackageVersions(Harness):
 
     def setUp(self):
         super().setUp()
-        self.env.pop("PI_OFFLINE")
-        self.env["PI_SKIP_VERSION_CHECK"] = "1"
+        self.env.pop("VAMPYRE_OFFLINE")
+        self.env["VAMPYRE_SKIP_VERSION_CHECK"] = "1"
         self.log = self.dir / "commands.jsonl"
         self.registry = self.dir / "registry.json"
         self.tool = None
@@ -68,10 +68,10 @@ else:
         self.assertIn("demo1.4.0", self.commands())
         self.assertEqual(self.capture(), [])
         self.configure({"demo@2.0.1": "2.0.1"}, "demo@2.0.1")
-        self.env["PI_OFFLINE"] = "1"
+        self.env["VAMPYRE_OFFLINE"] = "1"
         self.assertEqual(self.commands(), {})
         self.assertEqual(self.capture(), [])
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         self.assertIn("demo2.0.1", self.commands())
         change, = self.capture()
         self.assertEqual(change[-1], "demo@2.0.1")
@@ -109,6 +109,6 @@ else:
         self.assertIn("one1.1.0", self.commands("-e", "npm:one@1.1.0"))
         self.assertEqual([call[0] for call in self.capture()], ["install"])
         self.assertIn("one1.1.0", self.commands("-e", "npm:one@1.1.0"))
-        self.env["PI_OFFLINE"] = "1"
+        self.env["VAMPYRE_OFFLINE"] = "1"
         self.assertIn("one1.1.0", self.commands("-e", "npm:one"))
         self.assertEqual(self.capture(), [])

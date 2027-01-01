@@ -36,9 +36,9 @@ class Loadout(Harness):
         self.assertEqual(self.resume(file, "--no-builtin-tools"), [])
         self.assertEqual(self.resume(file), [])
 
-    @unittest.skipUnless(os.getenv("PI_REFERENCE_BINARY"), "set PI_REFERENCE_BINARY to exchange live sessions")
+    @unittest.skipUnless(os.getenv("VAMPYRE_REFERENCE_BINARY"), "set VAMPYRE_REFERENCE_BINARY to exchange live sessions")
     def test_pi_round_trip(self):
-        pi = os.environ["PI_REFERENCE_BINARY"]
+        pi = os.environ["VAMPYRE_REFERENCE_BINARY"]
         subprocess.run([pi, *self.base_args, "--tools", "read,grep", "-p", "from pi"],
                        cwd=self.cwd, env=self.env, check=True, text=True, capture_output=True, timeout=10)
         file = next(self.agent.rglob("*.jsonl"))
@@ -78,7 +78,7 @@ class Loadout(Harness):
             self.assertEqual(self.names(), ["read", "ls"])
 
     def test_empty_defaults_replace_rather_than_inherit(self):
-        local = self.cwd / ".blood-pi"
+        local = self.cwd / ".vampyre"
         local.mkdir()
         for base, project, wanted in [
             (["read", "bash"], [], []),
@@ -93,7 +93,7 @@ class Loadout(Harness):
 
     def test_project_modifiers(self):
         self.settings({"defaultTools": ["read", "bash", "+codemode"]})
-        local = self.cwd / ".blood-pi"
+        local = self.cwd / ".vampyre"
         local.mkdir()
         (local / "settings.json").write_text(json.dumps({"defaultTools": ["-codemode", "+grep", "-bash"]}))
         self.cli("--no-session", "--approve", "-p", "local")

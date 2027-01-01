@@ -37,7 +37,7 @@ class Embedding(Harness):
 
     @unittest.skipUnless((ROOT / "build/rpc").is_file(), "make examples builds the Blood RPC client")
     def test_rpc_example_with_pipelined_replies(self):
-        binaries = [BIN] + ([os.environ["PI_REFERENCE_BINARY"]] if os.getenv("PI_REFERENCE_BINARY") else [])
+        binaries = [BIN] + ([os.environ["VAMPYRE_REFERENCE_BINARY"]] if os.getenv("VAMPYRE_REFERENCE_BINARY") else [])
         for binary in binaries:
             with self.subTest(binary=binary):
                 self.tool = "read", {"path": "note.txt"}

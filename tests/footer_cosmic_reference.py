@@ -7,8 +7,8 @@ import tempfile
 import unittest
 
 
-COSMIC = os.environ.get("PI_COSMIC_REFERENCE_DIR")
-VERIFY = os.environ.get("BPI_CONTRACT_CHECK")
+COSMIC = os.environ.get("VAMPYRE_COSMIC_REFERENCE_DIR")
+VERIFY = os.environ.get("VAMPYRE_CONTRACT_CHECK")
 
 # Keep this adapter narrow. Geometry, clipping, placement, ordering, compact
 # density and coloring decisions must come from the reference checkout.
@@ -32,7 +32,7 @@ for(const {data, repository:r = {}, width, footer = {}} of JSON.parse(readFileSy
     const inputs = {totals:{...data.tokens, cost:data.cost ?? 0},
                     gitStatus:{...r, linesAdded:r.added, linesRemoved:r.removed},
                     pullRequestNumber:r.number};
-    // Compact bpi routes include the provider. Give Cosmic that same label
+    // Compact vamp routes include the provider. Give Cosmic that same label
     // before it measures, sorts, clips and chooses which fields to omit.
     const values = builtinContributions(host, inputs, new Map()).map(entry => {
         if (entry.id !== "model" || !host.model?.provider) return entry;
@@ -60,7 +60,7 @@ for(const {data, repository:r = {}, width, footer = {}} of JSON.parse(readFileSy
 
 def samples():
     usage = dict(tokens=43520, contextWindow=128000, percent=34)
-    model = dict(model="demo", location="~/dev/blood-pi", effort="medium", usage=usage)
+    model = dict(model="demo", location="~/dev/vampyre", effort="medium", usage=usage)
     git = dict(branch="develop", added=12, removed=2, staged=6, modified=2, untracked=3,
                ahead=2, behind=1, conflicts=1, number=48)
     counts = dict(input=5000, output=46, cacheRead=55555, cacheWrite=145)
@@ -102,7 +102,7 @@ def lines(command, payload, cwd=None):
     return [json.loads(row) for row in out.stdout.splitlines()]
 
 
-@unittest.skipUnless(COSMIC and VERIFY, "set PI_COSMIC_REFERENCE_DIR and BPI_CONTRACT_CHECK")
+@unittest.skipUnless(COSMIC and VERIFY, "set VAMPYRE_COSMIC_REFERENCE_DIR and VAMPYRE_CONTRACT_CHECK")
 class CosmicFooter(unittest.TestCase):
     def test_cosmic_footer(self):
         scenarios = list(samples())

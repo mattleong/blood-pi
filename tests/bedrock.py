@@ -85,8 +85,8 @@ class Bedrock(Harness):
         result = self.cli("--mode", "json", "--no-session", "--tools", "read", "--system-prompt",
                           "Test instructions", "Read note.txt")
         output = list(map(json.loads, result.stdout.splitlines()))
-        if "PI_CAPTURE" in os.environ and not self.damage and auth:
-            (Path(os.environ["PI_CAPTURE"]) / f"bedrock-{name}.json").write_text(
+        if "VAMPYRE_CAPTURE" in os.environ and not self.damage and auth:
+            (Path(os.environ["VAMPYRE_CAPTURE"]) / f"bedrock-{name}.json").write_text(
                 json.dumps({"requests": self.requests, "events": output}, indent=2, ensure_ascii=False))
         return [e["message"] for e in output if e["type"] == "message_end"]
 

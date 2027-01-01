@@ -30,7 +30,7 @@ class Compatibility(Harness):
     def exercise(self, api, **compat):
         self.api = api
         self.tool = ("read", {"path": "note.txt"})
-        self.env["PI_CACHE_RETENTION"] = "long"
+        self.env["VAMPYRE_CACHE_RETENTION"] = "long"
         self.provider(dict(api=api, apiKey="test-fixture", baseUrl=self.url, models=[dict(
             id="demo", reasoning=True, compat=compat, samplingParams={"temperature": 0.4, "repetition_penalty": 1.2},
             samplingParamsByThinkingLevel={"high": {"temperature": 0.6, "top_p": 0.9}},
@@ -38,8 +38,8 @@ class Compatibility(Harness):
         result = self.cli("--no-session", "--mode", "json", "--tools", "read,ls", "--system-prompt", "Test",
                           "--thinking", "high", "Read note.txt")
         events = list(map(json.loads, result.stdout.splitlines()))
-        if "PI_CAPTURE" in os.environ:
-            (Path(os.environ["PI_CAPTURE"]) / ("compat-" + self._testMethodName + ".json")).write_text(
+        if "VAMPYRE_CAPTURE" in os.environ:
+            (Path(os.environ["VAMPYRE_CAPTURE"]) / ("compat-" + self._testMethodName + ".json")).write_text(
                 json.dumps({"requests": self.requests, "events": events}, ensure_ascii=False))
         answer = [e["message"] for e in events if e["type"] == "message_end"][-1]
         self.assertEqual(answer["stopReason"], "stop", answer.get("errorMessage"))

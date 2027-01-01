@@ -105,7 +105,7 @@ class Cache(Harness):
 
     def test_global_off_is_not_overridden_by_trusted_project(self):
         self.settings(dict(cacheWarming="off"))
-        project = self.cwd / ".blood-pi"
+        project = self.cwd / ".vampyre"
         project.mkdir()
         (project / "settings.json").write_text('{"cacheWarming":"idle"}')
         with self.rpc("--approve", "--no-session") as rpc:
@@ -199,7 +199,7 @@ class Cache(Harness):
             self.assertNotIn(b"probe", tty.log)
 
     def test_idle_limit(self):
-        self.env.update(PI_CACHE_RETENTION="long")
+        self.env.update(VAMPYRE_CACHE_RETENTION="long")
         with terminal.TerminalTests.terminal(self, "--approve", "--no-session") as tty:
             tty.send("hello\r")
             tty.wait("main")

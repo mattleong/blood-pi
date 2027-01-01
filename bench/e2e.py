@@ -53,17 +53,17 @@ def main():
     cli.add_argument("--provider", required=True)
     cli.add_argument("--model", required=True, help="exact model ID, without provider prefix")
     cli.add_argument("--key-env", required=True, help="name of the provider's API key environment variable")
-    cli.add_argument("--binary", type=Path, default=ROOT / "bpi")
+    cli.add_argument("--binary", type=Path, default=ROOT / "vamp")
     cli.add_argument("--out", type=Path)
     opt = cli.parse_args()
     if not opt.live:
         cli.error("Live usage is disabled. Pass --live only if you accept provider charges.")
     if not re.fullmatch(r"[A-Z][A-Z0-9_]*_(?:KEY|TOKEN)", opt.key_env) or not os.environ.get(opt.key_env):
         cli.error("Set a provider key and pass the variable NAME with --key-env")
-    with tempfile.TemporaryDirectory(prefix="bpi-live-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vamp-live-") as tmp:
         project, env = environment(Path(tmp).resolve())
         # Remove the synthetic model and leave retries disabled.
-        (Path(env["PI_CODING_AGENT_DIR"]) / "models.json").unlink()
+        (Path(env["VAMPYRE_AGENT_DIR"]) / "models.json").unlink()
         env[opt.key_env] = os.environ[opt.key_env]
         try:
             result = run(opt.binary.resolve(strict=True), project, env, opt.provider, opt.model)

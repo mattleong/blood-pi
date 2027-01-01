@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Drive disposable Rex terminals against the checkout's local BPI fixtures."""
+"""Drive disposable Rex terminals against the checkout's local VAMP fixtures."""
 import argparse
 import base64
 from contextlib import contextmanager
@@ -101,7 +101,7 @@ def screen_text(source):
 
 
 def verify_avatar_row(transcript, screen, y):
-    # Fullscreen bpi paints the complete row with CUP + EL. The log and
+    # Fullscreen vamp paints the complete row with CUP + EL. The log and
     # Rex can lag one another even after a synchronized write finishes.
     # Compare the whole header, not just the two reserved spaces: on a
     # phone the line *below* the avatar has an empty gutter too.
@@ -118,7 +118,7 @@ def verify_avatar_row(transcript, screen, y):
 
 
 def kitty_images(transcript, expected, screen=None):
-    """Rex HTML omits Kitty graphics. Replay bpi's PNG and placement records only."""
+    """Rex HTML omits Kitty graphics. Replay vamp's PNG and placement records only."""
     payloads, placements = {}, {}
     position = transfer = None
     packets = rb"\x1b\[(\d+);(\d+)H|\x1b_G([^\x1b]*)\x1b\\"
@@ -199,7 +199,7 @@ class Terminal:
 
     @contextmanager
     def launch(self, binary, h):
-        env = {k: h.env[k] for k in ("HOME", "PI_CODING_AGENT_DIR", "PI_OFFLINE", "TMPDIR")}
+        env = {k: h.env[k] for k in ("HOME", "VAMPYRE_AGENT_DIR", "VAMPYRE_OFFLINE", "TMPDIR")}
         env.update(PATH="/usr/bin:/bin", TERM="xterm-256color", COLORTERM="truecolor",
                    LANG="en_US.UTF-8", TERM_PROGRAM="Rex")
         if self.scenario == "feedback":
@@ -209,11 +209,11 @@ class Terminal:
                 stub = clipboard / name
                 stub.write_text('#!/bin/sh\n/bin/cat > "$HOME/copied"\n')
                 stub.chmod(0o700)
-            env.update(PATH=f"{clipboard}:/bin", WAYLAND_DISPLAY="fixture", PI_CLIPBOARD_OSC52="0")
+            env.update(PATH=f"{clipboard}:/bin", WAYLAND_DISPLAY="fixture", VAMPYRE_CLIPBOARD_OSC52="0")
         session = ["--session", h.directory / "Review retry logic.jsonl"] if self.scenario == "drafts" else ["--no-session"]
         command = [binary, "--model", "lab/demo", *session, "--offline", "--approve"]
         if self.scenario in ("attachments", "agents", "activity", "compare", "lanes", "bubbles", "handoff"):
-            env["PI_IMAGE_PROTOCOL"] = "kitty"
+            env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
             self.transcript = h.dir / "terminal.log"
             # Set the nested PTY's grid AND pixel dimensions. Updating just
             # rows and columns leaves stale pixel counts from the outer PTY.
@@ -224,8 +224,8 @@ class Terminal:
                        str(self.cols), str(self.rows), *command]
 
         created = json.loads(self.call(
-            "new", "bpi-visual-" + secrets.token_hex(5), "--cwd", h.cwd, "--shell=none", "--json",
-            "--", "/bin/sh", "-c", 'exec /usr/bin/env -i REX_BLOCK="$REX_BLOCK" "$@"', "bpi",
+            "new", "vamp-visual-" + secrets.token_hex(5), "--cwd", h.cwd, "--shell=none", "--json",
+            "--", "/bin/sh", "-c", 'exec /usr/bin/env -i REX_BLOCK="$REX_BLOCK" "$@"', "vamp",
             *(f"{k}={v}" for k, v in env.items()), *command))
         try:
             self.block = created["initial_windows"][0]["block_ids"][0]
@@ -331,7 +331,7 @@ def arguments():
     parser.add_argument("--theme", default="system", choices=(*THEMES, "all"))
     parser.add_argument("--layout", default="rounded", choices=(*LAYOUTS, "all"))
     parser.add_argument("--size", default="standard", choices=(*SIZES, "pair", "all"))
-    parser.add_argument("--binary", type=Path, default=ROOT / "bpi")
+    parser.add_argument("--binary", type=Path, default=ROOT / "vamp")
     parser.add_argument("--rex", default=shutil.which("rex") or REX)
     parser.add_argument("--out", type=Path, help="new or empty directory for this run")
     parser.add_argument("--list", action="store_true", help="print planned cases without running Rex")
@@ -362,7 +362,7 @@ def main():
               "sizes": SIZES, "cases": plan, "frames": [], "complete": False}
     manifest = args.out / "manifest.json"
     manifest.write_text(json.dumps(report, indent=2))
-    with tempfile.TemporaryDirectory(prefix="bpi-render-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vamp-render-") as tmp:
         renderer = Path(tmp) / "render"
         subprocess.run(["swiftc", HERE / "render.swift", "-o", renderer], check=True, timeout=120)
         for case in plan:

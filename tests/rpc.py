@@ -64,7 +64,7 @@ def normalize(value, field=None):
     if field in {"timestamp", "durationMs", "id", "leafId", "parentId", "sessionId", "entryId", "sessionFile"}:
         return "<generated>" if value is not None else None
     if field == "preamble" and isinstance(value, str):
-        return value.replace("inside blood pi, a coding agent harness.", "inside pi, a coding agent harness.")
+        return value.replace("inside Vampyre, a coding agent harness.", "inside pi, a coding agent harness.")
     if field == "docs":
         return "<local documentation>"
     if isinstance(value, list):
@@ -90,10 +90,10 @@ class Protocol(Harness):
                 trace.append((normalize(reply), [e["type"] for e in rpc.events[start:]]))
         return trace
 
-    @unittest.skipUnless(os.getenv("PI_REFERENCE_BINARY"), "set PI_REFERENCE_BINARY for live RPC comparisons")
+    @unittest.skipUnless(os.getenv("VAMPYRE_REFERENCE_BINARY"), "set VAMPYRE_REFERENCE_BINARY for live RPC comparisons")
     def test_pi_responses_and_event_sequences(self):
         actual = self.scenario(BIN)
-        reference = self.scenario(os.environ["PI_REFERENCE_BINARY"])
+        reference = self.scenario(os.environ["VAMPYRE_REFERENCE_BINARY"])
         for (command, args), observed, expected in zip(COMMANDS, actual, reference):
             with self.subTest(command=command, args=args):
                 self.assertEqual(observed, expected)

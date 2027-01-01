@@ -52,8 +52,8 @@ class Discovery(Harness):
 
     def compare(self, names, queries):
         actual = self.answer(names, queries)
-        if os.getenv("PI_REFERENCE_BINARY"):
-            expected = self.answer(names, queries, os.environ["PI_REFERENCE_BINARY"])
+        if os.getenv("VAMPYRE_REFERENCE_BINARY"):
+            expected = self.answer(names, queries, os.environ["VAMPYRE_REFERENCE_BINARY"])
             for query in queries:
                 with self.subTest(query=query):
                     self.assertEqual(actual[query], expected[query])

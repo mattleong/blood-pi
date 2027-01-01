@@ -23,7 +23,7 @@ from run import ROOT, reference_version, sources
 OUTPUT = ROOT / "build/.optimized"
 RESOURCES = ("README.md", "CHANGELOG.md", "docs", "bench", "examples")
 BLOOD = os.environ.get("BLOOD", "blood")
-ENTRIES = {"bpi": "bpi.main", "bench-native": "pi.main"}
+ENTRIES = {"vamp": "vamp.main", "bench-native": "vampyre.main"}
 
 
 def profile_command():
@@ -39,7 +39,7 @@ def digest(path):
 
 
 def train_app(binary):
-    with tempfile.TemporaryDirectory(prefix="bpi-train-") as temp:
+    with tempfile.TemporaryDirectory(prefix="vamp-train-") as temp:
         project, env = environment(Path(temp).resolve())
         for i in range(24):
             with terminal(binary, project, env) as app:
@@ -74,7 +74,7 @@ def compile_entry(stage, name, entry):
     build = [BLOOD, "build", entry, "--release", "-o", binary, "--pgo"]
     subprocess.run([*build, f"generate={raw}"], cwd=ROOT, check=True)
     print(f"Training {entry} with temporary profiles and loopback traffic", flush=True)
-    if name == "bpi":
+    if name == "vamp":
         train_app(binary)
     else:
         train_driver(binary)
@@ -84,10 +84,10 @@ def compile_entry(stage, name, entry):
     profile = stage / (name + ".profdata")
     subprocess.run([*profile_command(), "merge", *profiles, "-o", profile], check=True)
     # Keep the entry points separate. The native driver has benchmark-only
-    # commands and relaxed concurrency limits that must stay out of bpi.
+    # commands and relaxed concurrency limits that must stay out of vamp.
     subprocess.run([*build, f"use={profile}"], cwd=ROOT, check=True)
-    if name == "bpi":
-        print(f"Built bpi {reference_version(binary)}", flush=True)
+    if name == "vamp":
+        print(f"Built vamp {reference_version(binary)}", flush=True)
     else:
         native.admission(binary, [1])
 
@@ -96,7 +96,7 @@ def inputs():
     def version(*command):
         return subprocess.check_output([*command, "--version"], text=True).strip()
 
-    return dict(source_sha256=sources(), worker_sha256=digest(ROOT / "bpi-js"),
+    return dict(source_sha256=sources(), worker_sha256=digest(ROOT / "vamp-js"),
                 platform=platform.platform(), compiler=version(BLOOD),
                 llvm_profdata=version(*profile_command()), flags=["--release", "--pgo"])
 
@@ -111,7 +111,7 @@ def current(expected):
     if record.get("inputs") != expected:
         return False
     return all((OUTPUT / name).is_file() and digest(OUTPUT / name) == record["outputs"].get(name)
-               for name in [*ENTRIES, "bpi-js", *(key + ".profdata" for key in ENTRIES)])
+               for name in [*ENTRIES, "vamp-js", *(key + ".profdata" for key in ENTRIES)])
 
 
 def main():
@@ -125,7 +125,7 @@ def main():
         return
     with tempfile.TemporaryDirectory(prefix=".training-", dir=OUTPUT.parent) as work:
         stage = Path(work)
-        shutil.copy2(ROOT / "bpi-js", stage / "bpi-js")
+        shutil.copy2(ROOT / "vamp-js", stage / "vamp-js")
         for name in RESOURCES:
             (stage / name).symlink_to(Path("../..") / name)
         for name, entry in ENTRIES.items():

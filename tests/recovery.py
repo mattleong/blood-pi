@@ -500,7 +500,7 @@ class Recovery(Harness):
         user = self.requests[0][2]["messages"][-1]["content"]
         self.assertEqual(user[0]["text"], "inspect")
         self.assertEqual(user[1]["type"], "image_url")
-        self.assertFalse(list(self.dir.rglob("blood-pi-clipboard-*")))
+        self.assertFalse(list(self.dir.rglob("vampyre-clipboard-*")))
 
     def test_remove_images_preserves_editor(self):
         image = self.cwd / "tile.png"

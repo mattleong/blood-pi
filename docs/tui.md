@@ -1,13 +1,13 @@
 # Terminal guide
 
-Start `bpi` in a terminal. The guide uses Alt for the Option key on macOS. Use `/help` for commands, `/hotkeys` for the resolved keyboard shortcuts, and `/settings` for preferences. The [Cosmic guide](cosmic.md) covers Activity, questions and tool previews.
+Start `vamp` in a terminal. The guide uses Alt for the Option key on macOS. Use `/help` for commands, `/hotkeys` for the resolved keyboard shortcuts, and `/settings` for preferences. The [Cosmic guide](cosmic.md) covers Activity, questions and tool previews.
 
 ## Development and restart
 
-Use `/version` for the running build ID, development mode and resolved executable path. The ID stays tied to the running program even when your agent replaces the file on disk. `bpi --version` prints the release number alone for scripts.
+Use `/version` for the running build ID, development mode and resolved executable path. The ID stays tied to the running program even when your agent replaces the file on disk. `vamp --version` prints the release number alone for scripts.
 
 - Run `/restart` whenever you want to reopen the same session with the executable at that path. With a draft open, use Ctrl+R and select `/restart` in the command palette.
-- Launch `./bpi --dev` to watch a checkout build. Launching an installed `bpi --dev` watches the installed copy. Your agent needs to put its finished build at the path shown by `/version`. Neither command builds, installs or watches source files.
+- Launch `./vamp --dev` to watch a checkout build. Launching an installed `vamp --dev` watches the installed copy. Your agent needs to put its finished build at the path shown by `/version`. Neither command builds, installs or watches source files.
 - When **Update ready** appears above the editor, press Alt+R (`app.build.review`) to focus it. On narrow screens this reveals the actions. Move with h/l or the arrow keys, confirm with Enter and return to typing with Escape. In fullscreen you can also click an action. **Later** keeps a small reminder. **Dismiss** hides this offer.
 - Choose `--dev=auto` for automatic restart after a verified change. It waits for a pause in typing and for dialogs, model turns, tools, subagents and background tasks to finish. The notice shows what is holding up the restart, including counts of active agents and tasks. Press Alt+R to cancel a pending restart. A running or paused task may keep a restart waiting until you resolve it in Activity.
 - Use `/reload` for changes to themes, skills, prompts, context files and keybindings.
@@ -20,7 +20,7 @@ Restart reopens the selected session branch and restores the model, thinking lev
 
 A check mark confirms a successful restart, copy, reload or preference change for about two seconds. A restart shows **Session restored**. Run `/version` to check the build identifier. Repeated confirmations share one count. Consecutive identical informational notices also show a count in the transcript. Warnings and errors stay available for review.
 
-Blood pi writes a private, one-use handoff under `restarts/<id>.json` in the agent directory. It includes drafts and attachments for the current session and any sessions you switched away from. Saved sessions are reopened from their original file. Fresh sessions and `--no-session` conversations travel inside the handoff, which is deleted on successful restoration. Treat a leftover file as sensitive.
+Vampyre writes a private, one-use handoff under `restarts/<id>.json` in the agent directory. It includes drafts and attachments for the current session and any sessions you switched away from. Saved sessions are reopened from their original file. Fresh sessions and `--no-session` conversations travel inside the handoff, which is deleted on successful restoration. Treat a leftover file as sensitive.
 
 If launch fails after shutdown, use a compatible build in the original working directory with the same profile and launch options and add `--restart-state <id>` using the file name without `.json`. Omit the original prompt, file arguments and session selection flags. Keep `--no-session` if it was in use. A changed session file can prevent recovery. Inspect it before deciding how to continue.
 
@@ -68,13 +68,13 @@ On the first line, Up moves to the start of the draft. Press Up again to browse 
 
 Pastes over 10 lines or 1,000 UTF-16 units appear as numbered markers. Move over a marker or delete it in one step. Undo restores the marker and its contents. The complete text goes into the submitted prompt. Bracketed paste preserves literal marker text inside a large paste.
 
-When a terminal turns Shift+Enter into an ordinary Enter, end a line with a backslash and press Enter. On macOS, Alt shortcuts may require configuring Option as Meta in the terminal. For text, the terminal's regular Paste command also works. For images, press Ctrl+V in bpi or right-click the input line in fullscreen. The terminal's own paste shortcut usually delivers only text.
+When a terminal turns Shift+Enter into an ordinary Enter, end a line with a backslash and press Enter. On macOS, Alt shortcuts may require configuring Option as Meta in the terminal. For text, the terminal's regular Paste command also works. For images, press Ctrl+V in vamp or right-click the input line in fullscreen. The terminal's own paste shortcut usually delivers only text.
 
 ### Attach images
 
 Drop one or more image files into the terminal, or copy an image and press Ctrl+V. A card appears above your text for each image. Terminals that support Kitty or iTerm2 graphics show thumbnails when there's room. Other terminals show compact labels.
 
-Terminals usually send drops as pasted paths. Pasting just the absolute paths or local `file://` URLs of images also attaches them. A drop can contain up to 16 PNG, JPEG, WebP, GIF or BMP files totaling at most 64 MiB. The files must be readable on the machine running bpi. Mixed drops, unreadable paths, paths inside prose and drops into shell or slash commands stay as text.
+Terminals usually send drops as pasted paths. Pasting just the absolute paths or local `file://` URLs of images also attaches them. A drop can contain up to 16 PNG, JPEG, WebP, GIF or BMP files totaling at most 64 MiB. The files must be readable on the machine running vamp. Mixed drops, unreadable paths, paths inside prose and drops into shell or slash commands stay as text.
 
 On macOS you can also copy files in Finder and press Ctrl+V. Mixed Finder selections insert paths on separate lines. In shell mode, copied paths are quoted as individual arguments.
 
@@ -83,7 +83,7 @@ In fullscreen, hover over a thumbnail to see a larger preview with its dimension
 - Click **×** to remove a picture in fullscreen. Click the card or press Alt+A (`app.attachments`) to focus it. Backspace at the beginning of the draft focuses the last card.
 - Move with `h` and `l`, Left and Right, or Shift+Tab and Tab. Press `x`, Delete or Backspace to remove the focused image. Press `i`, Esc or Enter to return to the editor.
 - To inspect fine detail, focus the image and press `z` or click **z zoom**. On terminals with inline images, the full-screen viewer opens at 2× in the upper left. Drag the image or pan with `hjkl` or the arrow keys. Use `+` and `-` to zoom, `0` to fit, and Esc or **×** to return to the same attachment. If `z` is already bound, look for `+ zoom` instead. The viewer leaves the draft and original file intact.
-- Press Enter in the editor to send with or without text. For a model that accepts images, bpi submits the original through the usual image resizing and validation steps. For text-only models, choose **Choose compatible model** to keep your draft and attachments or **Remove images** to keep just the text. Enter in the editor still sends paths when the strip says **Sends as file path**. Blood pi creates owner-only temporary files only on submission.
+- Press Enter in the editor to send with or without text. For a model that accepts images, vamp submits the original through the usual image resizing and validation steps. For text-only models, choose **Choose compatible model** to keep your draft and attachments or **Remove images** to keep just the text. Enter in the editor still sends paths when the strip says **Sends as file path**. Vampyre creates owner-only temporary files only on submission.
 - `/compare` and `/restart` keep attachments. Remove them before running other slash commands or shell commands. Ctrl+C in the editor clears the whole draft, including attachments.
 
 ### Compare screenshots
@@ -92,7 +92,7 @@ The fullscreen viewer compares images locally. It requires **Show images** and K
 
 - Drop or paste images in before/after order. Press Alt+A then `c`, or click **c compare** on the focused strip. With several pairs, focus either member of the pair you want.
 - For tool results in the primary conversation, click a screenshot to open its pair. Press Alt+N then `c` or run `/compare` to start at the latest pair. Draft images take priority for the keyboard command. Result images pair backward from the newest, skipping an unmatched oldest image. This works in restored sessions too.
-- For files, run `/compare "before shot.png" "after shot.png"`. Supply more pairs in the same command to move through a review. Quote paths with spaces. The command reads the files on the machine running bpi.
+- For files, run `/compare "before shot.png" "after shot.png"`. Supply more pairs in the same command to move through a review. Quote paths with spaces. The command reads the files on the machine running vamp.
 
 | In the viewer | Action |
 | --- | --- |
@@ -114,7 +114,7 @@ The viewer aligns the top left corners and pads different sizes with transparent
 
 ### Clipboard and queued input
 
-Over SSH or Mosh, bpi also sends copied text to the terminal using OSC 52. Set `PI_CLIPBOARD_OSC52=1` to request this locally. This route accepts up to 75,000 bytes of text and requires terminal support.
+Over SSH or Mosh, vamp also sends copied text to the terminal using OSC 52. Set `VAMPYRE_CLIPBOARD_OSC52=1` to request this locally. This route accepts up to 75,000 bytes of text and requires terminal support.
 
 Esc dismisses the topmost layer, including completion. From the fullscreen editor, Esc enters Normal even with an empty draft or an active response. With the default bindings, two quick Esc presses from Insert interrupt a running turn. The two presses must be less than half a second apart. When idle with an empty draft and no attachments, the same sequence opens the session tree by default. Ctrl+C copies a fullscreen selection or clears the editor. Two presses within half a second exit. You can also press Ctrl+D on an empty editor or use `/quit`.
 
@@ -306,7 +306,7 @@ In fullscreen, the **Resolve** controls sit above the composer. The highlighted 
 Press `?` for extra commands above the controls. **Esc back** on a phone or **Esc close help** on a wider screen closes help without changing the selection. **Esc draft** returns to typing. Press `i` to return directly. Use `d` to toggle details and `y` to copy diagnostics. Diagnostics are bounded and filter common credentials. Review them before sharing. Full tool output can include sensitive values.
 
 - **Provider requests** show the automatic retry countdown in the working row. Cancel the wait, switch models, or retry once automatic attempts stop. Signing in leaves retry under your control. A request that never passed the credential check stays in the editor.
-- **Tools** let you inspect failures and expand the recorded output. Blood pi offers **Rerun** only for recognized test commands such as `pnpm test` and `cargo test`. Confirm before running the command in the current workspace. Actions that need an idle agent wait for the turn to finish.
+- **Tools** let you inspect failures and expand the recorded output. Vampyre offers **Rerun** only for recognized test commands such as `pnpm test` and `cargo test`. Confirm before running the command in the current workspace. Actions that need an idle agent wait for the turn to finish.
 - **MCP** lets you inspect the available diagnostics or reconnect. A lost reply leaves the operation’s outcome unknown. Reconnect only restores the connection. Check the server before repeating a write.
 - **Subagents** let you inspect the conversation and any partial work. **Resume** opens a prompt for follow-up instructions when the assignment supports continuation.
 
@@ -336,15 +336,15 @@ Choose **Compact** under **Collapsed tool calls** in `/settings` to show each Co
 2. Open a call to see its output underneath. The open branch is lightly highlighted. You can leave multiple results open to compare them. Text returned by the script itself appears under **Script output**.
 3. Close the parent to fold the entire tree. Reopening it starts with just the calls.
 
-Click a row in fullscreen, or use `J` and `K` in Normal mode to focus a row and Enter to toggle it. Ctrl+O expands or collapses all results, including the JavaScript source. Older sessions may have only arguments or an error for a call. Blood Pi never reruns a tool or reads a file to reconstruct missing output.
+Click a row in fullscreen, or use `J` and `K` in Normal mode to focus a row and Enter to toggle it. Ctrl+O expands or collapses all results, including the JavaScript source. Older sessions may have only arguments or an error for a call. Vampyre never reruns a tool or reads a file to reconstruct missing output.
 
 **Group tool calls** can combine neighboring file changes without merging them into a CodeMode row. Turn grouping off to separate the other tools. The tree works either way. **Preview** keeps inline content and can group routine CodeMode runs.
 
 ## Read equations and diagrams
 
-blood pi renders inline math in `$…$` and `\(…\)`. Put `$$…$$` or `\[…\]` on separate lines to stack fractions, align matrices and place operator limits above and below the baseline. If the layout is too wide, widen the terminal to switch from the source to the equation. Unknown commands and incomplete expressions remain visible. Inline code and fenced code stay literal. Use `\$` for a literal dollar sign.
+Vampyre renders inline math in `$…$` and `\(…\)`. Put `$$…$$` or `\[…\]` on separate lines to stack fractions, align matrices and place operator limits above and below the baseline. If the layout is too wide, widen the terminal to switch from the source to the equation. Unknown commands and incomplete expressions remain visible. Inline code and fenced code stay literal. Use `\$` for a literal dollar sign.
 
-Fenced `mermaid` diagrams adapt to the terminal width. The Mermaid setting controls whether bpi renders diagrams during streaming, after completion, or as source. These display choices leave the original text in session history, RPC and model requests.
+Fenced `mermaid` diagrams adapt to the terminal width. The Mermaid setting controls whether vamp renders diagrams during streaming, after completion, or as source. These display choices leave the original text in session history, RPC and model requests.
 
 ## Navigate the transcript
 
@@ -358,7 +358,7 @@ Press Ctrl+R and type a visible filename. **On disk** reads the project file whe
 
 For a short capture, the reader can keep the next assistant reply above the code when the whole reply is visible and fits in the spare space. This text is for context. Return to the conversation to follow a link.
 
-`bpi --tui-mode fullscreen` uses the alternate screen. With `--tui-mode regular` the terminal keeps the normal scrollback. The defaults below apply to fullscreen.
+`vamp --tui-mode fullscreen` uses the alternate screen. With `--tui-mode regular` the terminal keeps the normal scrollback. The defaults below apply to fullscreen.
 
 - While you read above the latest message, the view tracks the first visible message and your line within it. Incoming messages and changes to earlier tool output preserve that position when space permits. Ctrl+End resumes following the conversation.
 - Page Up and Page Down scroll a page. Ctrl+Home and Ctrl+End go to the top and bottom. Ctrl+Up and Ctrl+Down jump between prompts.
@@ -374,9 +374,9 @@ Use `/name` to label the current session and `/session` to see token usage and c
 
 In Resume, `/review` searches for `review`. When you type a second separator in the same word, `/projects/demo` keeps its leading slash. Paste a path to search for it exactly as typed, or use `//projects` to include a leading slash in a single name. Double quotes search for a phrase and `re:` starts a regular expression.
 
-**Switch with a draft open.** Press Ctrl+R in the editor and choose `/resume` or `/new`. In Resume, `●` marks the current session and `✎` marks a session with an unsent draft. When you return to the same saved session, bpi restores its draft, cursor, pasted text and attachments. Each running instance can hold up to 16 inactive drafts totaling 128 MiB. If the current session has no saved file or the limit would be exceeded, send or clear the draft first. `/restart` carries drafts forward. Exiting normally discards them.
+**Switch with a draft open.** Press Ctrl+R in the editor and choose `/resume` or `/new`. In Resume, `●` marks the current session and `✎` marks a session with an unsent draft. When you return to the same saved session, vamp restores its draft, cursor, pasted text and attachments. Each running instance can hold up to 16 inactive drafts totaling 128 MiB. If the current session has no saved file or the limit would be exceeded, send or clear the draft first. `/restart` carries drafts forward. Exiting normally discards them.
 
-**Delete a session.** Press Ctrl+D in the Resume filter and check the session name and workspace. **Cancel** is selected first. Choose **Move to Trash** with `j`, Down or a click, then press Enter. If `trash` is unavailable, the action reads **Delete permanently**. The confirmation warns when deleting will discard a draft. If `trash` fails, bpi keeps the session and draft.
+**Delete a session.** Press Ctrl+D in the Resume filter and check the session name and workspace. **Cancel** is selected first. Choose **Move to Trash** with `j`, Down or a click, then press Enter. If `trash` is unavailable, the action reads **Delete permanently**. The confirmation warns when deleting will discard a draft. If `trash` fails, vamp keeps the session and draft.
 
 If the stored working directory has disappeared, choose Continue to work in your current folder with the same session. The original directory remains in its header, so you get the same choice next time. Fork starts a new session in the current directory and preserves the old file. Cancel keeps your current session open.
 
@@ -406,9 +406,9 @@ Headings, tool actions and the current selection share the main accent. File pat
 
 In the composer, the model uses the accent. The folder, provider, token counts, cost and context percentage use the value color. The context meter switches to the warning color at 75% and the error color at 90%.
 
-The system theme uses terminal palette and foreground/background reports. Terminals without color reports keep their own ANSI colors. For automatic switching use `bpi --use-theme light/dark` or set `"theme": "light/dark"` in `settings.json`. The first name is used on light backgrounds. Either name can be a custom theme. A reported background takes priority over a light/dark notification, then `COLORFGBG`.
+The system theme uses terminal palette and foreground/background reports. Terminals without color reports keep their own ANSI colors. For automatic switching use `vamp --use-theme light/dark` or set `"theme": "light/dark"` in `settings.json`. The first name is used on light backgrounds. Either name can be a custom theme. A reported background takes priority over a light/dark notification, then `COLORFGBG`.
 
-Save custom JSON files in `themes/` under the agent directory or in `.blood-pi/themes/` in a trusted project. Use `/reload` before selecting a new theme. A theme can override a subset of colors.
+Save custom JSON files in `themes/` under the agent directory or in `.vampyre/themes/` in a trusted project. Use `/reload` before selecting a new theme. A theme can override a subset of colors.
 
 - Set `userMessageText` for prompts, `text` for replies, `mdStrong` for bold phrases and `toolTitle` for tool names.
 - Paths (`toolTarget`) and values such as commands and token counts (`uiValue`) follow `mdCode` unless overridden. Inline code and links keep their own colors inside bold text.
@@ -436,8 +436,8 @@ Colors accept palette indices from 0 to 255, RGB hex values, variables, `okhsl()
 
 Rex supports inline images, links, progress and session status. In Rex, a child opened with `p` in Activity has its own viewer. The parent owns the running agent. Use `/hide` in the viewer to dismiss it, then `p` to reopen. Check the action hints before interrupting or stopping a child.
 
-Set `PI_PROGRAM_STATUS=0` to disable session status or `PI_PROGRAM_STATUS=1` to send it without negotiation. By default bpi asks the terminal first. A legacy Alt chord can arrive as two separate reads. The editor waits up to 10 ms after Escape locally and 100 ms on SSH. Set `PI_TUI_ESC_TIMEOUT` to a positive number of milliseconds to adjust that delay.
+Set `VAMPYRE_PROGRAM_STATUS=0` to disable session status or `VAMPYRE_PROGRAM_STATUS=1` to send it without negotiation. By default vamp asks the terminal first. A legacy Alt chord can arrive as two separate reads. The editor waits up to 10 ms after Escape locally and 100 ms on SSH. Set `VAMPYRE_TUI_ESC_TIMEOUT` to a positive number of milliseconds to adjust that delay.
 
-`PI_IMAGE_PROTOCOL` accepts `kitty`, `iterm2`, `none` or `0`. `PI_TRUE_COLOR` and `PI_HYPERLINKS` accept `1` or `0`. Explicit protocol, color and link settings in `settings.json` take precedence over the environment.
+`VAMPYRE_IMAGE_PROTOCOL` accepts `kitty`, `iterm2`, `none` or `0`. `VAMPYRE_TRUE_COLOR` and `VAMPYRE_HYPERLINKS` accept `1` or `0`. Explicit protocol, color and link settings in `settings.json` take precedence over the environment.
 
-The display detects Kitty and iTerm image protocols where available. Under tmux or screen it defaults to text fallbacks for images. The editor checks tmux in the background. It can show plain URLs while waiting and redraw them as links when the attached client advertises `hyperlinks`. A timeout after two seconds leaves the plain URLs in place. Set `PI_HYPERLINKS=0` to skip the check and disable links. Override protocol detection with `terminal.images` set to `"kitty"`, `"iterm2"`, `"auto"` or `false`. Set `terminal.imageWidthCells` for the preferred width. Fullscreen iTerm output also takes the available height into account. If the terminal captures a shortcut first, choose another binding in bpi or the terminal.
+The display detects Kitty and iTerm image protocols where available. Under tmux or screen it defaults to text fallbacks for images. The editor checks tmux in the background. It can show plain URLs while waiting and redraw them as links when the attached client advertises `hyperlinks`. A timeout after two seconds leaves the plain URLs in place. Set `VAMPYRE_HYPERLINKS=0` to skip the check and disable links. Override protocol detection with `terminal.images` set to `"kitty"`, `"iterm2"`, `"auto"` or `false`. Set `terminal.imageWidthCells` for the preferred width. Fullscreen iTerm output also takes the available height into account. If the terminal captures a shortcut first, choose another binding in vamp or the terminal.

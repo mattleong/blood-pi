@@ -43,10 +43,10 @@ class DocumentationTests(Harness):
     def test_installed_worker_and_prompt(self):
         target = self.install()
         self.install()
-        lib = target / "libexec" / "bpi"
-        executable = target / "bin" / "bpi"
-        self.assertEqual(executable.resolve(), lib / "bpi")
-        for name in ("bpi", "bpi-js"):
+        lib = target / "libexec" / "vamp"
+        executable = target / "bin" / "vamp"
+        self.assertEqual(executable.resolve(), lib / "vamp")
+        for name in ("vamp", "vamp-js"):
             self.assertTrue(filecmp.cmp(BIN.parent / name, lib / name, shallow=False), name)
         self.assertEqual(list(executable.parent.iterdir()), [executable])
         (self.cwd / "README.md").write_text("first document")
@@ -66,7 +66,7 @@ class DocumentationTests(Harness):
             self.assertIn(expected, str(call["result"]["content"]))
 
     def test_installed_links_and_code_examples(self):
-        root = self.install() / "libexec" / "bpi"
+        root = self.install() / "libexec" / "vamp"
         for page in root.rglob("*.md"):
             for href in re.findall(r"\]\(([^)]+)\)", page.read_text()):
                 if not href.startswith(("https:", "http:")):
@@ -77,7 +77,7 @@ class DocumentationTests(Harness):
             self.assertTrue((root / "docs" / f"{guide}.md").is_file(), guide)
 
     def test_install_preserves_existing_command(self):
-        path = self.dir / "stage" / "test prefix" / "bin" / "bpi"
+        path = self.dir / "stage" / "test prefix" / "bin" / "vamp"
         path.parent.mkdir(parents=True)
         path.write_text("preexisting application")
         self.install(status=1)

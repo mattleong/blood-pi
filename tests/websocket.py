@@ -152,8 +152,8 @@ class WebSockets(Harness):
         result = self.cli("--mode", "json", "--no-session", "--tools", "read", "--system-prompt",
                           "Test instructions", "Read note.txt")
         events = list(map(json.loads, result.stdout.splitlines()))
-        if "PI_CAPTURE" in os.environ:
-            (Path(os.environ["PI_CAPTURE"]) / f"codex-{self.scenario}.json").write_text(
+        if "VAMPYRE_CAPTURE" in os.environ:
+            (Path(os.environ["VAMPYRE_CAPTURE"]) / f"codex-{self.scenario}.json").write_text(
                 json.dumps({"requests": self.requests or self.posts, "events": events}, ensure_ascii=False))
         self.assertNotIn(self.token, result.stdout + result.stderr)
         answers = [e["message"] for e in events if e["type"] == "message_end" and e["message"]["role"] == "assistant"]
@@ -178,7 +178,7 @@ class WebSockets(Harness):
         self.assertEqual(headers["authorization"], "Bearer " + self.token)
         self.assertEqual(headers["chatgpt-account-id"], "unit-test")
         self.assertEqual(headers["openai-beta"], "responses_websockets=2026-02-06")
-        self.assertEqual(headers["originator"], "pi")
+        self.assertEqual(headers["originator"], "vampyre")
         self.assertTrue(headers["session-id"])
         self.assertEqual(headers["session-id"], headers["x-client-request-id"])
         self.assertFalse(self.posts)

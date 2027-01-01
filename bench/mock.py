@@ -129,7 +129,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                 return server.parent(self, body)
             raise ValueError("expected a child request")
         history = "\n".join(readable(msg) for msg in body["messages"])
-        task = re.findall(r"Assigned task:\s*bpi\.([a-z]+)\.(\d+)", history)
+        task = re.findall(r"Assigned task:\s*vamp\.([a-z]+)\.(\d+)", history)
         if not task:
             raise ValueError("missing task marker")
         kind, token = task[-1]

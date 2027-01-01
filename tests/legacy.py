@@ -51,14 +51,14 @@ class Legacy(Harness):
         self.assertEqual(self.auth("check", "--provider", "openai", status=1), "not_ready")
         self.keys.unlink()
         self.settings({})
-        project = self.cwd / ".blood-pi"
+        project = self.cwd / ".vampyre"
         project.mkdir()
         (project / "settings.json").write_text(json.dumps({"apiKeys": {"lab": "untrusted"}}))
         self.cli("--approve", "--no-session", "-p", "check")
         self.assertFalse(self.keys.exists())
 
     def test_prompt_fallback_respects_trust_and_newer_folder(self):
-        for base, name in [(self.agent, "glob"), (self.cwd / ".blood-pi", "local")]:
+        for base, name in [(self.agent, "glob"), (self.cwd / ".vampyre", "local")]:
             commands = base / "commands"
             commands.mkdir(parents=True)
             (commands / f"{name}.md").write_text(f"older {name} $1")

@@ -1253,7 +1253,7 @@ class Activity(Tree):
             self.assertEqual(len(self.roots), before)
             tty.send("what happened?\r")
             tty.wait("Done ✓")
-            self.assertIn("Reloading blood pi stopped 1 subagent", content(self.roots[-1]))
+            self.assertIn("Reloading Vampyre stopped 1 subagent", content(self.roots[-1]))
             self.assertEqual(len(self.roots), before + 1)
 
     def test_live_question_view_and_draft(self):

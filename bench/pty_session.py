@@ -36,10 +36,12 @@ def environment(root, workspace=(), url="http://127.0.0.1:1/v1"):
     home, agent, project = (root / part for part in ("home", "agent", "project"))
     for directory in home, agent, project:
         directory.mkdir(exist_ok=True)
-    env = dict(HOME=str(home), TMPDIR=str(root), PI_CODING_AGENT_DIR=str(agent),
-               PATH=os.environ["PATH"], TERM="xterm-256color", PI_OFFLINE="1", LANG="en_US.UTF-8")
-    if os.environ.get("BPI_LOCAL_HTTP") == "curl":
-        env["BPI_LOCAL_HTTP"] = "curl"
+    env = dict(HOME=str(home), TMPDIR=str(root), VAMPYRE_AGENT_DIR=str(agent),
+               PATH=os.environ["PATH"], TERM="xterm-256color", VAMPYRE_OFFLINE="1", LANG="en_US.UTF-8")
+    # The comparison suite also starts upstream Pi in this isolated profile.
+    env.update(PI_CODING_AGENT_DIR=str(agent), PI_OFFLINE="1")
+    if os.environ.get("VAMPYRE_LOCAL_HTTP") == "curl":
+        env["VAMPYRE_LOCAL_HTTP"] = "curl"
     provider = dict(apiKey="local-benchmark", baseUrl=url, api="openai-completions",
                     models=[dict(id="demo", name="Demo", reasoning=True)])
     (agent / "models.json").write_text(json.dumps({"providers": {"lab": provider}}))

@@ -411,8 +411,8 @@ def redraw(proc, screen, data, previous=None):
                          f"({len(rows)} terminal rows, first rows {rows[:3]!r}, last rows {rows[-3:]!r})")
 
 
-@unittest.skipUnless(os.environ.get("PI_REFERENCE_BINARY") and os.environ.get("PI_COSMIC_REFERENCE_DIR"),
-                     "set PI_REFERENCE_BINARY and PI_COSMIC_REFERENCE_DIR to compare replay")
+@unittest.skipUnless(os.environ.get("VAMPYRE_REFERENCE_BINARY") and os.environ.get("VAMPYRE_COSMIC_REFERENCE_DIR"),
+                     "set VAMPYRE_REFERENCE_BINARY and VAMPYRE_COSMIC_REFERENCE_DIR to compare replay")
 class PreviewReference(unittest.TestCase):
     maxDiff = 3000
 
@@ -422,7 +422,7 @@ class PreviewReference(unittest.TestCase):
         try:
             h.env.update(TERM="xterm-256color", LANG="en_US.UTF-8")
             # Compare individual calls with upstream. Folded runs have a separate replay test.
-            # Give both renderers the same 110 content cells. Blood Pi's
+            # Give both renderers the same 110 content cells. Vampyre's
             # default message padding also applies to native tool previews.
             h.settings({"extensions": extensions, "retry": {"enabled": False},
                         "groupToolCalls": False, "outputPad": 0})
@@ -448,9 +448,9 @@ class PreviewReference(unittest.TestCase):
             h.doCleanups()
 
     def compare(self, samples, exposure=None, *, retired_admissions=False):
-        extensions = cosmic_reference.extension_paths(Path(os.environ["PI_COSMIC_REFERENCE_DIR"]))
+        extensions = cosmic_reference.extension_paths(Path(os.environ["VAMPYRE_COSMIC_REFERENCE_DIR"]))
         for style in ("preview", "compact"):
-            reference = self.run_client(os.environ["PI_REFERENCE_BINARY"], extensions, style, samples(), exposure)
+            reference = self.run_client(os.environ["VAMPYRE_REFERENCE_BINARY"], extensions, style, samples(), exposure)
             native = self.run_client(cli.BIN, [], style, samples(), exposure)
             for phase, expected, actual in zip(("collapsed", "expanded"), reference, native):
                 with self.subTest(style=style, phase=phase):

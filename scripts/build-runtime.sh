@@ -30,5 +30,5 @@ if [ "${1:-}" = --check ]; then
     "$blood" check
     "$blood" lint
 else
-    "$blood" build --release -o ../bpi-js
+    "$blood" build --release -o ../vamp-js
 fi

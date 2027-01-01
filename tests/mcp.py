@@ -56,7 +56,7 @@ class McpTests(Harness):
         self.assertTrue(report["servers"][0]["resources"])
         self.assertEqual(self.records()[3]["params"], {"cursor": "next"})
         self.manage("remove", SERVER, "-l")
-        self.assertEqual(json.loads((self.cwd / ".blood-pi" / "mcp.json").read_text())["mcpServers"], {})
+        self.assertEqual(json.loads((self.cwd / ".vampyre" / "mcp.json").read_text())["mcpServers"], {})
 
     def test_noisy_server_is_silent_on_success_and_keeps_a_bounded_failure_tail(self):
         self.setup_server()
@@ -342,8 +342,8 @@ class McpTests(Harness):
         self.setup_server()
         self.cli("--no-mcp", "-p", "hello")
         self.assertFalse(self.log.exists())
-        (self.cwd / ".blood-pi").mkdir()
-        (self.cwd / ".blood-pi" / "mcp.json").write_text(json.dumps({"mcpServers": {SERVER: {"enabled": False}}}))
+        (self.cwd / ".vampyre").mkdir()
+        (self.cwd / ".vampyre" / "mcp.json").write_text(json.dumps({"mcpServers": {SERVER: {"enabled": False}}}))
         self.cli("--approve", "-p", "hello")
         self.assertFalse(self.log.exists())
         self.cli("--no-approve", "-p", "hello")

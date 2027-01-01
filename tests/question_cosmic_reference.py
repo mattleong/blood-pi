@@ -44,8 +44,8 @@ def dialogs():
     ]
 
 
-@unittest.skipUnless(os.environ.get("PI_REFERENCE_BINARY") and os.environ.get("PI_COSMIC_REFERENCE_DIR"),
-                     "set PI_REFERENCE_BINARY and PI_COSMIC_REFERENCE_DIR for the questionnaire oracle")
+@unittest.skipUnless(os.environ.get("VAMPYRE_REFERENCE_BINARY") and os.environ.get("VAMPYRE_COSMIC_REFERENCE_DIR"),
+                     "set VAMPYRE_REFERENCE_BINARY and VAMPYRE_COSMIC_REFERENCE_DIR for the questionnaire oracle")
 class DialogReference(unittest.TestCase):
     def exchange(self, harness, rpc, label, arguments, replies):
         harness.scripts.append(("ask_user", arguments))
@@ -94,8 +94,8 @@ class DialogReference(unittest.TestCase):
             harness.doCleanups()
 
     def test_rpc_prompts_answers_dismissals_and_validation(self):
-        extension = Path(os.environ["PI_COSMIC_REFERENCE_DIR"]) / "packages/pi-ask-user/index.ts"
-        expected = self.play(os.environ["PI_REFERENCE_BINARY"], [str(extension)])
+        extension = Path(os.environ["VAMPYRE_COSMIC_REFERENCE_DIR"]) / "packages/pi-ask-user/index.ts"
+        expected = self.play(os.environ["VAMPYRE_REFERENCE_BINARY"], [str(extension)])
         observed = self.play(BIN, [])
         self.assertEqual(observed.keys(), expected.keys())
         for name, trace in expected.items():
@@ -163,7 +163,7 @@ class DialogReference(unittest.TestCase):
                         shown.clear()
                     if wait_at and len(harness.roots) == wait_at:
                         tty.drain(.15)
-                        # Cosmic sends immediately. In bpi a number only
+                        # Cosmic sends immediately. In vamp a number only
                         # focuses that row, so the same answer needs Enter.
                         tty.send(b"2" if extensions else b"2\r")
                         wait_at = None
@@ -192,10 +192,10 @@ class DialogReference(unittest.TestCase):
             harness.doCleanups()
 
     def test_terminal_admission_retention_waiter_claim_and_cancellation(self):
-        extension = Path(os.environ["PI_COSMIC_REFERENCE_DIR"]) / "packages/pi-ask-user/index.ts"
+        extension = Path(os.environ["VAMPYRE_COSMIC_REFERENCE_DIR"]) / "packages/pi-ask-user/index.ts"
         for name, steps, wait_at in self.sequences():
             with self.subTest(case=name):
-                expected = self.interact(os.environ["PI_REFERENCE_BINARY"], [str(extension)], steps, wait_at)
+                expected = self.interact(os.environ["VAMPYRE_REFERENCE_BINARY"], [str(extension)], steps, wait_at)
                 actual = self.interact(BIN, [], steps, wait_at)
                 self.assertEqual(len(actual), len(expected))
                 for index, (seen, wanted) in enumerate(zip(actual, expected)):
@@ -241,7 +241,7 @@ class DialogReference(unittest.TestCase):
                     (b"?", "? More") if extensions else (b"\x1b", "? more"),
                     (b"n", "Note for Branch"),
                     (b"my note", "7 / 2,000"), (b"\r", "Edit note"),
-                    # Preserve the original Cosmic keystrokes. In bpi use
+                    # Preserve the original Cosmic keystrokes. In vamp use
                     # Enter to commit the branch and Space to toggle each
                     # focused scope. Compare every resulting frame and the
                     # complete submitted answers as before.
@@ -278,10 +278,10 @@ class DialogReference(unittest.TestCase):
             h.doCleanups()
 
     def test_live_docked_form_markdown_selection_notes_and_review(self):
-        extension = Path(os.environ["PI_COSMIC_REFERENCE_DIR"]) / "packages/pi-ask-user/index.ts"
+        extension = Path(os.environ["VAMPYRE_COSMIC_REFERENCE_DIR"]) / "packages/pi-ask-user/index.ts"
         for width in (57, 180):
             with self.subTest(columns=width):
-                expected, submitted = self.terminal_answers(os.environ["PI_REFERENCE_BINARY"], [str(extension)], width)
+                expected, submitted = self.terminal_answers(os.environ["VAMPYRE_REFERENCE_BINARY"], [str(extension)], width)
                 shown, actual = self.terminal_answers(BIN, [], width)
                 self.assertEqual(submitted, actual)
                 self.assertEqual(len(expected), len(shown))
@@ -326,7 +326,7 @@ class DialogReference(unittest.TestCase):
                     elif reference[-1].endswith("? Less"):
                         actions[0], actions[1] = actions[1], actions[0]
                         # This branch has exactly two choices. Cosmic uses
-                        # the digit as selection, bpi uses it for focus.
+                        # the digit as selection, vamp uses it for focus.
                         self.assertEqual(actions[0], "Enter/1–2 select")
                         actions[:1] = ["Enter select", "1–2 focus"]
                     elif "Note for Branch" in reference:

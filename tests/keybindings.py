@@ -15,7 +15,7 @@ class Keybindings(Harness):
         self.path = self.agent / "keybindings.json"
 
     def test_configurable_split_alt_chord(self):
-        self.env["PI_TUI_ESC_TIMEOUT"] = "400"
+        self.env["VAMPYRE_TUI_ESC_TIMEOUT"] = "400"
         with self.terminal("--no-session") as tty:
             tty.send("alpha")
             tty.wait("alpha")

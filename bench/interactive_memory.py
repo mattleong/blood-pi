@@ -29,7 +29,7 @@ class Questions:
         self.turns += 1
         offset = (self.turns - 1) * self.batch_size
         if offset < self.count:
-            choices = [dict(profile="explorer", context="fresh", task=f"bpi.idle.{i}")
+            choices = [dict(profile="explorer", context="fresh", task=f"vamp.idle.{i}")
                        for i in range(offset, min(self.count, offset + self.batch_size))]
             return peer.tool("agent_start", {"agents": choices})
         if not self.ready.is_set():
@@ -52,13 +52,13 @@ class Questions:
 
 
 def probe(binary, workspace, count, seconds, batch_size=32, *, catalog=None, heap=False):
-    with tempfile.TemporaryDirectory(prefix="bpi-interactive-") as tmp, provider() as server:
+    with tempfile.TemporaryDirectory(prefix="vamp-interactive-") as tmp, provider() as server:
         root = Path(tmp).resolve()
         project, env = environment(root, workspace, server.url)
         if count > 32:
-            env["BPI_BENCH_TUI"] = "memory"
+            env["VAMPYRE_BENCH_TUI"] = "memory"
         elif count > 12:
-            (root / "agent/pi-subagents.json").write_text(json.dumps(
+            (root / "agent/subagents.json").write_text(json.dumps(
                 {"version": 6, "nesting": {"maxDirectChildren": count, "maxActiveRuns": count}}))
         if catalog:
             import tool_catalog

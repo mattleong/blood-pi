@@ -70,7 +70,7 @@ class ProviderFailures(Harness):
         return results
 
     def test_errors_keep_status_details_and_metadata(self):
-        oracle = os.environ.get("PI_REFERENCE_BINARY")
+        oracle = os.environ.get("VAMPYRE_REFERENCE_BINARY")
         for api in ADAPTERS:
             with self.subTest(api=api):
                 actual = self.errors(api, BIN)

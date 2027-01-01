@@ -38,8 +38,8 @@ class Clouds(Harness):
                                  "--tools", "read", "--system-prompt", "Test instructions", "Read note.txt"],
                                 capture_output=True, cwd=self.cwd, env=self.env, timeout=15, text=True)
         output = list(map(json.loads, result.stdout.splitlines()))
-        if "PI_CAPTURE" in os.environ:
-            (Path(os.environ["PI_CAPTURE"]) / f"{provider}-{api}.json").write_text(
+        if "VAMPYRE_CAPTURE" in os.environ:
+            (Path(os.environ["VAMPYRE_CAPTURE"]) / f"{provider}-{api}.json").write_text(
                 json.dumps({"requests": self.requests, "events": output}, ensure_ascii=False))
         messages = [e["message"] for e in output if e["type"] == "message_end"]
         self.assertEqual(result.returncode, 0, [result.stderr, [m.get("errorMessage") for m in messages]])
@@ -128,7 +128,7 @@ class Clouds(Harness):
         path.write_bytes(signature)
         subprocess.run(["openssl", "dgst", "-sha256", "-verify", public_key, "-signature", path],
                        input=token.rsplit(".", 1)[0].encode(), check=True, capture_output=True)
-        self.assertFalse(list(self.dir.glob("blood-pi-oauth*.jwt")))
+        self.assertFalse(list(self.dir.glob("vampyre-oauth*.jwt")))
 
     def test_vertex_external(self):
         gcloud = self.dir / "gcloud"

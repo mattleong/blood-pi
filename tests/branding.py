@@ -15,9 +15,9 @@ class Branding(Harness):
         self.assertEqual(self.cli("--version").stdout.strip(), "0.0.1")
         self.assertEqual(self.cli("-v").stdout.strip(), "0.0.1")
         help_text = self.cli("--help").stdout
-        self.assertIn("blood pi", help_text.splitlines()[0])
-        self.assertIn("bpi [options]", help_text)
-        self.assertIn("~/.blood-pi/agent", help_text)
+        self.assertIn("Vampyre", help_text.splitlines()[0])
+        self.assertIn("vamp [options]", help_text)
+        self.assertIn("~/.vampyre/agent", help_text)
         self.assertNotIn("~/.pi/", help_text)
         root = Path(__file__).resolve().parent.parent
         for manifest in (root / "package.blood", root / "runtime/package.blood"):
@@ -25,9 +25,10 @@ class Branding(Harness):
         self.assertIn("## [0.0.1]", (root / "CHANGELOG.md").read_text())
 
     def test_profiles_do_not_share_credentials_trust_sessions_or_project_resources(self):
-        self.env.pop("PI_CODING_AGENT_DIR")
+        self.env.pop("VAMPYRE_AGENT_DIR")
         old = self.home / ".pi/agent"
-        new = self.home / ".blood-pi/agent"
+        self.env.update(BPI_AGENT_DIR=str(old), PI_CODING_AGENT_DIR=str(old), BPI_SESSION_DIR="~/retired")
+        new = self.home / ".vampyre/agent"
         for folder, allowed, secret, key in ((old, True, "old", "old_template"), (new, False, "new", "current")):
             shutil.copytree(self.agent, folder)
             (folder / "trust.json").write_text(json.dumps({str(self.cwd): allowed}))
@@ -46,7 +47,7 @@ class Branding(Harness):
         ]:
             self.cli("-p", *options, input_text)
             messages = self.requests[-1][-1]["messages"]
-            self.assertIn("inside blood pi,", messages[0]["content"])
+            self.assertIn("inside Vampyre,", messages[0]["content"])
             self.assertEqual(messages[-1]["content"][0]["text"], expected)
         logs = list((new / "sessions").rglob("*.jsonl"))
         self.assertEqual(len(logs), 3)
@@ -56,7 +57,7 @@ class Branding(Harness):
     def test_profile_and_session_overrides(self):
         custom = self.home / "selected"
         shutil.copytree(self.agent, custom)
-        self.env.update(BPI_AGENT_DIR="~/selected", BPI_SESSION_DIR="~/records",
+        self.env.update(VAMPYRE_AGENT_DIR="~/selected", VAMPYRE_SESSION_DIR="~/records",
                         PI_CODING_AGENT_SESSION_DIR="~/unused")
         (custom / "prompts").mkdir()
         (custom / "prompts/which.md").write_text("custom")
@@ -68,7 +69,7 @@ class Branding(Harness):
         self.assertEqual(self.requests[-1][-1]["messages"][-1]["content"][0]["text"], "/which")
         self.assertEqual(len(list((self.home / "chosen").glob("*.jsonl"))), 1)
         self.assertFalse((self.home / ".pi").exists())
-        self.assertFalse((self.home / ".blood-pi").exists())
+        self.assertFalse((self.home / ".vampyre").exists())
 
 
 if __name__ == "__main__":

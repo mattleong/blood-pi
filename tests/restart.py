@@ -17,7 +17,7 @@ from subagents import Tree, start
 
 
 REVIEW = "\x1br"
-SECOND = os.environ.get("BPI_RESTART_BINARY")
+SECOND = os.environ.get("VAMPYRE_RESTART_BINARY")
 
 
 def deploy(source, target):
@@ -42,14 +42,14 @@ class Restart(Harness):
         self.assertIn("interactive", self.cli("--dev", ok=False).stderr)
         with self.terminal("--approve", "--no-tools", "--session-id", "chosen-id") as tty:
             tty.send("/version\r")
-            tty.wait("blood pi 0.0.1 · build ")
+            tty.wait("Vampyre 0.0.1 · build ")
             build = re.search(rb"build ([a-f0-9]{12})", terminal.CONTROL.sub(b"", tty.log))[1].decode()
             for _ in range(2):
                 tty.send("/restart\r")
                 tty.wait("Session restored")
                 self.assertNotIn(b"build ", tty.log[tty.start:])
                 tty.send("/version\r")
-                tty.wait("blood pi 0.0.1 · build " + build)
+                tty.wait("Vampyre 0.0.1 · build " + build)
                 self.assert_consumed()
                 self.assertFalse(list(self.agent.rglob("*.jsonl")))
             tty.send("first prompt\r")
@@ -66,7 +66,7 @@ class Restart(Harness):
             tty.resize(78, 26)
             tty.wait_editor()
             self.assertNotIn(b"Session restored", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
-        target = self.dir / "temporary-bpi"
+        target = self.dir / "temporary-vamp"
         deploy(BIN, target)
         with patch.object(terminal, "BIN", target), self.terminal("--no-session") as tty:
             target.unlink()
@@ -182,7 +182,7 @@ class Restart(Harness):
             self.assertEqual(session.read_bytes(), before + b"\n")
             self.assert_consumed()
             tty.send("/version\r")
-            tty.wait("blood pi 0.0.1 · build ")
+            tty.wait("Vampyre 0.0.1 · build ")
 
     def test_wait_for_active_turn(self):
         self.pause = True
@@ -198,7 +198,7 @@ class Restart(Harness):
         self.assertEqual(len(self.requests), 1)
 
     def test_invalid_replacement_is_never_run(self):
-        target = self.dir / "bpi"
+        target = self.dir / "vamp"
         deploy(BIN, target)
         with patch.object(terminal, "BIN", target), self.terminal("--dev", "--no-session") as tty:
             bad = self.dir / "partial"
@@ -219,9 +219,9 @@ class Restart(Harness):
             tty.wait("Session restored")
             self.assert_consumed()
 
-    @unittest.skipUnless(SECOND, "set BPI_RESTART_BINARY to a second compatible build")
+    @unittest.skipUnless(SECOND, "set VAMPYRE_RESTART_BINARY to a second compatible build")
     def test_narrow_build_offer_keeps_the_draft_and_exposes_actions_on_focus(self):
-        target = self.dir / "bpi"
+        target = self.dir / "vamp"
         deploy(BIN, target)
         with patch.object(terminal, "BIN", target), self.terminal("--dev", "--no-session", columns=38) as tty:
             tty.send("keep draft")
@@ -240,9 +240,9 @@ class Restart(Harness):
             tty.wait_editor()
         self.assertFalse(self.requests)
 
-    @unittest.skipUnless(SECOND, "set BPI_RESTART_BINARY to a second compatible build")
+    @unittest.skipUnless(SECOND, "set VAMPYRE_RESTART_BINARY to a second compatible build")
     def test_dev_swap_and_controls(self):
-        target = self.dir / "bpi"
+        target = self.dir / "vamp"
         deploy(BIN, target)
         with patch.object(terminal, "BIN", target), self.terminal("--dev", "--no-session") as tty:
             tty.send("still editing")
@@ -266,9 +266,9 @@ class Restart(Harness):
             tty.wait("build ")
         self.assert_consumed()
 
-    @unittest.skipUnless(SECOND, "set BPI_RESTART_BINARY to a second compatible build")
+    @unittest.skipUnless(SECOND, "set VAMPYRE_RESTART_BINARY to a second compatible build")
     def test_auto_waits_for_editor_and_consumes_replacement_once(self):
-        target = self.dir / "bpi"
+        target = self.dir / "vamp"
         deploy(BIN, target)
         with patch.object(terminal, "BIN", target), self.terminal("--dev=auto", "--no-session") as tty:
             tty.send("draft\x12")

@@ -18,9 +18,9 @@ from pty_session import environment, terminal
 def phase_timings(binary):
     """Time exec to the first frame and the interval within Blood's main."""
     result = {}
-    with tempfile.TemporaryDirectory(prefix="bpi-phases-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vamp-phases-") as tmp:
         project, env = environment(Path(tmp).resolve())
-        env.update(BPI_TIMING="1", BPI_STARTUP_BENCHMARK="yes")
+        env.update(VAMPYRE_TIMING="1", VAMPYRE_STARTUP_BENCHMARK="yes")
         for label in ("new_image", "second_exec"):
             with terminal(binary, project, env) as child:
                 data = child.pending
@@ -46,7 +46,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--repeat", type=int, default=5)
     cli.add_argument("--out", type=Path, required=True)
-    cli.add_argument("--profile", type=Path, help="matching bpi.profdata from make optimized")
+    cli.add_argument("--profile", type=Path, help="matching vamp.profdata from make optimized")
     cli.add_argument("--baseline", type=Path)
     cli.add_argument("--idle", type=float, default=2)
     cli.add_argument("--phases", action="store_true", help="also sample the startup timer inside the agent")
@@ -55,7 +55,7 @@ def main():
     if opt.idle <= 0 or opt.repeat < 1:
         cli.error("Use a positive repeat count and idle interval")
     reference = json.loads(opt.baseline.read_text())["cases"] if opt.baseline else {}
-    baseline = recompute(reference.get("bpi", {}))
+    baseline = recompute(reference.get("vamp", {}))
     flags = []
     data = dict(samples=[], images=[])
     if opt.profile:
@@ -63,14 +63,14 @@ def main():
         data["profile_sha256"] = hashlib.sha256(profile.read_bytes()).hexdigest()
         flags = ["--pgo", f"use={profile}"]
     report = dict(schema=1, machine=host(opt.require_quiet), settings=dict(suite=["relink"], repeat=opt.repeat,
-                  phases=opt.phases, idle_seconds=opt.idle), cases={"bpi": data}, goals=GOALS, v2_goals=V2)
+                  phases=opt.phases, idle_seconds=opt.idle), cases={"vamp": data}, goals=GOALS, v2_goals=V2)
     for i in range(opt.repeat):
-        with tempfile.TemporaryDirectory(prefix="bpi-fresh-") as dest:
+        with tempfile.TemporaryDirectory(prefix="vamp-fresh-") as dest:
             # Each new path uses a distinct basename so the native launcher
             # and code signature can change even with a deterministic linker.
             binary = Path(dest) / Path(dest).name
             print(f"Fresh build {i + 1}/{opt.repeat}", flush=True)
-            subprocess.run([os.environ.get("BLOOD", "blood"), "build", "bpi.main", "--release", *flags, "-o", binary], cwd=ROOT, check=True)
+            subprocess.run([os.environ.get("BLOOD", "blood"), "build", "vamp.main", "--release", *flags, "-o", binary], cwd=ROOT, check=True)
             if opt.phases:
                 observation = phase_timings(binary)
             else:

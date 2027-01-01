@@ -1,8 +1,8 @@
 # Native Cosmic features
 
-Blood Pi uses the Cosmic layout throughout. Select individual built-ins with `--plugins`. For example, `bpi --plugins subagents,ask-user` enables delegation and questionnaires. The `/subagents` and `/tasks` commands open their views when the corresponding feature is enabled. The persistent activity row, repository probes and `/activity` command come from `cosmic-ui`.
+Vampyre uses the Cosmic layout throughout. Select individual built-ins with `--plugins`. For example, `vamp --plugins subagents,ask-user` enables delegation and questionnaires. The `/subagents` and `/tasks` commands open their views when the corresponding feature is enabled. The persistent activity row, repository probes and `/activity` command come from `cosmic-ui`.
 
-Use `/help` for the current session and `bpi --list-plugins` for the configured selection. The [configuration guide](configuration.md) explains how to save feature choices. Plugin files under `extensions/` are data files shared with Cosmic Pi. bpi never loads user code from those files.
+Use `/help` for the current session and `vamp --list-plugins` for the configured selection. The [configuration guide](configuration.md) explains how to save feature choices. Plugin files under `extensions/` store settings. vamp never loads user code from those files.
 
 ## See what is running
 
@@ -45,7 +45,7 @@ A clock (◷) marks a background task, with its latest output beside the task na
 
 **Needs your input** marks a questionnaire. **Waiting for reply** means an agent has asked its parent a question. The compact desktop sidebar uses **●** for active work, **input** for a questionnaire, **reply** for an agent asking you and **parent** for a question directed to another agent. Select a row to see its full status and assignment.
 
-Press `t` or tap **t times** to see recent activity in the switcher. **t tasks** returns to the task view. If another binding uses `t`, the switcher offers `r` when available. Opening or closing the shortcut guide leaves the timing view, selection and draft in place. **Last event** shows when bpi last observed model or tool activity. **Now** means the current second. A quiet interval alone does not establish a stall. On phones the same time appears beside the agent when the name and status fit. A duration without “ago” shows the total time since the assignment started. The first minute appears as `<1m` on a phone. Wide screens label this clock **Elapsed**. In the switcher, **Events/s · 8s** charts the last eight seconds from left to right. Each bar counts events in one second, up to seven. A dot marks a quiet second.
+Press `t` or tap **t times** to see recent activity in the switcher. **t tasks** returns to the task view. If another binding uses `t`, the switcher offers `r` when available. Opening or closing the shortcut guide leaves the timing view, selection and draft in place. **Last event** shows when vamp last observed model or tool activity. **Now** means the current second. A quiet interval alone does not establish a stall. On phones the same time appears beside the agent when the name and status fit. A duration without “ago” shows the total time since the assignment started. The first minute appears as `<1m` on a phone. Wide screens label this clock **Elapsed**. In the switcher, **Events/s · 8s** charts the last eight seconds from left to right. Each bar counts events in one second, up to seven. A dot marks a quiet second.
 
 ### Attention
 
@@ -102,7 +102,7 @@ On wide terminals, the 25-column list starts docked beside the chat with the edi
 
 Type into the selected agent’s editor and press Enter to send guidance, answer its question or resume a resumable agent. Each agent keeps its draft and caret while you switch. Returning to the same assignment resumes your reading position if you scrolled away from the bottom. An explicit link or a new request for input can take priority. Press `?` in the dashboard for all actions and `t` for technical details, including identifiers. If the assignment changes while you type, check the draft before pressing Enter again. A reply uses the existing worker and its permissions. You can still expand tool output with Ctrl+O and toggle thinking with Ctrl+T.
 
-The status above the editor follows your latest message. The inspector keeps the last five with short excerpts. The same states apply to Intercom between updated blood pi sessions.
+The status above the editor follows your latest message. The inspector keeps the last five with short excerpts. The same states apply to Intercom between updated Vampyre sessions.
 
 | Receipt | Meaning |
 |---|---|
@@ -137,13 +137,13 @@ Single line leaves out diff counts and subscription windows. In fullscreen, hove
 
 Three columns and Side inspector stack below the editor at widths under 72 columns or heights under seven rows. Rounded frame stacks below 24 columns. Very small windows prioritize the draft. The selected layout returns when there is room. Density is independent of layout. Try `/cosmic-ui settings density compact` or `/cosmic-ui settings branch off`.
 
-The choice is stored as `footer.layout` in `~/.blood-pi/agent/extensions/pi-cosmic-ui.json`. An existing `.blood-pi/extensions/pi-cosmic-ui.json` in a trusted project overrides inherited fields and receives changes for that project. Hiding the footer preserves the layout choice.
+The choice is stored as `footer.layout` in `~/.vampyre/agent/extensions/cosmic-ui.json`. An existing `.vampyre/extensions/cosmic-ui.json` in a trusted project overrides inherited fields and receives changes for that project. Hiding the footer preserves the layout choice.
 
 ## Answer a question
 
 Ask the agent to check with you before making a decision. `ask_user` pauses for one questionnaire. While the form is open it replaces its own pending tool card and the waiting indicator. The final receipt stays in the transcript. A question may accept a single choice, several choices or text.
 
-**Number keys only move focus in bpi.** Original Cosmic Pi commits or toggles a choice with one digit. In bpi, type its number, use `j` and `k` or the arrows, or tap the choice in fullscreen. Repeating a digit or a tap still only moves focus. **Enter sends #2** means pressing Enter sends choice 2. **Enter select** saves it for review or returns you to an unfinished note. On a multiple-choice question, Space or Enter toggles the focused choice. Move to Submit or Continue and press Enter. Use Tab and Shift+Tab to switch questions and review the answers before sending.
+**Number keys only move focus in vamp.** Original Cosmic Pi commits or toggles a choice with one digit. In vamp, type its number, use `j` and `k` or the arrows, or tap the choice in fullscreen. Repeating a digit or a tap still only moves focus. **Enter sends #2** means pressing Enter sends choice 2. **Enter select** saves it for review or returns you to an unfinished note. On a multiple-choice question, Space or Enter toggles the focused choice. Move to Submit or Continue and press Enter. Use Tab and Shift+Tab to switch questions and review the answers before sending.
 
 Short forms show all descriptions when they fit. On a phone, **Custom answer**, **n Note** and **b later** share a row when there’s room. The final row shows what Enter and Esc will do. Press or tap **? more** for the full list, movement keys and how to resume later. Press Esc to leave help.
 
@@ -151,13 +151,13 @@ The phone preview below the list follows the focused choice. **Preview only** me
 
 Press `n` or tap **Note** to edit a note. If the note action scrolls out of view during single-question help, look for **[n] Note** beside the scroll position. While typing an answer or note, number keys enter text. **Enter save note** attaches the note to the draft.
 
-The form honors remapped navigation keys and leaves those digits out of the focus hint. Bare `1` through `6` cannot confirm or cancel. If you bind either action to a choice number, bpi uses the next nonnumeric binding for that action, falling back to Enter for confirmation or Esc for cancellation when only choice numbers are bound. This change applies to the terminal questionnaire. RPC answer handling is unchanged.
+The form honors remapped navigation keys and leaves those digits out of the focus hint. Bare `1` through `6` cannot confirm or cancel. If you bind either action to a choice number, vamp uses the next nonnumeric binding for that action, falling back to Enter for confirmation or Esc for cancellation when only choice numbers are bound. This change applies to the terminal questionnaire. RPC answer handling is unchanged.
 
 During text entry use Shift+Enter for a newline and Ctrl+G for an external editor. Press or tap **Esc back** to keep unfinished text or close help. To answer later, press `b` outside text entry or tap **b later**. This keeps the draft in the session. Use **Resume** or `/ask-user` to return. **Esc on the main form cancels the request.** Keep credentials out of answers. The agent receives them and the conversation can be saved.
 
 In the terminal, `ask_user_async` lets the agent work independently until it needs an answer. `ask_user_async_control` checks, awaits or cancels the request. A child can raise a question through its supervisor. Use `m` on that child to reply. The parent can also identify the child with `askedBy` when presenting a form. RPC supports blocking questions through the [UI protocol](sdk.md). Print mode has no questionnaire tools.
 
-When a question names a subagent in `askedBy`, bpi uses that agent’s visible Rex pane if one is attached. The answer goes to the session that asked. The parent can then pass the decision to the child. To move a draft back to the main terminal, use `/ask-user` or **Answer here** in Activity. If the pane closes, the latest draft reopens in the parent. Ctrl+G transfers the draft to the parent for editing.
+When a question names a subagent in `askedBy`, vamp uses that agent’s visible Rex pane if one is attached. The answer goes to the session that asked. The parent can then pass the decision to the child. To move a draft back to the main terminal, use `/ask-user` or **Answer here** in Activity. If the pane closes, the latest draft reopens in the parent. Ctrl+G transfers the draft to the parent for editing.
 
 ## Delegate work
 
@@ -187,7 +187,7 @@ From the agent composer, Esc enters Normal. The next Esc returns to the view tha
 - In the picker, highlight or tap a model, then press **Ctrl+S** to save that choice and all pending role edits directly. **Save to session** affects only the current session. **Save to project set** and **Save to global set** update the named set. To keep editing first, press **Enter** or double-click the model. The role editor shows **Unsaved** until you save or discard the draft.
 - **Effort** shows the role’s default at a level the current model supports. Under **Context**, `auto` starts explorers and reviewers fresh. An oracle needs a saved branch it can fork. Planners and workers can fork a saved branch on the same model when it fits, otherwise they start fresh.
 - **Edit/write tools** controls the `edit` and `write` tools for each model in a profile. **Off** withholds both. **Allowed** still respects the session’s enabled tools and any role restrictions. The profile editor flags shell commands or MCP tools in the session that may still change files. Check the role’s tool list before assuming it can only inspect files.
-- **Add fallback** opens the model picker. At launch, bpi selects the first eligible model. Once the task starts, a failure does not trigger a retry on another model. Tab switches candidates. Use Alt+↑ or Alt+↓ to reorder them.
+- **Add fallback** opens the model picker. At launch, vamp selects the first eligible model. Once the task starts, a failure does not trigger a retry on another model. Tab switches candidates. Use Alt+↑ or Alt+↓ to reorder them.
 - **Review reset** returns you to the draft to check an effort or tier change before saving. **Other provider/model…** asks for the ID and shows whether confirming it will update the draft or save the role. With no matching model, the save shortcut is inactive.
 - Esc returns from a field picker. In the editor, Esc discards the draft. The **Save** row and Ctrl+S apply the entire role, including all fallbacks. If you remap Save, the picker keeps its confirm and cancel keys. Printable save keys work while browsing and enter text while searching.
 - When shell commands or MCP can change files, their warning stays visible in the role editor and access picker. Other field pickers repeat it when adding a candidate or saving pending access changes. Disable, reset and undo take effect immediately. You can clear a session override only when one exists.
@@ -201,7 +201,7 @@ From the agent composer, Esc enters Normal. The next Esc returns to the view tha
 - The value picker tells you when a saved change takes effect. Session changes apply immediately. Global and project limits and delegation take effect on `/reload` or in a new session. The **Custom…** prompt keeps the save destination in view.
 - `/subagents doctor` checks the current configuration. If another process edits the file while a form is open, reopen it to review the new values.
 - `/subagents settings session delegation encouraged` adjusts the current branch. Choose `normal`, `encouraged` or `orchestration`.
-- `/subagents settings global maxDirectChildren 8` updates the limit for later sessions. `maxDepth` and `maxActiveRuns` bound nesting and total concurrency. Use `/reload` after global or project changes. Configuration lives in `pi-subagents.json`.
+- `/subagents settings global maxDirectChildren 8` updates the limit for later sessions. `maxDepth` and `maxActiveRuns` bound nesting and total concurrency. Use `/reload` after global or project changes. Configuration lives in `subagents.json`.
 - `/subagents settings global sessionHost rex` allows `p` on a child to open a Rex pane. Choose `headless` for the built-in viewer. Host and writer preferences apply to subsequent launches. By default they’re saved to the trusted project or, outside a trusted project, globally. Choose `global` or `project` to target a file explicitly. Project preferences take precedence.
 
 A draft stays tied to the question or assignment on screen when you began typing. If the target changes, review the draft before sending it again. A long-running tool (five minutes), three failed tools in a row, or two minutes of inactivity can show a stall indicator. These indicators never stop an agent.
@@ -228,22 +228,22 @@ Ask the agent to start a local build with `background_task` and report failures.
 
 Use `/tasks` to inspect output. `x` stops a running process group and `c` clears finished entries and their logs. The model can use `stop`, `stop_all` and `clear`. Switching or closing the owning session cleans up live jobs. Save important output to a file before leaving.
 
-`/tasks settings` controls concurrency, retained entries, timeouts and log budgets in `extensions/pi-background-task.json`. Defaults allow eight concurrent tasks with 256 KiB per log and 2 MiB of combined log retention. Older output can be discarded.
+`/tasks settings` controls concurrency, retained entries, timeouts and log budgets in `extensions/background-task.json`. Defaults allow eight concurrent tasks with 256 KiB per log and 2 MiB of combined log retention. Older output can be discarded.
 
 ## Use OpenAI features
 
-`/openai settings` edits `extensions/pi-better-openai.json`. Check account eligibility and cost before using priority tiers or image generation.
+`/openai settings` edits `extensions/better-openai.json`. Check account eligibility and cost before using priority tiers or image generation.
 
 - `--fast` and `/openai fast` select priority service for supported OpenAI models. `--ultrafast` and `/openai ultrafast` target `openai-codex/gpt-6.2-sol` in this version. An incompatible selection pauses the tier. `/openai settings fast.enabled off` disables it.
 - `/openai usage` requests subscription usage and reset information when supported. When subscription data is available, the footer prioritizes the remaining allowance. Hover over it in fullscreen for session totals. Hiding the usage segment stops automatic refresh. A transient error can leave an older reading marked stale. Switching accounts clears it. Open **Diagnostics** in the settings menu to inspect eligibility, request status, or a redacted configuration.
 - `/openai settings compaction.enabled on` opts in to native compaction on compatible models. The session stores an encrypted prefix and retains the original dialogue for tree navigation. A model change or an edit to a covered turn restores the dialogue. If the provider rejects compaction, the ordinary summarizer uses the restored history and keeps a safe tail after the checkpoint.
-- `/openai image <prompt>` requests an image. `openai_image` supports generation and edits with input images, PNG, JPEG or WebP output and explicit save options. The default project location is `.blood-pi/generated-images/`. Global saves go to `generated-images/` under the agent directory. Use `none` to skip the file save, or `custom` with `saveDir` or `PI_IMAGE_SAVE_DIR`. Inputs must stay in the workspace, with up to five different files, 20 MiB each and 50 MiB total. The tool validates returned pixels before publishing the file. Press Esc to interrupt an interactive request. A cancelled request clears its progress row.
+- `/openai image <prompt>` requests an image. `openai_image` supports generation and edits with input images, PNG, JPEG or WebP output and explicit save options. The default project location is `.vampyre/generated-images/`. Global saves go to `generated-images/` under the agent directory. Use `none` to skip the file save, or `custom` with `saveDir` or `VAMPYRE_IMAGE_SAVE_DIR`. Inputs must stay in the workspace, with up to five different files, 20 MiB each and 50 MiB total. The tool validates returned pixels before publishing the file. Press Esc to interrupt an interactive request. A cancelled request clears its progress row.
 
 ## Inspect tool results
 
 `/code-previews settings` adjusts code colors, collapsed line counts, word emphasis, diff intensity and rendering per tool. Use `/code-previews health` for diagnostics. Settings live in `code-previews.json`. For example, `/code-previews settings editCollapsedLines all` keeps the whole diff visible. Select `inherit` to drop an override.
 
-The default syntax palette, `terminal`, follows the active Blood Pi theme. A fixed `shikiTheme` overrides it even when the terminal switches between light and dark. Use `/code-previews settings shikiTheme terminal` to follow the active theme again.
+The default syntax palette, `terminal`, follows the active Vampyre theme. A fixed `shikiTheme` overrides it even when the terminal switches between light and dark. Use `/code-previews settings shikiTheme terminal` to follow the active theme again.
 
 Read the status and warnings alongside each preview. Expand results for more context. While the model writes a [CodeMode](codemode.md) script, the preview follows the latest lines of JavaScript. This is a draft, not a record of execution. When execution starts, Compact mode shows a single CodeMode row. Open it to see the calls in order, then open any call to inspect its output. Ctrl+O reveals the full program and all results. [MCP](mcp.md) calls can also appear under their parent. Reopening a conversation uses the saved messages and nested records. A replay does not run the original tool again.
 
@@ -253,7 +253,7 @@ In compact mode, a `•` marks a returned result, `≈` marks an unconfirmed res
 
 When Intercom is enabled, `/subagents` also lists other live sessions under **Sessions**. Press `s` to jump there, then select a session. Enter opens its conversation, `m` opens the message editor and `r` refreshes. Use `t` to verify the session ID and full directory. Esc keeps a draft for that specific running session. Ctrl+C clears it. Enter in the editor sends directly to the other session’s main agent, which can start a billable turn. The recipient treats the message as a peer request under its own permissions. You cannot control its workers. If a session restarts or two instances share its ID, select the intended live recipient again.
 
-Between updated Blood Pi sessions, press `R` to reply to the newest incoming message. Use `[` and `]` to select an earlier or later incoming message first. The editor quotes the target. Esc saves the target with your draft and `m` reopens it. Clear a saved draft with Ctrl+C before changing its target. When an agent needs to answer a specific message it can pass the incoming message ID as `replyTo` to `session_send`. Both endpoints check that the message belongs to this conversation.
+Between updated Vampyre sessions, press `R` to reply to the newest incoming message. Use `[` and `]` to select an earlier or later incoming message first. The editor quotes the target. Esc saves the target with your draft and `m` reopens it. Clear a saved draft with Ctrl+C before changing its target. When an agent needs to answer a specific message it can pass the incoming message ID as `replyTo` to `session_send`. Both endpoints check that the message belongs to this conversation.
 
 Each thread shows a window of eight recent excerpts with local times. The peer’s latest assistant output is separate and can concern a different task. Read receipts do not mark messages as read in the dashboard. A peer that closes before you inspect an alert can leave a read-only **Local history** row. Older clients without an instance identifier still deliver notices to the main transcript.
 
@@ -265,4 +265,4 @@ Use `/intercom receive off` for the current session to decline incoming messages
 
 ## Remember a directory's model
 
-Enable `directory-models` explicitly. The plugin stores choices in `pi-directory-models/` under the agent directory. A new session can restore a saved model and thinking level for its directory. Explicit model or thinking flags and resumed sessions take precedence. Compare the current selection with `/directory-models status`. Use `/directory-models forget` to remove the saved choice.
+Enable `directory-models` explicitly. The plugin stores choices in `directory-models/` under the agent directory. A new session can restore a saved model and thinking level for its directory. Explicit model or thinking flags and resumed sessions take precedence. Compare the current selection with `/directory-models status`. Use `/directory-models forget` to remove the saved choice.

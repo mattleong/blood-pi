@@ -70,7 +70,7 @@ class LocalHTTP(Harness):
     def test_request_and_result_survive_transport_selection(self):
         self.framing = "chunked"
         self.ask()
-        self.env["BPI_LOCAL_HTTP"] = "curl"
+        self.env["VAMPYRE_LOCAL_HTTP"] = "curl"
         self.ask()
         self.assertEqual(len(self.requests), 2)
         self.assertNotEqual(self.headers[1].get("accept-encoding"), "identity")

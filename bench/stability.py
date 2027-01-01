@@ -158,7 +158,7 @@ def stable_descriptors(pid):
 
 def active_session(host, session_id):
     """Require exactly the requested live publisher before sampling stable FDs."""
-    folder = Path(host.env["PI_CODING_AGENT_DIR"]) / "intercom/sessions"
+    folder = Path(host.env["VAMPYRE_AGENT_DIR"]) / "intercom/sessions"
     until = time.monotonic() + 5
     while time.monotonic() < until:
         files = list(folder.glob("*.json"))
@@ -293,9 +293,9 @@ def output(path, size):
 
         monitor = threading.Thread(target=watch)
         monitor.start()
-        marker = "\nEND-bpi\n"
+        marker = "\nEND-vamp\n"
         line = "0123456789" * 8
-        command = f"yes {line} | head -c {size - len(marker)}; printf '\\nEND-bpi\\n'"
+        command = f"yes {line} | head -c {size - len(marker)}; printf '\\nEND-vamp\\n'"
         start = CLOCK()
         try:
             key = task(action="start", command=command, timeoutSeconds=300, notify="exit")["task"]["id"]
@@ -331,7 +331,7 @@ def soak(binary, seconds, interval, heap, checkpoint):
     import tempfile
     from pathlib import Path
     from pty_session import environment, terminal
-    with tempfile.TemporaryDirectory(prefix="bpi-idle-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vamp-idle-") as tmp:
         project, env = environment(Path(tmp).resolve())
         with terminal(binary, project, env) as app:
             app.drain(1)

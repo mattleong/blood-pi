@@ -56,7 +56,7 @@ def main():
     case = dict(samples=[], observations=[], driver_sha256=hashlib.sha256(driver.read_bytes()).hexdigest())
     settings = dict(suite=["bursts"], repeat=args.repeat, heap=args.heap, batches=args.batches,
                     width=args.width, rows=args.rows, probe_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
-    report = dict(schema=1, machine=run.host(args.require_quiet), settings=settings, cases={"bpi": case})
+    report = dict(schema=1, machine=run.host(args.require_quiet), settings=settings, cases={"vamp": case})
     args.out.parent.mkdir(parents=True, exist_ok=True)
     partial = args.out.with_name(args.out.name + ".partial")
     for i in range(args.repeat):

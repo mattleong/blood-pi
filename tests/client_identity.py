@@ -23,13 +23,13 @@ class ClientIdentity(Harness):
             with self.subTest(provider=name):
                 h = self.headers(name)
                 self.assertEqual(h["x-opencode-session"], "affinity")
-                self.assertEqual(h["x-opencode-client"], "blood pi")
-                self.assertTrue(h["user-agent"].startswith("blood-pi/0.0.1 ("))
+                self.assertEqual(h["x-opencode-client"], "Vampyre")
+                self.assertTrue(h["user-agent"].startswith("vampyre/0.0.1 ("))
                 self.assertIn("Blood", h["user-agent"])
-        self.assertEqual(self.headers("nvidia")["x-billing-invoke-origin"], "Blood pi")
+        self.assertEqual(self.headers("nvidia")["x-billing-invoke-origin"], "Vampyre")
         h = self.headers("openrouter")
         self.assertNotIn("http-referer", h)
-        self.assertEqual(h["x-openrouter-title"], "blood pi")
+        self.assertEqual(h["x-openrouter-title"], "Vampyre")
         self.assertEqual(h["x-openrouter-categories"], "cli-agent")
         self.assertEqual(h["x-session-id"], "affinity")
         self.assertFalse({"http-referer", "x-openrouter-title", "x-opencode-client",

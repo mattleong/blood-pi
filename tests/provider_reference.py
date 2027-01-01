@@ -38,13 +38,13 @@ SCENARIOS = {
 
 def capture(binary, directory):
     directory.mkdir()
-    with patch.dict(os.environ, PI_CAPTURE=str(directory)), patch("cli.BIN", binary), patch("cloud.BIN", binary):
+    with patch.dict(os.environ, VAMPYRE_CAPTURE=str(directory)), patch("cli.BIN", binary), patch("cloud.BIN", binary):
         for suite, names in SCENARIOS.items():
             for name in names.split():
                 # The same adapter has several scenarios. Preserve each one.
                 dst = directory / f"{suite.__name__}-{name}"
                 dst.mkdir()
-                os.environ["PI_CAPTURE"] = str(dst)
+                os.environ["VAMPYRE_CAPTURE"] = str(dst)
                 case = suite("test_" + name)
                 case.pi_compat = True
                 case.debug()
@@ -61,10 +61,10 @@ def canonical(value):
             skip.add("id")
         return {k: canonical(v) for k, v in value.items() if k not in skip}
     if isinstance(value, str):
-        value = value.replace("You are a coding assistant running inside blood pi, a coding agent harness.",
+        value = value.replace("You are a coding assistant running inside Vampyre, a coding agent harness.",
                               "You are a coding assistant running inside pi, a coding agent harness.")
-        value = re.sub(r"blood-pi-[a-z0-9_-]{6,12}/", "blood-pi-SCRATCH/", value)
-        value = re.sub(r"/pi-codemode-[a-f0-9-]{16,36}\.", "/pi-codemode-IMAGE.", value)
+        value = re.sub(r"vampyre-[a-z0-9_-]{6,12}/", "vampyre-SCRATCH/", value)
+        value = re.sub(r"/vampyre-codemode-[a-f0-9-]{16,36}\.", "/vampyre-codemode-IMAGE.", value)
         if value.startswith("Invalid Codex WebSocket JSON: "):
             # JS and Blood parsers render the offending token differently.
             return "Invalid Codex WebSocket JSON"
@@ -144,7 +144,7 @@ def check_anthropic_snapshots(first, deltas, final, *, upstream):
         raise AssertionError("Unexpected Anthropic metadata before the header")
 
     # Pi can also read the final counts before queued updates drain. Only
-    # a suffix can carry them. Never rewrite bpi or the completed message.
+    # a suffix can carry them. Never rewrite vamp or the completed message.
     settled = False
     for delta in deltas:
         if upstream and delta["usage"] == final["usage"]:
@@ -192,7 +192,7 @@ def normalize_pending(events, *, upstream=False):
             if not isinstance(message.get("content"), list):
                 raise AssertionError("Missing initial blocks")
             if not upstream and message["content"]:
-                raise AssertionError("bpi must snapshot the start before the first delta")
+                raise AssertionError("vamp must snapshot the start before the first delta")
             pending = [message]
         elif event["type"] == "message_update" and pending:
             pending.append(event)
@@ -226,11 +226,11 @@ def first_difference(left, right, path="trace"):
                 return first_difference(left[key], right[key], f"{path}.{key}")
     elif isinstance(left, list) and isinstance(right, list):
         if len(left) != len(right):
-            return f"{path} lengths {len(left)} (bpi) and {len(right)} (Pi)"
+            return f"{path} lengths {len(left)} (vamp) and {len(right)} (Pi)"
         for i, (x, y) in enumerate(zip(left, right)):
             if x != y:
                 return first_difference(x, y, f"{path}[{i}]")
-    return f"{path} differs between bpi and Pi"
+    return f"{path} differs between vamp and Pi"
 
 
 class PendingSnapshots(unittest.TestCase):
@@ -368,7 +368,7 @@ class PendingSnapshots(unittest.TestCase):
                 check_prefix([{**tool, **change}], [tool])
 
 
-@unittest.skipUnless(os.getenv("PI_REFERENCE_BINARY"), "set PI_REFERENCE_BINARY to a Pi 1.12.0 executable")
+@unittest.skipUnless(os.getenv("VAMPYRE_REFERENCE_BINARY"), "set VAMPYRE_REFERENCE_BINARY to a Pi 1.12.0 executable")
 class ProviderReference(unittest.TestCase):
     def compare(self, ours, official):
         paths = {p.relative_to(official) for p in official.rglob("*.json")}
@@ -381,9 +381,9 @@ class ProviderReference(unittest.TestCase):
 
     def test_request_and_event_compatibility(self):
         with TemporaryDirectory() as temp:
-            ours, official = Path(temp) / "bpi", Path(temp) / "pi"
+            ours, official = Path(temp) / "vamp", Path(temp) / "pi"
             capture(cli.BIN, ours)
-            capture(os.environ["PI_REFERENCE_BINARY"], official)
+            capture(os.environ["VAMPYRE_REFERENCE_BINARY"], official)
             self.compare(ours, official)
 
 

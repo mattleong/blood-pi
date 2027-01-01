@@ -38,7 +38,7 @@ class AgentSettings(Tree):
             self.assertIn("<subagent_delegation>", content(self.roots[0]))
             self.assertEqual(json.loads(settings.read_text()), {"version": 6, "custom": [1],
                              "nesting": {"maxDepth": 2, "maxActiveRuns": 30}})
-            self.assertEqual(json.loads((self.cwd / ".blood-pi/pi-subagents.json").read_text()),
+            self.assertEqual(json.loads((self.cwd / ".vampyre/subagents.json").read_text()),
                              {"version": 6, "nesting": {"maxDirectChildren": 4}})
             self.command(r, "settings session maxDepth inherit")
             self.assertIn("maxDepth  2", self.command(r, "settings status"))
@@ -47,7 +47,7 @@ class AgentSettings(Tree):
 
     def test_host_and_writer_defaults_target_the_nearest_trusted_scope(self):
         settings = self.configure("subagents", {"version": 6, "custom": [1]})
-        local = self.cwd / ".blood-pi/pi-subagents.json"
+        local = self.cwd / ".vampyre/subagents.json"
         with self.rpc("--approve") as r:
             self.assertIn("Saved project", self.command(r, "settings writerWorkspace worktree"))
             self.assertIn("Saved project", self.command(r, "settings sessionHost rex"))
@@ -331,7 +331,7 @@ class AgentSettings(Tree):
             tty.wait("explorer *")
             tty.send("q")
             tty.wait_editor()
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
 
     def test_save_from_model_choice_preserves_the_entire_role(self):
         data = {"version": 6, "profileSets": {"Studio": {"profiles": {}}}}
@@ -363,7 +363,7 @@ class AgentSettings(Tree):
                              [("parent", "fresh"), ("lab/demo", "auto")])
             tty.send("qq")
             tty.wait_editor(24)
-        self.assertFalse((self.cwd / ".blood-pi/pi-subagents.json").exists())
+        self.assertFalse((self.cwd / ".vampyre/subagents.json").exists())
 
     def test_save_from_field_choice_changes_only_the_session(self):
         with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
@@ -381,8 +381,8 @@ class AgentSettings(Tree):
             tty.wait("Uses parent model.")
             tty.send("q")
             tty.wait_editor(28)
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
-        self.assertFalse((self.cwd / ".blood-pi/pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
+        self.assertFalse((self.cwd / ".vampyre/subagents.json").exists())
 
     def test_create_the_first_saved_set_without_leaving_saved_profiles(self):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
@@ -399,10 +399,10 @@ class AgentSettings(Tree):
             tty.wait("Studio")
             tty.send("q")
             tty.wait_editor(24)
-        data = json.loads((self.cwd / ".blood-pi/pi-subagents.json").read_text())
+        data = json.loads((self.cwd / ".vampyre/subagents.json").read_text())
         self.assertEqual(len(data["profileSets"]["Studio"]["profiles"]), 5)
         self.assertNotIn("defaultProfileSet", data)
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
 
     def test_manual_model_prompt_distinguishes_save_target_from_draft(self):
         data = {"version": 6, "profileSets": {"Studio": {"profiles": {}}}}
@@ -455,7 +455,7 @@ class AgentSettings(Tree):
             self.assertNotIn("Ctrl+S save role", tty.painted_rows())
             tty.send("\x1b")
             tty.wait_editor()
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
 
     def test_role_steps_by_key_and_tap_are_reversible_and_use_the_save_binding(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"app.models.save": "ctrl+g"}))
@@ -498,8 +498,8 @@ class AgentSettings(Tree):
                 self.assertIn("Esc cancel", tty.painted_rows())
                 tty.send("q")
                 tty.wait_editor(24)
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
-        self.assertFalse((self.cwd / ".blood-pi/pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
+        self.assertFalse((self.cwd / ".vampyre/subagents.json").exists())
 
     def test_save_remaps_preserve_filter_text_enter_staging_and_escape_discard(self):
         (self.agent / "keybindings.json").write_text(json.dumps({
@@ -555,8 +555,8 @@ class AgentSettings(Tree):
                 self.assertIn("Esc cancel", tty.painted_rows())
                 tty.send("q")
                 tty.wait_editor(24)
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
-        self.assertFalse((self.cwd / ".blood-pi/pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
+        self.assertFalse((self.cwd / ".vampyre/subagents.json").exists())
 
     def test_model_picker_compares_effective_effort_before_role_save(self):
         for columns in (38, 104):
@@ -585,8 +585,8 @@ class AgentSettings(Tree):
                 tty.send("\x13")
                 tty.wait("Saved explorer · Session only")
                 tty.wait_editor(24)
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
-        self.assertFalse((self.cwd / ".blood-pi/pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
+        self.assertFalse((self.cwd / ".vampyre/subagents.json").exists())
 
     def test_profile_draft_marks_a_fixed_model_and_clears_when_inheritance_returns(self):
         for columns in (38, 104):
@@ -617,8 +617,8 @@ class AgentSettings(Tree):
                 tty.wait("Esc cancel")
                 tty.send("q")
                 tty.wait_editor(24)
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
-        self.assertFalse((self.cwd / ".blood-pi/pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
+        self.assertFalse((self.cwd / ".vampyre/subagents.json").exists())
 
     def test_write_controls_do_not_promise_a_read_only_workspace(self):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
@@ -655,7 +655,7 @@ class AgentSettings(Tree):
             tty.wait("Enter disable")
             tty.send("q")
             tty.wait_editor(24)
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
 
     def test_profile_permission_does_not_restore_tools_excluded_by_the_session(self):
         for tools, reason in (("read", "Neither tool is enabled"),
@@ -739,7 +739,7 @@ class AgentSettings(Tree):
                 tty.wait("Save all models")
                 tty.send("\x1b[27uqq")
                 tty.wait_editor(24)
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
 
     def test_narrow_settings_distinguish_inheritance_and_launch_scope(self):
         for approval, destination in (("--approve", "project"), ("--no-approve", "global")):
@@ -760,8 +760,8 @@ class AgentSettings(Tree):
                 tty.wait("Subagents settings")
                 tty.send("q")
                 tty.wait_editor(24)
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
-        self.assertFalse((self.cwd / ".blood-pi/pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
+        self.assertFalse((self.cwd / ".vampyre/subagents.json").exists())
 
     def test_global_toggle_saves_immediately_while_profile_edits_stay_pending(self):
         self.settings({"compaction": {"enabled": True}})
@@ -785,11 +785,11 @@ class AgentSettings(Tree):
             self.assertNotIn(b"explorer *", tty.log[tty.start:])
             tty.send("qq")
             tty.wait_editor(24)
-        self.assertFalse((self.agent / "pi-subagents.json").exists())
+        self.assertFalse((self.agent / "subagents.json").exists())
 
     def test_global_toggle_respects_a_project_override_even_when_values_match(self):
         self.settings({"compaction": {"enabled": True}})
-        local = self.cwd / ".blood-pi/settings.json"
+        local = self.cwd / ".vampyre/settings.json"
         local.parent.mkdir(exist_ok=True)
         local.write_text(json.dumps({"compaction": {"enabled": True}}))
         before = local.read_bytes()
@@ -811,7 +811,7 @@ class AgentSettings(Tree):
 
     def test_warning_toggle_shows_global_choice_and_project_override(self):
         self.settings({"warnings": {"anthropicExtraUsage": True}})
-        local = self.cwd / ".blood-pi/settings.json"
+        local = self.cwd / ".vampyre/settings.json"
         local.parent.mkdir(exist_ok=True)
         local.write_text(json.dumps({"warnings": {"anthropicExtraUsage": False}}))
         before = local.read_bytes()
@@ -915,8 +915,8 @@ class AgentSettings(Tree):
             tty.wait("Max depth · project")
             tty.send("/2\r")
             tty.wait("Settings · Subagents")
-            self.assertEqual(json.loads((self.cwd / ".blood-pi/pi-subagents.json").read_text())["nesting"]["maxDepth"], 2)
-            self.assertFalse((self.agent / "pi-subagents.json").exists())
+            self.assertEqual(json.loads((self.cwd / ".vampyre/subagents.json").read_text())["nesting"]["maxDepth"], 2)
+            self.assertFalse((self.agent / "subagents.json").exists())
             tty.send("q")
             tty.wait_editor()
             tty.send("/settings running at once\r")
@@ -927,7 +927,7 @@ class AgentSettings(Tree):
             tty.wait("Running at once · Project")
             tty.send("/8\r")
             tty.wait("Settings · All")
-            task_file = self.cwd / ".blood-pi/extensions/pi-background-task.json"
+            task_file = self.cwd / ".vampyre/extensions/background-task.json"
             self.assertEqual(json.loads(task_file.read_text())["maxRunning"], 8)
             tty.send("q")
             tty.wait_editor()
@@ -948,7 +948,7 @@ class AgentSettings(Tree):
             tty.wait("Esc cancel")
             tty.send("j\r")
             tty.wait("Settings · All")
-            self.assertEqual(json.loads((self.agent / "extensions/pi-cosmic-ui.json").read_text())["footer"]["layout"], "columns")
+            self.assertEqual(json.loads((self.agent / "extensions/cosmic-ui.json").read_text())["footer"]["layout"], "columns")
             tty.send("/usage reset times\r")
             tty.wait("Inherit")
             tty.send("\x1b")

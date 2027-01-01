@@ -17,7 +17,7 @@ class Directory(Native):
     def setUp(self):
         super().setUp()
         self.settings({"defaultProvider": "lab", "defaultModel": "demo", "defaultThinkingLevel": "medium"})
-        self.folder = self.agent / "pi-directory-models"
+        self.folder = self.agent / "directory-models"
         digest = hashlib.sha256(str(self.cwd).encode()).hexdigest()[:12]
         self.file = self.folder / f"project--{digest}.json"
         self.default = dict(version=1, cwd=str(self.cwd), provider="lab", model="demo", thinkingLevel="medium")
@@ -118,7 +118,7 @@ class Directory(Native):
         self.store(model="demo-alpha", thinkingLevel="off")
         defaults = {"defaultProvider": "lab", "defaultModel": "demo", "defaultThinkingLevel": "medium"}
         with terminal.TerminalTests.terminal(self, "--approve", "--no-session", model="") as tty:
-            self.settings(dict(defaults, bpi={"plugins": {"directory-models": True}}))
+            self.settings(dict(defaults, vampyre={"plugins": {"directory-models": True}}))
             tty.send("/reload\r")
             tty.wait("Reloaded")
             tty.send("/directory-models status\r")
@@ -147,10 +147,10 @@ class Directory(Native):
         self.assertEqual(list(self.folder.glob("*.json")), [self.file])
         self.assertEqual(json.loads(self.file.read_text()), dict(self.default, thinkingLevel="minimal"))
 
-    @unittest.skipUnless(os.environ.get("PI_REFERENCE_BINARY") and os.environ.get("PI_COSMIC_REFERENCE_DIR"),
-                         "set PI_REFERENCE_BINARY and PI_COSMIC_REFERENCE_DIR for the directory oracle")
+    @unittest.skipUnless(os.environ.get("VAMPYRE_REFERENCE_BINARY") and os.environ.get("VAMPYRE_COSMIC_REFERENCE_DIR"),
+                         "set VAMPYRE_REFERENCE_BINARY and VAMPYRE_COSMIC_REFERENCE_DIR for the directory oracle")
     def test_directory_restoration_matches_cosmic(self):
-        extension = Path(os.environ["PI_COSMIC_REFERENCE_DIR"]) / "packages/pi-directory-models/index.ts"
+        extension = Path(os.environ["VAMPYRE_COSMIC_REFERENCE_DIR"]) / "packages/directory-models/index.ts"
         path = self.empty_file()
 
         def steps(r):
@@ -181,11 +181,11 @@ class Directory(Native):
                 r.call("prompt", message="/directory-models status")
                 r.call("prompt", message="/directory-models forget")
                 self.assertEqual(self.file.read_text(), raw)
-            notes = [(level, text.replace("so blood pi kept", "so Pi kept")) for level, text in self.feedback(r)]
+            notes = [(level, text.replace("so Vampyre kept", "so Pi kept")) for level, text in self.feedback(r)]
             return observed, notes
 
         self.store(thinkingLevel="high")
-        command = [os.environ["PI_REFERENCE_BINARY"], "--mode", "rpc", "-e", str(extension), "--session", str(path)]
+        command = [os.environ["VAMPYRE_REFERENCE_BINARY"], "--mode", "rpc", "-e", str(extension), "--session", str(path)]
         with subprocess.Popen(command, env=self.env, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True, bufsize=1) as proc:
             try:

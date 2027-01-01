@@ -69,7 +69,7 @@ class Export(Harness):
     def test_gist_omits_other_branches_in_readable_and_embedded_data(self):
         branch = self.share_source()
         self.env.update(PATH=str(self.dir) + os.pathsep + self.env["PATH"],
-                        BPI_SHARE_VIEWER_URL="https://viewer.test/", PI_SHARE_VIEWER_URL="https://legacy.test/")
+                        VAMPYRE_SHARE_VIEWER_URL="https://viewer.test/")
         (self.agent / "settings.json").write_text('{"sessionShareDestination":"gist"}')
         stub = self.dir / "gh"
         stub.write_text("""#!/bin/sh
@@ -77,14 +77,14 @@ if [ "$1 $2" = 'auth status' ]; then exit 0; fi
 [ "$1 $2 $3" = 'gist create --public=false' ] || exit 1
 cp "$4" "$HOME/uploaded"
 printf '%s' "$4" > "$HOME/temporary"
-echo "https://gist.github.com/fixture/$BPI_TEST_ID"
+echo "https://gist.github.com/fixture/$VAMPYRE_TEST_ID"
 """)
         stub.chmod(0o700)
-        self.env.update(BPI_TEST_ID="abc123")
+        self.env.update(VAMPYRE_TEST_ID="abc123")
         self.share("https://viewer.test/#abc123")
         self.assertFalse(Path((self.home / "temporary").read_text()).parent.exists())
         html = (self.home / "uploaded").read_text()
-        self.assertIn("blood pi &nbsp;", html)
+        self.assertIn("Vampyre &nbsp;", html)
         for excluded in ("Rejected branch", "fixed 512 byte", "parent-session.jsonl"):
             self.assertNotIn(excluded, html)
         self.assertIn("Reference image", html)
@@ -95,7 +95,7 @@ echo "https://gist.github.com/fixture/$BPI_TEST_ID"
         self.assertIn("You are", data["systemPrompt"])
         self.export(self.file)
         self.assertEqual(payload(self.file.read_text())["entries"], self.fixture[1:])
-        self.env.update(BPI_TEST_ID="")
+        self.env.update(VAMPYRE_TEST_ID="")
         self.share("Failed to parse gist ID")
         self.assertFalse(Path((self.home / "temporary").read_text()).parent.exists())
 
@@ -114,7 +114,7 @@ echo "https://gist.github.com/fixture/$BPI_TEST_ID"
         (self.agent / "auth.json").write_text(json.dumps(dict(radius=token)))
         self.share("https://radius.pi.dev/test-saved")
         (method, headers, path, raw), = uploaded
-        self.assertEqual((method, path), ("POST", "/v1/artifacts?visibility=organization&title=blood+pi+session"))
+        self.assertEqual((method, path), ("POST", "/v1/artifacts?visibility=organization&title=Vampyre+session"))
         self.assertEqual(headers["Content-Type"], "application/x-ndjson")
         self.assertEqual(headers["Authorization"], "Bearer local-fixture")
         header, *entries, extra = map(json.loads, raw.splitlines())
@@ -133,7 +133,7 @@ echo "https://gist.github.com/fixture/$BPI_TEST_ID"
         self.export(self.source.name, ok=False)
         self.assertEqual(self.source.read_bytes(), original)
         self.export()
-        self.assertTrue((self.cwd / "blood-pi-session-sample.html").exists())
+        self.assertTrue((self.cwd / "vampyre-session-sample.html").exists())
 
     def test_rpc_requires_persisted_history(self):
         with self.rpc("--no-session") as client:

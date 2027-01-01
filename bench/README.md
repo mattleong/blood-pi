@@ -1,4 +1,4 @@
-# Measuring bpi
+# Measuring vamp
 
 Use a release build on an otherwise quiet machine. Python 3.9 or later drives the PTY, process sampler and loopback server. The native entry in [driver.blood](driver.blood) uses the same session, plugin dispatcher, tool validation and provider code as the CLI. No benchmark mode is exposed in the installed application.
 
@@ -11,8 +11,8 @@ Run these commands from the repository root when the machine is free. Each targe
 ```sh
 out=build/moonshot-$(date -u +%Y%m%d-%H%M%S)
 make bench-moonshot BENCH_RESULTS="$out"
-make bench-reference BENCH_RESULTS="$out" PI_REFERENCE_BINARY="$(command -v pi)" \
-    PI_COSMIC_REFERENCE_DIR="$PWD/../cosmic-pi"
+make bench-reference BENCH_RESULTS="$out" VAMPYRE_REFERENCE_BINARY="$(command -v pi)" \
+    VAMPYRE_COSMIC_REFERENCE_DIR="$PWD/../cosmic-pi"
 make bench-idle-day BENCH_RESULTS="$out"
 make bench-scorecard BENCH_RESULTS="$out"
 ```
@@ -30,7 +30,7 @@ python3 bench/compare.py "$out/comparison.json" --build "$out/build.json" --requ
 
 ## Record competing load
 
-Set `BPI_BENCH_LOAD` to `gaming`, `busy` or `mixed` to label exploratory numbers as provisional. The JSON records this status and the host load averages. `bench/compare.py` warns when the measurements or the comparison baseline are provisional. The default is `unrecorded`. Set `quiet` only after other work stops.
+Set `VAMPYRE_BENCH_LOAD` to `gaming`, `busy` or `mixed` to label exploratory numbers as provisional. The JSON records this status and the host load averages. `bench/compare.py` warns when the measurements or the comparison baseline are provisional. The default is `unrecorded`. Set `quiet` only after other work stops.
 
 ```sh
 python3 bench/conditions.py
@@ -89,19 +89,19 @@ The build writes input and output fingerprints to `build/.optimized/build.json`.
 make optimized
 make test-optimized
 dir="$PWD/build/.optimized"
-python3 bench/run.py --bpi "$dir/bpi" --driver "$dir/bench-native" \
+python3 bench/run.py --vamp "$dir/vamp" --driver "$dir/bench-native" \
     --suite all --repeat 5 --idle 5 --out build/optimized-results.json
-python3 bench/run.py --bpi "$dir/bpi" --driver "$dir/bench-native" \
+python3 bench/run.py --vamp "$dir/vamp" --driver "$dir/bench-native" \
     --suite admission tui --sizes 128 --repeat 5 --out build/optimized-extra.json
-python3 bench/relink.py --profile "$dir/bpi.profdata" --repeat 5 --out build/optimized-first.json
+python3 bench/relink.py --profile "$dir/vamp.profdata" --repeat 5 --out build/optimized-first.json
 python3 bench/compare.py build/optimized-results.json --baseline build/results.json --all
 ```
 
-Use the same `--bpi` and `--driver` options with `endurance.py`. On macOS, add `--heap` to both main measurements when comparing live allocations. Use `--profile` only with the matching checkout and compiler. The initial executable measurement always relinks an image. It records the merged profile digest separately.
+Use the same `--vamp` and `--driver` options with `endurance.py`. On macOS, add `--heap` to both main measurements when comparing live allocations. Use `--profile` only with the matching checkout and compiler. The initial executable measurement always relinks an image. It records the merged profile digest separately.
 
 ### Forward an MCP catalog
 
-The `catalog` suite loads 1, 32, 128 and 512 direct tools from a disposable stdio MCP server. The `launch.ms` interval starts before spawning `bpi` and includes Python peer startup. The `forward.ms` interval starts when the peer has serialized `tools/list` and is about to write it. Both end when the loopback server has read the last byte of the first inference request. The second interval includes a local timestamp write, pipe I/O, schema validation, tool selection, prompt preparation, serialization and request transport. Both processes read the system monotonic clock. After the timer stops, the harness checks the sole request, every tool name, description, parameter schema and order, the assistant reply and the client exit code.
+The `catalog` suite loads 1, 32, 128 and 512 direct tools from a disposable stdio MCP server. The `launch.ms` interval starts before spawning `vamp` and includes Python peer startup. The `forward.ms` interval starts when the peer has serialized `tools/list` and is about to write it. Both end when the loopback server has read the last byte of the first inference request. The second interval includes a local timestamp write, pipe I/O, schema validation, tool selection, prompt preparation, serialization and request transport. Both processes read the system monotonic clock. After the timer stops, the harness checks the sole request, every tool name, description, parameter schema and order, the assistant reply and the client exit code.
 
 The `remove.ms` and `replay.ms` measurements start at the same response boundary. They open a saved session after its server removes all 32, 128 or 512 tools. The first resume records the removals and the next resume replays them. Each check opens the JSONL session to verify that each tool was added and removed once. Stale tools in the provider request fail the run.
 
@@ -109,10 +109,10 @@ The `catalog-agents` suite parks eight explorers against a single peer with 256 
 
 ### Compare local model transports
 
-The mock server uses the same loopback path as a local inference server. Use the same release binaries for both runs. `machine.bpi_local_http` records the selection. The default uses Blood sockets for this provider. The curl run exercises subprocess creation and upload costs. Neither timing represents internet latency or model inference.
+The mock server uses the same loopback path as a local inference server. Use the same release binaries for both runs. `machine.vamp_local_http` records the selection. The default uses Blood sockets for this provider. The curl run exercises subprocess creation and upload costs. Neither timing represents internet latency or model inference.
 
 ```sh
-BPI_LOCAL_HTTP=curl python3 bench/run.py --suite recovery delivery inherited sharing --repeat 3 --out build/curl.json
+VAMPYRE_LOCAL_HTTP=curl python3 bench/run.py --suite recovery delivery inherited sharing --repeat 3 --out build/curl.json
 python3 bench/run.py --suite recovery delivery inherited sharing --repeat 3 --baseline build/curl.json --out build/local.json
 ```
 
@@ -127,7 +127,7 @@ The reader runs for all three clients. The case records `tui_observer` as `dedic
 The reference commands require a Pi executable and a prepared Cosmic checkout with its normal dependencies, including a Node version that can execute its TypeScript benchmark. Paths default to `pi` on PATH and `../cosmic-pi`. The reference harness reads the sibling workspace manifests. It leaves that checkout unchanged.
 
 ```sh
-python3 bench/run.py --cases bpi pi cosmic --pi "$(command -v pi)" --cosmic ../cosmic-pi \
+python3 bench/run.py --cases vamp pi cosmic --pi "$(command -v pi)" --cosmic ../cosmic-pi \
     --suite startup admission tui ui-memory large --sizes 1 4 8 --strokes 48 --idle 5 --repeat 3 \
     --out build/comparison.json
 python3 bench/compare.py build/comparison.json --all --baseline \
@@ -140,9 +140,9 @@ A slow reference can hit Cosmic's own child handshake timeout before any stream 
 
 ## Inspect startup phases
 
-In a terminal run `BPI_TIMING=1 BPI_STARTUP_BENCHMARK=1 bpi --no-session --no-approve --offline`. The command draws the initial frame, drains terminal replies for up to 150 ms and exits without sending a prompt. It writes the phase breakdown to stderr. `TOTAL` ends at the initial draw. It excludes OS process launch, time before CLI argument parsing, reply draining and cleanup. Use the external interactive startup measurement below for the actual release budget.
+In a terminal run `VAMPYRE_TIMING=1 VAMPYRE_STARTUP_BENCHMARK=1 vamp --no-session --no-approve --offline`. The command draws the initial frame, drains terminal replies for up to 150 ms and exits without sending a prompt. It writes the phase breakdown to stderr. `TOTAL` ends at the initial draw. It excludes OS process launch, time before CLI argument parsing, reply draining and cleanup. Use the external interactive startup measurement below for the actual release budget.
 
-Pi's `PI_TIMING` and `PI_STARTUP_BENCHMARK` also work. A `BPI_` value wins when both are set. Timing alone is available in print, JSON and RPC modes. The startup benchmark switch requires a terminal.
+Timing alone is available in print, JSON and RPC modes. The startup benchmark switch requires a terminal.
 
 Use this separate control to see how much first-execution delay also affects a program with no editor. It needs the local C compiler and the profile from `make optimized`.
 
@@ -151,7 +151,7 @@ python3 bench/probes/first_exec.py --repeat 6 --require-quiet --out build/first-
 python3 bench/compare.py build/first-exec.json --build build/.optimized/build.json --all --require-quiet
 ```
 
-Each round links a tiny program that writes one byte, the same program with a constant section about the size of `bpi`, and a new release build of `bpi` invoked with `--version`. The order rotates each round. The timer starts before launch and stops at the first byte on a pipe. Each executable runs twice and must exit successfully with the expected output. The probe records sizes and hashes and rejects reused images. Linking, hashing and exit checks stay outside the timer. Results characterize this host and launch path. They cannot isolate a particular OS service or replace the interactive PTY measurements.
+Each round links a tiny program that writes one byte, the same program with a constant section about the size of `vamp`, and a new release build of `vamp` invoked with `--version`. The order rotates each round. The timer starts before launch and stops at the first byte on a pipe. Each executable runs twice and must exit successfully with the expected output. The probe records sizes and hashes and rejects reused images. Linking, hashing and exit checks stay outside the timer. Results characterize this host and launch path. They cannot isolate a particular OS service or replace the interactive PTY measurements.
 
 ## Timing boundaries
 
@@ -222,7 +222,7 @@ A worker can finish before the Blood task pool retires its OS thread. Use the sa
 
 ```sh
 python3 bench/run.py --suite sharing --sizes 64 --heap --repeat 1 --settle 360 \
-    --bpi build/.optimized/bpi --driver build/.optimized/bench-native \
+    --vamp build/.optimized/vamp --driver build/.optimized/bench-native \
     --require-quiet --out build/after-burst.json
 python3 bench/compare.py build/after-burst.json --all
 ```
@@ -238,7 +238,7 @@ python3 bench/probes/bursts.py --heap --require-quiet --out build/bursts.json
 python3 bench/compare.py build/bursts.json --all --build build/.optimized/build.json --require-quiet
 ```
 
-This longer diagnostic repeats the pressure workload in one host for 160 batches of 64 agents, giving 10,240 verified completions. Each session starts with 1,024 history rows. Every agent has to read the right history, ask its parent a question and complete after the parent replies. The host switches sessions after each batch. The observer samples all children waiting together and samples again 250 ms after each cleanup. Read `cases.bpi.observations` for the full sequence. The summary reports the peak, final level and changes since the first and halfway points. These are separate from the 10,000-lifecycle budget. To check the setup quickly, use `--batches 4 --width 3 --rows 16 --no-heap`.
+This longer diagnostic repeats the pressure workload in one host for 160 batches of 64 agents, giving 10,240 verified completions. Each session starts with 1,024 history rows. Every agent has to read the right history, ask its parent a question and complete after the parent replies. The host switches sessions after each batch. The observer samples all children waiting together and samples again 250 ms after each cleanup. Read `cases.vamp.observations` for the full sequence. The summary reports the peak, final level and changes since the first and halfway points. These are separate from the 10,000-lifecycle budget. To check the setup quickly, use `--batches 4 --width 3 --rows 16 --no-heap`.
 
 To plot the cleanup measurements from two builds, run this command with results from matching quiet runs. The chart uses the median across repeats at each session.
 
@@ -253,11 +253,11 @@ python3 bench/probes/memory_chart.py build/before/bursts.json build/after/bursts
 Use `--baseline FILE` with `run.py` to include percentage changes in each metric. The offline reader accepts several older runs. For a given case and metric, the last matching file supplies its comparison. Inspect the settings before attributing a difference to a code change, particularly for CPU, memory, strokes, concurrency and loopback streaming.
 
 ```sh
-python3 bench/compare.py build/results.json --case bpi --all --json > build/trends.json
-python3 bench/compare.py build/results.json --case bpi --check
+python3 bench/compare.py build/results.json --case vamp --all --json > build/trends.json
+python3 bench/compare.py build/results.json --case vamp --check
 ```
 
-`--check` enforces measured `bpi` regression budgets in [targets.json](targets.json). `--check-v2` enforces measured [aspirational targets](targets-v2.json). Neither flag requires that unrelated suites ran. A `!` marks an exceeded limit. A zero target is checked against the maximum across all repeats. CPU, cleanup growth, search, resume and incremental output memory use strict upper bounds.
+`--check` enforces measured `vamp` regression budgets in [targets.json](targets.json). `--check-v2` enforces measured [aspirational targets](targets-v2.json). Neither flag requires that unrelated suites ran. A `!` marks an exceeded limit. A zero target is checked against the maximum across all repeats. CPU, cleanup growth, search, resume and incremental output memory use strict upper bounds.
 
 Results retain all samples, medians, median absolute deviations (MAD), min, max and nearest-rank p95. For a metric named `p95` the median summarizes the per-run p95 values. Use comparable settings on the same machine. A slowdown of at least 5% prompts review. With fewer than three samples per side the report asks for a repeat. Otherwise it compares the change against twice the estimated standard deviation of the median difference, using 1.4826 × MAD to estimate each run's deviation and a normal approximation. A change within that range is flagged as noisy. Reproduce changes on a quiet system before drawing conclusions. Investigate sustained increases of 5–10% and explain or fix increases above 10%.
 
@@ -268,7 +268,7 @@ The scale matrix is 1, 4, 8, 16, 32 and 64 children. The public limit is 32 dire
 To audit coverage across the main run, load tests, new images, and endurance probes, use files from the same revision. The first file containing each metric supplies its samples. This keeps the separate 128-child test from replacing the main matrix's worst input latency. Baselines use the last matching file per metric. The Markdown and JSON reports retain source names.
 
 ```sh
-python3 bench/compare.py build/results.json --case bpi --markdown --require-complete \
+python3 bench/compare.py build/results.json --case vamp --markdown --require-complete \
     --include build/extra-load.json build/first-launch.json build/endurance.json build/idle-day.json \
     --baseline bench/baselines/quiet-original-relink-m4.json bench/baselines/quiet-original-endurance-m4.json \
       bench/baselines/quiet-original-128-m4.json bench/baselines/quiet-original-m4.json > build/scorecard.md

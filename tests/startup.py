@@ -18,8 +18,8 @@ class Startup(Harness):
         super().setUp()
         self.log = self.dir / "commands"
         self.env.update(PATH=str(self.dir) + os.pathsep + self.env["PATH"], TEST_LOG=str(self.log))
-        self.env["PI_SKIP_VERSION_CHECK"] = "1"
-        self.env.pop("PI_OFFLINE")
+        self.env["VAMPYRE_SKIP_VERSION_CHECK"] = "1"
+        self.env.pop("VAMPYRE_OFFLINE")
 
     def test_deleted_current_directory_has_a_recovery_message(self):
         script = ("import os,sys; os.chdir(sys.argv[1]); os.rmdir(sys.argv[1]); "
@@ -55,7 +55,7 @@ with open(os.environ['TEST_LOG'], 'a') as f:
         self.settings({"packages": names, "npmCommand": [sys.executable, str(self.dir / "npm"), "--test"]})
 
     def test_tmux_offline_and_silent_failure(self):
-        self.env.update(PI_OFFLINE="1", TMUX="dummy")
+        self.env.update(VAMPYRE_OFFLINE="1", TMUX="dummy")
         self.fixture("tmux", "print('off')\n")
         with self.terminal("--no-session") as tty:
             tty.wait("tmux extended-keys is off")
@@ -78,7 +78,7 @@ with open(os.environ['TEST_LOG'], 'a') as f:
             peer.chunk({}, "stop")
             peer.wfile.write(b"data: [DONE]\r\n\r\n")
         self.serve_model = serve
-        self.env.update(PI_OFFLINE="1", TERM="tmux-256color", TERM_PROGRAM="Rex")
+        self.env.update(VAMPYRE_OFFLINE="1", TERM="tmux-256color", TERM_PROGRAM="Rex")
         self.fixture("tmux", """
 assert sys.argv[1:] == ["display-message", "-p", "#{client_termfeatures}"]
 time.sleep(.32)
@@ -100,14 +100,14 @@ print("RGB, clipboard, hyperlinks, rectfill")
             tty.send("/reload\r")
             tty.wait("Reloaded")
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
-        self.env["PI_HYPERLINKS"] = "0"
+        self.env["VAMPYRE_HYPERLINKS"] = "0"
         with self.terminal("--continue") as tty:
             tty.wait("https://pi.dev")
             self.assertNotIn(link.encode(), tty.log)
         self.assertEqual(len(self.log.read_text().splitlines()), 1)
 
     def test_closing_editor_cancels_tmux_probe(self):
-        self.env.update(TERM="tmux-256color", PI_OFFLINE="1")
+        self.env.update(TERM="tmux-256color", VAMPYRE_OFFLINE="1")
         self.fixture("tmux", """
 with open(os.environ["TEST_LOG"] + ".pid", "w") as f:
     print(os.getpid(), file=f)
@@ -188,20 +188,21 @@ time.sleep(40)
             requests.append((path, headers["user-agent"]))
             return 200, {"version": "88.0.1", "note": "Upstream release note"}
 
-        mock_tls(self, ["pi.dev"], handle)
+        mock_tls(self, ["releases.test"], handle)
+        self.env["VAMPYRE_RELEASE_URL"] = "https://releases.test/api/latest-version"
         with self.terminal("--no-session") as tty:
             tty.send("hello\r")
             tty.wait("Done ✓")
         self.assertFalse(requests)
-        self.env.pop("PI_SKIP_VERSION_CHECK")
+        self.env.pop("VAMPYRE_SKIP_VERSION_CHECK")
         with self.terminal("--no-session") as tty:
-            tty.wait("Upstream Pi 88.0.1")
+            tty.wait("Vampyre 88.0.1")
             tty.wait("Upstream release note")
-            self.assertNotIn(b"bpi update --self", tty.log)
-            self.assertEqual(requests, [("/api/latest-version", "blood-pi/0.0.1")])
+            self.assertNotIn(b"vamp update --self", tty.log)
+            self.assertEqual(requests, [("/api/latest-version", "vampyre/0.0.1")])
 
     def test_offline_suppresses_package_checks(self):
-        self.env["PI_OFFLINE"] = "true"
+        self.env["VAMPYRE_OFFLINE"] = "true"
         self.fixture("npm", "raise AssertionError('offline')\n")
         self.packages(["npm:one"])
         with self.terminal("--no-session") as tty:

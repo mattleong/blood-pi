@@ -23,7 +23,7 @@ def main():
     parser.add_argument("--seconds", type=int, help="duration of the idle soak, default 86400 (quick 2)")
     parser.add_argument("--interval", type=int, default=300, help="seconds between idle samples")
     parser.add_argument("--repeat", type=int, default=1)
-    parser.add_argument("--bpi", type=Path, default=ROOT / "bpi")
+    parser.add_argument("--vamp", type=Path, default=ROOT / "vamp")
     parser.add_argument("--driver", type=Path, default=ROOT / "build/bench-native")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--out", required=True, type=Path)
@@ -42,7 +42,7 @@ def main():
     if args.seconds and "soak" not in suite:
         parser.error("--seconds applies only to --suite soak")
     driver = args.driver.resolve()
-    binary = args.bpi.resolve()
+    binary = args.vamp.resolve()
     case = dict(samples=[])
     if any(s in BATCH for s in suite):
         case["driver_sha256"] = hashlib.sha256(driver.read_bytes()).hexdigest()
@@ -50,10 +50,10 @@ def main():
         case["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
     previous = {}
     if args.baseline:
-        previous = recompute(json.loads(args.baseline.read_text())["cases"]["bpi"])
+        previous = recompute(json.loads(args.baseline.read_text())["cases"]["vamp"])
     report = dict(schema=1, machine=host(args.require_quiet), settings=dict(suite=suite, repeat=args.repeat, quick=args.quick,
                   heap=args.heap, soak_seconds=seconds, interval=args.interval),
-                  goals=GOALS, v2_goals=V2, cases={"bpi": case}, observations=[])
+                  goals=GOALS, v2_goals=V2, cases={"vamp": case}, observations=[])
     if args.baseline:
         report["baseline"] = {"name": args.baseline.name}
 

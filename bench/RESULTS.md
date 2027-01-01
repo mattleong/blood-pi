@@ -1,4 +1,4 @@
-# blood pi 0.0.1 on an M4 Pro
+# Vampyre 0.0.1 on an M4 Pro
 
 The release met **16 of 17 original budgets** and **23 of 32 measured Moonshot v2 goals**. The remaining goal, live allocation growth after 24 hours idle, is pending.
 
@@ -10,7 +10,7 @@ These results use a 24 GB Apple M4 Pro, macOS 26.5.1 and Blood 0.0.23. The relea
 
 The table compares three clients run in rotation. Each used temporary profiles and local model fixtures. The Cosmic reference loaded all nine workspace entry points. A dash means the client has no corresponding workload in this suite.
 
-| Workload | blood pi | Pi | Pi + Cosmic |
+| Workload | Vampyre | Pi | Pi + Cosmic |
 |---|---:|---:|---:|
 | Fresh profile, ms | 3.048 | 202.1 | 3700 |
 | Warm profile, ms | 2.291 | 144.2 | 995.9 |
@@ -47,7 +47,7 @@ Cold profile startup uses an executable that has already run. The second launch 
 
 Five distinct binaries linked with the same profile test first execution. A separate five-image diagnostic reported a median 320.73 ms total, 7.07 ms in the instrumented code from main to the first draw, and 313.38 ms outside it. This last interval includes launching the process, runtime initialization and delivering the frame. It does not isolate any one OS service. Each column is summarized independently, so medians may not sum exactly.
 
-In six additional rounds a 33 KB program that writes one byte first produced output after 216.8 ms. The same program with a 15 MB constant section took 304.8 ms and a newly linked `bpi --version` took 321.8 ms. Their second executions measured 4.02, 4.12 and 3.78 ms respectively. These [control runs](README.md#inspect-startup-phases) time a pipe, so they cannot stand in for the interactive score. They show that much of the initial delay also affects programs with no editor.
+In six additional rounds a 33 KB program that writes one byte first produced output after 216.8 ms. The same program with a 15 MB constant section took 304.8 ms and a newly linked `vamp --version` took 321.8 ms. Their second executions measured 4.02, 4.12 and 3.78 ms respectively. These [control runs](README.md#inspect-startup-phases) time a pipe, so they cannot stand in for the interactive score. They show that much of the initial delay also affects programs with no editor.
 
 Loading history times the session engine. The first-frame comparison above also pays for process startup and terminal rendering.
 
@@ -118,7 +118,7 @@ In a separate recovery run, 64 inherited children left 68 threads at the first c
 
 In a separate [repeated-session test](README.md#track-repeated-inherited-sessions), each build completed 160 batches of 64 agents. All 10,240 children saw the expected history, contacted the parent and finished. Between sessions 80 and 160, post-cleanup RSS increased by 0.79 MB in the release and by 11.47 MB on the original build. Over that same interval the release added 640 bytes of live allocations. Each line represents one complete run.
 
-![Post-cleanup RSS over 160 sessions. The original build ended at 460.75 MB and blood pi ended at 62.50 MB.](memory-m4.svg)
+![Post-cleanup RSS over 160 sessions. The original build ended at 460.75 MB and Vampyre ended at 62.50 MB.](memory-m4.svg)
 
 ## Regression review
 

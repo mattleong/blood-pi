@@ -27,10 +27,10 @@ test-sanitizers: deps
 
 test-concurrency: deps worker build/verify-contract
 	mkdir -p build/.tsan
-	"$(BLOOD)" build --frozen --dev --tsan -o build/.tsan/bpi
-	cp bpi-js build/.tsan/bpi-js
-	BPI_TEST_TSAN=1 PI_TEST_BINARY="$(CURDIR)/build/.tsan/bpi" \
-	BPI_CONTRACT_CHECK="$(CURDIR)/build/verify-contract" PYTHONPATH="$(CURDIR)/tests" \
+	"$(BLOOD)" build --frozen --dev --tsan -o build/.tsan/vamp
+	cp vamp-js build/.tsan/vamp-js
+	VAMPYRE_TEST_TSAN=1 VAMPYRE_TEST_BINARY="$(CURDIR)/build/.tsan/vamp" \
+	VAMPYRE_CONTRACT_CHECK="$(CURDIR)/build/verify-contract" PYTHONPATH="$(CURDIR)/tests" \
 	$(PYTHON) -m unittest \
 		subagents.Messaging \
 		subagents.WorkerLimit \
@@ -49,11 +49,11 @@ test-concurrency: deps worker build/verify-contract
 		questionnaires.Questions.test_dismiss_custom_then_cancel
 
 test-optimized: optimized build/verify-contract examples
-	PI_TEST_BINARY="$(CURDIR)/build/.optimized/bpi" BPI_BENCH_DRIVER="$(CURDIR)/build/.optimized/bench-native" \
+	VAMPYRE_TEST_BINARY="$(CURDIR)/build/.optimized/vamp" VAMPYRE_BENCH_DRIVER="$(CURDIR)/build/.optimized/bench-native" \
 	$(PYTHON) bench/checks.py
-	PI_TEST_BINARY="$(CURDIR)/build/.optimized/bpi" BPI_BENCH_DRIVER="$(CURDIR)/build/.optimized/bench-native" \
+	VAMPYRE_TEST_BINARY="$(CURDIR)/build/.optimized/vamp" VAMPYRE_BENCH_DRIVER="$(CURDIR)/build/.optimized/bench-native" \
 	$(PYTHON) bench/probes/checks.py
-	PI_TEST_BINARY="$(CURDIR)/build/.optimized/bpi" BPI_CONTRACT_CHECK="$(CURDIR)/build/verify-contract" \
+	VAMPYRE_TEST_BINARY="$(CURDIR)/build/.optimized/vamp" VAMPYRE_CONTRACT_CHECK="$(CURDIR)/build/verify-contract" \
 	$(PYTHON) -m unittest discover -s tests -p '*.py'
 
 install-optimized: optimized
@@ -89,24 +89,24 @@ unit: bench-build
 
 build/verify-contract: $(shell find src -name '*.blood') bench/contracts.blood bench/footer.blood bench/activity.blood bench/editor.blood package.blood package.lock
 	mkdir -p build
-	"$(BLOOD)" build pi.verify.main -o $@
+	"$(BLOOD)" build vampyre.verify.main -o $@
 
-PI_COSMIC_REFERENCE_DIR ?= $(abspath ../cosmic-pi)
+VAMPYRE_COSMIC_REFERENCE_DIR ?= $(abspath ../cosmic-pi)
 
 check-cosmic: release build/verify-contract
-	@test -x "$(PI_REFERENCE_BINARY)" || { echo "Set PI_REFERENCE_BINARY to the absolute path of Pi 1.12.0"; exit 2; }
-	PI_REFERENCE_BINARY="$(PI_REFERENCE_BINARY)" PI_COSMIC_REFERENCE_DIR="$(PI_COSMIC_REFERENCE_DIR)" \
-	BPI_CONTRACT_CHECK="$(CURDIR)/build/verify-contract" $(PYTHON) -m unittest discover -s tests -p '*.py' -k cosmic
+	@test -x "$(VAMPYRE_REFERENCE_BINARY)" || { echo "Set VAMPYRE_REFERENCE_BINARY to the absolute path of Pi 1.12.0"; exit 2; }
+	VAMPYRE_REFERENCE_BINARY="$(VAMPYRE_REFERENCE_BINARY)" VAMPYRE_COSMIC_REFERENCE_DIR="$(VAMPYRE_COSMIC_REFERENCE_DIR)" \
+	VAMPYRE_CONTRACT_CHECK="$(CURDIR)/build/verify-contract" $(PYTHON) -m unittest discover -s tests -p '*.py' -k cosmic
 
 integration: release build/verify-contract examples
-	BPI_CONTRACT_CHECK="$(CURDIR)/build/verify-contract" $(PYTHON) -m unittest discover -s tests -p '*.py'
+	VAMPYRE_CONTRACT_CHECK="$(CURDIR)/build/verify-contract" $(PYTHON) -m unittest discover -s tests -p '*.py'
 
 examples: deps
 	mkdir -p build
-	"$(BLOOD)" build pi.example.main -o build/chat
-	"$(BLOOD)" build pi.example.editor.main -o build/editor
-	"$(BLOOD)" build pi.example.session.main -o build/session
-	"$(BLOOD)" build pi.example.rpc.main -o build/rpc
+	"$(BLOOD)" build vampyre.example.main -o build/chat
+	"$(BLOOD)" build vampyre.example.editor.main -o build/editor
+	"$(BLOOD)" build vampyre.example.session.main -o build/session
+	"$(BLOOD)" build vampyre.example.rpc.main -o build/rpc
 
 test: check check-plugins unit integration
 
@@ -115,7 +115,7 @@ install: release
 
 bench-build: release
 	mkdir -p build
-	"$(BLOOD)" build pi.main --release -o build/bench-native
+	"$(BLOOD)" build vampyre.main --release -o build/bench-native
 
 bench-quick: bench-build
 	$(PYTHON) bench/run.py --suite startup admission delivery --repeat 3 --sizes 1 8 32 --out build/quick.json
@@ -132,7 +132,7 @@ BENCH_REPEAT ?= 3
 BENCH_IDLE ?= 5
 BENCH_BIN := $(CURDIR)/build/.optimized
 BENCH_HEAP = $(if $(filter Darwin,$(shell uname -s)),--heap,)
-BENCH_PAIR = --bpi "$(BENCH_BIN)/bpi" --driver "$(BENCH_BIN)/bench-native" --require-quiet
+BENCH_PAIR = --vamp "$(BENCH_BIN)/vamp" --driver "$(BENCH_BIN)/bench-native" --require-quiet
 
 # The baseline is the release build before performance work. Put the core
 # file last here so it wins for overlapping metrics, e.g. the zero-stream UI.
@@ -153,7 +153,7 @@ bench-moonshot: optimized
 		--out "$(BENCH_RESULTS)/scale.json"
 	$(PYTHON) bench/endurance.py $(BENCH_PAIR) --suite all --repeat $(BENCH_REPEAT) \
 		--out "$(BENCH_RESULTS)/endurance.json"
-	$(PYTHON) bench/relink.py --require-quiet --repeat 5 --profile "$(BENCH_BIN)/bpi.profdata" \
+	$(PYTHON) bench/relink.py --require-quiet --repeat 5 --profile "$(BENCH_BIN)/vamp.profdata" \
 		--out "$(BENCH_RESULTS)/relink.json"
 	$(BENCH_COMPARE) --markdown > "$(BENCH_RESULTS)/scorecard.md"
 	$(BENCH_COMPARE) --all --json > "$(BENCH_RESULTS)/metrics.json"
@@ -168,9 +168,9 @@ bench-scorecard:
 	mv "$$dir/complete.json.tmp" "$$dir/complete.json"
 
 bench-reference: optimized
-	@test -x "$(PI_REFERENCE_BINARY)" || { echo "Set PI_REFERENCE_BINARY to the absolute path of Pi 1.12.0"; exit 2; }
-	$(PYTHON) bench/run.py $(BENCH_PAIR) --cases bpi pi cosmic --pi "$(PI_REFERENCE_BINARY)" \
-		--cosmic "$(PI_COSMIC_REFERENCE_DIR)" --suite startup admission tui ui-memory large \
+	@test -x "$(VAMPYRE_REFERENCE_BINARY)" || { echo "Set VAMPYRE_REFERENCE_BINARY to the absolute path of Pi 1.12.0"; exit 2; }
+	$(PYTHON) bench/run.py $(BENCH_PAIR) --cases vamp pi cosmic --pi "$(VAMPYRE_REFERENCE_BINARY)" \
+		--cosmic "$(VAMPYRE_COSMIC_REFERENCE_DIR)" --suite startup admission tui ui-memory large \
 		--sizes 1 4 8 --strokes 48 --idle $(BENCH_IDLE) --repeat $(BENCH_REPEAT) \
 		--out "$(BENCH_RESULTS)/comparison.json"
 

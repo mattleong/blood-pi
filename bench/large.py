@@ -30,7 +30,7 @@ def fixture(project, count):
 
 
 def interactive(binary, workspace, count=10000):
-    with tempfile.TemporaryDirectory(prefix="bpi-resume-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vamp-resume-") as tmp:
         project, env = environment(Path(tmp).resolve(), workspace)
         path = fixture(project, count)
         # Pi draws its status bar before it draws a restored transcript.

@@ -69,7 +69,7 @@ class Parent:
     def start(self, count, mode="fresh", kind="probe"):
         tokens = [str(i + self.sequence) for i in range(count)]
         self.sequence += count
-        choices = [dict(profile="explorer", context=mode, task=f"bpi.{kind}.{t}") for t in tokens]
+        choices = [dict(profile="explorer", context=mode, task=f"vamp.{kind}.{t}") for t in tokens]
         self.server.expected_rows = self.history if mode == "fork" else 0
         self.server.history_by_token.update(dict.fromkeys(tokens, self.server.expected_rows))
         self.server.allow.clear()
@@ -129,10 +129,10 @@ class Parent:
 
 @contextlib.contextmanager
 def driver(path, tasks=0):
-    with provider() as server, tempfile.TemporaryDirectory(prefix="bpi-native-") as tmp:
+    with provider() as server, tempfile.TemporaryDirectory(prefix="vamp-native-") as tmp:
         project, env = environment(Path(tmp).resolve(), url=server.url)
         if tasks:
-            preferences = Path(env["PI_CODING_AGENT_DIR"]) / "extensions/pi-background-task.json"
+            preferences = Path(env["VAMPYRE_AGENT_DIR"]) / "extensions/background-task.json"
             preferences.parent.mkdir(exist_ok=True)
             preferences.write_text(json.dumps({"maxRunning": tasks, "maxRetained": tasks, "stopGraceMs": 60}))
         with subprocess.Popen([path], env=env, cwd=project, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -430,7 +430,7 @@ def worktree(path):
     with driver(path) as host:
         def git(*args):
             return subprocess.check_output(["git", "-c", "user.name=Benchmark", "-c",
-                                            "user.email=bpi@example.invalid", "-c",
+                                            "user.email=vamp@example.invalid", "-c",
                                             "core.hooksPath=/dev/null", *args], text=True,
                                            env=host.env, cwd=host.project)
 
@@ -443,14 +443,14 @@ def worktree(path):
         host.server.allow.clear()
         try:
             result = host.invoke("agent_start", {"agents": [
-                dict(profile="worker", isolation="worktree", context="fresh", task="bpi.probe.0")]})
+                dict(profile="worker", isolation="worktree", context="fresh", task="vamp.probe.0")]})
             row, = result["results"][0]["launches"]
             verify(row["status"] == "started" and row["writeIntent"] == "writer", row)
             # Only the supervisor and the detailed UI receipt carry workspace
             # identifiers. The model sees the short agent_start schema.
             status, = host.call("snapshot")
             verify(status["id"] == row["runId"] and status.get("workspaceId"), status)
-            private = Path(host.env["PI_CODING_AGENT_DIR"]) / "subagent-worktrees" / status["workspaceId"] / "worker"
+            private = Path(host.env["VAMPYRE_AGENT_DIR"]) / "subagent-worktrees" / status["workspaceId"] / "worker"
             verify((private / "source.txt").read_text() == tracked.read_text(), "wrong worktree base")
             before = CLOCK()
         finally:

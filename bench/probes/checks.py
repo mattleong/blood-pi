@@ -11,8 +11,8 @@ import bursts
 import first_exec
 
 ROOT = bursts.run.ROOT
-APP = Path(os.environ.get("PI_TEST_BINARY", ROOT / "bpi")).resolve()
-DRIVER = Path(os.environ.get("BPI_BENCH_DRIVER", ROOT / "build/bench-native")).resolve()
+APP = Path(os.environ.get("VAMPYRE_TEST_BINARY", ROOT / "vamp")).resolve()
+DRIVER = Path(os.environ.get("VAMPYRE_BENCH_DRIVER", ROOT / "build/bench-native")).resolve()
 
 
 class ProbeTests(unittest.TestCase):
@@ -44,7 +44,7 @@ class ProbeTests(unittest.TestCase):
                             "--no-heap", "--width", "2", "--batches", "4", "--rows", "16"],
                            stdout=subprocess.PIPE, check=True, timeout=60)
             report = json.loads(out.read_text())
-        case = report["cases"]["bpi"]
+        case = report["cases"]["vamp"]
         sample, = case["samples"]
         trace, = case["observations"]
         batches = trace["batches"]

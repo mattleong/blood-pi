@@ -89,10 +89,10 @@ class Interaction(Harness):
         with self.terminal("--no-session") as tty:
             tty.send("inspect\x16")
             tty.wait("Sends as file path")
-            self.assertFalse(list(self.dir.rglob("blood-pi-clipboard-*")))
+            self.assertFalse(list(self.dir.rglob("vampyre-clipboard-*")))
             tty.send("\r")
             tty.wait("Done ✓")
-        path, = self.dir.rglob("blood-pi-clipboard-*.png")
+        path, = self.dir.rglob("vampyre-clipboard-*.png")
         self.assertEqual(self.content(1)[0]["text"], f"inspect\n{path}")
         self.assertEqual(path.read_bytes(), attachments.tile())
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
@@ -312,7 +312,7 @@ class Interaction(Harness):
         folder.mkdir(exist_ok=True)
         for layout, provider_x in (("columns", 6), ("side", 57), ("single", 18)):
             with self.subTest(layout=layout):
-                (folder / "pi-cosmic-ui.json").write_text(json.dumps({"footer": {"layout": layout}}))
+                (folder / "cosmic-ui.json").write_text(json.dumps({"footer": {"layout": layout}}))
                 with self.terminal("--no-session", model="lab/demo-alpha", columns=80) as tty:
                     tty.send("A\u754cC")
                     line = row_of(tty, "A\u754cC")
@@ -326,7 +326,7 @@ class Interaction(Harness):
     def test_hover_uses_painted_footer_and_cancels_on_typing(self):
         folder = self.agent / "extensions"
         folder.mkdir(exist_ok=True)
-        (folder / "pi-cosmic-ui.json").write_text(json.dumps({"footer": {"density": "comfortable"}}))
+        (folder / "cosmic-ui.json").write_text(json.dumps({"footer": {"density": "comfortable"}}))
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             row = row_of(tty, "demo-alpha")
             tty.send(hover(5, row))
@@ -397,7 +397,7 @@ class Interaction(Harness):
                 self.assertNotIn(value, tty.log)
 
     def test_hover_is_transient_and_does_not_change_the_draft(self):
-        self.env["PI_IMAGE_PROTOCOL"] = "kitty"
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             self.assertIn(b"\x1b[?1003h", tty.log)
             tty.send("Review\x16")
@@ -425,7 +425,7 @@ class Interaction(Harness):
         (self.agent / "keybindings.json").write_text(json.dumps({
             "tui.select.confirm": "ctrl+j", "app.attachments": "ctrl+y"
         }))
-        self.env["PI_IMAGE_PROTOCOL"] = "kitty"
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
         self.image.write_bytes(attachments.bitmap())
         with self.terminal("--no-session", model="lab/demo-alpha", columns=100, rows=26) as tty:
             tty.send("keep draft\x16")
@@ -467,7 +467,7 @@ class Interaction(Harness):
         self.assertEqual(len(self.content()), 3)
 
     def test_single_card_inspection_reuses_the_upload_and_moves_the_close_target(self):
-        self.env["PI_IMAGE_PROTOCOL"] = "kitty"
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
         self.image.write_bytes(attachments.bitmap())
         with self.terminal("--no-session", model="lab/demo-alpha", columns=38, rows=24) as tty:
             def preview_height():
@@ -547,8 +547,8 @@ class Interaction(Harness):
             tty.wait("\x1b_Ga=d")
 
     def test_iterm_hover_during_streaming_restores_updated_transcript(self):
-        self.env["PI_IMAGE_PROTOCOL"] = "iterm2"
-        self.env["PI_PROGRAM_STATUS"] = "1"
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "iterm2"
+        self.env["VAMPYRE_PROGRAM_STATUS"] = "1"
         self.pause = True
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             tty.send("first\r")
@@ -560,7 +560,7 @@ class Interaction(Harness):
             tty.wait("▼")
             tty.wait("File=inline=1;")
             self.release.set()
-            tty.wait("\x1b]7501;state=done:app=bpi")
+            tty.wait("\x1b]7501;state=done:app=vamp")
             tty.send(hover(1, 1))
             tty.wait("Done ✓")
             tty.send("\r")
@@ -573,7 +573,7 @@ class Interaction(Harness):
         for mode in ("regular", "fullscreen"):
             for protocol in ("kitty", "iterm2", "none"):
                 with self.subTest(mode=mode, protocol=protocol):
-                    self.env["PI_IMAGE_PROTOCOL"] = protocol
+                    self.env["VAMPYRE_IMAGE_PROTOCOL"] = protocol
                     with self.terminal("--no-session", mode=mode, model="lab/demo-alpha") as tty:
                         tty.send("\x16")
                         tty.wait("Image 1")
@@ -711,7 +711,7 @@ class Interaction(Harness):
             tty.send("/")
             tty.wait("› /palette")
             tty.send("\x12")
-            tty.wait("Command palette")
+            tty.wait_frame("Command palette")
             # A slash suggestion with the same name can be at a different
             # height. Wait for the grouped palette to paint its own row.
             tty.send(hover(5, row_of(tty, "/tree")))
@@ -992,7 +992,7 @@ class Interaction(Harness):
                     columns=columns, rows=rows, ready="MCP disconnected") as tty:
                 tty.wait_frame("Dismiss")
                 screen = tty.painted_rows()
-                for label in ("█▄▄", "v0.0.1", "/hotkeys", "MCP disconnected", "Reconnect", "Dismiss"):
+                for label in ("█▄ ▄█", "v0.0.1", "/hotkeys", "MCP disconnected", "Reconnect", "Dismiss"):
                     self.assertIn(label, screen)
                 tty.send(click(*label_cell(tty, "/hotkeys", history=True)))
                 tty.wait_frame("Shortcut reference")
@@ -1010,7 +1010,7 @@ class Interaction(Harness):
                 tty.send("check\r")
                 tty.wait_frame("Done ✓")
                 self.assertNotIn("/hotkeys", tty.painted_rows())
-                self.assertNotIn("█▄▄", tty.painted_rows())
+                self.assertNotIn("█▄ ▄█", tty.painted_rows())
         self.assertEqual(len(self.requests), 2)
 
     def test_welcome_targets_retire_after_the_first_turn(self):
@@ -1105,7 +1105,7 @@ class Interaction(Harness):
             tty.wait("Esc close")
             tty.send("q")
             tty.wait_editor(24)
-        self.assertFalse((self.agent / "extensions/pi-cosmic-ui.json").exists())
+        self.assertFalse((self.agent / "extensions/cosmic-ui.json").exists())
 
     def test_shortcut_reference_keeps_key_and_verb_on_one_line(self):
         for columns, rows in ((38, 24), (104, 28)):
@@ -1407,7 +1407,7 @@ class Interaction(Harness):
             tty.wait("Below 72 columns")
             tty.send("\x1b[27uq")
             tty.wait_editor(24)
-        self.assertFalse((self.agent / "extensions/pi-cosmic-ui.json").exists())
+        self.assertFalse((self.agent / "extensions/cosmic-ui.json").exists())
 
     def test_suggestions_anchor_the_editor_and_disambiguate_matching_files(self):
         (self.cwd / "token.ts").write_text("root")
@@ -1526,7 +1526,7 @@ class Interaction(Harness):
             tty.wait("› Git changes")
             tty.send("q")
             tty.wait_editor(24)
-            self.assertFalse((self.agent / "extensions/pi-cosmic-ui.json").exists())
+            self.assertFalse((self.agent / "extensions/cosmic-ui.json").exists())
             tty.send("/settings\r")
             tty.wait("Auto-compact")
             tty.send("/syntax theme\r")

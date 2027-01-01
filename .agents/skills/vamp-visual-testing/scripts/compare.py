@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create an offline gallery or pair two BPI captures by scenario, settings and state."""
+"""Create an offline gallery or pair two VAMP captures by scenario, settings and state."""
 import argparse
 from difflib import unified_diff
 from html import escape
@@ -13,7 +13,7 @@ from urllib.parse import quote
 PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' file:; style-src 'unsafe-inline'">
-<title>Blood Pi visual review</title>
+<title>Vampyre visual review</title>
 <style>
 body {background:#11151e;color:#e0e5ef;font:16px system-ui;margin:3vw auto;width:94%;max-width:1800px}
 h1 {letter-spacing:-.04em} h2 {font-size:18px;color:#dac3ff;overflow-wrap:anywhere}
@@ -21,7 +21,7 @@ p,summary {color:#abbad1} summary {cursor:pointer} section {border-top:1px solid
 article {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,480px),1fr));gap:20px}
 figure {margin:0;min-width:0} img {display:block;width:100%;margin:10px 0;border:1px solid #364057;border-radius:8px}
 pre {overflow:auto} code {color:#83caff} figcaption {font-size:14px}
-</style><h1>Blood Pi <span style="color:#f49bb5">/</span> Visual review</h1>
+</style><h1>Vampyre <span style="color:#f49bb5">/</span> Visual review</h1>
 """
 
 

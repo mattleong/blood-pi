@@ -1,4 +1,4 @@
-"""Black-box schema compatibility. Also runs against Pi via PI_TEST_BINARY."""
+"""Black-box schema compatibility. Also runs against Pi via VAMPYRE_TEST_BINARY."""
 
 import json
 import unittest

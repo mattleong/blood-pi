@@ -60,8 +60,8 @@ class Grammar(Harness):
         result = self.cli("--no-session", "--mode", "json", "--tools", "+codemode",
                           "--system-prompt", "Test instructions", "Run some code")
         events = [json.loads(line) for line in result.stdout.splitlines()]
-        if "PI_CAPTURE" in os.environ and not self.broken and not self.incomplete:
-            (Path(os.environ["PI_CAPTURE"]) / f"grammar-{api}.json").write_text(
+        if "VAMPYRE_CAPTURE" in os.environ and not self.broken and not self.incomplete:
+            (Path(os.environ["VAMPYRE_CAPTURE"]) / f"grammar-{api}.json").write_text(
                 json.dumps({"requests": self.requests, "events": events}, ensure_ascii=False))
         if self.broken or self.incomplete:
             self.assertEqual(len(self.requests), 1)

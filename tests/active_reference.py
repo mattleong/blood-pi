@@ -13,7 +13,7 @@ import queueing
 import turns
 
 
-@unittest.skipUnless(os.getenv("PI_REFERENCE_BINARY"), "set PI_REFERENCE_BINARY to a Pi 1.12.0 executable")
+@unittest.skipUnless(os.getenv("VAMPYRE_REFERENCE_BINARY"), "set VAMPYRE_REFERENCE_BINARY to a Pi 1.12.0 executable")
 class ReferenceTests(unittest.TestCase):
     def test_mcp_tool_refresh_and_retry_boundaries(self):
         cases = [
@@ -26,7 +26,7 @@ class ReferenceTests(unittest.TestCase):
             mcp_http.HttpTests("test_never_repeat_tool_after_ambiguous_http_failure"),
             mcp_http.HttpTests("test_reconnect_once_only_after_explicit_session_expiry"),
         ]
-        with patch("cli.BIN", os.environ["PI_REFERENCE_BINARY"]):
+        with patch("cli.BIN", os.environ["VAMPYRE_REFERENCE_BINARY"]):
             for case in cases:
                 with self.subTest(case=case.id()):
                     case.debug()
@@ -45,7 +45,7 @@ class ReferenceTests(unittest.TestCase):
             concurrent_shell.ConcurrentShell("test_shell_can_outlive_the_model_request"),
             concurrent_shell.ConcurrentShell("test_disconnect_cancels_and_reaps_shell_without_waiting_for_the_deadline"),
         ]
-        with patch("cli.BIN", os.environ["PI_REFERENCE_BINARY"]):
+        with patch("cli.BIN", os.environ["VAMPYRE_REFERENCE_BINARY"]):
             for case in cases:
                 with self.subTest(case=case.id()):
                     case.debug()

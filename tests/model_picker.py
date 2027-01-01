@@ -49,7 +49,7 @@ class ModelPicker(Harness):
 
     def test_per_model_thinking_marks_the_saved_global_level_without_changing_it(self):
         self.settings({"modelThinkingLevels": {"lab/demo": "high"}})
-        local = self.cwd / ".blood-pi/settings.json"
+        local = self.cwd / ".vampyre/settings.json"
         local.parent.mkdir(exist_ok=True)
         local.write_text(json.dumps({"modelThinkingLevels": {"lab/demo": "low"}}))
         project = local.read_bytes()

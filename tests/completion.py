@@ -11,7 +11,7 @@ import unittest
 from editor import VERIFY, upstream
 
 
-FD = os.getenv("PI_REFERENCE_FD") or shutil.which("fd") or str(Path.home() / ".pi/agent/bin/fd")
+FD = os.getenv("VAMPYRE_REFERENCE_FD") or shutil.which("fd") or str(Path.home() / ".pi/agent/bin/fd")
 COMMANDS = ["settings", "search", "session", "tree", "model", "scoped-models", "skill:fix-pets",
             "skill:set", "skill:settings-review", "skill:tree", "tools", "copy", "reload", "quit"]
 
@@ -88,7 +88,7 @@ for (const {text,tab} of args.prefixes) {
             yield query, want, got
 
 
-@unittest.skipUnless(VERIFY and upstream() and Path(FD).is_file(), "Set BPI_CONTRACT_CHECK, PI_REFERENCE_BINARY and PI_REFERENCE_FD")
+@unittest.skipUnless(VERIFY and upstream() and Path(FD).is_file(), "Set VAMPYRE_CONTRACT_CHECK, VAMPYRE_REFERENCE_BINARY and VAMPYRE_REFERENCE_FD")
 class CompletionReference(unittest.TestCase):
     def test_file_and_command_providers(self):
         with tempfile.TemporaryDirectory() as tmp:

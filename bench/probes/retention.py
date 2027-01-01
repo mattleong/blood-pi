@@ -106,7 +106,7 @@ def main():
                     probe_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
     case = dict(samples=[], driver_sha256=hashlib.sha256(driver.read_bytes()).hexdigest())
     report = dict(schema=1, machine=run.host(args.require_quiet), settings=settings,
-                  goals=metrics.GOALS, v2_goals=metrics.V2, cases={"bpi": case})
+                  goals=metrics.GOALS, v2_goals=metrics.V2, cases={"vamp": case})
     args.out.parent.mkdir(parents=True, exist_ok=True)
     partial = args.out.with_name(args.out.name + ".partial")
     for i in range(args.repeat):

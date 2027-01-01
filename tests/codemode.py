@@ -98,7 +98,7 @@ class CodeMode(Harness):
         self.assertIn("never settle", self.script("await new Promise(() => {})", error=True))
         self.assertIn("SyntaxError", self.script("return await", error=True))
 
-    @unittest.skipUnless(os.getenv("PI_REFERENCE_BINARY"), "set PI_REFERENCE_BINARY for Pi comparisons")
+    @unittest.skipUnless(os.getenv("VAMPYRE_REFERENCE_BINARY"), "set VAMPYRE_REFERENCE_BINARY for Pi comparisons")
     def test_prompt_and_tool_declarations_match_pi(self):
         def capture():
             with self.rpc("--no-session", "--tools", "+codemode") as rpc:
@@ -112,7 +112,7 @@ class CodeMode(Harness):
             with self.subTest(mode=mode):
                 self.settings({"codemode": {"mode": mode}})
                 actual = capture()
-                with patch("cli.BIN", os.environ["PI_REFERENCE_BINARY"]):
+                with patch("cli.BIN", os.environ["VAMPYRE_REFERENCE_BINARY"]):
                     self.assertEqual(actual, capture())
 
     def test_only_mode_permissions_and_tool_errors(self):

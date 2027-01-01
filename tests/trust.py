@@ -27,7 +27,7 @@ class Trust(Harness):
     def setUp(self):
         super().setUp()
         self.settings({"defaultProvider": "lab", "defaultModel": "demo"})
-        self.project = self.cwd / ".blood-pi"
+        self.project = self.cwd / ".vampyre"
         self.project.mkdir()
         (self.project / "settings.json").write_text(json.dumps({"defaultModel": "demo-alpha"}))
         (self.project / "prompts").mkdir()
@@ -110,8 +110,8 @@ class Trust(Harness):
     def test_switching_projects_never_reuses_another_folders_temporary_choice(self):
         original = self.cwd
         self.cwd = self.dir / "second"
-        (self.cwd / ".blood-pi" / "prompts").mkdir(parents=True)
-        (self.cwd / ".blood-pi" / "prompts" / "probe.md").write_text("SECOND PROJECT PROMPT")
+        (self.cwd / ".vampyre" / "prompts").mkdir(parents=True)
+        (self.cwd / ".vampyre" / "prompts" / "probe.md").write_text("SECOND PROJECT PROMPT")
         self.cli("--no-approve", "-p", "--session-id", "second-id", "previous session")
         other = next(self.agent.rglob("*_second-id.jsonl"))
         self.cwd = original
@@ -231,7 +231,7 @@ class Trust(Harness):
     def test_default_trust_picker_ignores_confirmation_carried_from_settings(self):
         settings = self.agent / "settings.json"
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
-            # Opening bpi may record the last displayed changelog version.
+            # Opening vamp may record the last displayed changelog version.
             before = settings.read_bytes()
             tty.send("/settings default project trust\r")
             tty.wait("Enter choose")

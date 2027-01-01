@@ -8,12 +8,12 @@ from pathlib import Path
 import subprocess
 import unittest
 
-VERIFY = os.getenv("BPI_CONTRACT_CHECK")
+VERIFY = os.getenv("VAMPYRE_CONTRACT_CHECK")
 FIXTURE = Path(__file__).parent / "fixtures" / "latex.json"
 
 
 def upstream():
-    cli = Path(os.environ.get("PI_REFERENCE_BINARY", "")).resolve()
+    cli = Path(os.environ.get("VAMPYRE_REFERENCE_BINARY", "")).resolve()
     for parent in cli.parents:
         renderer = parent / "@earendil-works/pi-tui/dist/latex.js"
         if parent.name == "node_modules" and renderer.is_file():
@@ -74,7 +74,7 @@ class Equations(unittest.TestCase):
             with self.subTest(source=item["source"], display=item["display"]):
                 self.assertEqual(actual, item["expected"])
 
-    @unittest.skipUnless(upstream(), "set PI_REFERENCE_BINARY to the Pi package executable")
+    @unittest.skipUnless(upstream(), "set VAMPYRE_REFERENCE_BINARY to the Pi package executable")
     def test_running_pi(self):
         cases = comparable() + composed_samples()
         adapter = """
@@ -87,9 +87,9 @@ console.log(JSON.stringify(input.map(row => renderLatex(row.source, row))));
                                 check=True, timeout=12, text=True, capture_output=True, input=json.dumps(cases))
         expected = json.loads(result.stdout)
         self.assertEqual(len(expected), len(cases))
-        for item, pi, bpi in zip(cases, expected, render(cases)):
+        for item, pi, vamp in zip(cases, expected, render(cases)):
             with self.subTest(**item):
-                self.assertEqual(bpi, pi)
+                self.assertEqual(vamp, pi)
 
     def test_a_layout_in_a_denominator_is_a_compound_term(self):
         self.assertEqual(render([dict(source=r"\tfrac{\hat A}{\int_0^1}", display=True)]),

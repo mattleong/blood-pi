@@ -1,11 +1,11 @@
-# blood pi changelog
+# Vampyre changelog
 
 ## [0.0.1]
 
 ### Pi compatibility
 
-- Run blood pi with `bpi` in interactive, print, JSON, or RPC mode.
-- Keep profiles in `~/.blood-pi/agent` and project resources in `.blood-pi/`.
+- Run Vampyre with `vamp` in interactive, print, JSON, or RPC mode.
+- Keep profiles in `~/.vampyre/agent` and project resources in `.vampyre/`.
 - Read and continue Pi sessions, switch branches, compact long conversations, and export a self-contained HTML transcript.
 - View a failed local MCP server’s diagnostics with `/mcp`. Its log output stays out of the editor.
 - Use local prompts, skills, themes, and MCP servers. Run CodeMode scripts in the isolated JavaScript worker.
@@ -31,6 +31,6 @@
 - Reply with `R` in Intercom. Lost receipts are checked without resending.
 - Press `a` in the dashboard to jump to the next item needing attention.
 - Bound the Intercom inbox and explain read-only agent permissions. Turning off incoming messages leaves discovery and latest replies visible.
-- Run `bpi --list-plugins` to inspect the built-ins.
+- Run `vamp --list-plugins` to inspect the built-ins.
 
 Public custom extensions are deferred. Existing TypeScript extension files are never executed by this build.

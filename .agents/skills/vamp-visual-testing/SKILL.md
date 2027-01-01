@@ -1,20 +1,20 @@
 ---
-name: bpi-visual-testing
-description: Capture and compare Blood Pi terminal screens in disposable Rex sessions. Use for bpi UI work, screenshot requests, theme and footer reviews, responsive layouts, and visual regression checks in this repository.
+name: vamp-visual-testing
+description: Capture and compare Vampyre terminal screens in disposable Rex sessions. Use for vamp UI work, screenshot requests, theme and footer reviews, responsive layouts, and visual regression checks in this repository.
 ---
 
-# Blood Pi visual testing
+# Vampyre visual testing
 
-Run from the Blood Pi checkout on macOS. Use the local Rex CLI, Python 3 and the Xcode command line tools. The runner finds Rex on PATH or in /Applications/Rex.app. Pass `--rex /path/to/rex` for another local installation. Use the Rex skill for CLI troubleshooting.
+Run from the Vampyre checkout on macOS. Use the local Rex CLI, Python 3 and the Xcode command line tools. The runner finds Rex on PATH or in /Applications/Rex.app. Pass `--rex /path/to/rex` for another local installation. Use the Rex skill for CLI troubleshooting.
 
-Choose the build deliberately. For source changes, build the checkout with `make` first. The default is `./bpi`. Pass `--binary ./build/.optimized/bpi` only when testing that specific build. The runner neither installs a binary nor restarts the user's session.
+Choose the build deliberately. For source changes, build the checkout with `make` first. The default is `./vamp`. Pass `--binary ./build/.optimized/vamp` only when testing that specific build. The runner neither installs a binary nor restarts the user's session.
 
 ## Pick the smallest useful run
 
 ```sh
-visual=.agents/skills/bpi-visual-testing/scripts
+visual=.agents/skills/vamp-visual-testing/scripts
 python3 "$visual/capture.py" --scenario chat --theme cosmic --size pair
-python3 "$visual/capture.py" --scenario all --theme cosmic --size pair --binary ./build/.optimized/bpi
+python3 "$visual/capture.py" --scenario all --theme cosmic --size pair --binary ./build/.optimized/vamp
 python3 "$visual/capture.py" --scenario long --size portrait
 python3 "$visual/capture.py" --scenario agents --size all
 python3 "$visual/capture.py" --scenario gallery
@@ -57,8 +57,8 @@ The runner prints absolute PNG paths and an offline index. Each run uses a fresh
 Capture before editing or rebuilding. Then repeat with the same settings and compare the results. Use fresh paths for subsequent runs.
 
 ```sh
-visual=.agents/skills/bpi-visual-testing/scripts
-run=$(mktemp -d /tmp/bpi-review.XXXXXX)
+visual=.agents/skills/vamp-visual-testing/scripts
+run=$(mktemp -d /tmp/vamp-review.XXXXXX)
 python3 "$visual/capture.py" --scenario overview --size all --out "$run/before"
 # Apply the requested change and rebuild here.
 python3 "$visual/capture.py" --scenario overview --size all --out "$run/after"
@@ -68,7 +68,7 @@ python3 "$visual/metrics.py" "$run/before" "$run/after" --anchor "Esc close" --j
 
 Open `after/comparison.html` for matched frames, missing states and expandable text diffs. Keep the directories together. PNG byte differences can reflect timers, agent IDs, terminal fonts or display scale. Inspect the actual images. If the previous build is unavailable, label the results as current only.
 
-For a review inside bpi, use `/compare "before.png" "after.png"` with the actual screenshot paths. You can pass several pairs in sequence. If the user wants the comparison in the conversation, return the two images in before/after order using the image-capable read tool. Keep each pair adjacent. Click either result or use Alt+N then `c` to open the viewer. Never send a screenshot containing private user data to a provider without authorization.
+For a review inside vamp, use `/compare "before.png" "after.png"` with the actual screenshot paths. You can pass several pairs in sequence. If the user wants the comparison in the conversation, return the two images in before/after order using the image-capable read tool. Keep each pair adjacent. Click either result or use Alt+N then `c` to open the viewer. Never send a screenshot containing private user data to a provider without authorization.
 
 Run `metrics.py` on a single capture for draft visibility, provider and model labels, repeated shortcuts, estimated overflow and contrast. Pass `--anchor` repeatedly to track the row and column of specific labels. These diagnostics help find frames to review. A missed label can be intentional, such as a hidden editor beneath a dialog. Verify visual clipping, contrast and focus using the PNGs. For script checks, run `python3 -B -m unittest discover -s "$visual" -p 'test_*.py'`.
 

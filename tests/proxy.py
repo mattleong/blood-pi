@@ -16,7 +16,7 @@ class Tunnel(http.server.BaseHTTPRequestHandler):
 
     def do_CONNECT(self):
         self.server.owner.tunnels.append((self.path, self.headers.get("authorization")))
-        if self.path != "router.bpi.invalid:80":
+        if self.path != "router.vamp.invalid:80":
             self.send_error(403)
             return
         self.send_response(200, "Connection established")
@@ -37,7 +37,7 @@ class Proxies(Harness):
         self.addCleanup(server.shutdown)
         self.proxy = "http://127.0.0.1:%d" % server.server_port
         self.unavailable = "http://127.0.0.1:1"
-        self.configure("http://router.bpi.invalid/v1")
+        self.configure("http://router.vamp.invalid/v1")
 
     def configure(self, url):
         self.provider(dict(baseUrl=url, apiKey="test-fixture", api="openai-completions",
@@ -49,18 +49,18 @@ class Proxies(Harness):
 
     def test_managed_http_tunnels_and_project_cannot_replace(self):
         self.settings(dict(httpProxy=" " + self.proxy + " "))
-        project = self.cwd / ".blood-pi"
+        project = self.cwd / ".vampyre"
         project.mkdir()
         (project / "settings.json").write_text(json.dumps(dict(httpProxy=self.unavailable)))
         self.ask()
-        self.assertEqual(self.tunnels, [("router.bpi.invalid:80", None)])
+        self.assertEqual(self.tunnels, [("router.vamp.invalid:80", None)])
         self.assertEqual(self.requests[0][0], "/v1/chat/completions")
 
     def test_environment_wins(self):
         self.env["HTTP_PROXY"] = self.proxy
         self.settings(dict(httpProxy=self.unavailable))
         self.ask()
-        self.assertEqual(self.tunnels, [("router.bpi.invalid:80", None)])
+        self.assertEqual(self.tunnels, [("router.vamp.invalid:80", None)])
 
     def test_no_proxy(self):
         self.configure(self.url)
@@ -71,7 +71,7 @@ class Proxies(Harness):
 
     def test_no_project_proxy(self):
         self.configure(self.url)
-        project = self.cwd / ".blood-pi"
+        project = self.cwd / ".vampyre"
         project.mkdir()
         (project / "settings.json").write_text(json.dumps(dict(httpProxy=self.proxy)))
         self.ask()
@@ -86,7 +86,7 @@ class Proxies(Harness):
 
         mock_tls(self, ["pi.dev"], handle)
         self.settings(dict(httpProxy=self.env.pop("https_proxy")))
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         self.env.update(OPENAI_API_KEY="test")
         result = subprocess.run([BIN, "update", "--models"], env=self.env, cwd=self.cwd,
                                 timeout=8, capture_output=True, text=True)

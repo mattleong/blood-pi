@@ -55,12 +55,12 @@ def main():
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("Use a positive repeat count")
-    app = (args.build / "bpi").resolve(strict=True)
-    profile = (args.build / "bpi.profdata").resolve(strict=True)
+    app = (args.build / "vamp").resolve(strict=True)
+    profile = (args.build / "vamp.profdata").resolve(strict=True)
     size = app.stat().st_size
     cc = os.environ.get("CC", "cc")
-    cases = {name: dict(samples=[], images=[], sizes=[]) for name in ("tiny", "padded", "bpi")}
-    cases["bpi"]["profile_sha256"] = hashlib.sha256(profile.read_bytes()).hexdigest()
+    cases = {name: dict(samples=[], images=[], sizes=[]) for name in ("tiny", "padded", "vamp")}
+    cases["vamp"]["profile_sha256"] = hashlib.sha256(profile.read_bytes()).hexdigest()
     compiler = run.command(cc, "--version")
     if not compiler:
         parser.error(f"Could not identify the C compiler {cc}")
@@ -71,7 +71,7 @@ def main():
     compare.verify_build(report, json.loads((args.build / "build.json").read_text()))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     partial = args.out.with_name(args.out.name + ".partial")
-    with tempfile.TemporaryDirectory(prefix="bpi-exec-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vamp-exec-") as tmp:
         root = Path(tmp).resolve()
         cwd, env = environment(root)
         version = subprocess.check_output([app, "--version"], cwd=cwd, env=env, timeout=20)
@@ -80,8 +80,8 @@ def main():
             for name in names:
                 case = cases[name]
                 binary = root / f"{root.name}-{name}-{i}"
-                if name == "bpi":
-                    subprocess.run([os.environ.get("BLOOD", "blood"), "build", "bpi.main", "--release",
+                if name == "vamp":
+                    subprocess.run([os.environ.get("BLOOD", "blood"), "build", "vamp.main", "--release",
                                     "--pgo", f"use={profile}", "-o", binary], cwd=run.ROOT, check=True)
                 else:
                     payload = 2 if name == "tiny" else size
@@ -89,7 +89,7 @@ def main():
                                    input=CONTROL, text=True, check=True)
                     if name == "padded" and abs(binary.stat().st_size - size) > size * .05:
                         raise RuntimeError("Control size differs from the app by more than five percent")
-                expected = version if name == "bpi" else b"x"
+                expected = version if name == "vamp" else b"x"
                 sample = {f"exec.{key}.ms": measure(binary, cwd, env, expected) for key in ("first", "repeat")}
                 digest = hashlib.sha256(binary.read_bytes()).hexdigest()
                 if digest in case["images"]:

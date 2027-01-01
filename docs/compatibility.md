@@ -1,42 +1,42 @@
-# Moving from Pi to blood pi
+# Moving from Pi to Vampyre
 
-The compatibility target is the Pi 1.12.0 coding agent. The executable is `bpi` and the first blood pi release is `0.0.1`. [UPSTREAM](../UPSTREAM) pins the Pi and Cosmic revisions used in the comparison tests. Session format versions and provider protocol versions have their own numbering.
+The compatibility target is the Pi 1.12.0 coding agent. The executable is `vamp` and the first Vampyre release is `0.0.1`. [UPSTREAM](../UPSTREAM) pins the Pi and Cosmic revisions used in the comparison tests. Session format versions and provider protocol versions have their own numbering.
 
 ## Keep the two clients separate
 
-| Pi | blood pi | What to check |
+| Pi | Vampyre | What to check |
 |---|---|---|
-| `pi` | `bpi` | Update editor commands, shell aliases and RPC launchers. |
-| `~/.pi/agent` | `~/.blood-pi/agent` | Each profile owns its credentials, sessions, preferences and project trust decisions. |
-| `.pi/` in a project | `.blood-pi/` | Review project resources and MCP server commands before enabling them. |
-| `PI_CODING_AGENT_DIR` | `BPI_AGENT_DIR` | The Pi variable still applies when the blood pi override is absent. |
-| `PI_CODING_AGENT_SESSION_DIR` | `BPI_SESSION_DIR` | An explicit session location can point outside either profile. |
-| `PI_PACKAGE_DIR` | `BPI_PACKAGE_DIR` | Selects the installation resources and guides. |
+| `pi` | `vamp` | Update editor commands, shell aliases and RPC launchers. |
+| `~/.pi/agent` | `~/.vampyre/agent` | Each profile owns its credentials, sessions, preferences and project trust decisions. |
+| `.pi/` in a project | `.vampyre/` | Review project resources and MCP server commands before enabling them. |
+| `PI_CODING_AGENT_DIR` | `VAMPYRE_AGENT_DIR` | Vampyre ignores Pi environment variables. |
+| `PI_CODING_AGENT_SESSION_DIR` | `VAMPYRE_SESSION_DIR` | An explicit session location can point outside either profile. |
+| `PI_PACKAGE_DIR` | `VAMPYRE_PACKAGE_DIR` | Selects the installation resources and guides. |
 
-Starting `bpi` does not copy or synchronize a Pi profile. If you already have a copy, check paths inside settings, scripts and symlinks. Absolute paths keep their original destinations. Avoid sharing live lock files, sockets or Intercom registrations. Treat copies of `auth.json` as credentials. A later login, logout or refresh can change one profile independently.
+Starting `vamp` does not copy or synchronize a Pi profile. If you already have a copy, check paths inside settings, scripts and symlinks. Absolute paths keep their original destinations. Avoid sharing live lock files, sockets or Intercom registrations. Treat copies of `auth.json` as credentials. A later login, logout or refresh can change one profile independently.
 
-For an individual conversation use `/export` with JSONL in Pi, then `/import` in blood pi. Use `bpi -c` to continue the most recent session for the current workspace. See [profiles and trust](configuration.md#profiles-and-trust) and [session storage](configuration.md#sessions-and-input) for details.
+For an individual conversation use `/export` with JSONL in Pi, then `/import` in Vampyre. Use `vamp -c` to continue the most recent session for the current workspace. See [profiles and trust](configuration.md#profiles-and-trust) and [session storage](configuration.md#sessions-and-input) for details.
 
 ## Choose built-in features
 
-Blood Pi uses the Cosmic interface for every plugin selection. Regular and fullscreen terminal rendering remain available. The default selection includes the seven [native Cosmic workflows](cosmic.md). Directory models are opt-in with `--plugin directory-models`.
+Vampyre uses the Cosmic interface for every plugin selection. Regular and fullscreen terminal rendering remain available. The default selection includes the seven [native Cosmic workflows](cosmic.md). Directory models are opt-in with `--plugin directory-models`.
 
 ```sh
-bpi --offline --list-plugins
-bpi --plugins mcp,codemode,llama
-bpi --plugins subagents,ask-user
-bpi --minimal
+vamp --offline --list-plugins
+vamp --plugins mcp,codemode,llama
+vamp --plugins subagents,ask-user
+vamp --minimal
 ```
 
-Use `--minimal` to start with all optional plugins off, then add individual built-ins with `--plugin`. The compatibility flag `-ne` or `--no-extensions` keeps them off even if another flag enables one. Remove `--preset` from old shell aliases. Legacy `BPI_PRESET` and `bpi.preset` values are ignored. To retain a limited set of features, select them explicitly.
+Use `--minimal` to start with all optional plugins off, then add individual built-ins with `--plugin`. The compatibility flag `-ne` or `--no-extensions` keeps them off even if another flag enables one. Remove `--preset` from old shell aliases. To retain a limited set of features, select them explicitly.
 
 The host accepts Pi resource packages for skills, prompts and themes. `-e` selects one for the current run. Existing extension entry points stay inactive. Public TypeScript and compiled Blood extensions, including the Rex side conversation, are deferred. The [Rex viewer integrations](tui.md#rex-and-other-terminals) work independently. [CodeMode](codemode.md) runs JavaScript in an isolated QuickJS worker. Only npm package operations consult `npmCommand`.
 
 ## What stays compatible
 
-Interactive, print, JSON and RPC modes share the same session engine. Keep existing provider and model IDs, prompt template names, keybindings, Pi package manifest keys and JSON protocol field names. The [Blood API](sdk.md) uses the `pi` namespace. Check [MCP](mcp.md) for server diagnostics. An MCP server can write to stderr without disturbing the editor.
+Interactive, print, JSON and RPC modes share the same session engine. Keep existing provider and model IDs, prompt template names, keybindings, Pi package manifest keys and JSON protocol field names. The [Blood API](sdk.md) uses the `vampyre` namespace. Check [MCP](mcp.md) for server diagnostics. An MCP server can write to stderr without disturbing the editor.
 
-The distribution covers the terminal coding agent and the AI, agent, session, RPC and terminal libraries it uses. Standalone services and experiments in the Pi monorepo are outside this release. blood pi omits Pi usage analytics, tracking identifiers, the Radius introduction and extension changelog tracking. Model requests, explicit sharing, configured services and update checks can still use the network. See [configuration](configuration.md) for offline behavior and sharing destinations.
+The distribution covers the terminal coding agent and the AI, agent, session, RPC and terminal libraries it uses. Standalone services and experiments in the Pi monorepo are outside this release. Vampyre omits Pi usage analytics, tracking identifiers, the Radius introduction and extension changelog tracking. Model requests, explicit sharing, configured services and update checks can still use the network. See [configuration](configuration.md) for offline behavior and sharing destinations.
 
 ## Differences visible to clients
 
@@ -47,11 +47,11 @@ The distribution covers the terminal coding agent and the AI, agent, session, RP
 
 ## Verify a checkout
 
-From the source tree, set `PI_REFERENCE_BINARY` to a pinned Pi 1.12.0 executable and `PI_COSMIC_REFERENCE_DIR` to a matching Cosmic checkout with its dependencies installed.
+From the source tree, set `VAMPYRE_REFERENCE_BINARY` to a pinned Pi 1.12.0 executable and `VAMPYRE_COSMIC_REFERENCE_DIR` to a matching Cosmic checkout with its dependencies installed.
 
 ```sh
-export PI_REFERENCE_BINARY="$(command -v pi)"
-export PI_COSMIC_REFERENCE_DIR="$PWD/../cosmic-pi"
+export VAMPYRE_REFERENCE_BINARY="$(command -v pi)"
+export VAMPYRE_COSMIC_REFERENCE_DIR="$PWD/../cosmic-pi"
 make test
 make test-optimized
 ```

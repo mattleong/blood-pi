@@ -17,7 +17,7 @@ class Comparison(Harness):
 
     def setUp(self):
         super().setUp()
-        self.env["PI_IMAGE_PROTOCOL"] = "kitty"
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
         self.a = self.cwd / "before 1.png"
         self.b = self.cwd / "after.bmp"
         self.a.write_bytes(attachments.tile())
@@ -265,7 +265,7 @@ class Comparison(Harness):
     def test_draft_zoom_preserves_remapped_cancel_and_skips_text_terminals(self):
         (self.agent / "keybindings.json").write_text(json.dumps({"tui.select.cancel": "z"}))
         for protocol in ("iterm2", "none"):
-            self.env["PI_IMAGE_PROTOCOL"] = protocol
+            self.env["VAMPYRE_IMAGE_PROTOCOL"] = protocol
             with self.terminal("--no-session", columns=104, model="lab/demo-alpha") as tty:
                 tty.send("draft" + drop(f"'{self.a}'"))
                 tty.wait("Image 1")
@@ -374,7 +374,7 @@ class Comparison(Harness):
         self.assertFalse(self.requests)
 
     def test_iterm_displays_one_image_and_non_image_terminals_give_local_guidance(self):
-        self.env["PI_IMAGE_PROTOCOL"] = "iterm2"
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "iterm2"
         with self.terminal("--no-session") as tty:
             tty.send(self.command + "\r")
             tty.wait("\x1b]1337;File=inline=1")
@@ -384,7 +384,7 @@ class Comparison(Harness):
             self.assertFalse(re.search(rb"\x1b_Ga=", tty.log))
             tty.send("q")
             tty.wait_editor()
-        self.env["PI_IMAGE_PROTOCOL"] = "none"
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "none"
         with self.terminal("--no-session") as tty:
             tty.send(self.command + "\r")
             tty.wait("Kitty or iTerm")
@@ -402,7 +402,7 @@ class InterruptedComparison(subagents.Tree):
             return "ask_user", request()
 
         self.scripts = [ask]
-        self.env["PI_IMAGE_PROTOCOL"] = "kitty"
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
         (self.cwd / "early.png").write_bytes(attachments.tile())
         (self.cwd / "late.bmp").write_bytes(attachments.bitmap())
         with self.terminal("--no-session", "--approve", columns=104) as tty:

@@ -1,4 +1,4 @@
-"""Check worktree ownership, successor assignment, and integration through bpi."""
+"""Check worktree ownership, successor assignment, and integration through vamp."""
 import fcntl
 import json
 import shutil
@@ -325,7 +325,7 @@ class Workspaces(Tree):
         with self.rpc() as r:
             self.abort_hook(r, "agent_start", {"agents": [launch("worker", context="fresh", isolation="worktree")]})
             self.assertFalse(self.children)
-            self.assertEqual(self.git("for-each-ref", "refs/pi/workspaces/"), "")
+            self.assertEqual(self.git("for-each-ref", "refs/vampyre/workspaces/"), "")
             self.assertEqual(len(self.git("worktree", "list").splitlines()), 1)
             self.assertEqual(self.git("status", "--porcelain"), "")
 
@@ -350,7 +350,7 @@ class Workspaces(Tree):
             self.assertIn("hook", json.dumps(row))
             self.assertFalse(self.children)
             self.assertEqual(self.git("status", "--porcelain"), "")
-            self.assertEqual(self.git("for-each-ref", "refs/pi/workspaces/"), "")
+            self.assertEqual(self.git("for-each-ref", "refs/vampyre/workspaces/"), "")
             self.assertEqual(len(self.git("worktree", "list").splitlines()), 1)
 
 

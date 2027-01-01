@@ -32,8 +32,8 @@ class Providers(Harness):
         result = self.cli("--mode", "json", "--no-session", "--tools", "read", "--system-prompt",
                           "Test instructions", "Read note.txt")
         output = list(map(json.loads, result.stdout.splitlines()))
-        if "PI_CAPTURE" in os.environ:
-            (Path(os.environ["PI_CAPTURE"]) / f"{api}.json").write_text(
+        if "VAMPYRE_CAPTURE" in os.environ:
+            (Path(os.environ["VAMPYRE_CAPTURE"]) / f"{api}.json").write_text(
                 json.dumps({"requests": self.requests, "events": output}, indent=2, ensure_ascii=False))
         messages = [e["message"] for e in output if e["type"] == "message_end"]
         self.assertEqual([m["role"] for m in messages], ["system", "user", "assistant", "toolResult", "assistant"],

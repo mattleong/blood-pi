@@ -178,7 +178,7 @@ class TerminalTests(Harness):
     pi_compat = True
 
     def test_startup_benchmark_draws_restores_and_never_admits_the_prompt(self):
-        self.env.update(PI_TIMING="1", PI_STARTUP_BENCHMARK="yes")
+        self.env.update(VAMPYRE_TIMING="1", VAMPYRE_STARTUP_BENCHMARK="yes")
         with self.terminal("--no-session", "--offline", "--no-approve", "should not run") as tty:
             tty.send("\x1b[?1u\x1b[?62;c")
             tty.shutdown()
@@ -192,11 +192,11 @@ class TerminalTests(Harness):
         self.assertAlmostEqual(sum(float(n) for _, n in rows[:-1]), float(rows[-1][1]), delta=.005)
         for args in (["--mode", "rpc"], ["-p", "ignored"]):
             result = self.cli("--no-session", *args, ok=False)
-            self.assertIn("PI_STARTUP_BENCHMARK only supports interactive mode", result.stderr)
+            self.assertIn("VAMPYRE_STARTUP_BENCHMARK only supports interactive mode", result.stderr)
             self.assertEqual(result.stdout, "")
 
     def test_startup_timing_does_not_pollute_json_or_rpc(self):
-        self.env.update(BPI_TIMING="1", BPI_STARTUP_BENCHMARK="0", PI_STARTUP_BENCHMARK="1")
+        self.env.update(VAMPYRE_TIMING="1", VAMPYRE_STARTUP_BENCHMARK="0")
         result = self.cli("--no-session", "--mode", "json", "-p", "hello")
         self.assertIn("Startup Timings: main", result.stderr)
         self.assertIn("activatePlugins:", result.stderr)
@@ -205,7 +205,7 @@ class TerminalTests(Harness):
         result = self.cli("--no-session", "--mode", "rpc", data='{"type":"get_state"}\n')
         self.assertIn("Startup Timings: main", result.stderr)
         self.assertEqual(json.loads(result.stdout)["command"], "get_state")
-        self.env["BPI_TIMING"] = "0"
+        self.env["VAMPYRE_TIMING"] = "0"
         self.env["PI_TIMING"] = "1"
         self.assertNotIn("Startup Timings", self.cli("--no-session", "-p", "bye").stderr)
 
@@ -232,7 +232,7 @@ class TerminalTests(Harness):
             self.assertTrue(body.startswith(f"pid={tty.proc.pid}:time=".encode()))
         args = reports[0][0].split(b"argv=")[1].split(b":cwd=")[0].split(b",")
         arguments = [base64.b64decode(x).decode() for x in args]
-        self.assertEqual(arguments[0], "bpi")
+        self.assertEqual(arguments[0], "vamp")
         self.assertEqual(arguments[-3:], ["--no-tools", "--no-mcp", "--no-approve"])
         self.assertTrue(reports[-1][0].endswith(b":clear=1"))
         exit_text = CONTROL.sub(b"", data.split(b"\x1b[?1049l")[-1]).decode()
@@ -246,7 +246,7 @@ class TerminalTests(Harness):
             tty.wait("test restart")
         exit_text = tty.log.split(b"\x1b[?1049l")[-1]
         self.assertNotIn(b"test restart", exit_text)
-        self.assertIn(b"bpi --agent-dir", exit_text)
+        self.assertIn(b"vamp --agent-dir", exit_text)
 
     def test_idle_resize_and_signals_do_not_wait_for_the_next_footer_tick(self):
         with self.terminal("--offline", "--no-session", "--minimal") as tty:
@@ -437,18 +437,18 @@ class TerminalTests(Harness):
         self.assertEqual(self.requests[-1][-1]["messages"][-1]["content"][0]["text"], "draft retained")
 
     def test_wordmark_reflows_and_respects_quiet_startup(self):
-        large = ("█▄▄  █  ▄▄   ▄▄   ▄▄█   ▄▄▄  ▀",
-                 "█  █ █ █  █ █  █ █  █   █  █ █",
-                 "▀▀▀  ▀  ▀▀   ▀▀   ▀▀▀   █▀▀  ▀")
+        large = ("█   █ ▄▀▀▀▄ █▄ ▄█ █▀▀▀▄ █   █ █▀▀▀▄ █▀▀▀",
+                 "█   █ █▄▄▄█ █ █ █ █▄▄▄▀  ▀▄▀  █▄▄▄▀ █▀▀▀",
+                 " ▀▄▀  █   █ █   █ █       █   █  ▀▄ █▄▄▄")
         with self.terminal("--no-session") as tty:
             for line in large:
                 tty.wait(line)
             tty.wait("v0.0.1")
-            self.assertNotIn("▀▀█  blood pi".encode(), tty.log)
+            self.assertNotIn("▀▀█  Vampyre".encode(), tty.log)
             tty.resize(38, 28)
-            tty.wait(large[1])
+            tty.wait("█ █ █▄█ █ ▀ █ █▀   █  █▀▄ █▀▀")
             tty.resize(26, 28)
-            tty.wait("blood pi v0.0.1")
+            tty.wait("Vampyre v0.0.1")
             tty.resize(112, 36)
             tty.wait(large[0])
             tty.send("\x0f")
@@ -474,7 +474,7 @@ class TerminalTests(Harness):
                 screen = tty.painted_rows()
                 self.assertIn("/login", screen)
                 self.assertEqual("/hotkeys" in screen, not quiet)
-                self.assertEqual("█▄▄" in screen, not quiet)
+                self.assertEqual("█▄ ▄█" in screen, not quiet)
 
     def test_drag_select_and_scrollbar(self):
         from interaction import label_cell
@@ -640,7 +640,7 @@ class TerminalTests(Harness):
             tty.wait("read, bash, edit, write")
         data["mcpServers"]["demo"]["exposure"] = "deferred"
         self.assertEqual(json.loads(path.read_text()), data)
-        override = self.cwd / ".blood-pi/mcp.json"
+        override = self.cwd / ".vampyre/mcp.json"
         self.assertEqual(json.loads(override.read_text()), {"mcpServers": {"demo": {"enabled": False}}})
 
     def test_terminal_progress_heartbeat_and_clear(self):
@@ -791,31 +791,31 @@ class TerminalTests(Harness):
         self.assertNotIn(warning.encode(), tty.log)
 
     def test_changelog_first_launch_newer_versions_collapse_and_resume(self):
-        self.env["PI_PACKAGE_DIR"] = str(self.dir)
+        self.env["VAMPYRE_PACKAGE_DIR"] = str(self.dir)
         (self.dir / "CHANGELOG.md").write_text(
             "# Changelog\n## Unreleased\nNot shipped\n## [0.1.3]\nRecent changes\n"
             "## [0.1.2]\nPrior changes\n## 0.1.1\nOldest changes\n")
         def saved():
             return json.loads((self.agent / "settings.json").read_text())
         with self.terminal() as tty:
-            tty.wait("\x1b]0;blood pi - project\x07")
+            tty.wait("\x1b]0;Vampyre - project\x07")
             tty.send("/name Branch one\r")
-            tty.wait("\x1b]0;blood pi - Branch one - project\x07")
+            tty.wait("\x1b]0;Vampyre - Branch one - project\x07")
             tty.send("work\r")
             tty.wait("Done ✓")
         self.assertNotIn(b"Recent changes", tty.log)
-        self.assertEqual(saved()["bpi"]["lastChangelogVersion"], "0.0.1")
-        self.settings({"bpi": {"lastChangelogVersion": "v0.1.1-beta.3"}, "unrelated": 49})
+        self.assertEqual(saved()["vampyre"]["lastChangelogVersion"], "0.0.1")
+        self.settings({"vampyre": {"lastChangelogVersion": "v0.1.1-beta.3"}, "unrelated": 49})
         with self.terminal("--continue") as tty:
             tty.wait("Done ✓")
         self.assertNotIn(b"Recent changes", tty.log)
-        self.assertEqual(saved()["bpi"]["lastChangelogVersion"], "v0.1.1-beta.3")
+        self.assertEqual(saved()["vampyre"]["lastChangelogVersion"], "v0.1.1-beta.3")
         with self.terminal("--no-session", rows=46) as tty:
             tty.wait("Recent changes")
             tty.wait("Prior changes")
             self.assertNotIn(b"Oldest changes", tty.log)
         self.assertEqual(saved()["unrelated"], 49)
-        self.settings({"bpi": {"lastChangelogVersion": "0.1.2"}, "collapseChangelog": True})
+        self.settings({"vampyre": {"lastChangelogVersion": "0.1.2"}, "collapseChangelog": True})
         with self.terminal("--no-session", rows=45) as tty:
             tty.wait("Updated to v0.1.3")
             self.assertNotIn(b"Recent changes", tty.log)
@@ -824,19 +824,19 @@ class TerminalTests(Harness):
             section = tty.log[tty.start:]
             self.assertLess(section.index(b"Oldest changes"), section.index(b"Recent changes"))
             self.assertNotIn(b"Not shipped", section)
-        self.settings({"lastChangelogVersion": "1.12.0", "bpi": {"lastChangelogVersion": "latest", "extra": 5}})
+        self.settings({"lastChangelogVersion": "1.12.0", "vampyre": {"lastChangelogVersion": "latest", "extra": 5}})
         with self.terminal("--no-session") as tty:
             pass
         self.assertEqual(saved()["lastChangelogVersion"], "1.12.0")
-        self.assertEqual(saved()["bpi"], {"lastChangelogVersion": "0.0.1", "extra": 5})
+        self.assertEqual(saved()["vampyre"], {"lastChangelogVersion": "0.0.1", "extra": 5})
         self.assertNotIn(b"Recent changes", tty.log)
 
     def test_forced_program_status_honors_explicit_opt_out(self):
         for setting in ("1", "0"):
-            self.env["PI_PROGRAM_STATUS"] = setting
+            self.env["VAMPYRE_PROGRAM_STATUS"] = setting
             with self.subTest(setting=setting), self.terminal("--no-session") as tty:
                 if setting == "1":
-                    tty.wait("\x1b]7501;state=idle:app=bpi")
+                    tty.wait("\x1b]7501;state=idle:app=vamp")
                 tty.send("\x1b]7501;?\x1b\\hello\r")
                 tty.wait("Done ✓")
             self.assertNotIn(b"\x1b]7501;?", tty.log)
@@ -856,16 +856,16 @@ class TerminalTests(Harness):
             tty.wait("Session name: Branch")
             self.assertNotIn(marker.encode(), tty.log)
             tty.send("\x1b]7501;?:future=1\x07")
-            tty.wait(marker + "idle:app=bpi\x1b\\")
+            tty.wait(marker + "idle:app=vamp\x1b\\")
             tty.send("private prompt text\r")
-            tty.wait(marker + f"working:app=bpi:msg={name}\x1b\\")
-            tty.wait(marker + f"done:app=bpi:msg={name}\x1b\\")
+            tty.wait(marker + f"working:app=vamp:msg={name}\x1b\\")
+            tty.wait(marker + f"done:app=vamp:msg={name}\x1b\\")
             tty.wait("Done ✓")
             tty.send("/login deepseek\r")
-            tty.wait(marker + "blocked:app=bpi:kind=auth")
+            tty.wait(marker + "blocked:app=vamp:kind=auth")
             tty.wait("Enter DeepSeek API key")
             tty.send("\x1b")
-            tty.wait(marker + "done:app=bpi")
+            tty.wait(marker + "done:app=vamp")
         statuses = re.findall(rb"\x1b\]7501;state=([a-z]+)", tty.log)
         self.assertEqual(statuses, [b"idle", b"working", b"done", b"blocked", b"done", b"clear"])
         fields = re.findall(rb"\x1b\]7501;[^\x1b]*:msg=([^\x1b]+)\x1b\\", tty.log)
@@ -878,12 +878,12 @@ class TerminalTests(Harness):
             tty.send("run\r")
             self.assertTrue(self.request_started.wait(2))
             tty.send("\x1b]7501;?\x1b\\")
-            tty.wait("\x1b]7501;state=working:app=bpi")
+            tty.wait("\x1b]7501;state=working:app=vamp")
             tty.send("\x1b[27u")
             tty.wait_frame("Space actions")
             self.assertNotIn(b"7501;state=idle", tty.log[tty.start:])
             tty.send("\x1b[27u")
-            tty.wait("\x1b]7501;state=idle:app=bpi")
+            tty.wait("\x1b]7501;state=idle:app=vamp")
         self.assertNotIn(b"7501;state=done", tty.log)
 
     def test_history_undo_large_pastes_and_prompt_scroll(self):
@@ -983,11 +983,11 @@ class TerminalTests(Harness):
             if b"What's New" not in tty.log[tty.start:]:
                 tty.send("\x1b[5~")
             tty.wait("What's New")
-        debug = self.agent / "bpi-debug.log"
+        debug = self.agent / "vamp-debug.log"
         self.assertEqual(debug.stat().st_mode & 0o777, 0o600)
         self.assertIn("Terminal: 87x28", debug.read_text())
         self.assertIn("A sensitive message", debug.read_text())
-        report, = self.cwd.glob("blood-pi-bug-report-*.zip")
+        report, = self.cwd.glob("vampyre-bug-report-*.zip")
         self.assertEqual(report.stat().st_mode & 0o777, 0o600)
         with zipfile.ZipFile(report) as archive:
             self.assertIsNone(archive.testzip())
@@ -1118,7 +1118,7 @@ echo https://gist.github.com/example/abc
             tty.wait_editor()
 
     def test_live_followup_and_abort(self):
-        self.env["PI_PROGRAM_STATUS"] = "1"
+        self.env["VAMPYRE_PROGRAM_STATUS"] = "1"
         self.pause = True
         with self.terminal("--no-session") as tty:
             tty.send("first\r")
@@ -1132,7 +1132,7 @@ echo https://gist.github.com/example/abc
             tty.wait("Done ✓")
             # Both responses contain the same text. Wait for the follow-up
             # to settle before closing the provider gate for the third turn.
-            tty.wait("\x1b]7501;state=done:app=bpi", timeout=3)
+            tty.wait("\x1b]7501;state=done:app=vamp", timeout=3)
             self.request_started.clear()
             self.release.clear()
             tty.send("third\r")
@@ -1183,7 +1183,7 @@ echo https://gist.github.com/example/abc
         self.assertEqual(self.requests[-1][-1]["messages"][-1]["content"][0]["text"], "edited two words  tail")
 
     def test_untrusted_project_editor_and_nonzero_status_preserve_draft(self):
-        folder = self.cwd / ".blood-pi"
+        folder = self.cwd / ".vampyre"
         folder.mkdir()
         target = folder / "settings.json"
         target.write_text(json.dumps({"externalEditor": "/usr/bin/true"}))
@@ -1222,7 +1222,7 @@ echo https://gist.github.com/example/abc
             tty.wait("draft edited")
             tty.send("\x16")
             tty.wait("Image 1")
-            self.assertNotIn(b"blood-pi-clipboard-", tty.log)
+            self.assertNotIn(b"vampyre-clipboard-", tty.log)
             tty.send("\r")
             tty.wait("Done ✓")
             tty.send("\x18")
@@ -1232,7 +1232,7 @@ echo https://gist.github.com/example/abc
         text, image = content
         self.assertEqual(text["text"], "draft edited")
         self.assertEqual(image["image_url"]["url"], f"data:image/png;base64,{png}")
-        self.assertFalse(list(self.dir.rglob("blood-pi-clipboard-*")))
+        self.assertFalse(list(self.dir.rglob("vampyre-clipboard-*")))
 
     def test_regular_mode_and_signal_cleanup(self):
         with self.terminal("--no-session", mode="regular") as tty:

@@ -13,7 +13,7 @@ LOADS = ("unrecorded", "quiet", "busy", "gaming", "mixed")
 
 def label(load):
     if load not in LOADS:
-        raise ValueError(f"BPI_BENCH_LOAD must be one of {', '.join(LOADS)}")
+        raise ValueError(f"VAMPYRE_BENCH_LOAD must be one of {', '.join(LOADS)}")
     return {"load": load, "provisional": load in ("busy", "gaming", "mixed")}
 
 
@@ -29,10 +29,10 @@ def observation(samples=6, seconds=5, threshold=90):
 
 
 def capture(require_quiet=False):
-    conditions = label(os.environ.get("BPI_BENCH_LOAD", "unrecorded"))
+    conditions = label(os.environ.get("VAMPYRE_BENCH_LOAD", "unrecorded"))
     if require_quiet:
         if conditions["provisional"]:
-            raise SystemExit("A competing load was declared. Wait for it to end and unset BPI_BENCH_LOAD.")
+            raise SystemExit("A competing load was declared. Wait for it to end and unset VAMPYRE_BENCH_LOAD.")
         print("Checking CPU activity for 30 seconds before measurement", file=sys.stderr, flush=True)
         before = observation()
         if not before["passed"]:

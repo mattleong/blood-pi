@@ -130,8 +130,8 @@ class Models(Harness):
         self.tool = ("codemode", {"code": prefix + code})
         res = self.cli("--no-session", "--mode", "json", "--tools", "+codemode", "try")
         events = [json.loads(line) for line in res.stdout.splitlines()]
-        if "PI_CAPTURE" in os.environ:
-            (Path(os.environ["PI_CAPTURE"]) / f"script-{api}.json").write_text(
+        if "VAMPYRE_CAPTURE" in os.environ:
+            (Path(os.environ["VAMPYRE_CAPTURE"]) / f"script-{api}.json").write_text(
                 json.dumps({"requests": self.requests, "events": events}, indent=2, ensure_ascii=False))
         self.message = next(e["message"] for e in events if e["type"] == "message_end"
                             and e["message"]["role"] == "toolResult")
@@ -243,8 +243,8 @@ class Models(Harness):
         for kind, (api, expressions, expected) in checks.items():
             with self.subTest(kind=kind):
                 actual = run()
-                if "PI_REFERENCE_BINARY" in os.environ:
-                    with patch("cli.BIN", os.environ["PI_REFERENCE_BINARY"]):
+                if "VAMPYRE_REFERENCE_BINARY" in os.environ:
+                    with patch("cli.BIN", os.environ["VAMPYRE_REFERENCE_BINARY"]):
                         self.assertEqual(actual, run())
 
     def test_bounded_parallel_calls(self):

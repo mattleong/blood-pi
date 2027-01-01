@@ -109,7 +109,7 @@ class Refresh(Harness):
             return self.status, self.payload, self.response
 
         mock_tls(self, ["pi.dev", "openrouter.ai", "radius.pi.dev"], intercept)
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         self.env.update(OPENAI_API_KEY="test-fixture")
 
     def update(self, ok=True):
@@ -128,7 +128,7 @@ class Refresh(Harness):
                 self.assertNotIn("Authorization", headers)
                 self.assertTrue(path.endswith("?types=chat%2Cimage%2Cclassifier"))
                 self.assertIn("pi/1.12.0", headers["user-agent"])
-                self.assertIn("blood-pi/0.0.1", headers["user-agent"])
+                self.assertIn("vampyre/0.0.1", headers["user-agent"])
             elif host == "openrouter.ai":
                 self.assertEqual(path, "/api/v1/models/user")
                 self.assertEqual(headers["authorization"], "Bearer router-test")
@@ -141,7 +141,7 @@ class Refresh(Harness):
         self.assertEqual(value["radius"]["source"], "https://radius.pi.dev")
         self.assertEqual([m["api"] for m in value["radius"]["models"]], ["pi-messages", "pi-image"])
         self.assertEqual([m["id"] for m in value["openai"]["models"]], ["catalog-only"])
-        self.env["PI_OFFLINE"] = "1"
+        self.env["VAMPYRE_OFFLINE"] = "1"
         chosen = self.selected("openrouter/account")
         self.assertEqual(chosen["contextWindow"], 1234)
         self.assertEqual(chosen["maxTokens"], 99)
@@ -312,9 +312,9 @@ class Refresh(Harness):
         self.assertIn("Unexpected lock file", self.update(False))
         self.assertTrue(lock.is_file())
 
-    @unittest.skipUnless(os.getenv("PI_REFERENCE_BINARY"), "set PI_REFERENCE_BINARY to exercise Pi's own lock")
-    def test_pi_and_bpi_serialize_through_different_aliases(self):
-        backend = Path(os.environ["PI_REFERENCE_BINARY"]).resolve().parents[1] / "core/auth-storage.js"
+    @unittest.skipUnless(os.getenv("VAMPYRE_REFERENCE_BINARY"), "set VAMPYRE_REFERENCE_BINARY to exercise Pi's own lock")
+    def test_pi_and_vamp_serialize_through_different_aliases(self):
+        backend = Path(os.environ["VAMPYRE_REFERENCE_BINARY"]).resolve().parents[1] / "core/auth-storage.js"
         if not backend.is_file():
             self.skipTest("needs the unpacked Pi release with its modules")
         target = self.dir / "shared.json"
@@ -371,7 +371,7 @@ class Gateway(Harness):
     def setUp(self):
         super().setUp()
         (self.agent / "models.json").write_text("{}")
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         self.env.update(RADIUS_API_KEY="radius-test")
         self.history = []
         self.status = 200
@@ -428,13 +428,13 @@ class Gateway(Harness):
         self.assertEqual(len(self.history), 1)
 
     def test_offline_uses_bundled(self):
-        self.env["PI_OFFLINE"] = "1"
+        self.env["VAMPYRE_OFFLINE"] = "1"
         self.assertEqual(self.state(), ("radius/" + self.bundled, ""))
         self.assertEqual(self.history, [])
 
     def test_offline_alias_uses_builtin_origin_without_a_radius_login(self):
         self.env.pop("RADIUS_API_KEY")
-        self.env["PI_OFFLINE"] = "1"
+        self.env["VAMPYRE_OFFLINE"] = "1"
         spec = dict(oauth="radius", baseUrl="https://radius.pi.dev/v1", apiKey="local-test")
         (self.agent / "models.json").write_text(json.dumps({"providers": {"acme": spec}}))
         self.assertEqual(self.state("--model", "acme/" + self.bundled), ("acme/" + self.bundled, ""))

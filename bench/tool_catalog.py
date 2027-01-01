@@ -77,7 +77,7 @@ def sample(binary, count):
         received.append((model.received_ns, body.get("tools", [])))
         model.reply("verified")
 
-    with tempfile.TemporaryDirectory(prefix="bpi-tools-") as temp, provider() as server:
+    with tempfile.TemporaryDirectory(prefix="vamp-tools-") as temp, provider() as server:
         server.parent = respond
         root = Path(temp).resolve()
         project, env = environment(root, url=server.url)
@@ -108,7 +108,7 @@ def replay(binary, count):
         received.append((model.received_ns, body.get("tools", [])))
         model.reply("verified")
 
-    with tempfile.TemporaryDirectory(prefix="bpi-replay-") as temp, provider() as server:
+    with tempfile.TemporaryDirectory(prefix="vamp-replay-") as temp, provider() as server:
         server.parent = respond
         root = Path(temp).resolve()
         project, env = environment(root, url=server.url)

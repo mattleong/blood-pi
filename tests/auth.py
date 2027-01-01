@@ -32,7 +32,7 @@ def mock_signin(case):
         binary = case.dir / name
         binary.write_text("#!/bin/sh\n" + script + "\n")
         binary.chmod(0o755)
-    case.env.update(PATH=f"{case.dir}:/usr/bin:/bin", WAYLAND_DISPLAY="bpi-fixture")
+    case.env.update(PATH=f"{case.dir}:/usr/bin:/bin", WAYLAND_DISPLAY="vamp-fixture")
     return case.home / "browser", case.home / "copy-url"
 
 
@@ -122,7 +122,7 @@ class AuthTests(Harness):
             listener.listen()
             with self.login("anthropic", status=1) as tty:
                 tty.wait("Cannot open local sign-in port 53692")
-                tty.wait("bpi auth login anthropic --no-browser")
+                tty.wait("vamp auth login anthropic --no-browser")
             self.assertFalse(browser.exists() or copied.exists() or self.path.exists())
             self.assertFalse(self.requests)
 
@@ -223,7 +223,7 @@ class AuthTests(Harness):
 
     def test_login_refreshes_only_the_selected_provider(self):
         requests = []
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         self.env.update(ANTHROPIC_API_KEY="unrelated")
 
         def respond(method, headers, path, raw):
@@ -241,7 +241,7 @@ class AuthTests(Harness):
         self.assertIn("login-only", self.cli("--list-models").stdout)
 
     def test_login_refresh_can_be_cancelled_after_saving(self):
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         started = threading.Event()
 
         def respond(method, headers, path, raw):
@@ -396,7 +396,7 @@ class AuthTests(Harness):
             return 404, {}
 
         mock_tls(self, ["radius.pi.dev"], respond)
-        local = self.cwd / ".blood-pi"
+        local = self.cwd / ".vampyre"
         local.mkdir(exist_ok=True)
         project = local / "mcp.json"
         project.write_text('{"mcpServers":{"radius":{"url":"https://radius.pi.dev/mcp"}}}')
@@ -451,12 +451,12 @@ class AuthTests(Harness):
         saved["acme"]["expires"] = 1
         self.path.write_text(json.dumps(saved))
         self.assertEqual(self.auth("print-bearer-token", "--provider", "acme"), "personal-access")
-        self.env.pop("PI_OFFLINE")
+        self.env.pop("VAMPYRE_OFFLINE")
         subprocess.run([BIN, "update", "--models"], cwd=self.cwd, env=self.env, check=True, capture_output=True, timeout=5)
         self.assertEqual([entry[0] for entry in visits], [
             "/v1/oauth/device", "/v1/oauth/token", "/v1/oauth/token", "/v1/config"])
         self.assertEqual(visits[-1], ("/v1/config", "radius.fixture", "Bearer personal-access"))
-        self.env["PI_OFFLINE"] = "1"
+        self.env["VAMPYRE_OFFLINE"] = "1"
         with self.rpc("--no-session", "--model", "acme/acme-chat") as rpc:
             model = rpc.call("get_state")["model"]
             self.assertEqual((model["api"], model["baseUrl"]), ("pi-messages", self.url))

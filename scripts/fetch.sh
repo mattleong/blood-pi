@@ -7,7 +7,7 @@ blood=${BLOOD:-blood}
 if "$blood" pkg fetch --frozen 2>/dev/null; then
     exit 0
 fi
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/bpi-deps.XXXXXX")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/vamp-deps.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 cp package.blood package.lock "$tmp/"
 case "$blood" in

@@ -7,13 +7,13 @@ Use `/mcp` to inspect connection state and tools. Use `--no-mcp` to skip the cli
 ## Configure a server
 
 ```sh
-bpi mcp list --json
-bpi mcp add local-files --exposure deferred -- /absolute/path/to/server --stdio
-bpi mcp add remote --url https://example.org/mcp --bearer-token-env-var MCP_TOKEN
-bpi mcp remove local-files
+vamp mcp list --json
+vamp mcp add local-files --exposure deferred -- /absolute/path/to/server --stdio
+vamp mcp add remote --url https://example.org/mcp --bearer-token-env-var MCP_TOKEN
+vamp mcp remove local-files
 ```
 
-Replace the example paths and endpoints with servers you use. Add `--local` for a trusted project's `.blood-pi/mcp.json`. The user file is `mcp.json` in the agent directory. Keep credentials in environment variables or the login store. For an OAuth server, use `bpi mcp login remote` and `bpi mcp logout remote`. The add command also supports explicit client registration settings. See `bpi mcp --help`.
+Replace the example paths and endpoints with servers you use. Add `--local` for a trusted project's `.vampyre/mcp.json`. The user file is `mcp.json` in the agent directory. Keep credentials in environment variables or the login store. For an OAuth server, use `vamp mcp login remote` and `vamp mcp logout remote`. The add command also supports explicit client registration settings. See `vamp mcp --help`.
 
 ```json
 {
@@ -59,9 +59,9 @@ For a CodeMode server, query `await describeNamespace("notes")` for the register
 
 Each root session owns its MCP connections. Children share them and route responses by JSON-RPC request ID. A server advertising `tools.listChanged` can refresh its tools while the session is idle. The last complete list stays usable until the replacement arrives. The 2026-07-28 protocol uses `subscriptions/listen` for these notifications.
 
-Local servers write JSON-RPC to standard output. Standard error is drained separately, even while you type. If a server fails to connect, `/mcp` and `bpi mcp list` can show the last 2,000 characters of its diagnostics with terminal control sequences removed. The buffer stays in memory. Check diagnostics for sensitive content before sharing them.
+Local servers write JSON-RPC to standard output. Standard error is drained separately, even while you type. If a server fails to connect, `/mcp` and `vamp mcp list` can show the last 2,000 characters of its diagnostics with terminal control sequences removed. The buffer stays in memory. Check diagnostics for sensitive content before sharing them.
 
-If a local server exits, the next call can reopen it. A network failure during a tool call leaves its outcome uncertain. bpi reports the failure without repeating the call. A stateful HTTP server can explicitly reject an expired session with 404. In that case bpi establishes a new session and retries once.
+If a local server exits, the next call can reopen it. A network failure during a tool call leaves its outcome uncertain. vamp reports the failure without repeating the call. A stateful HTTP server can explicitly reject an expired session with 404. In that case vamp establishes a new session and retries once.
 
 Use `/mcp` to inspect the servers, `/mcp reconnect [server]` to reconnect and `/mcp login [server]` or `/mcp logout [server]` for OAuth. An open session that requires sign-in checks again before the next prompt if you sign in from another terminal.
 

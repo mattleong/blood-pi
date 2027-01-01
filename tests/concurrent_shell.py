@@ -173,7 +173,7 @@ class ConcurrentShell(Harness):
             tty.send("!printf 'line-%04d\\n' {1..2160}\r")
             tty.wait("Output truncated. Full output in")
             tty.wait("line-2160")
-            tty.wait("blood-pi-bash-")
+            tty.wait("vampyre-bash-")
             tty.send("record the command\r")
             tty.wait("Done ✓")
         records = [json.loads(line) for line in next((self.agent / "sessions").rglob("*.jsonl")).read_text().splitlines()]

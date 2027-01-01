@@ -138,7 +138,7 @@ return absent & linefeed & pix & linefeed & conv & linefeed & found
     def test_remote_copy_emits_exact_payload_and_normal_copy_does_not(self):
         for remote in (False, True):
             with self.subTest(remote=remote):
-                self.env["PI_CLIPBOARD_OSC52"] = str(int(remote))
+                self.env["VAMPYRE_CLIPBOARD_OSC52"] = str(int(remote))
                 with self.terminal("--no-session") as tty:
                     tty.send("test\r")
                     tty.wait("Done ✓")

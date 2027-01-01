@@ -15,7 +15,7 @@ def read_trace(source):
     settings = report["settings"]
     if settings["suite"] != ["bursts"] or not compare.measured_quiet(source):
         raise ValueError(f"Expected a completed quiet bursts run in {source}")
-    case = report["cases"]["bpi"]
+    case = report["cases"]["vamp"]
     width, n, rows = (settings[k] for k in ("width", "batches", "rows"))
     key = f"pressure.{width}x{n}.{rows}.verified"
     traces = case["observations"]

@@ -1,4 +1,4 @@
-"""Reproducible bpi, upstream Pi and Cosmic benchmark driver."""
+"""Reproducible vamp, upstream Pi and Cosmic benchmark driver."""
 import argparse
 import datetime
 import hashlib
@@ -54,7 +54,7 @@ def host(require_quiet=False):
                 source_sha256=sources(), dirty=bool(command("git", "status", "--porcelain")))
     info.update(conditions.capture(require_quiet))
     info["process_tree"] = processes.TREE_SOURCE
-    info["bpi_local_http"] = "curl" if os.environ.get("BPI_LOCAL_HTTP") == "curl" else "default"
+    info["vamp_local_http"] = "curl" if os.environ.get("VAMPYRE_LOCAL_HTTP") == "curl" else "default"
     if sys.platform == "darwin":
         info.update(cpu=command("sysctl", "-n", "machdep.cpu.brand_string"),
                     ram_bytes=int(command("sysctl", "-n", "hw.memsize")))
@@ -69,7 +69,7 @@ def reference_version(binary):
 
 
 def interactive(binary, workspace, options):
-    with tempfile.TemporaryDirectory(prefix="bpi-bench-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vamp-bench-") as tmp:
         project, env = environment(Path(tmp).resolve(), workspace)
         result = {}
         for key in ("cold", "warm"):
@@ -119,10 +119,10 @@ def table(results):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--bpi", type=Path, default=ROOT / "bpi")
+    parser.add_argument("--vamp", type=Path, default=ROOT / "vamp")
     parser.add_argument("--pi", type=Path, default=Path(shutil.which("pi") or "pi"))
     parser.add_argument("--cosmic", type=Path, default=ROOT.parent / "cosmic-pi")
-    parser.add_argument("--cases", nargs="+", choices=["bpi", "pi", "cosmic"], default=["bpi"])
+    parser.add_argument("--cases", nargs="+", choices=["vamp", "pi", "cosmic"], default=["vamp"])
     parser.add_argument("--suite", nargs="+", choices=("all", *SUITES), default=["startup"])
     parser.add_argument("--driver", type=Path, default=ROOT / "build/bench-native")
     parser.add_argument("--sizes", nargs="+", type=int, choices=(*native.SIZES, 128), default=native.SIZES)
@@ -157,12 +157,12 @@ def main():
         parser.error("--settle is a nonnegative delay for the sharing suite")
     if opt.deliveries < 1 or opt.lifecycles < 1:
         parser.error("Use positive delivery and lifecycle counts")
-    requires_driver = "bpi" in opt.cases and (set(opt.suite) - {"startup", "ui-memory", "catalog", "catalog-agents"}
+    requires_driver = "vamp" in opt.cases and (set(opt.suite) - {"startup", "ui-memory", "catalog", "catalog-agents"}
                          or ("ui-memory" in opt.suite and max(opt.sizes) > 32))
     if requires_driver:
         opt.driver = opt.driver.resolve()
         if not opt.driver.is_file():
-            parser.error(f"Missing {opt.driver}. Build it with blood build pi.main --release -o {opt.driver}")
+            parser.error(f"Missing {opt.driver}. Build it with blood build vampyre.main --release -o {opt.driver}")
     previous = json.loads(opt.baseline.read_text()) if opt.baseline else {}
     baseline = {key: recompute(case) for key, case in previous.get("cases", {}).items()}
     results = dict(schema=1, machine=host(opt.require_quiet), settings=dict(repeat=opt.repeat,
@@ -176,16 +176,16 @@ def main():
     cosmic = opt.cosmic.resolve()
     workspace = entries(cosmic) if "cosmic" in opt.cases else []
     for label in opt.cases:
-        binary = (opt.bpi if label == "bpi" else opt.pi).resolve(strict=True)
+        binary = (opt.vamp if label == "vamp" else opt.pi).resolve(strict=True)
         target = dict(samples=[])
         if "tui" in opt.suite:
             target["tui_observer"] = "dedicated"
         # Separate first execution of a newly linked program from first use
         # of a profile. Install no settings in the directory to be timed.
         if "startup" in opt.suite:
-            target["bpi" if label == "bpi" else "pi"] = reference_version(binary)
+            target["vamp" if label == "vamp" else "pi"] = reference_version(binary)
             target["startup_prime"] = "--version"
-        if label == "bpi" and requires_driver:
+        if label == "vamp" and requires_driver:
             target["driver_sha256"] = hashlib.sha256(opt.driver.read_bytes()).hexdigest()
         if label == "cosmic":
             target.update(workspace=command("git", "rev-parse", "HEAD", cwd=cosmic), entries=len(workspace))
@@ -193,23 +193,23 @@ def main():
     for i in range(opt.repeat):
         for label in opt.cases:
             print(f"Run {i+1}/{opt.repeat} · {label}", file=sys.stderr, flush=True)
-            binary = (opt.bpi if label == "bpi" else opt.pi).resolve()
+            binary = (opt.vamp if label == "vamp" else opt.pi).resolve()
             values = {}
             if "startup" in opt.suite:
                 values.update(interactive(binary, workspace if label == "cosmic" else [], opt))
             if "large" in opt.suite:
                 values.update(large.interactive(binary, workspace if label == "cosmic" else []))
-                if label == "bpi":
+                if label == "vamp":
                     values.update(large.native(opt.driver))
             if "tui" in opt.suite:
-                values.update(render.suite(opt.driver if label == "bpi" else binary, workspace if label == "cosmic" else [],
-                                           opt.sizes, opt.strokes, label == "bpi", opt.ui_batch_size))
+                values.update(render.suite(opt.driver if label == "vamp" else binary, workspace if label == "cosmic" else [],
+                                           opt.sizes, opt.strokes, label == "vamp", opt.ui_batch_size))
             if "ui-memory" in opt.suite and label != "pi":
                 values.update(interactive_memory.suite(binary, workspace if label == "cosmic" else [],
                                                        opt.sizes, opt.idle, opt.driver, opt.ui_batch_size))
             if "admission" in opt.suite and label == "cosmic":
                 values.update(reference_admission(cosmic))
-            if label == "bpi":
+            if label == "vamp":
                 if "catalog" in opt.suite:
                     values.update(tool_catalog.suite(binary))
                 if "catalog-agents" in opt.suite:
@@ -238,7 +238,7 @@ def main():
                     values.update(native.recovery(opt.driver, opt.lifecycles, opt.heap))
             target = results["cases"][label]
             if not target["samples"]:
-                if label != "bpi" and "pi" not in target:
+                if label != "vamp" and "pi" not in target:
                     target["pi"] = reference_version(binary)
                 target["binary_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()
             target["samples"].append(values)

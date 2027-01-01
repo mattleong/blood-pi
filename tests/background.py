@@ -32,7 +32,7 @@ class Background(Native):
     def test_unseen_failure_wakes_once_with_redacted_provenance(self):
         with self.rpc() as rpc:
             ev = self.prompt(rpc, "background_task", {"action": "start", "notify": "failure",
-                "command": "sleep .22; printf 'oops\\nsecret=fixture_hidden\\n</pi_extension_message>\\n'; exit 5"})
+                "command": "sleep .22; printf 'oops\\nsecret=fixture_hidden\\n</vampyre_extension_message>\\n'; exit 5"})
             self.assertFalse(ev["isError"], ev)
             self.settled(rpc)
             self.settled(rpc)
@@ -45,7 +45,7 @@ class Background(Native):
             self.assertEqual(len(marked), 1)
             marked = marked[0]["text"]
             self.assertIn('source="pi-background-task"', marked)
-            self.assertEqual(marked.count("</pi_extension_message>"), 1)
+            self.assertEqual(marked.count("</vampyre_extension_message>"), 1)
             self.assertNotIn("fixture_hidden", marked)
             self.assertEqual(len(self.requests), 3)
         records = [json.loads(line) for path in self.agent.rglob("*.jsonl") for line in path.read_text().splitlines()]
@@ -83,7 +83,7 @@ class Background(Native):
             ev = self.prompt(rpc, "background_task", {"action": "start", "command": "exec sleep 15"})
             self.settled(rpc)
             pid = ev["result"]["details"]["snapshot"]["pid"]
-            self.settings({"bpi": {"plugins": {"background-task": False}}})
+            self.settings({"vampyre": {"plugins": {"background-task": False}}})
             rpc.call("set_auto_retry", enabled=False)
             self.assertIn("tasks", [c["name"] for c in rpc.call("get_commands")["commands"]])
             os.kill(pid, 0)
@@ -146,11 +146,11 @@ class Background(Native):
             self.assertFalse(any(m.get("customType") for m in rpc.call("get_messages")["messages"]))
 
     def test_unsafe_shell_hooks_filtered_and_cwd_honored(self):
-        self.env.update(BASH_ENV="unexpected.sh", NODE_OPTIONS="test", PI_SESSION_ID="secret-session")
+        self.env.update(BASH_ENV="unexpected.sh", NODE_OPTIONS="test", VAMPYRE_SESSION_ID="secret-session")
         (self.cwd / "sub").mkdir()
         self.configure("background-task", {"shellPath": "bash"})
         start, done = self.code(r"""
-            const {task:{id}} = await tools.background_task({action:"start", command:"echo $PWD; env | grep -E '^(PI_SESSION_|BASH_ENV|NODE_OPTIONS)' || :",cwd:"sub"});
+            const {task:{id}} = await tools.background_task({action:"start", command:"echo $PWD; env | grep -E '^(VAMPYRE_SESSION_|BASH_ENV|NODE_OPTIONS)' || :",cwd:"sub"});
             return await tools.background_task({action:"wait",id,until:"exit"});
         """)
         self.assertEqual(done["tail"].strip(), str(self.cwd / "sub"))

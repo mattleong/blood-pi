@@ -1,6 +1,6 @@
-"""Compare real nested tool receipts from bpi and the pinned Pi + Cosmic.
+"""Compare real nested tool receipts from vamp and the pinned Pi + Cosmic.
 
-Opt in with PI_REFERENCE_BINARY and PI_COSMIC_REFERENCE_DIR. Both clients
+Opt in with VAMPYRE_REFERENCE_BINARY and VAMPYRE_COSMIC_REFERENCE_DIR. Both clients
 get fresh profiles and use the test server on loopback. Nothing is installed
 into the sibling checkout, and neither client's real settings are loaded.
 """
@@ -42,7 +42,7 @@ EXPECTED = ["agent_profiles", "agent_read", "agent_read", "agent_start", "agent_
 
 def product_wording(text):
     """Account for the two user-facing changes in the port, retaining every option and field."""
-    return text.replace(".blood-pi/generated-images", ".pi/generated-images").replace("blood pi", "Pi")
+    return text.replace(".vampyre/generated-images", ".pi/generated-images").replace("Vampyre", "Pi")
 
 
 def product_schema(node):
@@ -108,8 +108,8 @@ def stable(obj, root, ids, key=None):
     return obj
 
 
-@unittest.skipUnless(os.environ.get("PI_REFERENCE_BINARY") and os.environ.get("PI_COSMIC_REFERENCE_DIR"),
-                     "set PI_REFERENCE_BINARY and PI_COSMIC_REFERENCE_DIR for live Cosmic comparisons")
+@unittest.skipUnless(os.environ.get("VAMPYRE_REFERENCE_BINARY") and os.environ.get("VAMPYRE_COSMIC_REFERENCE_DIR"),
+                     "set VAMPYRE_REFERENCE_BINARY and VAMPYRE_COSMIC_REFERENCE_DIR for live Cosmic comparisons")
 class CosmicReference(unittest.TestCase):
     maxDiff = 5000
 
@@ -210,7 +210,7 @@ class CosmicReference(unittest.TestCase):
                 details = result["details"]
                 if i == 1:
                     # Cosmic can return completion before inspecting the worker.
-                    # bpi always includes the inspected proposal on this path.
+                    # vamp always includes the inspected proposal on this path.
                     outcome = details["cards"][0].pop("workspaceOutcome", None)
                     if not extensions or outcome is not None:
                         self.assertEqual(outcome, {
@@ -273,8 +273,8 @@ class CosmicReference(unittest.TestCase):
             h.doCleanups()
 
     def test_live_custom_agent_selection_and_child_diagnostics(self):
-        extensions = extension_paths(Path(os.environ["PI_COSMIC_REFERENCE_DIR"]))
-        expected = self.selection_notes(os.environ["PI_REFERENCE_BINARY"], extensions)
+        extensions = extension_paths(Path(os.environ["VAMPYRE_COSMIC_REFERENCE_DIR"]))
+        expected = self.selection_notes(os.environ["VAMPYRE_REFERENCE_BINARY"], extensions)
         self.assertEqual(expected, self.selection_notes(cli.BIN, []))
 
     def interrupted_assignment(self, exe, extensions, reason):
@@ -350,7 +350,7 @@ class CosmicReference(unittest.TestCase):
             self.assertEqual(upstream.pop("cleanup"), {"disposition": "pending"})
 
     def check_resume_delivery(self, results, send_index):
-        # Blood pi additionally tracks each resumed message through delivery.
+        # Vampyre additionally tracks each resumed message through delivery.
         # Verify that contract before comparing every shared field with Cosmic.
         tool, details, _ = results[send_index]
         self.assertEqual(tool, "agent_send")
@@ -365,10 +365,10 @@ class CosmicReference(unittest.TestCase):
             self.assertEqual(payload.pop("receipts"), expected)
 
     def test_live_provider_failure_and_partial_output_before_retry(self):
-        extensions = extension_paths(Path(os.environ["PI_COSMIC_REFERENCE_DIR"]))
+        extensions = extension_paths(Path(os.environ["VAMPYRE_COSMIC_REFERENCE_DIR"]))
         for reason in ("length", "error"):
             with self.subTest(reason=reason):
-                reference = self.interrupted_assignment(os.environ["PI_REFERENCE_BINARY"], extensions, reason)
+                reference = self.interrupted_assignment(os.environ["VAMPYRE_REFERENCE_BINARY"], extensions, reason)
                 native = self.interrupted_assignment(cli.BIN, [], reason)
                 # A failed Pi process can publish its terminal card before
                 # the cleanup owner schedules its close. The subsequent
@@ -436,8 +436,8 @@ class CosmicReference(unittest.TestCase):
             h.doCleanups()
 
     def test_live_failure_recovery_and_resumed_assignment(self):
-        extensions = extension_paths(Path(os.environ["PI_COSMIC_REFERENCE_DIR"]))
-        reference = self.assignments(os.environ["PI_REFERENCE_BINARY"], extensions)
+        extensions = extension_paths(Path(os.environ["VAMPYRE_COSMIC_REFERENCE_DIR"]))
+        reference = self.assignments(os.environ["VAMPYRE_REFERENCE_BINARY"], extensions)
         actual = self.assignments(cli.BIN, [])
         self.assertEqual(len(reference), len(actual))
         self.check_resume_delivery(actual, 4)
@@ -448,8 +448,8 @@ class CosmicReference(unittest.TestCase):
                 self.assertEqual(expected, found)
 
     def test_live_worktree_writer_review_preparation_and_publication(self):
-        extensions = extension_paths(Path(os.environ["PI_COSMIC_REFERENCE_DIR"]))
-        reference = self.worktree(os.environ["PI_REFERENCE_BINARY"], extensions)
+        extensions = extension_paths(Path(os.environ["VAMPYRE_COSMIC_REFERENCE_DIR"]))
+        reference = self.worktree(os.environ["VAMPYRE_REFERENCE_BINARY"], extensions)
         self.assertEqual(reference, self.worktree(cli.BIN, []))
 
     def task_receipts(self, exe, extensions):
@@ -499,16 +499,16 @@ return "verified"
             harness.doCleanups()
 
     def test_live_background_waits_logs_and_rejections(self):
-        cosmic = extension_paths(Path(os.environ["PI_COSMIC_REFERENCE_DIR"]))
-        expected = self.task_receipts(os.environ["PI_REFERENCE_BINARY"], cosmic)
+        cosmic = extension_paths(Path(os.environ["VAMPYRE_COSMIC_REFERENCE_DIR"]))
+        expected = self.task_receipts(os.environ["VAMPYRE_REFERENCE_BINARY"], cosmic)
         actual = self.task_receipts(cli.BIN, [])
         for i, pair in enumerate(zip(expected, actual)):
             with self.subTest(index=i):
                 self.assertEqual(*pair)
 
     def test_live_nested_results_and_saved_presentations(self):
-        cosmic = extension_paths(Path(os.environ["PI_COSMIC_REFERENCE_DIR"]))
-        reference = self.exercise(os.environ["PI_REFERENCE_BINARY"], cosmic)
+        cosmic = extension_paths(Path(os.environ["VAMPYRE_COSMIC_REFERENCE_DIR"]))
+        reference = self.exercise(os.environ["VAMPYRE_REFERENCE_BINARY"], cosmic)
         actual = self.exercise(cli.BIN, [])
         self.assertEqual(len(reference), len(actual))
         for i, (expected, got) in enumerate(zip(reference, actual)):

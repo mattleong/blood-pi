@@ -19,7 +19,7 @@ class Workload:
     def __init__(self, server, count, batch_size=32):
         self.server = server
         self.batches = iter(groups([dict(profile="explorer", context="fresh",
-                                        task=f"bpi.stream.{i}") for i in range(count)], batch_size))
+                                        task=f"vamp.stream.{i}") for i in range(count)], batch_size))
         self.started = threading.Event()
         self.finished = threading.Event()
         self.parent_chunks = 0
@@ -73,11 +73,11 @@ def verify_reports(root, count, proc, server):
 
 
 def sample(binary, workspace, count, strokes, timed=False, batch_size=32):
-    with tempfile.TemporaryDirectory(prefix="bpi-render-") as tmp, provider() as server:
+    with tempfile.TemporaryDirectory(prefix="vamp-render-") as tmp, provider() as server:
         root = Path(tmp).resolve()
         project, env = environment(root, workspace, server.url)
         if timed:
-            env["BPI_BENCH_TUI"] = "1"
+            env["VAMPYRE_BENCH_TUI"] = "1"
         load = Workload(server, count, batch_size)
         with terminal(binary, project, env, startup_timeout=120 if workspace else 30) as proc:
             try:

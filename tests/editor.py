@@ -9,7 +9,7 @@ import sys
 import unittest
 
 
-VERIFY = os.getenv("BPI_CONTRACT_CHECK")
+VERIFY = os.getenv("VAMPYRE_CONTRACT_CHECK")
 UP, DOWN, RIGHT, LEFT = [f"\x1b[{c}" for c in "ABCD"]
 HOME, END, BS, DEL, UNDO = "\x01", "\x05", "\x7f", "\x1b[3~", "\x1f"
 BACK, NEXT, CUT, KILL, YANK, POP = ("\x1bb", "\x1bf", "\x17", "\x1bd", "\x19", "\x1by")
@@ -18,7 +18,7 @@ PGUP, PGDN = "\x1b[5~", "\x1b[6~"
 
 
 def upstream():
-    cli = Path(os.environ.get("PI_REFERENCE_BINARY", "")).resolve()
+    cli = Path(os.environ.get("VAMPYRE_REFERENCE_BINARY", "")).resolve()
     for root in cli.parents:
         editor = root / "@earendil-works/pi-tui/dist/components/editor.js"
         if root.name == "node_modules" and editor.is_file():
@@ -126,7 +126,7 @@ def differences(items):
                 break
 
 
-@unittest.skipUnless(VERIFY and upstream(), "Set BPI_CONTRACT_CHECK and PI_REFERENCE_BINARY")
+@unittest.skipUnless(VERIFY and upstream(), "Set VAMPYRE_CONTRACT_CHECK and VAMPYRE_REFERENCE_BINARY")
 class EditorReference(unittest.TestCase):
     def test_key_sequences_match_pi(self):
         self.assertEqual([], list(differences([dict(s, screen=True) for s in samples()])))

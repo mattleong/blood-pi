@@ -14,7 +14,7 @@ LOADER = r"""
 const loader = createJiti(import.meta.url, {fsCache:false});
 """
 
-# bpi uses readable labels and falls back to provider/model when space is
+# vamp uses readable labels and falls back to provider/model when space is
 # tight. Offer just those labels to Cosmic before layout, never rewrite its
 # rendered rows. Its own code still decides what fits, clips live progress,
 # places timers and tree guides, and selects or omits each row. This loader
@@ -143,13 +143,13 @@ def identity_cases():
 
 
 class WidgetIdentity(unittest.TestCase):
-    @unittest.skipUnless(COSMIC, "set PI_COSMIC_REFERENCE_DIR")
+    @unittest.skipUnless(COSMIC, "set VAMPYRE_COSMIC_REFERENCE_DIR")
     def test_cosmic_widget_identity(self):
         rows = lines(["node", "--input-type=module", "-e", REFERENCE], identity_cases(),
                      Path(COSMIC) / "packages" / "pi-cosmic-ui")
         self.assertEqual([[legacy] for legacy, _ in IDENTITY_ROWS.values()], rows)
 
-    @unittest.skipUnless(VERIFY, "set BPI_CONTRACT_CHECK")
+    @unittest.skipUnless(VERIFY, "set VAMPYRE_CONTRACT_CHECK")
     def test_native_widget_identity(self):
         rows = lines([VERIFY, "--activity"], identity_cases())
         self.assertEqual([[native] for _, native in IDENTITY_ROWS.values()], rows)
@@ -227,7 +227,7 @@ def transitions():
             yield name, dict(items=items, width=width, height=height, now=NOW, keys=keys, focus=focus)
 
 
-@unittest.skipUnless(COSMIC and VERIFY, "set PI_COSMIC_REFERENCE_DIR and BPI_CONTRACT_CHECK")
+@unittest.skipUnless(COSMIC and VERIFY, "set VAMPYRE_COSMIC_REFERENCE_DIR and VAMPYRE_CONTRACT_CHECK")
 class CosmicActivity(unittest.TestCase):
     def test_cosmic_widget(self):
         scenarios = list(samples())
