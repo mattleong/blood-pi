@@ -328,13 +328,17 @@ The working row starts with the current operation. Elapsed time and a streaming 
 
 On the first response text, a single pulse travels clockwise around all four edges of the colored Rounded frame. It settles in under a second. A successful copy briefly highlights the source text when visible, a model switch highlights the new route, and a saved setting shows a check beside the value. Select **Reduce motion** in `/settings` for a steady working marker and text confirmations without these effects.
 
-With code previews enabled, three or more consecutive successful inspections, file changes with diffs, matching MCP results or routine CodeMode runs can fold into a single row. A pair of consecutive successful reads also folds once the answer starts. Both filenames appear when space permits. MCP results indicate receipt. Successful agent and background task reports share a summary when they arrive in one batch or in consecutive notices at most one second apart. A reply or other intervening message keeps the reports separate.
+With code previews enabled, three or more consecutive successful inspections, file changes with diffs or matching MCP results can fold into a single row. A pair of consecutive successful reads also folds once the answer starts. Both filenames appear when space permits. MCP results indicate receipt. Successful agent and background task reports share a summary when they arrive in one batch or in consecutive notices at most one second apart. A reply or other intervening message keeps the reports separate.
 
-**Command trail** is active when **Collapsed tool calls** is **Compact** and **Group tool calls** is on. Find both in `/settings`. A completed CodeMode run keeps Bash previews in order and summarizes nearby reads, edits and writes. When space is tight, a search command can take a second row. Line totals sum the measured changes from each operation, including repeated edits to the same file. Older sessions without those counts omit the total. Blood Pi never rereads files to reconstruct a past diff.
+Choose **Compact** under **Collapsed tool calls** in `/settings` to show each CodeMode run on one row. The row shows the call count and measured line changes when available. A failed call stays visible even if the script handled the error.
 
-Two consecutive file changes can share a row. A CodeMode batch of file changes can also fold with the edits that follow it or between a matching task start and successful exit wait. Running tasks, missed output, failures and warnings stay visible. Calls with incomplete records, images or unsupported tools keep their usual detail.
+1. Open **CodeMode** to see the calls in execution order.
+2. Open a call to see its output underneath. The open branch is lightly highlighted. You can leave multiple results open to compare them. Text returned by the script itself appears under **Script output**.
+3. Close the parent to fold the entire tree. Reopening it starts with just the calls.
 
-Click a trail in fullscreen, or enter Normal and use `J` and `K` to focus a tool and Enter to toggle it. Ctrl+O expands or collapses all results. Turn off **Group tool calls** to separate the cards, or choose **Preview** to see inline content.
+Click a row in fullscreen, or use `J` and `K` in Normal mode to focus a row and Enter to toggle it. Ctrl+O expands or collapses all results, including the JavaScript source. Older sessions may have only arguments or an error for a call. Blood Pi never reruns a tool or reads a file to reconstruct missing output.
+
+**Group tool calls** can combine neighboring file changes without merging them into a CodeMode row. Turn grouping off to separate the other tools. The tree works either way. **Preview** keeps inline content and can group routine CodeMode runs.
 
 ## Read equations and diagrams
 

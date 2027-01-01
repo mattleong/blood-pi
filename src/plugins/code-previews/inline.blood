@@ -1,0 +1,106 @@
+namespace pi.tui
+
+priv fn child_output(c: pi.previews.Child, p: pi.previews.Policy, theme: Theme, cells: u64, running: bool) -> Vec<str> {
+    let text = c.output ?? c.error.clone()
+    if text.is_empty() {
+        let note = if c.state == .Running { "Running…" } else if running { "Output pending…" } else { "Output not recorded" }
+        return [theme.paint("muted", clip(note, cells))]
+    }
+    if c.state == .Ok && c.name == "edit" && c.changes.is_some() && !text.starts_with("[") {
+        return diff_rows(text, p.settings, theme, cells, true)
+    }
+    if c.state == .Ok && c.name == "read" && c.preview is .Some(a) {
+        let file = pi.wire.text(a.fields, "path", pi.wire.text(a.fields, "file_path"))
+        return source_rows(text, inferred_language(file, text), theme, cells, std.u64.MAX,
+            p.settings.read_line_numbers, pi.previews.read_start(a.fields), p.settings.syntax_highlighting, false)
+    }
+    output_rows(text, theme, cells, 0, c.state == .Error)
+}
+
+priv fn inline_program(p: pi.previews.Policy, e: pi.previews.Entry, card: ToolCard, item: Bubble,
+                       theme: Theme, cells: u64, expanded: bool, all: bool, mut branches: Vec<CallRow>) -> Vec<str> {
+    let body = plain(item.body)
+    let cause = ""
+    if e.script == .Failed {
+        let (out, message) = pi.previews.script_error(body, e.tree)
+        body = out
+        cause = message
+    }
+    let context = pi.previews.Context { file: card.file.clone(), unsupported: card.unsupported.clone(), home: p.home.clone() }
+    let summary = e.summary(if cause.is_empty() { body } else { cause }, context)
+    let description = std.text.join(summary.facts, " · ")
+    if !summary.subject.is_empty() { description.push(" · ${summary.subject}") }
+    let total: Option<pi.codemode.LineCounts> = .None
+    let added: u64 = 0
+    let removed: u64 = 0
+    let changed = false
+    let known = e.tree.complete() && e.state == .Ok
+    for c in e.tree.children {
+        if !(c.name is "edit" | "write") { continue }
+        changed = true
+        if c.changes is .Some(delta) { added += delta.added; removed += delta.removed }
+        else { known = false }
+    }
+    if known && changed { total = .Some(pi.codemode.LineCounts { added, removed }) }
+    let timing = p.settings.tool_call_timing
+    let time = if timing && card.duration is .Some(ms) && ms >= pi.previews.TIMING_THRESHOLD { pi.previews.milliseconds(ms) }
+        else if timing && e.elapsed >= 1000 { pi.previews.milliseconds(e.elapsed) } else { "" }
+    let rows: Vec<str> = [call_heading("CodeMode", description, summary.state, expanded, cells, theme, total, time, true)]
+    issue_rows(summary, theme, cells, expanded, mut rows)
+    if !expanded {
+        // A child can fail even when the script handles the rejection.
+        for c in e.tree.children {
+            if c.issue() is .Some(issue) {
+                rows.push(theme.paint("error", clip("  ✗ ${issue.message}", cells)))
+                break
+            }
+        }
+        return rows
+    }
+    let rail = if cells > 6 { theme.paint("dim", "│ ") } else { "" }
+    let room = cells - width(plain(rail))
+    let inner = room - width(plain(rail))
+    for i in 0..e.tree.children.len() {
+        let c = e.tree.children[i]
+        let start = rows.len()
+        let open = all != item.nested.contains(i)
+        let (label, subject) = c.label(p)
+        let duration = if timing && cells >= 48 && c.duration is .Some(ms) && ms >= pi.previews.TIMING_THRESHOLD { pi.previews.milliseconds(ms) } else { "" }
+        let state: pi.previews.State = if c.state == .Running && e.state != .Running { .Unconfirmed } else { c.state }
+        let title = call_title(label)
+        let heading = call_heading(title, subject, state, open, room, theme, c.changes, duration, false)
+        if open {
+            rows.push("$rail${call_surface(theme, heading, room, true)}")
+            let output: Vec<str> = []
+            if !subject.is_empty() && !plain(heading).contains(subject) {
+                display_output(subject, theme, inner, "", mut output)
+            }
+            if all || c.output.is_none() { sub_rows("", "Arguments", c.arguments(), theme, inner, mut output) }
+            if c.cost > 0.0 { sub_rows("", "Cost", price(c.cost), theme, inner, mut output) }
+            output.append_move(child_output(c, p, theme, inner, e.state == .Running))
+            for line in move output { rows.push("$rail$rail${call_surface(theme, line, inner, false)}") }
+        } else { rows.push("$rail$heading") }
+        branches.push(CallRow { start, end: rows.len(), open })
+    }
+    // Keep script-level text distinct from results of individual calls.
+    if all {
+        let source = pi.plugins.redact(pi.wire.text(e.args, "code"))
+        section(mut rows, "Program", theme, cells, source_rows(source, "js", theme, inner_width(cells),
+            std.u64.MAX, false, 1, p.settings.syntax_highlighting))
+    }
+    if summary.output_end is .Some(end) && end <= body.len() { body = body[..end].clone() }
+    if !body.trim().is_empty() {
+        let start = rows.len()
+        let open = all != item.nested.contains(branches.len())
+        let heading = call_heading("Script output", "", .Ok, open, room, theme, .None, "", false)
+        if open {
+            rows.push("$rail${call_surface(theme, heading, room, true)}")
+            let output: Vec<str> = []
+            display_output(pi.plugins.redact(body), theme, inner, "", mut output)
+            for line in move output { rows.push("$rail$rail${call_surface(theme, line, inner, false)}") }
+        } else { rows.push("$rail$heading") }
+        branches.push(CallRow { start, end: rows.len(), open })
+    }
+    if !summary.script_detail.is_empty() { display_output(summary.script_detail, theme, cells, "Script error", mut rows) }
+    rows
+}

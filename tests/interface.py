@@ -237,7 +237,7 @@ class Interface(Harness):
         work = ("codemode", {"code": "update()"}, ["Script completed\nWall time 0.1 seconds\nOutput:\n"],
                 {"calls": [dict(id="a", name="edit", args='{"path":"a.ts"}', status="ok")]})
         shell = ("bash", {"command": "echo visible"}, "visible")
-        for sequence, folded in [([start, success], True), ([start, work, success], True),
+        for sequence, folded in [([start, success], True), ([start, work, success], False),
                                  ([other, work, success], False), ([start, shell, success], False),
                                  ([start, work, failure], False)]:
             with self.subTest(sequence=sequence):
@@ -247,13 +247,13 @@ class Interface(Harness):
                     if folded:
                         self.assertIn("▸ task Build", screen)
                         self.assertNotIn("task start", screen)
-                        if work in sequence:
-                            self.assertIn("codemode 1 edit", screen)
                         tty.send("\x0f")
                         tty.wait("task start")
                         tty.wait("task wait")
                     else:
                         self.assertIn("task start", screen)
+                        if work in sequence:
+                            self.assertIn("▸ CodeMode  1 call", screen)
                         self.assertIn("task wait", screen)
                         if shell in sequence:
                             self.assertIn("echo visible", screen)

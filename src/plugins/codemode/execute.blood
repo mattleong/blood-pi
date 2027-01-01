@@ -34,12 +34,37 @@ priv fn nested_reply(seq: u64, result: tools.Outcome) -> codemode.Reply {
     codemode.Reply.json(seq, .Str(text))
 }
 
-priv fn flush_nested(mut a: Agent, mut batch: Batch, mut replies: Vec<codemode.Reply>)
+/// Keep a bounded display copy separate from the guest reply and model content.
+/// Never include private overwrite evidence, binary payloads or structured metadata.
+priv fn nested_output(name: str, result: tools.Outcome, mut budget: u64) -> str {
+    let text = ai.text_content(result.output.content)
+    if name == "edit" && !result.is_error && result.output.details is .Some(d) &&
+        d.get_view("diff") is .Some(.Str(diff)) && !diff.is_empty() { text = diff.clone() }
+    if result.output.content.any({ block => block is .Image { .. } }) { text.push("\n[Image omitted]") }
+    if text.is_empty() && result.output.structured_content.is_some() { text = "[Structured result omitted]" }
+    if text.is_empty() { text = "No output" }
+    let limit = std.num.min(budget, 8192)
+    let end = std.text.floor_char_boundary(text, std.num.min(limit, text.len()))
+    let safe = previews.result_excerpt(text[..end])
+    if end < text.len() || safe.len() > limit {
+        let note = "\n[Output truncated]"
+        let room = limit - std.num.min(limit, note.len())
+        safe = safe[..std.text.floor_char_boundary(safe, std.num.min(room, safe.len()))].clone()
+        safe.push(note)
+    }
+    budget -= std.num.min(budget, safe.len())
+    move safe
+}
+
+priv fn flush_nested(mut a: Agent, mut batch: Batch, mut replies: Vec<codemode.Reply>, mut budget: u64)
     needs { Runtime, Interaction } fails { Problem } {
     if batch.calls.is_empty() && batch.models.is_empty() { return }
     batch_execute(mut batch, mut a)?
     for call in batch.calls {
         let outcome = call.outcome ?? fail problem("Missing nested tool result.")
+        if budget >= 32 && a.config.plugins.supports(.ToolPreviews) {
+            batch.rows[call.row].output_preview = .Some(nested_output(call.name, outcome, mut budget))
+        }
         replies.push(nested_reply(call.sequence, outcome))
     }
     batch.calls.clear()
@@ -107,6 +132,7 @@ priv fn run_script(mut a: Agent, mut run: codemode.Run, move script: codemode.Sc
     let catalog = a.script_catalog()
     let start = catalog.start(move script.code, code_store(a.session))
     Peers.send(pid, std.json.encode(start))?
+    let budget: u64 = 65536
     code_update(mut a, run)?
     loop {
         code_check(mut a)?
@@ -153,14 +179,14 @@ priv fn run_script(mut a: Agent, mut run: codemode.Run, move script: codemode.Sc
                 },
                 .Done { ok, value, writes } => {
                     code_check(mut a)?
-                    flush_nested(mut a, mut batch, mut replies)?
+                    flush_nested(mut a, mut batch, mut replies, mut budget)?
                     completed_script(mut a, mut run, ok, value, writes)?
                     return
                 },
                 .Failure(message) => fail problem(message),
             }
         }
-        flush_nested(mut a, mut batch, mut replies)?
+        flush_nested(mut a, mut batch, mut replies, mut budget)?
         if replies.is_empty() { fail problem("Script stopped before reporting a result.") }
         Peers.send(pid, std.json.encode(replies))?
     }

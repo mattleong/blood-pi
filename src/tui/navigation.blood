@@ -7,6 +7,7 @@ pub struct Browse {
     pub prefix: bool = false,
     pub more: bool = false,
     pub tool: Option<u64> = .None,
+    pub child: Option<u64> = .None,
     /// A single disclosure can offer Enter without taking the reader's
     /// place. Only explicit tool focus changes where a selection starts.
     pub offered: Option<(u64, u64)> = .None,
@@ -341,7 +342,10 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
     } else { "j/k scroll" }
     let action = if target is .Some(index) && index < chat.items.len() &&
         !keys.matches("app.navigation", "enter") && !reader_reserved(keys, "enter", live, errors) {
-        if chat.items[index].toggle ?? chat.expanded { "Enter collapse" } else { "Enter expand" }
+        let open = if b.child is .Some(k) && k < chat.items[index].branches.len() {
+            chat.items[index].branches[k].open
+        } else { chat.items[index].toggle ?? chat.expanded }
+        if open { "Enter collapse" } else { "Enter expand" }
     } else { scroll.clone() }
     if !b.more || size.rows < 8 {
         return normal_strip(theme, size, action, keys, parent, b.more, main || !parent.is_empty())
@@ -383,7 +387,7 @@ pub fn Browse.hints(b: Browse, theme: Theme, size: Size, chat: Chat, keys: Bindi
     // the phone need not repeat that task as global and next/prev keys.
     let single = if compact && toggle && target is .Some(i) && i < chat.items.len() && !chat.tools.is_empty() {
         let (start, end) = chat.tool_span(i)
-        chat.tools.len() == end - start
+        chat.tools.len() == end - start && chat.items[i].branches.is_empty()
     } else { false }
     let tools = chat.policy.is_some() && chat.items.any({ item => item.card is .Some(card) && card.native.is_some() })
     let cards = ReaderGroup { title: "Tools" }
@@ -553,7 +557,25 @@ priv fn suggested_tool(b: Browse, chat: Chat) -> Option<u64> {
 
 pub fn Browse.clear_tool(mut b: Browse) {
     b.tool = .None
+    b.child = .None
     b.offered = .None
+}
+
+pub fn Browse.focus_row(b: Browse, chat: Chat, i: u64) -> Option<u64> {
+    if i >= chat.offsets.len() { return .None }
+    if b.child is .Some(k) && k < chat.items[i].branches.len() { return .Some(chat.items[i].branches[k].start) }
+    chat.tool_row(i)
+}
+
+priv fn Browse.focus_call(mut b: Browse, mut v: Viewport, chat: Chat, i: u64, child: Option<u64>) {
+    b.tool = .Some(i)
+    b.child = child
+    let line = v.header.len() + (b.focus_row(chat, i) ?? return)
+    v.follow = false
+    if line < v.top || line + 1 >= v.top + v.height {
+        let margin = std.num.min(2, v.height / 4)
+        v.top = std.num.min(v.limit(), line - std.num.min(line, margin))
+    }
 }
 
 priv fn Browse.move_tool(mut b: Browse, mut v: Viewport, chat: Chat, previous: bool) {
@@ -562,6 +584,13 @@ priv fn Browse.move_tool(mut b: Browse, mut v: Viewport, chat: Chat, previous: b
     let row = boundary - std.num.min(boundary, v.header.len())
     let i = chat.owner_at(row) ?? 0
     if b.tool is .Some(current) && current < chat.offsets.len() {
+        let size = chat.items[current].branches.len()
+        let pos = if b.child is .Some(k) && k < size { k + 1 } else { 0 }
+        if previous && pos > 0 {
+            b.focus_call(mut v, chat, current, if pos == 1 { .None } else { .Some(pos - 2) })
+            return
+        }
+        if !previous && pos < size { b.focus_call(mut v, chat, current, .Some(pos)); return }
         let (start, end) = chat.tool_span(current)
         if previous && start == 0 { return }
         i = if previous { start - 1 } else { end }
@@ -569,13 +598,16 @@ priv fn Browse.move_tool(mut b: Browse, mut v: Viewport, chat: Chat, previous: b
     while i < chat.offsets.len() {
         let (start, end) = chat.tool_span(i)
         if chat.tool_row(start) is .Some(header) {
-            let line = v.header.len() + header
-            b.tool = .Some(start)
-            v.follow = false
-            if line < v.top || line + 1 >= v.top + v.height {
-                let margin = std.num.min(2, v.height / 4)
-                v.top = std.num.min(v.limit(), line - std.num.min(line, margin))
+            let children = chat.items[start].branches
+            let child: Option<u64> = .None
+            if previous && !children.is_empty() {
+                let n = children.len()
+                if b.tool.is_none() { while n > 0 && children[n - 1].start > row { n -= 1 } }
+                if n > 0 { child = .Some(n - 1) }
+            } else if !previous && b.tool.is_none() && header < row {
+                child = children.find_index { c => c.end > row }
             }
+            b.focus_call(mut v, chat, start, child)
             return
         }
         if previous && start == 0 { return }
@@ -596,7 +628,7 @@ pub fn Browse.mark(b: Browse, v: Viewport, chat: Chat, theme: Theme, mut rows: V
         }
     }
     let i = b.tool ?? (suggested_tool(b, chat) ?? return)
-    let header = chat.tool_row(i) ?? return
+    let header = b.focus_row(chat, i) ?? return
     let line = v.header.len() + header
     if line >= v.top && line < v.top + v.height && line - v.top < rows.len() {
         let index = line - v.top
@@ -611,7 +643,7 @@ pub fn Browse.mark(b: Browse, v: Viewport, chat: Chat, theme: Theme, mut rows: V
 }
 
 pub fn Browse.toggle_tool(b: Browse, mut v: Viewport, mut chat: Chat) {
-    if b.tool is .Some(i) && chat.tool_row(i) is .Some(row) {
+    if b.tool is .Some(i) && b.focus_row(chat, i) is .Some(row) {
         let line = v.header.len() + row
         if line >= v.top && line < v.top + v.height && chat.toggle_at(row) {
             v.follow = false
@@ -639,13 +671,19 @@ pub fn Browse.handle(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Inpu
     }
     if input.repeated() && key is "escape" | "q" | "s" | "?" { return true }
     if key == "?" || b.more && key == "escape" { b.more = !b.more; return true }
+    if key == "escape" && b.child is .Some(k) && b.tool is .Some(i) && i < chat.offsets.len() &&
+        k < chat.items[i].branches.len() {
+        if chat.items[i].branches[k].open { b.toggle_tool(mut v, mut chat) }
+        else { b.focus_call(mut v, chat, i, .None) }
+        return true
+    }
     if key == "enter" { activate_tool(mut b, mut v, mut chat); return true }
     b.offered = .None
     if key is "n" | "N" && v.last_find.is_some() {
         // Earlier application bindings retain priority over repeat-find.
         let chord = if key == "n" { "n" } else { "shift+n" }
         for binding in keys.keys.values_view() { if binding.keys.contains(chord) { return false } }
-        b.tool = .None
+        b.clear_tool()
         b.more = false
         if repeat_find(mut v, chat, key == "N") is .Some(hit) { b.found = .Some((hit, chat.revision, v.header.len())) }
         return true
@@ -677,14 +715,14 @@ pub fn Browse.handle(mut b: Browse, mut v: Viewport, mut chat: Chat, input: Inpu
             // Expanding earlier output may move the focused item. Anchor
             // it to the same visible row across the new layout.
             if keys.matches("app.tools.expand", key) || keys.matches("app.thinking.toggle", key) {
-                if b.tool is .Some(i) && chat.tool_row(i) is .Some(row) {
+                if b.tool is .Some(i) && b.focus_row(chat, i) is .Some(row) {
                     v.reading = .Some(.{ top: v.top, item: i, line: row - chat.offsets[i] })
                 }
-            } else if !keys.action("tui.altScreen", key).is_empty() { b.tool = .None }
+            } else if !keys.action("tui.altScreen", key).is_empty() { b.clear_tool() }
             return false
         },
     }
-    b.tool = .None
+    b.clear_tool()
     true
 }
 

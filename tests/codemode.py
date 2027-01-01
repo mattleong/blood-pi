@@ -39,6 +39,27 @@ class CodeMode(Harness):
         self.assertIn("Codemode:", self.requests[0][2]["tools"][0]["function"]["description"])
         self.assertNotIn("/Users/", self.requests[0][2]["tools"][-1]["function"]["description"].split("When a script")[0])
 
+    def test_display_outputs_are_bounded_and_separate_from_model_content(self):
+        (self.cwd / "private.txt").write_text("password=never-display-this")
+        (self.cwd / "large.txt").write_text("display-only " + "🌊" * 3000)
+        text = self.script("""
+            await tools.read({path:"private.txt"});
+            for (let n = 0; n < 10; n++) await tools.read({path:"large.txt"});
+            text("script result");
+        """, "--plugin", "code-previews")
+        private, *large = self.details["calls"]
+        self.assertEqual(private["outputPreview"], "[REDACTED]")
+        previews = [row.get("outputPreview", "") for row in large]
+        self.assertTrue(previews[0].startswith("display-only "))
+        self.assertTrue(previews[0].endswith("[Output truncated]"))
+        self.assertNotIn("�", previews[0])
+        self.assertTrue(all(len(p.encode()) <= 8192 for p in previews))
+        self.assertLessEqual(sum(len(p.encode()) for p in previews), 65536)
+        self.assertIn("script result", text)
+        for data in [text, json.dumps(self.requests)]:
+            self.assertNotIn("display-only", data)
+            self.assertNotIn("never-display-this", data)
+
     def test_previews_are_bounded_without_losing_nested_arguments_or_errors(self):
         arg = "🌊" * 139 + " example"
         self.script('return tools.write({path:"line.txt",content:' + json.dumps(arg) + '})')

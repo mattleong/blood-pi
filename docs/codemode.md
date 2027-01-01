@@ -39,7 +39,9 @@ The optional `// @options:` directive belongs on the first line. It can set a wa
 - Use `models.getAvailableOfType` and `models.getModelOfType` for model discovery. Calls through model helpers can incur usage on a configured account. The host supplies credentials.
 - Scripts may start read-only subagents when delegation is enabled. Writer launches, arbitrary agent messaging, `ask_user`, `session_send` and recursive CodeMode calls are outside the guest API.
 
-Nested calls appear under the parent tool in events and session history. See [MCP](mcp.md) for server exposure and [native previews](cosmic.md) for rendering.
+Nested calls appear under the parent tool in events and session history. With code previews enabled, the final result details can include a text excerpt or edit diff in each tool call’s `outputPreview` field. The limit is 8 KiB per call and 64 KiB per run. The preview omits binary data and structured-only payloads. It hides detected credentials, but other sensitive text may remain in saved sessions. Review transcripts before sharing. Previews do not change the script’s return value or add tool output to model requests.
+
+See [MCP](mcp.md) for server exposure and [native previews](cosmic.md) for rendering.
 
 ## Classify
 
