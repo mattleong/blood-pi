@@ -1,13 +1,19 @@
 namespace pi
 
+priv struct ScopeReference {
+    pattern: str,
+    keys: Vec<str>,
+}
+
 /// Keep ordered references apart from model indices. A catalog can change
 /// while the picker is open and unavailable entries must survive a save.
 priv struct ModelScope {
     order: Vec<str> = [],
     indices: Map<str, u64> = Map.new(),
     enabled: Vec<str> = [],
-    unrestricted: bool = false,
-    edited: bool = false,
+    references: Map<str, ScopeReference> = Map.new(),
+    levels: Map<str, ai.Thinking> = Map.new(),
+    unrestricted: bool = true,
     dirty: bool = false,
     saved: bool = false,
 }
@@ -20,16 +26,55 @@ priv fn ModelScope.refresh(mut s: ModelScope, a: Agent) fails { Problem } {
         s.indices.insert(id.clone(), i)
         s.order.push(move id)
     }
-    if !s.edited {
-        let patterns = scope_patterns(a, a.config)
-        s.unrestricted = patterns.is_empty()
-        s.enabled = [a.registry.models[item.index].key() for item in a.scope]
-        for pattern in patterns {
-            let hits = scope_pattern(a.registry, pattern)?
-            if hits.indices.is_empty() && !s.enabled.contains(pattern) { s.enabled.push(pattern.clone()) }
+    let patterns = scope_patterns(a, a.config)
+    if patterns.is_empty() {
+        // An explicit clear and unrestricted cycling have the same live scope.
+        if s.unrestricted { s.enabled = s.order.clone() }
+        return
+    }
+    s.unrestricted = false
+    s.enabled.clear()
+    s.references = Map.new()
+    s.levels = Map.new()
+    let seen: Set<str> = Set.new()
+    for pattern in patterns {
+        let hits = scope_pattern(a.registry, pattern)?
+        let keys = [a.registry.models[i].key() for i in hits.indices]
+        if keys.is_empty() { keys.push(pattern.clone()) }
+        // As in Registry.scope, the first matching reference sets the level.
+        if !seen.contains(keys[0]) && (keys.len() > 1 || pattern != keys[0]) {
+            s.references.insert(keys[0].clone(), ScopeReference { pattern: pattern.clone(), keys: keys.clone() })
+        }
+        for id in keys {
+            if !seen.insert(id.clone()) { continue }
+            if hits.level is .Some(level) { s.levels.insert(id.clone(), level) }
+            s.enabled.push(id.clone())
         }
     }
-    if s.unrestricted { s.enabled = s.order.clone() }
+}
+
+/// Keep a pattern while its results are still together in catalog order.
+/// Splitting or reordering them requires individual references with the same effort.
+priv fn ModelScope.patterns(s: ModelScope) -> Vec<str> {
+    if s.unrestricted { return [] }
+    let patterns: Vec<str> = []
+    let i = 0u64
+    while i < s.enabled.len() {
+        let id = s.enabled[i]
+        if s.references.get_view(id) is .Some(reference) {
+            let n = 0u64
+            while n < reference.keys.len() && i + n < s.enabled.len() && s.enabled[i + n] == reference.keys[n] { n += 1 }
+            if n == reference.keys.len() {
+                patterns.push(reference.pattern.clone())
+                i += n
+                continue
+            }
+        }
+        if s.levels.get_view(id) is .Some(level) { patterns.push("$id:${level.name()}") }
+        else { patterns.push(id.clone()) }
+        i += 1
+    }
+    patterns
 }
 
 priv fn ModelScope.change(mut s: ModelScope, targets: Vec<str>, enable: bool) {
@@ -40,21 +85,22 @@ priv fn ModelScope.change(mut s: ModelScope, targets: Vec<str>, enable: bool) {
     } else {
         s.enabled = [key.clone() for key in s.enabled if !targets.contains(key)]
     }
-    s.unrestricted = s.enabled.len() == s.order.len() && (s.enabled.find_index { key => s.indices.get_view(key).is_none() }).is_none()
+    s.unrestricted = s.enabled.len() == s.order.len() && s.references.is_empty() &&
+        (s.enabled.find_index { key => s.indices.get_view(key).is_none() }).is_none()
     if s.unrestricted { s.enabled = s.order.clone() }
 }
 
 priv fn ModelScope.apply(s: ModelScope, mut a: Agent) needs { Display } {
     let selections: Vec<Selection> = []
-    for id in s.enabled {
-        let index = s.indices.get(id) ?? continue
-        selections.push(Selection { index })
+    if !s.unrestricted {
+        for id in s.enabled {
+            let index = s.indices.get(id) ?? continue
+            let level = (try s.levels.get(id)).ok()
+            selections.push(Selection { index, level })
+        }
     }
-    // A cycle containing none or all of the usable models falls back to
-    // normal cycling. Keep the explicit references in the picker for saving.
-    if selections.len() == s.order.len() { selections.clear() }
     a.scope = selections
-    a.live_scope = if s.unrestricted { .Some([]) } else { .Some(s.enabled.clone()) }
+    a.live_scope = .Some(s.patterns())
     Display.models(a)
 }
 
@@ -87,7 +133,7 @@ priv fn ModelScope.action(mut s: ModelScope, a: Agent, menu: tui.Menu, action: t
 }
 
 priv fn ModelScope.persist(mut s: ModelScope, mut a: Agent) needs { App } fails { Problem } {
-    let value: Option<std.json.Value> = if s.unrestricted { .None } else { .Some(wire.value(s.enabled)) }
+    let value: Option<std.json.Value> = if s.unrestricted { .None } else { .Some(wire.value(scope_patterns(a, a.config))) }
     change_field(a.config.paths.global("settings.json"), "enabledModels", value)?
     refresh_model_preferences(mut a.config, a.options)
     s.dirty = false
@@ -166,7 +212,7 @@ priv fn scoped_models(mut a: Agent) needs { App } fails { Problem } {
         if collect_catalogs(mut a, mut failures)? {
             let key = if menu.current() is .Some(row) { row.key.clone() } else { "" }
             state.refresh(a)?
-            if state.edited { state.apply(mut a) } else { Display.models(a) }
+            Display.models(a)
             state.render(a, mut menu, cycle, failures, key)
         }
         let focus = ""
@@ -187,7 +233,6 @@ priv fn scoped_models(mut a: Agent) needs { App } fails { Problem } {
             },
             _ => continue,
         }
-        state.edited = true
         state.dirty = true
         state.saved = false
         state.apply(mut a)

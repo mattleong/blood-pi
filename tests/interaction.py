@@ -1474,6 +1474,22 @@ class Interaction(Harness):
             tty.wait("Done ✓")
         self.assertEqual(self.content()[0]["text"], "continue")
 
+    def test_pasted_command_keeps_the_draft_and_attached_image(self):
+        command = "!echo marker > guard-check # " + "x" * 1200
+        marker = self.cwd / "guard-check"
+        with self.terminal("--no-session", model="lab/demo-alpha") as tty:
+            tty.send("\x16")
+            tty.wait("Image 1")
+            tty.send(drop(command) + "\r")
+            tty.until(lambda: marker.exists() or b"Remove attached images" in tty.log,
+                      "pasted command rejected")
+            self.assertFalse(marker.exists())
+            tty.send("\x01explain \r")
+            tty.wait("Done ✓")
+        text, image = self.content()
+        self.assertEqual(text["text"], "explain " + command)
+        self.assertEqual(image["type"], "image_url")
+
     def test_backspace_focus_and_commands_do_not_discard_images(self):
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             tty.send("\x16")

@@ -185,7 +185,11 @@ export async function refresh() {
 
 def agents(t):
     t.wait("underway")
-    t.snap("live", "responding" if t.cols == 38 else "Token audit", pictures=None)
+    t.snap("live", "▸ 2 agents running", pictures=0)
+    tap_hint(t, "▸ 2 agents running")
+    t.snap("expanded", "▾ 2 agents running", pictures=None)
+    tap_hint(t, "▾ 2 agents running")
+    t.wait("▸ 2 agents running")
     t.send("\x1bj")
     t.snap("switch", "Enter chat" if t.cols == 38 else "Enter open", pictures=None)
     t.key("escape")
@@ -548,7 +552,7 @@ def run_scenario(t, h):
         t.snap("finding", "Scout · Finding", pictures=None)
         t.send("\x1bx")
         t.wait("Scout · Finding", absent=True)
-        t.wait("1 to review")
+        t.wait("to review", absent=True)
         h.confirm_policy = True
         send_line(t, "Confirm the retry policy.")
         t.wait("+O Answer")
@@ -604,7 +608,7 @@ def run_scenario(t, h):
         return
     if t.scenario == "activity":
         t.wait("underway")
-        t.snap("busy", "responding" if t.cols == 38 else "Token audit", pictures=None)
+        t.snap("busy", "▸ 2 agents running", pictures=0)
         t.send("\x1b[27u w")
         t.snap("attention", "Background tasks")
         t.send("\x1b[27ui")

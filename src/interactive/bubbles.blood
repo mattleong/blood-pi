@@ -9,7 +9,7 @@ priv enum UpdateHit { Outside, Open, Dismiss }
 pub enum QuestionAction { Answer, Later, Resume }
 
 priv struct Reminder {
-    id: str, row: u64, right: u64, review: bool,
+    id: str, row: u64, right: u64,
     subject: Option<(u64, u64)> = .None,
     interrupt: Option<(u64, u64)> = .None,
     avatar: Option<tui.Placement> = .None,
@@ -40,7 +40,7 @@ priv fn reminder_cell(b: Bubbles, row: u64, x: u64) -> bool {
     r.hit(.Some(row), x) || r.on_interrupt(.Some(row), x)
 }
 
-priv struct UpdateStatus { label: str = "", live: bool = false, review: bool = false, switcher: str = "" }
+priv struct UpdateStatus { label: str = "", rail: bool = false, review: bool = false }
 
 /// A modal or a question can interrupt an update. Only visible, unhovered
 /// time counts towards its five seconds. The queue never owns a draft.
@@ -48,7 +48,6 @@ pub struct Bubbles {
     pending: Vec<agents.Update> = [],
     question: Option<agents.Update> = .None,
     question_call: str = "",
-    question_review: bool = false,
     parked_prompt: Option<(str, str)> = .None,
     reminder: Option<Reminder> = .None,
     remaining: u64 = UPDATE_TIME,
@@ -216,30 +215,21 @@ priv fn bubble_width(update: agents.Update, columns: u64, question: bool = false
     std.num.min(columns - 1, width)
 }
 
-/// Let a finding carry its own sender's status when it fits. An unrelated
-/// report, a waiting agent or a second live item keeps its normal row.
+/// Routine progress already lives in the transcript and agent chat.
+/// Keep the live counter quiet, while questions still get their own controls.
 priv fn update_status(p: Panel, size: tui.Size) -> UpdateStatus {
-    if !p.full || p.lanes.expanded() || p.bubbles.question.is_some() ||
-            size.columns < 28 || size.rows < 9 { return UpdateStatus {} }
+    if !p.full || p.bubbles.question.is_some() { return UpdateStatus {} }
     let update = p.bubbles.pending.get(0) ?? return UpdateStatus {}
     let w = p.activity
+    if w.has_agents() { return UpdateStatus { rail: true } }
+    if size.columns < 28 || size.rows < 9 { return UpdateStatus {} }
     let status = UpdateStatus {}
     if w.review == 1 && w.sole_review == update.id && w.counts.input == 0 {
         status = UpdateStatus { label: "Report ready", review: true }
-    } else if w.live.len() == 1 && w.failures.is_empty() {
-        let item = w.live[0]
-        if item.kind == .Agent && item.id == update.id && item.state == .Running && !item.awaited &&
-                !item.stalled && item.unread == 0 && !item.delivery_issue {
-            status = UpdateStatus { label: item.work(), live: true }
-        }
     }
     let width = bubble_width(update, size.columns)
     if status.label.is_empty() || tui.width(update.name) + tui.width(" · Finding") +
             tui.width(status.label) + 10 > width { return UpdateStatus {} }
-    if status.live && p.busy.is_empty() && p.can_expand() {
-        let hint = p.agent_switcher(size.columns)
-        if width + tui.width(hint) + 2 <= size.columns { status.switcher = move hint }
-    }
     move status
 }
 
@@ -290,6 +280,14 @@ pub fn Bubbles.render(mut b: Bubbles, theme: tui.Theme, keys: tui.Bindings, size
     let kind = if update.message { "Message" } else { "Finding" }
     b.first = rows.len()
     b.action_row = b.first
+    if status.rail && !question {
+        // A quiet notification still ages out. Do not leave a clickable
+        // target on the counter or replay a backlog after the last run.
+        b.end = 0
+        b.hover = .Outside
+        if b.deadline == 0 { b.deadline = now + b.remaining }
+        return
+    }
     // Leave the frame to the composer. Align the update and its actions
     // under the sender at both widths.
     let narrow = size.columns < 48
@@ -470,7 +468,7 @@ priv fn reminder_row(theme: tui.Theme, topic: str, sender: str, hint: str, room:
     " ${label.clipped(theme, tui.width(label.text))}$gap$action"
 }
 
-/// If other work is still visible, keep the switcher and interrupt shortcut
+/// If other work is still visible, keep the interrupt shortcut
 /// without a second amber "Waiting for input" or an active spinner.
 pub fn Panel.waiting_context(mut p: Panel, width: u64, mut rows: Vec<str>) -> bool {
     let target = p.bubbles.reminder ?? return false
@@ -478,17 +476,8 @@ pub fn Panel.waiting_context(mut p: Panel, width: u64, mut rows: Vec<str>) -> bo
     let stop = p.interrupt_hint()
     let status = " Waiting"
     if !stop.is_empty() { status.push("   $stop") }
-    let used = tui.width(status) + 1
-    if used > width || p.can_expand() && used + 10 > width { return false }
-    let agents = if p.can_expand() { p.agent_switcher(width - used) } else { "" }
-    if !agents.is_empty() {
-        let left = width - tui.width(agents.trim()) - 1
-        p.lanes.mark(rows.len(), left)
-        let text = p.theme.paint("dim", tui.pad(status, left))
-        rows.push("$text${p.theme.shortcuts(agents.trim(), width - left)}")
-    } else {
-        rows.push(p.theme.paint("dim", status))
-    }
+    if tui.width(status) + 1 > width { return false }
+    rows.push(p.theme.paint("dim", status))
     true
 }
 
@@ -508,7 +497,7 @@ priv fn parked_decision(p: Panel, sender: activity.Item, q: activity.Item, width
     let name = if owner.is_empty() { "Agent" } else { move owner }
     let prompt = parked_subject(p.bubbles, q)
     let review = p.activity.review == 1 && p.activity.sole_review == sender.id
-    let target = Reminder { id: q.id.clone(), row: 1, right: width, review }
+    let target = Reminder { id: q.id.clone(), row: 1, right: width }
     let joined = tui.width(name) + tui.width(prompt) + 12
     let together = width >= 48 && joined < width
     let x = if together { 2u64 } else { 1u64 }
@@ -554,7 +543,7 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
     let i = w.live.find_index { item => local_question(item) } ?? return false
     let q = w.live[i]
     let row = p.activity_rows.question_row(q.id) ?? return false
-    if row >= rows.len() || p.lanes.control(row, width - 1) { return false }
+    if row >= rows.len() || p.lanes.control(row) { return false }
     let busy = !p.busy.is_empty()
     let solo = w.failures.is_empty() && w.issues + w.stalled + p.unread_messages + p.delivery_alerts == 0 &&
         (!busy || p.busy == "Working…" && p.working.only_question(p.bubbles.question_call, q.id))
@@ -567,7 +556,7 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
             return true
         }
     }
-    let root = solo && w.live.len() == 1 && w.review == 0 && q.parent.is_empty()
+    let root = solo && w.live.len() == 1 && q.parent.is_empty()
     let holding = busy && root
     let stop_key = if holding { p.interrupt_hint() } else { "" }
     if tui.width(stop_key) + 14 > width { return false }
@@ -583,7 +572,7 @@ priv fn deferred_question(mut p: Panel, size: tui.Size, mut rows: Vec<str>) -> b
     let named = !origin.is_empty() && tui.width(detail) + tui.width(origin) + tui.width(route) + 10 <= width
     let interrupt = if aside { context.clone() } else if stacked { "" } else { stop_key.clone() }
     let right = width - tui.width(interrupt) - 1
-    let target = Reminder { id: q.id.clone(), row, right, review: false }
+    let target = Reminder { id: q.id.clone(), row, right }
     if !interrupt.is_empty() { route = question_resume_hint(p, right - 3) }
     let reserved = tui.width(route) + 6
     let topic = if reserved + 3 <= target.right { tui.end_elide(detail, target.right - reserved) } else { "" }
@@ -638,7 +627,7 @@ test "a parked decision uses only its current sanitized prompt and the painted r
     assert parked_subject(b, q) == "Retry"
     b.parked_prompt = .Some(("request", "Which files should we retry?"))
     assert parked_subject(b, q) == "Which files should we retry?"
-    let r = Reminder { id: "request", row: 1, right: 24, review: true, subject: .Some((9, 18)),
+    let r = Reminder { id: "request", row: 1, right: 24, subject: .Some((9, 18)),
         report: .Some((38, 46, "scout")) }
     assert r.hit(.Some(0), 9) && r.hit(.Some(0), 11) && r.hit(.Some(0), 17)
     assert !r.hit(.Some(0), 8) && !r.hit(.Some(0), 18)
@@ -653,7 +642,7 @@ test "a parked decision uses only its current sanitized prompt and the painted r
 test "standalone waiting keeps the keyboard-only interrupt hint out of the resume target" {
     for row in [1u64, 2] {
         let end = tui.width(" Waiting for you")
-        let r = Reminder { id: "request", row, right: 37, review: true, interrupt: .Some((0, end)) }
+        let r = Reminder { id: "request", row, right: 37, interrupt: .Some((0, end)) }
         assert !r.hit(.Some(0), 12) && !r.on_interrupt(.Some(0), 12)
         assert !r.on_interrupt(.Some(0), end - 1) && r.on_interrupt(.Some(0), end)
         let b = Bubbles { reminder: .Some(r.clone()) }
@@ -736,11 +725,11 @@ test "the question action captures the local request before opening a palette" {
     b.question = .Some(agents.Update { id: "first", name: "Scout", profile: "worker", text: "Continue?" })
     assert b.question_target() == .Some(("first", QuestionAction.Answer))
     let _ = b.activate(true)
-    b.reminder = .Some(Reminder { id: "first", row: 0, right: 37, review: false })
+    b.reminder = .Some(Reminder { id: "first", row: 0, right: 37 })
     let target = b.question_target()
     b.suspend(10)
     assert b.question_target().is_none() && target == .Some(("first", QuestionAction.Resume))
-    b.reminder = .Some(Reminder { id: "next", row: 0, right: 37, review: false })
+    b.reminder = .Some(Reminder { id: "next", row: 0, right: 37 })
     assert b.question_target() != target && b.pending.len() == 1
 }
 
@@ -753,7 +742,7 @@ test "a reminder removes stale finding targets and preserves its remaining displ
     let rows: Vec<str> = []
     b.render(theme, keys, size, 10, mut rows)
     assert b.hit(.Some(0), 5) == .Open && b.deadline == 10 + UPDATE_TIME
-    b.reminder = .Some(Reminder { id: "request", row: 0, right: 37, review: false })
+    b.reminder = .Some(Reminder { id: "request", row: 0, right: 37 })
     rows = ["? Branch"]
     b.render(theme, keys, size, 110, mut rows)
     assert rows == ["? Branch"] && b.reminder.is_some() && b.hit(.Some(0), 5) == .Outside

@@ -145,13 +145,24 @@ else:
         git("init", "-b", "main")
         git("add", ".")
         git("commit", "-m", "initial")
-        git("tag", "v1")
+        git("tag", "-a", "v1", "-m", "pinned release")
         (self.pkg / "templates/d.md").write_text("New")
         git("add", ".")
         git("commit", "-m", "later")
+        git("tag", "v2")
         target = "git:example.invalid/org/test@v1"
         self.manage("install", target)
         self.assertNotIn("d", self.commands())
+        self.manage("install", "--offline", target)
+        before = self.cfg.read_bytes()
+        for ref in ("v2", "main", "missing"):
+            with self.subTest(ref=ref):
+                other = f"git:example.invalid/org/test@{ref}"
+                self.assertIn("offline", self.manage("install", "--offline", other, status=1))
+                self.assertEqual(self.cfg.read_bytes(), before)
+                commands = self.commands("--offline")
+                self.assertIn("a", commands)
+                self.assertNotIn("d", commands)
         self.manage("update", target)
         self.assertNotIn("d", self.commands())
         self.manage("install", "https://example.invalid/org/test")

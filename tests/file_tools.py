@@ -62,6 +62,20 @@ class FileTools(Harness):
         self.assertEqual(missing, (f"Path not found: {self.cwd}/absent", True, {}))
         self.assertEqual(match, ("c.txt:2: world\nc.txt:7: world", False, None))
 
+    def test_fifo_without_writer_and_regular_file_symlink(self):
+        os.mkfifo(self.files / "pipe")
+        (self.files / "pipe-link").symlink_to("pipe")
+        (self.files / "text-link").symlink_to("a.txt")
+        direct, indirect, edit, regular = self.run_calls(
+            ("read", {"path": "files/pipe"}),
+            ("read", {"path": "files/pipe-link"}),
+            ("edit", {"path": "files/pipe", "edits": [{"oldText": "a", "newText": "b"}]}),
+            ("read", {"path": "files/text-link"}))
+        for message, error, _ in (direct, indirect, edit):
+            self.assertTrue(error, message)
+            self.assertIn("Not a regular file", message)
+        self.assertEqual(regular, ((self.files / "a.txt").read_text(), False, None))
+
     def test_ignore_context_and_binary(self):
         normal, explicit, limited, binary, exact, overlap = self.run_calls(
             ("grep", {"path": "files", "pattern": "^hello"}),
@@ -80,6 +94,15 @@ class FileTools(Harness):
         self.assertEqual(binary, ("binary:2: world", False, None))
         self.assertEqual(exact, ("a.txt:1: hello\na.txt:6: hello x", False, None))
         self.assertIn("crlf-3- hello\ncrlf-4- hello\ncrlf-5- abc", overlap[0])
+
+    def test_grep_clip_keeps_whole_scalars_within_utf16_limit(self):
+        fits = "x" * 498 + "🌊"
+        clipped = "x" * 499
+        (self.files / "wide").write_text(f"{fits}\n{clipped}🌊\n")
+        (text, error, details), = self.run_calls(("grep", {"path": "files/wide", "pattern": "x"}))
+        self.assertFalse(error, text)
+        self.assertTrue(details["linesTruncated"])
+        self.assertTrue(text.startswith(f"wide:1: {fits}\nwide:2: {clipped}... [truncated]\n"))
 
     def test_split_code_points(self):
         for name, encoding in [("le", "utf-16le"), ("be", "utf-16be")]:
@@ -120,6 +143,19 @@ class FileTools(Harness):
                         self.assertEqual(a[1:], b[1:])
                     else:
                         self.assertEqual(a, b)
+
+    def test_edit_rejects_overlapping_occurrences(self):
+        cases = [("ababa", "aba"), ("🌊🌊🌊", "🌊🌊"), ("a—a—a", "a-a")]
+        calls = []
+        for index, (original, old) in enumerate(cases):
+            path = self.files / f"overlap-{index}"
+            path.write_text(original)
+            calls.append(("edit", {"path": str(path), "edits": [{"oldText": old, "newText": "X"}]}))
+        for (_, args), (original, _), (message, error, _) in zip(calls, cases, self.run_calls(*calls)):
+            with self.subTest(original=original):
+                self.assertEqual(Path(args["path"]).read_text(), original)
+                self.assertTrue(error, message)
+                self.assertIn("Found 2 occurrences", message)
 
     def edit_cases(self, command):
         cases = {

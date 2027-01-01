@@ -219,6 +219,7 @@ While the guide is open, the mode indicator stays in place and the conversation 
 | Keys in Normal | Destination |
 | --- | --- |
 | `Space a a`, `Space a p` | Agent dashboard, profiles |
+| `Space a l` | Show or hide the running agents above the draft |
 | `Space a s`, `Space a w` | Switch live agents, all work |
 | `Space c c`, `Space c v` | Context inspector, select lines |
 | `Space f`, `Space t` | Files and references, tools |
@@ -257,6 +258,7 @@ From the primary chat, press Ctrl+R and search for `/hotkeys` to look up shortcu
 | `J` / `K` | Focus the next / previous tool or group |
 | `s` | Label visible tools, paths, links and agents |
 | `v` | Start a temporary selection for copying or quoting |
+| `A` | Expand or collapse the live agent count without moving the draft cursor |
 | `a` | Open the live agent switcher in the primary conversation |
 | `c` | [Compare screenshot pairs](#compare-screenshots) in the primary conversation |
 | Enter | Expand or collapse a focused tool or group, or the single visible result offered by the reader |

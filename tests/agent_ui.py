@@ -26,7 +26,42 @@ def leave_agent(tty, destination="Agents", *, tap=False):
 class Activity(Tree):
     terminal = terminal.TerminalTests.terminal
 
-    def test_phone_pair_names_open_the_right_recipient_while_a_task_runs(self):
+    def test_launch_details_toggle_separately_from_the_live_count(self):
+        self.wait_children = True
+        self.scripts = [start(launch(name="Scout", task="Review tokens."),
+                              launch(name="Pilot", task="Check retries."))]
+        with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
+            tty.send("check both\r")
+            tty.wait_draft("▸ 2 agents running")
+            tty.send("held draft")
+            tty.wait_frame("held draft")
+            for columns, rows in [(104, 28), (38, 24)]:
+                if columns == 38:
+                    tty.resize(columns, rows)
+                    tty.wait_frame("held draft")
+                heading = "▸ start 2 subagents"
+                screen = tty.painted_rows()
+                self.assertIn(heading, screen)
+                self.assertNotIn("Review tokens.", screen)
+                self.assertNotIn("Check retries.", screen)
+                tty.send(click(*label_cell(tty, heading, history=True)))
+                tty.wait_frame("▾ start 2 subagents")
+                screen = tty.painted_rows()
+                self.assertIn("Scout", screen)
+                self.assertIn("Pilot", screen)
+                self.assertIn("Review tokens.", screen)
+                self.assertIn("Check retries.", screen)
+                self.assertIn("▸ 2 agents running", screen)
+                tty.send(click(*label_cell(tty, "▾ start 2 subagents", history=True)))
+                tty.wait_frame(heading)
+                self.assertNotIn("Check retries.", tty.painted_rows())
+                self.assertIn("held draft", tty.painted_rows())
+            tty.send(" intact")
+            tty.wait_frame("held draft intact")
+            tty.send("\x15")
+            self.release.set()
+
+    def test_agent_rail_opens_the_right_recipient_above_a_draft_with_a_running_task(self):
         self.wait_children = True
         self.scripts = [
             ("background_task", {"action": "start", "name": "Retry tests",
@@ -35,101 +70,77 @@ class Activity(Tree):
         ]
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("review both\r")
-            tty.wait("Done ✓")
-            pair = "⡯⢽ Token audit       ⡯⢽ Race review"
-            tty.wait_frame(pair)
+            tty.wait_draft("▸ 2 agents running")
             tty.wait_frame("Retry tests  Running retry cases")
-            row = row_of(tty, pair, history=True)
-            self.assertEqual(row - 1, row_of(tty, "2 thinking", history=True))
-            self.assertEqual(row - 1, row_of(tty, SWITCH, history=True))
-            self.assertEqual(row + 1, row_of(tty, "Retry tests  Running retry cases", history=True))
+            self.assertNotIn(SWITCH, tty.painted_rows())
+            self.assertNotIn("⡯⢽ Race review", tty.painted_rows())
+            tty.send("\x1b[200~First line\nSecond line\x1b[201~")
+            tty.wait_frame("Second line")
+            tty.send(click(*label_cell(tty, "▸ 2 agents running", history=True)))
+            tty.wait_frame("⡯⢽ Race review")
+            row = row_of(tty, "▾ 2 agents running", history=True)
+            self.assertEqual(row - 1, row_of(tty, "Retry tests  Running retry cases", history=True))
+            self.assertEqual(row + 1, row_of(tty, "⡯⢽ Token audit", history=True))
+            self.assertEqual(row + 2, row_of(tty, "⡯⢽ Race review", history=True))
+            tty.send(" intact")
+            tty.wait_frame("Second line intact")
             tty.send(click(*label_cell(tty, "⡯⢽ Race review", history=True)))
             tty.wait_frame("Esc Normal")
             self.assertIn("Race review", tty.painted_rows().splitlines()[0])
             self.assertIn("Tab list 2/2", tty.painted_rows())
-            self.assertNotIn("Enter send", tty.painted_rows())
             leave_agent(tty, "chat")
-            tty.wait_frame(pair)
-            tty.send("\x1b[200~First line\nSecond line\x1b[201~")
-            compact = "⡯⢽ Token…  ⡯⢽ Race…"
-            tty.wait_frame(compact)
-            tty.wait("Second line")
-            self.assertNotIn(pair, tty.painted_rows())
-            key = "⌥J" if sys.platform == "darwin" else "Alt+J"
-            self.assertEqual(row_of(tty, compact, history=True), row_of(tty, key, history=True))
+            tty.wait_frame("Second line intact")
+            self.assertFalse(any("Second line" in content(req) for req in self.roots))
             tty.send("\x03")
-            tty.wait_frame(pair)
             self.release.set()
 
-    def test_phone_grouped_portraits_and_count_preserve_the_main_draft(self):
+    def test_agent_rail_toggles_from_normal_and_leader_without_taking_the_caret(self):
         self.wait_children = True
         self.scripts = [start(launch(name="Alpha"), launch(name="Beta"))]
-        with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
+        with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             tty.send("launch both\r")
-            tty.wait("Done ✓")
-            named = "⡯⢽ Alpha  ⡯⢽ Beta"
-            tty.wait_frame(named)
-            pair = row_of(tty, "⡯⢽ Beta", history=True)
-            self.assertEqual(pair, row_of(tty, "⡯⢽ Alpha", history=True))
-            self.assertEqual(pair, row_of(tty, "thinking", history=True))
-            tty.send("\x1b[200~First line\nSecond line\x1b[201~")
-            tty.wait_frame(named)
-            row = row_of(tty, "thinking", history=True)
-            self.assertEqual(row, row_of(tty, SWITCH.split()[0], history=True))
-            # The second portrait opens Beta. The shared status opens the list.
-            tty.send(click(*label_cell(tty, "⡯⢽ Beta", history=True)))
-            tty.wait("Beta")
-            tty.wait_frame("Esc Normal")
-            self.assertNotIn("Enter send", tty.painted_rows())
-            leave_agent(tty, "chat")
-            tty.wait_frame(named)
-            tty.wait("Second line")
-            tty.send(click(*label_cell(tty, "thinking", history=True)))
-            tty.wait_frame("Agents · 2 thinking")
-            self.assertEqual(row_of(tty, "2 thinking"), row_of(tty, "1 dashboard"))
-            self.assertNotIn("t times", tty.painted_rows())
-            self.assertNotIn(" Thinking", tty.painted_rows().rsplit("2 thinking", 1)[1])
-            tty.wait("Alpha")
-            tty.wait("Beta")
-            tty.send("\x1b")
-            tty.wait_frame(named)
-            tty.send(" intact")
-            tty.wait("Second line intact")
+            tty.wait_draft("▸ 2 agents running")
+            tty.send("draft!\x1b[D\x1bnA")
+            tty.wait_frame("▾ 2 agents running")
+            screen = tty.painted_rows()
+            self.assertRegex(screen, r"⡯⢽ Alpha +Thinking")
+            self.assertRegex(screen, r"⡯⢽ Beta +Thinking")
+            self.assertNotIn("1 dashboard", screen)
+            tty.send(" al")
+            tty.wait_frame("▸ 2 agents running")
+            self.assertNotIn("⡯⢽ Alpha", tty.painted_rows())
+            tty.send("i held")
+            tty.wait_frame("draft held!")
             tty.send("\x03")
-            tty.wait_frame(named)
-            self.assertEqual(row_of(tty, "⡯⢽ Alpha"), row_of(tty, "⡯⢽ Beta"))
-            self.assertEqual(len(self.children), 2)
             self.release.set()
 
-    def test_phone_work_tracks_wrapping_in_the_first_frame_after_resize(self):
+    def test_agent_rail_reflows_in_place_and_collapses_when_the_last_run_finishes(self):
         self.wait_children = True
         self.scripts = [start(launch(name="Alpha"), launch(name="Beta"))]
-        with self.terminal("--no-session", "--approve", columns=104, rows=24) as tty:
+        with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             tty.send("launch both\r")
-            tty.wait("Done ✓")
-            tty.wait_frame("⡯⢽ Alpha    ⡯⢽ Beta   2 thinking")
-            self.assertEqual(row_of(tty, "2 thinking"), row_of(tty, SWITCH))
-            draft = "Keep the retry guard in this change."
-            tty.send(draft)
-            tty.wait_frame(draft)
-            for columns in (38, 50):
+            tty.wait_draft("▸ 2 agents running")
+            tty.send(click(*label_cell(tty, "▸ 2 agents running", history=True)))
+            tty.wait_frame("▾ 2 agents running")
+            tty.send("keep this")
+            tty.wait_frame("keep this")
+            for columns in (38, 50, 104):
                 tty.resize(columns, 24)
-                # A token update painted before SIGWINCH can still be in
-                # the PTY queue. Inspect exactly the first full repaint.
-                reset = b"\x1b[H\x1b[2J"
-                end = b"\x1b[?2026l"
-                tty.until(lambda: end in tty.log[tty.start:].partition(reset)[2],
-                          "first complete resize frame")
-                frame = tty.log[tty.start:].split(reset, 1)[1].split(end, 1)[0]
-                data = terminal.CONTROL.sub(b"", frame)
-                # The parent may still be streaming, which changes the
-                # heading. Assert the actual grouped or individual rows.
-                self.assertEqual("⡯⢽ Alpha  ⡯⢽ Beta".encode() in data, columns == 38)
-                for label in (b"Alpha  Thinking", b"Beta   Thinking"):
-                    self.assertEqual(label in data, columns == 50)
-            tty.wait(draft)
-            tty.send("\x15")
+                tty.wait_frame("▾ 2 agents running")
+                screen = tty.painted_rows()
+                self.assertIn("keep this", screen)
+                self.assertIn("⡯⢽ Alpha", screen)
+                self.assertIn("⡯⢽ Beta", screen)
+            tty.send(click(*label_cell(tty, "▾ 2 agents running", history=True)))
+            tty.wait_frame("▸ 2 agents running")
+            self.assertNotIn("⡯⢽ Alpha", tty.painted_rows())
             self.release.set()
+            tty.until(lambda: len(self.roots) >= 3 and "agents running" not in tty.painted_rows() and
+                      "agent running" not in tty.painted_rows(), "last live assignment finished")
+            self.assertNotIn("to review", tty.painted_rows())
+            tty.send(" draft")
+            tty.wait_frame("keep this draft")
+            tty.send("\x15")
 
     def test_phone_more_tasks_opens_activity_without_sending_the_draft(self):
         names = ("Build", "Check", "Lint")
@@ -168,8 +179,8 @@ class Activity(Tree):
             tty.send("launch both\r")
             tty.wait("Continue alpha?")
             tty.wait("Continue beta?")
-            tty.wait("waiting for reply")
-            tty.wait(SWITCH)
+            tty.wait("2 questions")
+            tty.wait("▸ 2 agents waiting")
             tty.send("main draft\x19")
             tty.wait_frame(" Normal   Space actions")
             tty.send("?")
@@ -245,11 +256,8 @@ class Activity(Tree):
             # Normal mode still owns a row. Read the editor's redraw
             # before using the new disclosure's screen coordinates.
             tty.wait("main draft")
-            # The working row has the same shortcut until the parent
-            # settles. Click only its final position on the Alpha row.
-            ready = re.compile(rb"Alpha  waiting for reply +" + re.escape(SWITCH.encode()))
-            tty.until(lambda: ready.search(terminal.CONTROL.sub(b"", tty.log[tty.start:])), "inline switcher")
-            tty.send(click(102, row_of(tty, SWITCH, history=True)))
+            tty.wait_frame("▸ 2 agents waiting")
+            tty.send("\x1bj")
             header = row_of(tty, "Agents  1/2")
             tty.send(click(6, header + 1))
             tty.wait("Alpha › ")
@@ -260,7 +268,7 @@ class Activity(Tree):
             tty.wait("Agents  1/2")
             tty.wait("main draft")
             tty.send("\x1b")
-            tty.wait(SWITCH)
+            tty.wait("▸ 2 agents waiting")
             tty.send("\x15")
             self.assertFalse(any("Parent reply:" in content(child) for child in self.children))
 
@@ -343,7 +351,7 @@ class Activity(Tree):
             tty.send("\x1b")
             tty.wait("› ⡯⢽ Beta")
             tty.send("\x1b")
-            tty.wait(SWITCH)
+            tty.wait("▸ 2 agents waiting")
             tty.send(" intact")
             tty.wait("main 12 intact")
             tty.send("\x15")
@@ -389,7 +397,7 @@ class Activity(Tree):
             tty.send("\x1b")
             # The switcher also paints the parent's draft behind it.
             # Wait for the collapsed control before expecting editor input.
-            tty.wait(SWITCH)
+            tty.wait("▸ 2 agents waiting")
             tty.send(" intact")
             tty.wait("main draft intact")
             tty.send("\x15")
@@ -402,7 +410,7 @@ class Activity(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("start\r")
             tty.wait("Which file?")
-            tty.wait(SWITCH)
+            tty.wait("▸ 1 agent waiting")
             tty.send("\x1b[200~First line\nlast!\x1b[201~\x1b[D")
             tty.wait("last!")
             for columns, chord, back, insert in [(38, "\x1bj", "draft", "1"), (104, "\x1bna", "Normal", "2")]:
@@ -424,7 +432,7 @@ class Activity(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("start\r")
             tty.wait("Which file?")
-            tty.wait(SWITCH)
+            tty.wait("▸ 1 agent waiting")
             tty.send("held\x12")
             tty.wait("Command palette")
             tty.send("switch agents")
@@ -433,7 +441,7 @@ class Activity(Tree):
             tty.wait("Enter open")
             tty.wait("Esc draft")
             tty.send("q")
-            tty.wait(SWITCH)
+            tty.wait("▸ 1 agent waiting")
             tty.send("\x1bj")
             tty.wait("1 dashboard")
             tty.wait("Esc draft")
@@ -457,7 +465,8 @@ class Activity(Tree):
             tty.send("i!")
             tty.wait("held draft!")
             tty.resize(39, 24)
-            tty.wait("Live work")
+            tty.wait_frame("▸ 1 agent waiting")
+            tty.send(click(*label_cell(tty, "▸ 1 agent waiting", history=True)))
             row = row_of(tty, "⡯⢽ Scout  waiting for reply")
             tty.send(click(9, row))
             tty.wait("Scout")
@@ -478,18 +487,14 @@ class Activity(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("start\r")
             tty.wait("Which file?")
-            # The notification adds a row below the switcher. A click at
-            # the earlier heading's position would open Scout instead.
-            tty.wait_draft("waiting for reply")
-            shortcut = "Option+H switch" if sys.platform == "darwin" else "Alt+H switch"
-            tty.wait(shortcut)
+            tty.wait_draft("▸ 1 agent waiting")
             tty.send("hold\x1bh")
             tty.wait("1 dashboard")
             tty.wait("hold")
             tty.send("\x1bh")
-            tty.wait_frame(shortcut)
+            tty.wait_frame("▸ 1 agent waiting")
             tty.wait_frame("1 question")
-            tty.send(click(38, row_of(tty, shortcut, history=True)))
+            tty.send("\x1bh")
             actions = row_of(tty, "Ctrl+Y open")
             tty.wait("Ctrl+T draft")
             tty.wait("waiting for reply")
@@ -501,11 +506,11 @@ class Activity(Tree):
             tty.wait_frame("Ctrl+T switcher")
             tty.send("\x14")
             tty.send(click(*label_cell(tty, "Ctrl+T draft")))
-            tty.wait(shortcut)
+            tty.wait("▸ 1 agent waiting")
             tty.send("\x1bh")
             tty.wait("Ctrl+Y open")
             tty.send("\r\x14")
-            tty.wait(shortcut)
+            tty.wait("▸ 1 agent waiting")
             tty.send(" again")
             tty.wait("hold again")
             tty.send("\x15")
@@ -518,12 +523,10 @@ class Activity(Tree):
             tty.wait("Which branch?")
             # The first live heading can be replaced while the parent processes
             # the question. Use the resting row beside the waiting agent.
-            tty.wait("waiting for reply")
-            tty.wait(SWITCH)
-            tty.wait("Live work")
+            tty.wait("▸ 1 agent waiting")
             tty.send("main draft")
             tty.wait("main draft")
-            tty.send(click(8, row_of(tty, "Live work", history=True)))
+            tty.send("\x1bj")
             tty.send(click(8, row_of(tty, "1 dashboard") + 1))
             tty.wait("Esc Normal")
             actions = row_of(tty, "Ctrl+R menu")
@@ -570,7 +573,7 @@ class Activity(Tree):
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("start\r")
             tty.wait("Which file?")
-            tty.wait("▸ Agents")
+            tty.wait("▸ 1 agent waiting")
             self.assertNotIn(SWITCH.encode(), terminal.CONTROL.sub(b"", tty.log))
             tty.send("draft\x1bj")
             tty.wait_frame(" Normal   Space actions")
@@ -596,16 +599,16 @@ class Activity(Tree):
         self.scripts = [start(launch(name="Waiter")), watch]
         with self.terminal("--no-session", "--approve", columns=104) as tty:
             tty.send("launch\r")
-            tty.wait("Waiter · Thinking")
+            tty.wait("▸ 1 agent running")
             self.assertTrue(self.arrived.wait(2))
             tty.send("main draft")
             tty.wait("main draft")
-            tty.send(click(3, row_of(tty, SWITCH, history=True)))
+            tty.send("\x1bj")
             tty.wait("1 dashboard")
-            tty.wait("▾ Agents")
+            tty.wait("Esc draft")
             tty.send("\x1b")
-            tty.wait(SWITCH)
-            tty.send(click(3, row_of(tty, SWITCH, history=True)))
+            tty.wait("▸ 1 agent running")
+            tty.send("\x1bj")
             tty.wait("1 dashboard")
             self.release.set()
             tty.wait_frame(" Normal   Space actions")
@@ -619,7 +622,7 @@ class Activity(Tree):
         self.scripts = [start(launch(name="Waiter", task="Review docs."))]
         with self.terminal("--no-session", "--approve", columns=104, rows=24) as tty:
             tty.send("launch\r")
-            tty.wait("⡯⢽ Waiter  Thinking")
+            tty.wait("▸ 1 agent running")
             tty.send("main 12\x1bj")
             tty.wait("Enter open")
             tty.send("\r")
@@ -653,7 +656,8 @@ class Activity(Tree):
         with self.terminal("--no-session", "--approve", columns=108) as tty:
             tty.send("launch\r")
             tty.wait("Editor asks: Which file?")
-            tty.wait("waiting for reply")
+            tty.wait_frame("▸ 1 agent waiting")
+            tty.send(click(*label_cell(tty, "▸ 1 agent waiting", history=True)))
             tty.wait("⡯⢽ Editor  waiting for reply")
             tty.send("main draft")
             tty.wait("main draft")
@@ -677,6 +681,8 @@ class Activity(Tree):
             self.assertNotIn(b"\x1b_Ga=t,", tty.log)
             tty.send("inspect\r")
             tty.wait("Scout asks: Branch?")
+            tty.wait_frame("▸ 1 agent waiting")
+            tty.send(click(*label_cell(tty, "▸ 1 agent waiting", history=True)))
             tty.wait("c=2,r=1;")
             match = re.search(rb"\x1b_Ga=t,f=100,q=2,i=(\d+),m=0;([a-zA-Z0-9+/=]+)\x1b\\", tty.log)
             self.assertIsNotNone(match)
@@ -1037,7 +1043,7 @@ class Activity(Tree):
         self.wait_children = True
         with self.terminal("--no-session", "--approve", columns=106) as tty:
             tty.send("inspect\r")
-            tty.wait("Beta")
+            tty.wait_frame("▸ 2 agents running")
             self.assertTrue(self.arrived.wait(2))
             tty.send("/subagents\r")
             tty.wait("Agents › Alpha")
@@ -1059,7 +1065,8 @@ class Activity(Tree):
         self.scripts = [start(launch(name="Reviewer"))]
         with self.terminal("--no-session", "--approve", columns=105) as tty:
             tty.send("inspect\r")
-            tty.wait("1 to review")
+            tty.wait_answers(2)
+            self.assertNotIn("to review", tty.painted_rows())
             tty.send("/subagents\r")
             tty.wait("Reviewer •")
             tty.send("\r")
@@ -1075,7 +1082,7 @@ class Activity(Tree):
         self.wait_children = True
         with self.terminal("--no-session", "--approve", columns=105) as tty:
             tty.send("inspect\r")
-            tty.wait("Scout")
+            tty.wait_frame("▸ 1 agent running")
             self.assertTrue(self.arrived.wait(2))
             tty.send("/subagents\r")
             tty.wait("Agents › Scout")
@@ -1150,10 +1157,11 @@ class Activity(Tree):
         self.scripts = [start(launch(name="Waiter")), watch]
         with self.terminal("--no-session", "--approve") as tty:
             tty.send("launch\r")
-            tty.wait("Waiter · running")
+            tty.wait("▸ 1 agent running")
             self.assertTrue(self.arrived.wait(2))
-            tty.wait("Waiter · Thinking")
-            tty.send(hover(4, row_of(tty, "Waiter · Thinking", history=True)))
+            tty.send(click(*label_cell(tty, "▸ 1 agent running", history=True)))
+            tty.wait_frame("⡯⢽ Waiter  Thinking")
+            tty.send(hover(4, row_of(tty, "⡯⢽ Waiter  Thinking", history=True)))
             caption = row_of(tty, "Click to open the conversation")
             # The spinner changes several times without changing the assignment.
             until = time.monotonic() + .48
@@ -1288,7 +1296,7 @@ class Activity(Tree):
         self.wait_children = True
         with self.terminal("--no-session", "--approve") as tty:
             tty.send("inspect\r")
-            tty.wait("Guide")
+            tty.wait_frame("▸ 1 agent running")
             self.assertTrue(self.arrived.wait(2))
             tty.send("/subagents\r")
             tty.wait("Agents")
@@ -1329,8 +1337,7 @@ class Activity(Tree):
         self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Branch name?"}), None]
         with self.terminal("--no-session", "--approve") as tty:
             tty.send("run in parallel\r")
-            tty.wait("Scout")
-            tty.wait("waiting for reply")
+            tty.wait_frame("▸ 1 agent waiting")
             self.assertTrue(held.wait(2))
             self.assertTrue(self.arrived.wait(2))
             tty.send("/subagents\r")
@@ -1458,8 +1465,8 @@ class Activity(Tree):
         self.scripts = [start(launch(name="Token audit", task="Review the token cache."))]
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("launch\r")
-            tty.wait(SWITCH)
-            tty.wait("Live work")
+            tty.wait_frame("▸ 1 agent running")
+            tty.send(click(*label_cell(tty, "▸ 1 agent running", history=True)))
             tty.wait("⡯⢽ Token audit  Responding")
             self.assertRegex(terminal.CONTROL.sub(b"", tty.log[tty.start:]), rb"Token audit +Responding")
             tty.send("\x1bj")
@@ -1489,7 +1496,7 @@ class Activity(Tree):
             tty.resize(38, 24)
             check_observed_event(tty)
             tty.send("\x1b")
-            tty.wait(SWITCH)
+            tty.wait("▸ 1 agent running")
             tty.send("/activity\r")
             tty.wait("2 All work")
             tty.wait("Responding")

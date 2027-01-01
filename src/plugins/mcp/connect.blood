@@ -37,25 +37,54 @@ pub fn Server.pages(mut s: Server, method: str, field: str) -> Vec<std.json.Valu
     data
 }
 
-pub fn Server.expose(mut s: Server) {
-    for tool in mut s.tools {
-        tool.exposure = s.config.expose(tool.name)
-        if tool.exposure == .Direct && !valid_fields(tool.declaration.parameters) { tool.exposure = .Codemode }
+/// Bind the complete catalog before publishing any declarations. Normalizing
+/// server and tool names separately does not protect the "__" boundary.
+/// Never reuse a disputed alias for the surviving peer after a refresh.
+pub fn Pool.bind_tools(mut p: Pool) {
+    p.edit()
+    let names: Set<str> = Set.new()
+    for server in mut p.servers {
+        if server.state != .Connected { continue }
+        for tool in mut server.tools {
+            let alias = tool_name(server.name, tool.name)
+            if !names.insert(alias.clone()) { let _ = p.disputed.insert(alias.clone()) }
+            tool.declaration.name = move alias
+        }
+    }
+
+    let assigned: Set<str> = Set.new()
+    let rejected: Set<str> = Set.new()
+    for server in mut p.servers {
+        if server.state != .Connected { continue }
+        for tool in mut server.tools {
+            if p.disputed.contains(tool.declaration.name) {
+                tool.declaration.name = tool_name(server.name, tool.name, true)
+            }
+            let alias = tool.declaration.name
+            if !assigned.insert(alias.clone()) || p.disputed.contains(alias) {
+                let _ = rejected.insert(alias.clone())
+            }
+            tool.exposure = server.config.expose(tool.name)
+            if tool.exposure == .Direct && !valid_fields(tool.declaration.parameters) { tool.exposure = .Codemode }
+        }
+    }
+    // A shortened hash can itself collide with a literal tool name.
+    if rejected.is_empty() { return }
+    for server in mut p.servers {
+        for tool in mut server.tools {
+            if rejected.contains(tool.declaration.name) { tool.exposure = .Hidden }
+        }
     }
 }
 
 pub fn Server.list_tools(mut s: Server) needs { IO } fails { pi.Problem } {
     let items = s.pages("tools/list", "tools")?
     let names: Set<str> = Set.new()
-    let collisions: Set<str> = Set.new()
-    for item in items {
-        let key = normalized(pi.wire.text(item, "name"))
-        if !names.insert(key.clone()) { let _ = collisions.insert(key) }
-    }
     let tools: Vec<Tool> = []
     for item in items {
         let name = pi.wire.text(item, "name")
         if name.is_empty() { continue }
+        if !names.insert(name.clone()) { fail pi.problem("Duplicate MCP tool name: $name") }
         let description = pi.wire.text(item, "description", "MCP tool $name from server ${s.name}")
         let parameters = pi.wire.field(item, "inputSchema")
         if !parameters.is_object() { continue }
@@ -63,14 +92,9 @@ pub fn Server.list_tools(mut s: Server) needs { IO } fails { pi.Problem } {
             parameters = pi.wire.overlay(parameters, pi.wire.object([("properties", pi.wire.object([]))]))
         }
         if parameters.get_view("type").is_none() { parameters = pi.wire.overlay(parameters, pi.wire.object([("type", .Str("object"))])) }
-        let exposure = s.config.expose(name)
-        if exposure == .Direct && !valid_fields(parameters) { exposure = .Codemode }
-        let declaration = pi.ai.Tool {
-            name: tool_name(s.name, name, collisions.contains(normalized(name))),
-            description, parameters,
-        }
+        let declaration = pi.ai.Tool { name: "", description, parameters }
         let output_schema = (try item.get("outputSchema")).ok()
-        tools.push(Tool { name, exposure, declaration, output_schema })
+        tools.push(Tool { name, exposure: .Hidden, declaration, output_schema })
     }
     s.tools = tools
     s.dirty = false
@@ -179,6 +203,7 @@ pub fn Server.connect(mut s: Server, paths: pi.Paths, auth: pi.Auth, background:
 
 pub fn Pool.connect(mut p: Pool, paths: pi.Paths, auth: pi.Auth) needs { pi.Runtime } {
     for server in mut p.servers { server.connect(paths, auth) }
+    p.bind_tools()
 }
 
 pub fn Pool.failed(pool: Pool) -> bool {

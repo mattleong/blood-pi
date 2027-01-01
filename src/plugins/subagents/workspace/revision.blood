@@ -67,13 +67,17 @@ pub fn Space.validate_worker(s: Space, g: Git, revision: Revision) needs { IO } 
 pub fn verify_flags(g: Git, paths: Vec<str>) needs { std.sys.Process } fails { pi.agents.Failure } {
     let touched: Set<str> = Set.new()
     for name in paths { let _ = touched.insert(name.clone()) }
-    for row in move g.fields(["ls-files", "-v", "-z"])? {
-        if row.len() < 3 { continue }
-        let tag = row.byte(0)
-        if tag != 'S' && !(tag >= 'a' && tag <= 'z') { continue }
-        let path = row[2..]
+    for path in move hidden_paths(g)? {
         if touched.contains(path) { fail error("workspace_local_override", "$path is marked skip-worktree or assume-unchanged.") }
     }
+}
+
+pub fn Space.checked_patch(s: Space, g: Git, revision: Revision) -> std.bytes.Bytes
+    needs { std.sys.Fs, std.sys.Process } fails { pi.agents.Failure } {
+    let patch = std.sys.Fs.read_regular_bounded_nofollow("${s.dir}/revision.diff", MAX_PATCH) catch { e => fail io(e) }
+    let expected = git_patch(g, s.record.baseline, revision.commit)?
+    if patch.view_of() != expected.view_of() { fail error("workspace_revision_stale", "The saved patch changed after review.") }
+    patch
 }
 
 priv fn apply_patch(s: Space, g: Git, parent: str, revision: Revision) -> str needs { IO } fails { pi.agents.Failure } {
@@ -81,12 +85,8 @@ priv fn apply_patch(s: Space, g: Git, parent: str, revision: Revision) -> str ne
     defer cleanup_index(index)
     let scratch = Git { scratch: index.clone(), ..g.clone() }
     let _ = scratch.run(["read-tree", parent.clone()])?
-    let file = "${s.dir}/revision.diff"
-    let patch = std.sys.Fs.read_regular_bounded_nofollow(file, MAX_PATCH) catch { e => fail io(e) }
-    let expected = git_patch(g, s.record.baseline, revision.commit)?
-    if patch.view_of() != expected.view_of() { fail error("workspace_revision_stale", "The saved patch changed after review.") }
-    if !patch.is_empty() {
-        let _ = scratch.run(["apply", "--cached", "--binary", "--whitespace=nowarn", file], "workspace_conflict")?
+    if !s.checked_patch(g, revision)?.is_empty() {
+        let _ = scratch.run(["apply", "--cached", "--binary", "--whitespace=nowarn", "${s.dir}/revision.diff"], "workspace_conflict")?
     }
     scratch.oid(["write-tree"])?
 }

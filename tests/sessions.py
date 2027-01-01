@@ -6,6 +6,7 @@ import sys
 import unittest
 
 from cli import BIN, Harness
+import terminal
 from terminal import ATTACH_TTY, Driver
 
 
@@ -62,6 +63,16 @@ class Projects(Harness):
         self.assertEqual(header["cwd"], str(self.cwd))
         self.assertEqual(header["parentSession"], str(self.file))
 
+    def test_session_id_accepts_alias_for_launch_directory(self):
+        alias = self.dir / "alias"
+        alias.symlink_to(self.original)
+        self.cwd = self.original
+        header, entries = self.file.read_text().split("\n", 1)
+        self.file.write_text(json.dumps({**json.loads(header), "cwd": str(alias)}) + "\n" + entries)
+        self.cli("--session", "first-one", "-p", "second prompt")
+        self.assertEqual(len(self.requests), 2)
+        self.assertIn("first prompt", str(self.requests[-1][-1]["messages"]))
+
     def test_missing_directory(self):
         self.original.rename(self.dir / "moved")
         before = self.file.read_bytes()
@@ -70,6 +81,38 @@ class Projects(Harness):
         self.assertEqual(self.file.read_bytes(), before)
         self.cli("--fork", str(self.file), "moved?")
         self.assertIn("first prompt", str(self.requests[-1][-1]))
+
+
+class SharedSlug(Harness):
+    terminal = terminal.TerminalTests.terminal
+
+    def setUp(self):
+        super().setUp()
+        for folder, name in (("a-b", "Local"), ("a/b", "Remote")):
+            self.cwd = self.dir / folder
+            self.cwd.mkdir(parents=True)
+            self.cli("--session-id", name.lower(), "--name", name, "-p", f"{name} history")
+        self.cwd = self.dir / "a-b"
+        os.utime(next(self.agent.rglob("*_local.jsonl")), (1, 1))
+
+    def test_continue_and_id_stay_local_but_explicit_fork_can_search_globally(self):
+        with self.rpc("-c") as rpc:
+            self.assertEqual(rpc.call("get_state")["sessionId"], "local")
+        with self.rpc("--session-id", "remote") as rpc:
+            self.assertNotIn("Remote history", str(rpc.call("get_messages")))
+        with self.rpc("--fork", "remote") as rpc:
+            self.assertIn("Remote history", str(rpc.call("get_messages")))
+
+    def test_resume_picker_reveals_other_workspace_only_in_all_sessions(self):
+        with self.terminal("--resume") as tty:
+            tty.wait_frame("Local")
+            self.assertNotIn(b"Remote", tty.log)
+            tty.send("\t")
+            tty.wait("All sessions")
+            tty.wait("Remote")
+            tty.send("\x1b")
+            tty.wait("No session selected")
+            tty.shutdown()
 
 
 class Naming(Harness):

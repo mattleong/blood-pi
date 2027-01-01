@@ -110,13 +110,15 @@ class Attention(Tree):
         self.scripts = [start(launch(name="Reviewer"))]
         with self.terminal("--no-session", "--approve", columns=104) as tty:
             tty.send("inspect\r")
-            tty.wait_frame("1 to review")
+            tty.wait_answers(2)
+            self.assertNotIn("to review", tty.painted_rows())
             tty.send("/attention\r")
             tty.wait_frame("Enter open chat")
             self.assertIn("Updates", tty.painted_rows())
             self.assertIn("Reviewer", tty.painted_rows())
             tty.send("\x1b")
-            tty.wait_frame("1 to review")
+            tty.wait_frame("Quote reply")
+            self.assertNotIn("to review", tty.painted_rows())
             from_palette(tty)
             tty.wait("Reviewer")
             tty.send("\r")

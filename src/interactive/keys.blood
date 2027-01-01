@@ -5,7 +5,6 @@ pub enum UserAction {
     Quit,
     Abort,
     Submit { prompt: Prompt, follow: bool },
-    Shortcut { key: str },
     Command { name: str },
     Pick { kind: str, value: str },
     Suspend,
@@ -21,20 +20,13 @@ pub enum UserAction {
 }
 
 priv fn submit_input(mut p: Panel, follow: bool) -> UserAction needs { std.sys.Fs, std.sys.Random } {
-    let draft = p.editor.text.trim()
+    // A collapsed paste can contain the command prefix. Validate the same
+    // expanded text we will dispatch, without consuming a rejected draft.
+    let draft = p.editor.value().trim()
     if draft.is_empty() && p.chat.gallery.drafts.is_empty() { return .None }
-    if draft == "/compare" || draft.starts_with("/compare ") {
-        let command = p.editor.take().trim()
-        p.compare(command["/compare".len()..].trim())
-        return .None
-    }
-    if draft == "/restart" {
-        let _ = p.editor.take()
-        p.completion.close()
-        return .Command("restart")
-    }
+    let compare = draft == "/compare" || draft.starts_with("/compare ")
     let paths: Vec<str> = []
-    if !p.chat.gallery.drafts.is_empty() {
+    if !p.chat.gallery.drafts.is_empty() && !compare && draft != "/restart" {
         if draft.starts_with("!") || draft.starts_with("/") {
             p.chat.note("Remove attached images before running a command.", "warning")
             return .None
@@ -45,7 +37,10 @@ priv fn submit_input(mut p: Panel, follow: bool) -> UserAction needs { std.sys.F
             }
         }
     }
-    let text = p.editor.take().trim()
+    let text = p.editor.take(.Some(move draft))
+    p.completion.close()
+    if compare { p.compare(text["/compare".len()..].trim()); return .None }
+    if text == "/restart" { return .Command("restart") }
     if p.draft_guide.browse.is_some() || p.draft_guide.palette.is_some() {
         p.draft_guide.show_browse = false
         p.draft_guide.show_palette = false
@@ -60,7 +55,6 @@ priv fn submit_input(mut p: Panel, follow: bool) -> UserAction needs { std.sys.F
         for draft_image in move std.mem.take(mut p.chat.gallery.drafts) { images.push(move draft_image.block) }
     }
     p.viewport.bottom()
-    p.completion.close()
     .Submit { prompt: Prompt { text, images }, follow }
 }
 
@@ -447,7 +441,6 @@ priv fn Panel.key_body(mut p: Panel, input: tui.Input, busy: bool, now: u64) -> 
     if p.editor.handle(input, p.keys, p.editor_cells, p.size.rows) {
         p.completion.edited(p.editor, p.source, input, p.keys)
     }
-    else if input is .Key(name) | .RepeatKey(name) { return .Shortcut(name.clone()) }
     .None
 }
 
@@ -521,8 +514,10 @@ pub fn Panel.next(mut p: Panel, busy: bool) -> UserAction needs { tui.Console, s
     // draining provider events. Leave subsequent input in order for the
     // restored editor, including a clear or paste sent in the same batch.
     if busy && (p.after_turn.find_index { a => a is .Navigate(_) }).is_some() { return .None }
-    if !busy && !p.after_turn.is_empty() { return p.after_turn.remove(0) ?? .None }
+    // The current agent owns the queue. Drain it before a deferred command
+    // such as /new can replace that agent.
     if !busy && std.mem.take(mut p.resume_input) is .Some(steering) { return .ResumeInput(steering) }
+    if !busy && !p.after_turn.is_empty() { return p.after_turn.remove(0) ?? .None }
     let edited = false
     while !p.exiting {
         if plugin_meter_tick(mut p.quota_meter) { p.quota() }

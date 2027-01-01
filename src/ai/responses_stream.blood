@@ -19,6 +19,8 @@ priv fn response_item(mut s: Stream, key: str, item: std.json.Value, done: bool)
         }
         return
     }
+    if done && s.index(key) is .Some(i) && s.message.content[i] is .ToolCall { .. } &&
+        !(kind is "function_call" | "custom_tool_call") { return }
     match kind {
         "message" => {
             if s.index(key).is_none() { s.text(key, "", true) }
@@ -41,6 +43,8 @@ priv fn response_item(mut s: Stream, key: str, item: std.json.Value, done: bool)
             }
         },
         "function_call" | "custom_tool_call" => {
+            // An output item can end because it was truncated, not completed.
+            if done && pi.wire.text(item, "status", "completed") != "completed" { return }
             let call = pi.wire.text(item, "call_id")
             let label = if id.is_empty() { call } else { "$call|$id" }
             s.call(key, .{ id: label, name: pi.wire.text(item, "name"), scope: pi.wire.text(item, "namespace") })
@@ -74,7 +78,21 @@ priv fn finish_response(mut s: Stream, m: Model, response: std.json.Value) needs
                 }
             }
         },
-        "incomplete" if reason == "max_output_tokens" => s.stop(.Length, raw),
+        "incomplete" if reason == "max_output_tokens" => {
+            s.stop(.Length, raw)
+            // Finish text at its original stream index. Never synthesize a
+            // toolcall_end from a draft, even if its input already parses.
+            for i in 0..s.drafts.len() {
+                if !(s.message.content[i] is .ToolCall { .. }) { s.close_at(i) }
+            }
+            let drafts = std.mem.take(mut s.drafts)
+            let index: u64 = 0
+            s.message.content.retain { _ =>
+                let closed = drafts[index].closed
+                index += 1
+                closed
+            }
+        },
         _ => {
             s.stop(.Error, raw)
             s.message.error_message = pi.wire.text(pi.wire.field(response, "error"), "message", "Response $raw")

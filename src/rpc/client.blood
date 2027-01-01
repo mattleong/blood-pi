@@ -191,14 +191,13 @@ pub fn Client.call(mut client: Client, command: pi.RpcCommand, timeout_ms: u64 =
     client.wait(ticket, timeout_ms)?
 }
 
-pub fn Client.collect(mut client: Client, timeout_ms: u64 = 60_000) -> Vec<std.json.Value>
+priv fn Client.settle(mut client: Client, deadline: u64, keep: bool) -> Vec<std.json.Value>
     needs { std.sys.Clock } fails { pi.Problem } {
-    let deadline = until(timeout_ms)
     let result: Vec<std.json.Value> = []
     loop {
         if client.events.pop_front() is .Some(event) {
             let settled = pi.wire.text(event, "type") == "agent_settled"
-            result.push(move event)
+            if keep { result.push(move event) }
             if settled { return result }
         } else if std.sys.Clock.now() >= deadline || !client.read(deadline)? {
             fail pi.problem("Timeout waiting for agent to become idle. Stderr: ${client.stderr()}")
@@ -206,29 +205,35 @@ pub fn Client.collect(mut client: Client, timeout_ms: u64 = 60_000) -> Vec<std.j
     }
 }
 
+pub fn Client.collect(mut client: Client, timeout_ms: u64 = 60_000) -> Vec<std.json.Value>
+    needs { std.sys.Clock } fails { pi.Problem } {
+    client.settle(until(timeout_ms), true)?
+}
+
 pub fn Client.prompt_and_wait(mut client: Client, message: str, images: Vec<pi.ai.Block> = [], timeout_ms: u64 = 60_000)
     -> Vec<std.json.Value> needs { std.sys.Clock } fails { pi.Problem } {
     let deadline = until(timeout_ms)
+    // An abort reply can leave the previous settlement queued. Started
+    // turns emit their events after acknowledgement; local commands emit
+    // theirs before replying and have no settlement of their own.
+    let queued = std.mem.replace(mut client.events, std.VecDeque.new<std.json.Value>())
+    defer {
+        while client.take_event() is .Some(event) { queued.push_back(move event) }
+        client.events = move queued
+    }
     let result = client.call(.Prompt { message: message.clone(), images: images.clone() }, timeout_ms)?
     if pi.wire.text(result, "disposition") == "handled" {
         let events: Vec<std.json.Value> = []
-        while !client.events.is_empty() { events.push(client.take_event() ?? break) }
+        while client.take_event() is .Some(event) { events.push(move event) }
         return events
     }
-    let now = std.sys.Clock.now()
-    client.collect(if now < deadline { (deadline - now + 999999) / 1000000 } else { 0 })?
+    while client.take_event() is .Some(event) { queued.push_back(move event) }
+    client.settle(deadline, true)?
 }
 
 pub fn Client.wait_for_idle(mut client: Client, timeout_ms: u64 = 60_000)
     needs { std.sys.Clock } fails { pi.Problem } {
-    let deadline = until(timeout_ms)
-    loop {
-        if client.take_event() is .Some(event) {
-            if pi.wire.text(event, "type") == "agent_settled" { return }
-        } else if std.sys.Clock.now() >= deadline || !client.read(deadline)? {
-            fail pi.problem("Timeout waiting for agent to become idle. Stderr: ${client.stderr()}")
-        }
-    }
+    let _ = client.settle(until(timeout_ms), false)?
 }
 
 pub fn Client.state(mut client: Client) -> pi.State needs { std.sys.Clock } fails { pi.Problem } {

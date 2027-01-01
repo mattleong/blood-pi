@@ -53,7 +53,7 @@ class AgentBubbles(Tree):
         self.assertNotIn("Ctrl+R → Answer".encode(), terminal.CONTROL.sub(b"", tty.log))
         self.assertNotIn(b"Reopen /ask-user", terminal.CONTROL.sub(b"", tty.log))
 
-    def test_live_finding_shares_the_sender_line_and_keeps_the_switcher_clickable(self):
+    def test_live_finding_keeps_a_single_count_and_its_sender_remains_accessible(self):
         def hold(_peer, _req):
             self.release.wait(8)
 
@@ -63,26 +63,29 @@ class AgentBubbles(Tree):
         ]
         with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             tty.send("inspect\r")
-            tty.wait("Scout · Finding")
             tty.until(lambda: len(self.children) == 2, "sender is still working")
             tty.wait("Done ✓")
             for width, height in [(38, 24), (104, 28)]:
                 tty.resize(width, height)
-                tty.wait("Scout · Finding")
-                tty.wait("Thinking")
-                tty.wait("Dismiss")
-                self.assertEqual(row_of(tty, "Thinking"), row_of(tty, "Scout · Finding"))
-                screen = terminal.CONTROL.sub(b"", tty.log[tty.start:])
-                self.assertNotIn("Scout · Thinking".encode(), screen)
-                self.assertIn(b"+J ", screen)
-            tty.send(click(98, row_of(tty, "Scout · Finding")))
+                tty.wait_frame("▸ 1 agent running")
+                screen = tty.painted_rows()
+                self.assertEqual(screen.count("▸ 1 agent running"), 1)
+                self.assertNotIn("Scout · Finding", screen)
+                self.assertNotIn("Dismiss", screen)
+                self.assertNotIn("+J switch", screen)
+            tty.send(click(*label_cell(tty, "▸ 1 agent running", history=True)))
+            tty.wait_frame("⡯⢽ Scout  Thinking")
+            tty.send(click(*label_cell(tty, "▾ 1 agent running", history=True)))
+            tty.wait_frame("▸ 1 agent running")
+            tty.send("\x1bj")
             tty.wait("1 dashboard")
             tty.send("\x1b")
-            tty.wait("Scout · Finding")
+            tty.wait("▸ 1 agent running")
             self.release.set()
             tty.wait("Report ready")
             tty.send("\x1bx")
-            tty.wait("1 to review")
+            tty.wait_editor()
+            self.assertNotIn("to review", tty.painted_rows())
 
     def test_a_question_leaves_an_unrelated_task_and_its_output_visible(self):
         self.scripts = [
@@ -141,7 +144,6 @@ class AgentBubbles(Tree):
         self.scripts = [start(launch(name="Scout"))]
         with self.terminal("--no-session", "--approve", columns=38, rows=24) as tty:
             tty.send("review\r")
-            tty.wait("1 to review")
             tty.until(lambda: len(self.roots) >= 3, "parent received the report")
             prompt = "Which branch should we refresh?"
             self.scripts = [("ask_user", request(question(title="Refresh", prompt=prompt), askedBy="Scout"))]
@@ -236,7 +238,6 @@ class AgentBubbles(Tree):
         self.scripts = [start(launch(name="Scout"))]
         with self.terminal("--no-session", "--approve", columns=104, rows=28) as tty:
             tty.send("review\r")
-            tty.wait("1 to review")
             tty.until(lambda: len(self.roots) >= 3, "parent received the report")
             self.scripts = [("ask_user", request(askedBy="Scout"))]
             tty.send("ask me\r")
@@ -291,9 +292,14 @@ class AgentBubbles(Tree):
             tty.wait("Ctrl+Q Resume")
             self.assertEqual(row_of(tty, "Ctrl+Q Resume"), row_of(tty, "? Branch · Scout"))
             tty.send("\x11")
-            tty.wait("Preview")
-            tty.wait("waiting for reply")
-            self.assertNotIn(b"Ctrl+Q Resume", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
+            # A final status repaint can be queued before the open key is read.
+            # Check the completed question frame, including any retained rows.
+            tty.wait_frame("Preview")
+            tty.wait_frame("waiting for reply")
+            screen = tty.painted_rows()
+            self.assertIn("Preview", screen)
+            self.assertIn("waiting for reply", screen)
+            self.assertNotIn("Ctrl+Q Resume", screen)
             tty.send("b")
             tty.wait("Ctrl+Q Resume")
             tty.send("/activity\r")
@@ -383,7 +389,9 @@ class AgentBubbles(Tree):
             tty.wait("+O Resume")
             self.release.set()
             tty.until(lambda: len(self.children) >= 3, "Pilot delivered its update")
-            tty.wait("2 to review")
+            tty.until(lambda: "agent running" not in tty.painted_rows() and "agents running" not in tty.painted_rows(),
+                      "Pilot and Scout finished")
+            self.assertNotIn("to review", tty.painted_rows())
             tty.resize(38, 24)
             tty.wait("+O Resume")
             self.assertEqual(row_of(tty, "+O Resume"), row_of(tty, "Scout asks"))
@@ -415,24 +423,30 @@ class AgentBubbles(Tree):
             tty.wait("main draft")
             tty.send("\x15")
 
-    def test_phone_question_defers_review_counts_and_retains_the_receipt_in_history(self):
+    def test_phone_question_retains_the_receipt_in_history_without_review_counts(self):
         self.scripts = [start(launch(name="Token audit", task="Review the token cache."),
                               launch(name="Race review", task="Check for races."))]
         with self.terminal("--no-session", "--approve", columns=105) as tty:
             tty.send("inspect\r")
-            tty.wait("2 to review")
-            tty.wait("Done ✓")
+            # Both completions can arrive in a single turn or independently.
+            tty.wait_frame("Done ✓")
+            tty.until(lambda: len(self.children) == 2 and len(self.roots) >= 3 and
+                      "agent running" not in tty.painted_rows() and "agents running" not in tty.painted_rows()
+                      and "Esc interrupt" not in tty.painted_rows(), "parent settled after both reports")
+            self.assertNotIn("to review", tty.painted_rows())
             self.scripts = [("ask_user", request(askedBy="Token audit"))]
             tty.send("confirm\r")
             tty.wait("Token audit asks")
-            tty.wait("1 to review")
+            self.assertNotIn("to review", tty.painted_rows())
             tty.resize(38, 34)
-            tty.wait("Review the token cache.")
+            tty.wait("▸ start 2 subagents")
             tty.wait("Token audit asks")
             tty.wait("Later")
             screen = terminal.CONTROL.sub(b"", tty.log[tty.start:]).decode(errors="replace")
             self.assertNotIn("1 to review", screen)
             self.assertIn("▸ start 2 subagents", screen)
+            self.assertNotIn("Review the token cache.", screen)
+            self.assertNotIn("Check for races.", screen)
             self.assertNotIn("▸ ↳ start 2 subagents", screen)
             self.assertNotIn("/ask-user", screen)
             for label in ("ask user Branch", "Waiting for input", "Needs your input", "Esc interrupt", "cach…"):
@@ -449,7 +463,7 @@ class AgentBubbles(Tree):
             tty.send("1\r")
             tty.until(lambda: "main (Main)" in content(self.roots[-1]), "answer delivered after deferral")
             tty.wait("Done ✓")
-            tty.wait("2 to review")
+            self.assertNotIn("to review", tty.painted_rows())
 
     def test_async_wait_is_represented_by_its_question_until_answered(self):
         def wait_for_request(_peer, req):

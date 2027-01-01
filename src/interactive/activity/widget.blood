@@ -294,21 +294,11 @@ priv fn Counts.widget_overflow(c: Counts, hidden: u64, theme: pi.tui.Theme, widt
 }
 
 priv fn widget_rows(w: Widget, theme: pi.tui.Theme, size: pi.tui.Size, now: u64, avatars: bool,
-                    mut painted: WidgetRows, group_title: str = "", names: str = "") -> Vec<str> {
+                    mut painted: WidgetRows) -> Vec<str> {
     let rows: Vec<str> = []
     let width = size.columns
     if width == 0 || size.rows == 0 { return rows }
     let plan = w.plan(size)
-    if !group_title.is_empty() {
-        rows.push(group_title.clone())
-        if !names.is_empty() { rows.push(names.clone()) }
-    } else if !painted.options.header.is_empty() {
-        let header = painted.options.header
-        let room = remaining(width, pi.tui.width(header) + 1)
-        let label = if room >= 16 { "     Live work" } else if room >= 12 { "  Live work" } else { "  Work" }
-        let title = theme.paint("muted", pi.tui.pad(label, room))
-        rows.push("$title${theme.shortcuts(header, width - room)}")
-    }
     if plan.heading {
         // A crowded dock gives the single hidden question its own row.
         // The editor can turn that row into the same precise Resume target
@@ -397,20 +387,14 @@ test "redraw depends only on visible progress and the clock resolution the user 
 
 priv struct LiveTarget {
     row: u64,
-    x: Option<u64> = .None,
-    span: u64 = 2,
     address: Assignment,
 }
 
-@derive(Copy, Eq)
-pub enum WorkGrouping { None, Portraits, Names }
-
 @derive(Eq)
 pub struct WidgetOptions {
-    pub header: str = "",
     pub parent_model: str = "",
-    pub grouping: WorkGrouping = .None,
-    pub room_for_names: bool = false,
+    pub compact: bool = false,
+    pub rail: Option<Rail> = .None,
 }
 
 /// The panel owns one rendering for the current snapshot and theme.
@@ -424,7 +408,7 @@ pub struct WidgetRows {
     priv pictures: Vec<pi.tui.Placement> = [],
     priv question: Option<(str, u64)> = .None,
     priv agents: Vec<LiveTarget> = [],
-    pub grouped: bool = false,
+    priv area: Option<RailArea> = .None,
     pub more_tasks: Option<u64> = .None,
     pub due: u64 = std.u64.MAX,
 }
@@ -439,171 +423,39 @@ pub fn WidgetRows.question_row(painted: WidgetRows, id: str) -> Option<u64> {
     .None
 }
 
-/// A whole agent row has a single recipient. A grouped row only has
-/// recipients under its portraits and names, never under the count.
-pub fn WidgetRows.agent_at(painted: WidgetRows, widget: Widget, row: u64, x: Option<u64> = .None) -> Option<str> {
+/// Recheck the painted recipient, including its assignment, before opening chat.
+pub fn WidgetRows.agent_at(painted: WidgetRows, widget: Widget, row: u64) -> Option<str> {
     for target in painted.agents {
         if target.row != row { continue }
-        if target.x is .Some(left) {
-            let cell = x ?? continue
-            if cell < left || cell >= left + target.span { continue }
-        }
-        let a = target.address
-        if widget.live.any({ item => item.kind == .Agent && item.id == a.id &&
-                item.owner == a.owner && item.assignment == a.epoch }) { return .Some(a.id.clone()) }
+        if widget.live.any({ item => target.address.identifies(item) }) { return .Some(target.address.id.clone()) }
     }
     .None
 }
 
-/// A pair can share one status and still have two unmistakable targets.
-/// Never squeeze or shorten two names to create apparent room for both.
-priv fn WidgetRows.pair(mut painted: WidgetRows, w: Widget, group: Vec<u64>, theme: pi.tui.Theme,
-                        width: u64, row: u64) -> str {
-    if painted.options.grouping != .Names || group.len() != 2 { return "" }
-    let titles = [pi.tui.line(w.live[i].title) for i in group]
-    if titles[0].is_empty() || titles[1].is_empty() || titles[0] == titles[1] { return "" }
-    // A pair of short names still reads as one group.
-    let gap = if row == 0 { 4 } else { width / 3 }
-    let space = std.num.min(gap, remaining(width, pi.tui.width(titles[0]) + pi.tui.width(titles[1]) + 9))
-    if space < 3 { return "" }
-    painted.named_pair(w, group, theme, titles, row, space)
-}
-
-priv fn WidgetRows.named_pair(mut painted: WidgetRows, w: Widget, group: Vec<u64>, theme: pi.tui.Theme,
-                              titles: Vec<str>, row: u64, space: u64) -> str {
-    let line = "  "
-    for i in 0..2 {
-        let item = w.live[group[i]]
-        if i == 1 { line.push(std.text.repeat(" ", space)) }
-        let x = pi.tui.width(pi.tui.plain(line))
-        let span = pi.tui.width(titles[i]) + 3
-        painted.agents.push(.{ row, x: .Some(x), span, address: item.lane_assignment() })
-        painted.pictures.push(pi.tui.avatar_placement(item.profile, x, row))
-        line.push("${pi.tui.avatar(theme, item.profile)} ${theme.paint("text", titles[i])}")
-    }
-    move line
-}
-
-/// The one-line summary can shorten a multiword title only when
-/// the first words distinguish the pair. All targets retain their full
-/// assignment, and names in the switcher and delivery path are untouched.
-priv fn WidgetRows.compact_pair(mut painted: WidgetRows, w: Widget, group: Vec<u64>, theme: pi.tui.Theme,
-                                columns: u64, phase: str) -> str {
-    let header = painted.options.header
-    if !header.ends_with(" switch") || group.len() != 2 || columns >= 52 { return "" }
-    let shortcut = header[..header.len() - " switch".len()].clone()
-    let titles = [pi.tui.line(w.live[i].title).trim() for i in group]
-    for brief in [false, true] {
-        if brief {
-            // Prefer the existing two-line layout when both names fit
-            // together below the switcher without displacing chat.
-            if painted.options.room_for_names && pi.tui.width(titles[0]) + pi.tui.width(titles[1]) + 12 <= columns {
-                return ""
-            }
-            let stems = [title.split(" ")[0].clone() for title in titles]
-            if std.text.lower(stems[0]) == std.text.lower(stems[1]) { return "" }
-            for i in 0..2 {
-                if stems[i] != titles[i] { titles[i] = "${stems[i]}…" }
-            }
-        }
-        if titles[0].is_empty() || titles[1].is_empty() || titles[0] == titles[1] { return "" }
-        // Two-cell gutter, two portraits with a space, two cells between
-        // names, a gap on either side of the status and a trailing margin.
-        let used = 10 + pi.tui.width(titles[0]) + pi.tui.width(titles[1]) + pi.tui.width(phase)
-        let room = remaining(columns, used + 1)
-        let key = if pi.tui.width(shortcut) + 2 <= room { shortcut.clone() }
-            else if shortcut == "Option+J" && room >= 4 { "⌥J" } else { continue }
-        let air = room - pi.tui.width(key)
-        let gap = std.num.min(4, air / 2)
-        let names = painted.named_pair(w, group, theme, titles, 0, 2)
-        let state = theme.paint("uiValue", phase)
-        return "$names${std.text.repeat(" ", gap)}$state${std.text.repeat(" ", air - gap)}${theme.control_key(key)}"
-    }
-    ""
-}
-
-/// Group only identical routine phases. A question, tool, custom update,
-/// delivery problem or child keeps its full row and original ownership.
-priv fn WidgetRows.group_work(mut painted: WidgetRows, w: Widget, theme: pi.tui.Theme, size: pi.tui.Size,
+/// Keep the first running task and link to the rest on narrow terminals.
+priv fn WidgetRows.fold_tasks(mut painted: WidgetRows, w: Widget, theme: pi.tui.Theme, size: pi.tui.Size,
                               now: u64) -> bool {
     let parents: Set<str> = Set.new()
     for item in w.live {
         if !item.parent.is_empty() { let _ = parents.insert(item.parent.clone()) }
     }
-    let streams: Vec<u64> = []
-    let thinking: Vec<u64> = []
     let tasks: Vec<u64> = []
     for i in 0..w.live.len() {
         let item = w.live[i]
-        if parents.contains(item.id) { continue }
-        if item.kind == .Task && item.state == .Running && item.uses_columns([], size.columns) { tasks.push(i) }
-        else {
-            match item.routine_phase(size.columns) {
-                "responding" => streams.push(i), "thinking" => thinking.push(i), _ => {},
-            }
+        if !parents.contains(item.id) && item.kind == .Task && item.state == .Running && item.uses_columns([], size.columns) {
+            tasks.push(i)
         }
     }
-    let responding = streams.len() >= thinking.len()
-    let group = if responding { move streams } else { move thinking }
+    if tasks.len() <= 2 { return false }
     let hidden: Set<u64> = Set.new()
-    let phase = if responding { "responding" } else { "thinking" }
-    let summary = painted.compact_pair(w, group, theme, size.columns, phase)
-    let names = ""
-    let label = "${group.len()} $phase"
-    let room = remaining(size.columns, pi.tui.width(painted.options.header) + 1)
-    let slots = remaining(room, pi.tui.width(label) + 4) / 3
-    if !summary.is_empty() {
-        painted.grouped = true
-        for i in group { let _ = hidden.insert(i) }
-    } else if group.len() >= 2 && slots >= 2 {
-        if painted.options.grouping == .Names {
-            let a = w.live[group[0]]
-            let b = w.live[group[1]]
-            if group.len() != 2 || a.title == b.title { return false }
-            // Preserve any explicit model change on wide screens. Share
-            // the line only if *both* names fit ahead of the common state.
-            let wide = size.columns >= 52
-            if wide && group.any({ i => !w.live[i].model.is_empty() && w.live[i].model != painted.options.parent_model }) {
-                return false
-            }
-            summary = painted.pair(w, group, theme, remaining(room, pi.tui.width(label) + 3), 0)
-            if summary.is_empty() {
-                if wide { return false }
-                // A second line is safer than ambiguous short names.
-                names = painted.pair(w, group, theme, size.columns, 1)
-                if names.is_empty() { return false }
-            }
-        }
-        let inline = !summary.is_empty()
-        painted.grouped = true
-        summary.push(if names.is_empty() { "  " } else { "    " })
-        for i in 0..group.len() {
-            let _ = hidden.insert(group[i])
-            if inline || !names.is_empty() || i >= slots { continue }
-            let item = w.live[group[i]]
-            let x = 2 + i * 3
-            painted.agents.push(.{ row: 0, x: .Some(x), address: item.lane_assignment() })
-            painted.pictures.push(pi.tui.avatar_placement(item.profile, x, 0))
-            summary.push("${pi.tui.avatar(theme, item.profile)} ")
-        }
-        let space = remaining(room, pi.tui.width(pi.tui.plain(summary)))
-        summary.push(theme.paint("uiValue", pi.tui.pad(" $label", space)))
-        summary.push(theme.shortcuts(painted.options.header, size.columns - room))
-    }
-    // Only collapse task rows if this actually buys transcript space.
-    if tasks.len() > 2 {
-        for i in 1..tasks.len() { let _ = hidden.insert(tasks[i]) }
-    }
-    if hidden.len() == 0 { return false }
+    for i in 1..tasks.len() { let _ = hidden.insert(tasks[i]) }
     let visible = Widget.collect([w.live[i].clone() for i in 0..w.live.len() if !hidden.contains(i)], Set.new(), now)
     visible.failures = w.failures.clone()
     painted.due = visible.redraw_at(size, now, true)
-    let lines = widget_rows(visible, theme, size, now, true, mut painted, summary, names)
-    if tasks.len() > 2 {
-        painted.more_tasks = .Some(lines.len())
-        let count = pi.tui.pad("     ${tasks.len() - 1} more tasks", size.columns - 10)
-        lines.push("${theme.paint("muted", count)}${theme.paint("accent", "/activity")}")
-    }
+    let lines = widget_rows(visible, theme, size, now, true, mut painted)
+    painted.more_tasks = .Some(lines.len())
+    let count = pi.tui.pad("     ${tasks.len() - 1} more tasks", size.columns - 10)
+    lines.push("${theme.paint("muted", count)}${theme.paint("accent", "/activity")}")
     painted.lines = move lines
     true
 }
@@ -614,140 +466,26 @@ pub fn WidgetRows.render(mut painted: WidgetRows, widget: Widget, theme: pi.tui.
         painted.size = .Some(size)
         painted.options = options.clone()
         painted.at = now
-        painted.grouped = false
+        painted.area = .None
         painted.more_tasks = .None
         painted.agents.clear()
         painted.pictures.clear()
         painted.question = .None
-        if options.grouping == .None || size.columns < 34 || !painted.group_work(widget, theme, size, now) {
-            painted.due = widget.redraw_at(size, now, true)
-            let lines = widget_rows(widget, theme, size, now, true, mut painted)
-            painted.lines = move lines
-        }
+        if options.rail is .Some(rail) {
+            let rest = widget.rest()
+            painted.render_work(rest, theme, size, now)
+            painted.append_rail(widget, rail, theme, size)
+        } else { painted.render_work(widget, theme, size, now) }
     }
     painted.lines.clone()
 }
 
-test "a phone keeps the same pair above a task and leaves distinct work individually named" {
-    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
-    let size = pi.tui.Size { columns: 38, rows: 24 }
-    let options = WidgetOptions { header: "Option+J switch", grouping: .Names }
-    let a = example("Alpha", .Agent, .Running)
-    a.task = "Review tokens"
-    a.summary = "Responding"
-    let b = Item { id: "Beta", title: "Beta", ..a.clone() }
-    let task = example("Tests", .Task, .Running)
-    task.summary = "Running cases"
-    let pair = Widget.collect([a.clone(), b.clone()], Set.new(), 1000)
-    let busy = Widget.collect([a.clone(), b.clone(), task], Set.new(), 1000)
-    let first = WidgetRows.new()
-    let second = WidgetRows.new()
-    let names = first.render(pair, theme, size, 1000, options)
-    let rows = second.render(busy, theme, size, 1000, options)
-    assert names.len() == 1 && rows.len() == 2 && names[0] == rows[0]
-    assert pi.tui.plain(names[0]).contains("Alpha  ⢞⡳ Beta") && pi.tui.plain(names[0]).contains("responding")
-    assert pi.tui.plain(rows[1]).contains("Running cases")
-    assert first.agent_at(pair, 0, .Some(5)) == .Some("Alpha") && second.agent_at(busy, 0, .Some(15)) == .Some("Beta")
-    assert second.agent_at(busy, 0, .Some(11)).is_none() && second.agent_at(busy, 1, .Some(5)).is_none()
-    assert first.due == std.u64.MAX && second.due == std.u64.MAX
-    for label in ["Alpha", "Alpha with another very long title", "Review"] {
-        let other = b.clone()
-        other.title = label.clone()
-        if label == "Review" { other.summary = "Reading retry tests" }
-        let distinct = Widget.collect([a.clone(), other], Set.new(), 1000)
-        let rendered = WidgetRows.new()
-        let individual = rendered.render(distinct, theme, size, 1000, options)
-        assert !rendered.grouped && individual.len() == 3
-        assert rendered.agent_at(distinct, 1) == .Some("Alpha") && rendered.agent_at(distinct, 2) == .Some("Beta")
-        if label == "Review" { assert pi.tui.plain(individual[2]).contains("Reading retry tests") }
-    }
-}
-
-test "a narrow summary never invents an ambiguous recipient or an unbound shortcut" {
-    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
-    let a = example("Token audit", .Agent, .Running)
-    a.profile = "explorer"
-    a.task = "Review tokens"
-    a.summary = "Responding"
-    let b = Item { id: "b", title: "Token races", profile: "reviewer", ..a.clone() }
-    let same = Widget.collect([a.clone(), b.clone()], Set.new(), 1000)
-    let painted = WidgetRows.new()
-    let narrow = pi.tui.Size { columns: 38, rows: 24 }
-    let options = WidgetOptions { grouping: .Names, header: "Option+J switch" }
-    let rows = painted.render(same, theme, narrow, 1000, options)
-    assert rows.len() == 2 && pi.tui.plain(rows[1]) == "  ⡯⢽ Token audit       ⣗⣺ Token races"
-    assert painted.agent_at(same, 1, .Some(27)) == .Some("b")
-    b.title = "Race review"
-    let agents = Widget.collect([a, b], Set.new(), 1000)
-    painted = WidgetRows.new()
-    let compact = painted.render(agents, theme, narrow, 1000, options)
-    assert compact.len() == 1 && pi.tui.plain(compact[0]).contains("Token…  ⣗⣺ Race…")
-    assert painted.agent_at(agents, 0, .Some(14)) == .Some("b")
-    options.room_for_names = true
-    let full = painted.render(agents, theme, narrow, 1000, options)
-    assert full.len() == 2 && pi.tui.plain(full[0]).contains("2 responding")
-    assert pi.tui.plain(full[0]).ends_with("Option+J switch")
-    assert pi.tui.plain(full[1]) == "  ⡯⢽ Token audit       ⣗⣺ Race review"
-    assert painted.agent_at(agents, 0, .Some(14)).is_none()
-    assert painted.agent_at(agents, 1, .Some(15)) == .Some("Token audit")
-    assert painted.agent_at(agents, 1, .Some(16)).is_none()
-    assert painted.agent_at(agents, 1, .Some(36)) == .Some("b")
-    assert painted.avatars()[1].x == 23 && painted.avatars()[1].y == 1
-    options.room_for_names = false
-    assert painted.render(agents, theme, narrow, 1000, options) == compact
-    assert painted.agent_at(agents, 1, .Some(23)).is_none()
-    let custom = WidgetRows.new()
-    options.header = "Option+H switch"
-    let adapted = custom.render(agents, theme, narrow, 1000, options)
-    assert adapted.len() == 2 && pi.tui.plain(adapted[0]).ends_with("Option+H switch")
-    assert pi.tui.plain(adapted[1]).contains("Race review") && custom.agent_at(agents, 1, .Some(23)) == .Some("b")
-    for width in 34..52 {
-        let lines = custom.render(agents, theme, .{ columns: width, rows: 24 }, 1000, options)
-        for row in lines { assert pi.tui.width(pi.tui.plain(row)) <= width }
-        assert pi.tui.plain(lines[0]).contains("Option+H")
-    }
-}
-
-test "a quiet pair keeps named desktop targets and never hides a change in attention" {
-    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
-    let a = example("Token audit", .Agent, .Running)
-    a.profile = "explorer"
-    a.task = "Review tokens"
-    a.summary = "Responding"
-    let b = Item { id: "b", title: "Race review", profile: "reviewer", ..a.clone() }
-    let pair = Widget.collect([a.clone(), b.clone()], Set.new(), 1000)
-    let painted = WidgetRows.new()
-    let wide = pi.tui.Size { columns: 87, rows: 28 }
-    let options = WidgetOptions { grouping: .Names }
-    let rows = painted.render(pair, theme, wide, 1000, options)
-    assert rows.len() == 1 && painted.grouped && painted.due == std.u64.MAX
-    assert pi.tui.plain(rows[0]).trim() == "⡯⢽ Token audit    ⣗⣺ Race review   2 responding"
-    assert painted.avatars()[0].x == 2 && painted.avatars()[1].x == 20 && painted.avatars()[1].y == 0
-    assert painted.agent_at(pair, 0, .Some(2)) == .Some(a.id.clone())
-    assert painted.agent_at(pair, 0, .Some(15)) == .Some(a.id.clone())
-    assert painted.agent_at(pair, 0, .Some(16)).is_none() && painted.agent_at(pair, 0, .Some(19)).is_none()
-    assert painted.agent_at(pair, 0, .Some(20)) == .Some("b") && painted.agent_at(pair, 0, .Some(33)) == .Some("b")
-    assert painted.agent_at(pair, 0, .Some(34)).is_none() && painted.agent_at(pair, 0, .Some(37)).is_none()
-    let changed = pair.clone()
-    changed.live[0].assignment += 1
-    changed.live[1].owner = "other"
-    assert painted.agent_at(changed, 0, .Some(2)).is_none() && painted.agent_at(changed, 0, .Some(20)).is_none()
-    for state in ["input", "unread", "stalled", "issue", "fallback", "work", "mixed"] {
-        let other = b.clone()
-        match state {
-            "input" => other.state = .User, "unread" => other.unread = 1,
-            "stalled" => other.stalled = true, "issue" => other.delivery_issue = true,
-            "fallback" => other.extra = "low (fallback)", "work" => other.summary = "Running codemode",
-            _ => other.summary = "Thinking",
-        }
-        let agents = Widget.collect([a.clone(), other], Set.new(), 1000)
-        for columns in [38u64, 87] {
-            let shown = WidgetRows.new()
-            let lines = shown.render(agents, theme, .{ columns, rows: 24 }, 1000, options)
-            assert !shown.grouped && lines.len() == 2
-            assert shown.agent_at(agents, 0) == .Some(a.id.clone()) && shown.agent_at(agents, 1) == .Some("b")
-        }
-    }
+priv fn WidgetRows.render_work(mut painted: WidgetRows, widget: Widget, theme: pi.tui.Theme,
+                               size: pi.tui.Size, now: u64) {
+    if painted.options.compact && size.columns >= 34 && painted.fold_tasks(widget, theme, size, now) { return }
+    painted.due = widget.redraw_at(size, now, true)
+    let lines = widget_rows(widget, theme, size, now, true, mut painted)
+    painted.lines = move lines
 }
 
 test "a stalled worker still redraws at the first changing tick, on resize and after clock adjustment" {
@@ -767,17 +505,14 @@ test "a stalled worker still redraws at the first changing tick, on resize and a
     assert rendered.render(widget, colors, wide, 900) == initial
 }
 
-/// The prompt can already account for one review and one input request.
-@derive(Copy, Eq)
-pub enum VisibleNotice { None, Review, Question, Both }
-
+/// Completed reports belong in the dashboard. The dock only asks for
+/// attention when a question, delivery or live agent still needs it.
 pub fn Widget.attention(w: Widget, theme: pi.tui.Theme, width: u64, unread: u64, errors: u64,
-                        shown: VisibleNotice = .None) -> str {
-    let input = if shown is .Question | .Both && w.counts.input > 0 { w.counts.input - 1 } else { w.counts.input }
+                        question_shown: bool = false) -> str {
+    let input = if question_shown && w.counts.input > 0 { w.counts.input - 1 } else { w.counts.input }
     let questions = input + w.counts.waiting
     let issues = w.issues + errors
-    let review = if shown is .Review | .Both && w.review > 0 { w.review - 1 } else { w.review }
-    if questions + issues + unread + w.stalled + review == 0 { return "" }
+    if questions + issues + unread + w.stalled == 0 { return "" }
     let parts: Vec<(str, str)> = []
     let small = width < 60
     if questions > 0 {
@@ -791,7 +526,6 @@ pub fn Widget.attention(w: Widget, theme: pi.tui.Theme, width: u64, unread: u64,
     }
     if unread > 0 { parts.push(("$unread unread", "accent")) }
     if w.stalled > 0 { parts.push(("${w.stalled} stalled", "warning")) }
-    if review > 0 { parts.push(("$review to review", "success")) }
     let line = pi.tui.Rich.new()
     for (label, role) in parts {
         line.add(if line.text.is_empty() { " " } else { " · " }, "dim")
@@ -810,14 +544,11 @@ test "attention counts use visible cells with and without terminal color" {
     for depth in [pi.tui.Depth.TrueColor, pi.tui.Depth.None] {
         let theme = pi.tui.Theme.load("dark", depth, false)?
         let row = pi.tui.plain(w.attention(theme, 80, 1, 0))
-        assert row == " 2 questions · 1 unread · 2 to review  /subagents"
-        assert pi.tui.plain(w.attention(theme, 80, 1, 0, .Review)) == " 2 questions · 1 unread · 1 to review  /subagents"
-        assert Widget { review: 1 }.attention(theme, 38, 0, 0, .Review).is_empty()
+        assert row == " 2 questions · 1 unread  /subagents"
         let extra = Widget { counts: Counts { input: 1, waiting: 1 }, review: 1 }
-        assert pi.tui.plain(extra.attention(theme, 80, 1, 0, .Question)) == " 1 question · 1 unread · 1 to review  /subagents"
-        assert pi.tui.plain(extra.attention(theme, 80, 1, 0, .Both)) == " 1 question · 1 unread  /subagents"
-        assert pi.tui.plain(Widget { review: 2 }.attention(theme, 38, 0, 0, .Review)) == " 1 to review  /subagents"
-        assert !Widget { review: 1 }.attention(theme, 38, 0, 1, .Review).is_empty()
+        assert pi.tui.plain(extra.attention(theme, 80, 1, 0, true)) == " 1 question · 1 unread  /subagents"
+        assert Widget { review: 10 }.attention(theme, 38, 0, 0).is_empty()
+        assert !Widget { review: 1 }.attention(theme, 38, 0, 1).is_empty()
         assert pi.tui.width(pi.tui.plain(w.attention(theme, 24, 12, 3))) <= 24
         assert Widget {}.attention(theme, 80, 0, 0).is_empty()
     }
@@ -860,10 +591,10 @@ test "a crowded dock offers only its single resumable local question" {
         if scenario == "group" { items.push(Item { id: "other", ..request.clone() }) }
         let w = Widget.collect(move items, Set.new(), 1000)
         let painted = WidgetRows.new()
-        let rows = painted.render(w, theme, size, 1000, .{ header: "Alt+J Agents" })
-        assert pi.tui.plain(rows[1]).contains("Needs your input")
-        assert painted.agent_at(w, 1).is_none() && painted.agent_at(w, 2) == .Some("worker-0")
-        if scenario == "local" { assert painted.question_row("request") == .Some(1) }
+        let rows = painted.render(w, theme, size, 1000)
+        assert pi.tui.plain(rows[0]).contains("Needs your input")
+        assert painted.agent_at(w, 0).is_none() && painted.agent_at(w, 1) == .Some("worker-0")
+        if scenario == "local" { assert painted.question_row("request") == .Some(0) }
         else { assert painted.question_row("request").is_none() }
         assert painted.question_row("other").is_none()
     }

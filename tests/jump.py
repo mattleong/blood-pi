@@ -735,8 +735,10 @@ class AgentJumps(Tree):
         with self.terminal("--no-session", "--approve", columns=108) as tty:
             tty.send("launch\r")
             tty.wait("Editor asks: Which file?")
-            tty.wait("waiting for reply")
-            tty.send("main draft\x1bns")
+            tty.wait_frame("▸ 1 agent waiting")
+            tty.send("main draft\x1bnA")
+            tty.wait_frame("⡯⢽ Editor  waiting for reply")
+            tty.send("s")
             tty.wait_frame(" Jump   ")
             tty.send("d")
             tty.wait("Editor › ")

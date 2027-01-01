@@ -1,6 +1,11 @@
 """Compatibility with older profile layouts, including mixed-version profiles."""
+import fcntl
 import json
 import os
+from pathlib import Path
+import shutil
+import subprocess
+import time
 import unittest
 
 import auth
@@ -94,6 +99,46 @@ class Legacy(Harness):
         with self.rpc("--fork", "another") as rpc:
             self.assertNotEqual(rpc.call("get_state")["sessionId"], "another")
             self.assertIn("remember another", str(rpc.call("get_messages")))
+
+    def test_concurrent_migration_rejects_the_writer_on_the_old_inode(self):
+        self.cli("--session-id", "old", "-p", "first")
+        path = next(self.agent.rglob("*_old.jsonl"))
+        header, entries = path.read_text().split("\n", 1)
+        path.write_text(json.dumps({**json.loads(header), "version": 2}) + "\n" + entries)
+
+        def both_open(pids):
+            if Path("/proc/self/fd").is_dir():
+                return all(any(fd.resolve() == path for fd in Path(f"/proc/{pid}/fd").iterdir()) for pid in pids)
+            if not shutil.which("lsof"):
+                self.skipTest("Need procfs or lsof to synchronize journal writers")
+            result = subprocess.run(["lsof", "-nP", "-t", "-a", "-p", ",".join(pids), path],
+                                    capture_output=True, text=True, timeout=5)
+            return set(result.stdout.split()) == set(pids)
+
+        with self.rpc("--session", str(path)) as a, self.rpc("--session", str(path)) as b:
+            writers = {a: "first label", b: "other label"}
+            for client in writers:
+                self.assertEqual(client.call("get_state")["sessionId"], "old")
+            # Both writers must have opened the legacy inode before migration.
+            with path.open("r+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                for client, name in writers.items():
+                    client.send("set_session_name", name=name)
+                deadline = time.monotonic() + 5
+                while not both_open([str(client.proc.pid) for client in writers]):
+                    self.assertLess(time.monotonic(), deadline, "writers did not open the journal")
+                    time.sleep(.01)
+            saved = []
+            for client, name in writers.items():
+                response = client.until(lambda e: e.get("id") == "set_session_name")
+                if response["success"]:
+                    saved.append(name)
+                else:
+                    self.assertIn("Session changed on disk", response["error"])
+            rows = list(map(json.loads, path.read_text().splitlines()))
+            self.assertEqual(rows[0]["version"], 3)
+            self.assertEqual([row["name"] for row in rows if row["type"] == "session_info"], saved)
+            self.assertEqual(len(saved), 1)
 
     def test_current_session_path_shadows_old_name(self):
         path = self.session("original")

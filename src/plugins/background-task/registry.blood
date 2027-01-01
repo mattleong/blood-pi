@@ -38,6 +38,15 @@ priv fn Table.add(mut table: Table, owner: str, settings: Settings, move launch:
     table.next
 }
 
+priv fn Task.request_stop(mut task: Task, force: bool, source: StopSource) -> bool {
+    if source != .User { task.notify = .None }
+    if task.info.state.finished() { return false }
+    if source == .Shutdown && !force && task.info.state == .Stopping { return false }
+    task.control = if force || task.info.state == .Stopping { .Force } else { .Stop }
+    task.info.state = .Stopping
+    true
+}
+
 pub struct Process {
     pub command: std.sys.Command,
     pub timeout: Option<f64>,
@@ -54,6 +63,7 @@ pub shareable service Tasks {
     fn release(ticket: u64)
     fn read(ticket: u64, request: Request, timeout: bool, mut scan: Scan) -> Option<Reading> fails { Failure }
     fn stop(owner: str, id: str, force: bool, source: StopSource) -> bool fails { Failure }
+    fn stop_all(owner: str, force: bool) -> Vec<u64>
     fn active(owner: str) -> u64
     fn grace_ms(owner: str) -> u64
     fn empty() -> bool
@@ -165,13 +175,7 @@ pub layer Tasks.Local: Tasks needs { pi.kernel.Dispatcher, std.sys.Clock } {
         let ticket = table.with { mut t =>
             let i = t.group(owner) ?? fail not_found(id)
             let j = t.groups[i].lookup(id)?
-            if source != .User { t.groups[i].tasks[j].notify = .None }
-            if t.groups[i].tasks[j].info.state.finished() { return 0u64 }
-            if source == .Shutdown && !force && t.groups[i].tasks[j].info.state == .Stopping { return 0u64 }
-            let escalate = force || t.groups[i].tasks[j].info.state == .Stopping
-            t.groups[i].tasks[j].control = if escalate { .Force } else { .Stop }
-            t.groups[i].tasks[j].info.state = .Stopping
-            t.groups[i].tasks[j].ticket
+            if t.groups[i].tasks[j].request_stop(force, source) { t.groups[i].tasks[j].ticket } else { 0u64 }
         }
         if ticket == 0 { return true }
         // If a stop races startup, the worker also checks control directly
@@ -180,6 +184,25 @@ pub layer Tasks.Local: Tasks needs { pi.kernel.Dispatcher, std.sys.Clock } {
             for pair in items { if pair.0 == ticket { pair.1.wake(); break } }
         }
         false
+    }
+    fn stop_all(owner: str, force: bool) -> Vec<u64> {
+        // Admit the entire batch before any worker can finish and evict
+        // another receipt. A ticket remains readable after retirement.
+        let tickets = table.with { mut t =>
+            let out: Vec<u64> = []
+            let i = t.group(owner) ?? return out
+            for task in mut t.groups[i].tasks {
+                if task.info.state.finished() { continue }
+                task.readers += 1
+                out.push(task.ticket)
+                let _ = task.request_stop(force, .Agent)
+            }
+            out
+        }
+        handles.with { mut items =>
+            for pair in items { if tickets.contains(pair.0) { pair.1.wake() } }
+        }
+        tickets
     }
     fn grace_ms(owner: str) -> u64 {
         table.with { mut t => if t.group(owner) is .Some(i) { t.groups[i].settings.stop_grace_ms } else { 0 } }

@@ -71,6 +71,11 @@ priv fn task_read(mut a: Agent, req: background.Request, seconds: f64, claim: u6
     needs { Runtime, Interaction } fails { background.Failure } {
     let ticket = if claim == 0 { background.Tasks.claim(a.session.header.id, req.id)? } else { claim }
     defer background.Tasks.release(ticket)
+    read_claimed_task(mut a, req, seconds, ticket)?
+}
+
+priv fn read_claimed_task(mut a: Agent, req: background.Request, seconds: f64, ticket: u64) -> background.Reading
+    needs { Runtime, Interaction } fails { background.Failure } {
     let start = std.sys.Clock.now()
     let allotted = (seconds * 1e9).to_u64()
     let scan = background.Scan {}
@@ -85,6 +90,10 @@ priv fn task_read(mut a: Agent, req: background.Request, seconds: f64, claim: u6
         if elapsed >= allotted { fail background.failure(.Timeout, "Task did not respond.") }
         background.Tasks.wait(std.num.min(10_000_000, allotted - elapsed))
     }
+}
+
+priv fn release_tickets(tickets: Vec<u64>) needs { background.Tasks } {
+    for ticket in tickets { background.Tasks.release(ticket) }
 }
 
 priv fn task_action(mut a: Agent, move req: background.Request) -> tools.Outcome
@@ -118,14 +127,12 @@ priv fn task_action(mut a: Agent, move req: background.Request) -> tools.Outcome
             background.single(.Stop, task_read(mut a, req, stop_wait)?.snapshot, milliseconds(), done)
         },
         .StopAll => {
-            let ids: Vec<str> = []
-            for task in background.Tasks.list(owner, "active", false) {
-                if !background.Tasks.stop(owner, task.id, req.force, .Agent)? { ids.push(task.id.clone()) }
-            }
+            let tickets = background.Tasks.stop_all(owner, req.force)
+            defer release_tickets(tickets)
             let tasks: Vec<background.Snapshot> = []
-            for id in move ids {
-                let query = background.Request { action: .Stop, id }
-                let read = task_read(mut a, query, stop_wait)?
+            let query = background.Request { action: .Stop }
+            for ticket in tickets {
+                let read = read_claimed_task(mut a, query, stop_wait, ticket)?
                 tasks.push(move read.snapshot)
             }
             background.listed(.StopAll, tasks, milliseconds())

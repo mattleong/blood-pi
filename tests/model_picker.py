@@ -188,6 +188,42 @@ class ModelPicker(Harness):
         self.assertEqual(saved["enabledModels"], ["lab/demo:high", "missing/other*", "lab/demo-beta"])
         self.assertEqual(saved["foreign"], 42)
 
+    def test_scope_save_preserves_raw_references_and_live_reasoning_after_reorder(self):
+        previous = ["lab/demo:high", "demo-beta", "missing/other*", "lab/demo-a*"]
+        self.settings({"enabledModels": previous})
+        with self.ui() as tty:
+            tty.send("/scoped-models\r")
+            tty.wait("3/4 enabled · 1 unavailable")
+            tty.send("\x13")
+            tty.wait("Model selection saved to settings")
+            self.assertEqual(json.loads(self.config.read_text())["enabledModels"], previous)
+            tty.send("\x1b[1;3B")
+            tty.wait("(unsaved)")
+            tty.send("\x13")
+            tty.wait("Model selection saved to settings")
+            self.assertEqual(json.loads(self.config.read_text())["enabledModels"],
+                             ["demo-beta", "lab/demo:high", "missing/other*", "lab/demo-a*"])
+            tty.send("\x1b[27u\x1b[112;6u")
+            tty.wait("Model: demo-beta via lab")
+            tty.send("\x10")
+            tty.wait("Model: demo via lab")
+            tty.send("/thinking\r")
+            tty.wait("✓ high")
+            tty.send("\x1b[27u")
+
+    def test_scope_removing_a_glob_member_keeps_effort_on_remaining_models(self):
+        self.settings({"enabledModels": ["lab/demo*:high", "shared"]})
+        with self.ui() as tty:
+            tty.send("/scoped-models\r")
+            tty.wait("4/4 enabled")
+            tty.send("demo-beta\r")
+            tty.wait("3/4 enabled (unsaved)")
+            tty.send("\x13")
+            tty.wait("Model selection saved to settings")
+            tty.send("\x1b[27u")
+        self.assertEqual(json.loads(self.config.read_text())["enabledModels"],
+                         ["lab/demo:high", "lab/demo-alpha:high", "shared"])
+
     def test_unavailable_entries_can_be_saved_reordered_and_removed(self):
         self.settings({"enabledModels": ["lab/demo", "lab/demo-beta", "gone/missing"]})
         with self.ui() as tty:

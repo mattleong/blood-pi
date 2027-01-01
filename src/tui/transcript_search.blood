@@ -151,9 +151,6 @@ priv fn Corpus.find(corpus: Corpus, pattern: str, lines: Vec<str>) -> Vec<Range>
     hits
 }
 
-@derive(Copy, Eq)
-priv enum Reveal { Keep, Query, Next, Previous }
-
 pub struct Search {
     pub editor: Editor,
     pub matches: Vec<Range> = [],
@@ -161,7 +158,8 @@ pub struct Search {
     priv corpus: Corpus = Corpus {},
     priv revision: Option<u64> = .None,
     priv anchor: u64,
-    priv reveal: Reveal = .Query,
+    priv dirty: bool = true,
+    priv steps: i64 = 0,
     priv control_row: u64 = 0,
     priv controls: Vec<(Span, FindAction)> = [],
 }
@@ -190,19 +188,21 @@ priv fn advance_find(mut last: LastFind, header: Vec<str>, lines: Vec<str>, top:
 }
 
 pub fn Search.navigate(mut s: Search, previous: bool) {
-    s.reveal = if previous { .Previous } else { .Next }
+    if previous { s.steps -= 1 } else { s.steps += 1 }
 }
 
 pub fn Search.handle(mut s: Search, input: Input, keys: Bindings) needs { pi.tui.Dictionary } {
     let key = input.name()
-    if keys.matches("tui.altScreen.searchNext", key) { s.reveal = .Next; return }
-    if keys.matches("tui.altScreen.searchPrevious", key) { s.reveal = .Previous; return }
+    if keys.matches("tui.altScreen.searchNext", key) { s.navigate(false); return }
+    if keys.matches("tui.altScreen.searchPrevious", key) { s.navigate(true); return }
     let previous = s.editor.text.clone()
     if input is .Paste(text) { s.editor.insert(line(text)) }
     else if !keys.matches("tui.input.newLine", key) { let _ = s.editor.handle(input, keys, 4096) }
     if previous != s.editor.text {
         if !s.matches.is_empty() { s.anchor = s.matches[s.index].start.row }
-        s.reveal = .Query
+        s.matches.clear()
+        s.dirty = true
+        s.steps = 0
     }
 }
 
@@ -212,18 +212,18 @@ pub fn Search.update(mut s: Search, header: Vec<str>, chat: Chat) -> Option<Rang
         s.corpus = Corpus.build(header, chat.rows)
         s.revision = .Some(chat.revision)
     }
-    if changed || s.reveal == .Query { s.matches = s.corpus.find(s.editor.text, chat.rows) }
-    let mode = s.reveal
-    s.reveal = .Keep
+    // An input batch may contain both edits and navigation. Anchor the
+    // new results before applying every step since the last edit.
+    let dirty = std.mem.take(mut s.dirty)
+    let steps = std.mem.take(mut s.steps)
+    if changed || dirty { s.matches = s.corpus.find(s.editor.text, chat.rows) }
     let count = s.matches.len()
     if count == 0 { s.index = 0; return .None }
     s.index = std.num.min(s.index, count - 1)
-    match mode {
-        .Keep => return .None,
-        .Query => s.index = s.matches.find_index { item => item.start.row >= s.anchor } ?? 0,
-        .Next => s.index = (s.index + 1) % count,
-        .Previous => s.index = (s.index + count - 1) % count,
-    }
+    if !dirty && steps == 0 { return .None }
+    if dirty { s.index = s.matches.find_index { item => item.start.row >= s.anchor } ?? 0 }
+    let offset = count.to_i64() + steps % count.to_i64()
+    s.index = (s.index + offset.to_u64()) % count
     .Some(s.matches[s.index])
 }
 
@@ -231,6 +231,25 @@ pub fn Search.label(s: Search) -> str {
     if s.editor.text.is_empty() { "" }
     else if s.matches.is_empty() { "No matches" }
     else { "${s.index + 1}/${s.matches.len()}" }
+}
+
+test "batched Find edits anchor fresh results before navigation" {
+    provide { SystemDictionary } {
+        let chat = Chat.new()
+        chat.rows = ["z", "zzz"]
+        let keys = Bindings.load()
+        let s = Search.open(1)
+        let _ = s.update([], chat)
+        s.handle(.Text("z"), keys)
+        s.navigate(false)
+        s.navigate(false)
+        let _ = s.update([], chat)
+        assert s.label() == "4/4"
+        s.handle(.Text("z"), keys)
+        s.navigate(true)
+        let _ = s.update([], chat)
+        assert s.label() == "1/1"
+    }
 }
 
 test "search ignores color and wrap whitespace and maps Unicode back to source columns" {

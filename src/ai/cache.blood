@@ -1,6 +1,6 @@
 namespace pi.ai
 
-/// A cache read, the replacement write and the one-token probe can have
+/// A cache read, the replacement write and the bounded probe can have
 /// different rates. Price all three through the same tier selection as a turn.
 @derive(Copy)
 pub struct CacheDecision {
@@ -17,15 +17,27 @@ pub const MINIMUM_CACHE_SAVINGS: f64 = 0.05
 
 pub fn Usage.prompt_tokens(u: Usage) -> u64 { u.input + u.cache_read + u.cache_write }
 
-pub fn Model.cache_decision(model: Model, tokens: u64, idle: bool) -> CacheDecision {
+pub fn Model.probe_limit(model: Model) -> u64 {
+    match model.api {
+        "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => MIN_RESPONSE_OUTPUT,
+        _ => 1,
+    }
+}
+
+pub fn Model.cache_decision(model: Model, tokens: u64, idle: bool, tier: str = "") -> CacheDecision {
     let hit = Usage { cache_read: tokens }
-    let warm = Usage { cache_read: tokens, output: 1 }
+    let warm = Usage { cache_read: tokens, output: model.probe_limit() }
     let miss = if model.cost.base.cache_write > 0.0 {
         Usage { cache_write: tokens }
     } else { Usage { input: tokens } }
     hit.price(model.cost)
     warm.price(model.cost)
     miss.price(model.cost)
+    if model.api is "openai-responses" | "openai-codex-responses" {
+        service_tier(mut hit, model, tier)
+        service_tier(mut warm, model, tier)
+        service_tier(mut miss, model, tier)
+    }
     let penalty = std.num.max(0.0, miss.cost.total - hit.cost.total)
     let probability = if idle { 0.15 } else { 1.0 }
     let savings = probability * penalty - warm.cost.total
@@ -36,10 +48,29 @@ pub fn Model.cache_decision(model: Model, tokens: u64, idle: bool) -> CacheDecis
     }
 }
 
-/// With manual Anthropic thinking, the provider raises a small output limit
-/// to fit the reasoning budget. Never issue an uncapped warm request.
-pub fn Model.replayable(model: Model, t: Transcript) -> bool {
-    model.api != "anthropic-messages" || t.level == .Off || model.compatible("forceAdaptiveThinking", false)
+/// Reject overrides that can replace the cap or multiply the number of outputs.
+priv fn changes_probe_cost(options: std.json.Value) -> bool {
+    for field in ["max_output_tokens", "max_completion_tokens", "max_tokens", "n", "service_tier"] {
+        if options.get_view(field).is_some() { return true }
+    }
+    false
+}
+
+pub fn Model.replayable(model: Model, t: Transcript, key: pi.Credential) -> bool {
+    match model.api {
+        "anthropic-messages" => return t.level == .Off || model.compatible("forceAdaptiveThinking"),
+        "openai-responses" | "openai-codex-responses" | "azure-openai-responses" => {
+            let consumer = model.api == "openai-responses" && consumer_login(key.route.resolve(model), key)
+            if !capped_responses(model, consumer) { return false }
+        },
+        "openai-completions" => {
+            if !(chat_options(model).tokens is "max_tokens" | "max_completion_tokens") { return false }
+        },
+        "bedrock-converse-stream" | "google-generative-ai" | "google-vertex" |
+        "mistral-conversations" | "google-interactions" | "pi-messages" => return true,
+        _ => return false,
+    }
+    !changes_probe_cost(model.sampling(t.level)) && !(t.sampling is .Some(options) && changes_probe_cost(options))
 }
 
 pub fn Model.cache_ttl(model: Model, retention: CacheRetention) -> Option<u64> {
@@ -76,11 +107,38 @@ test "cache warming preserves the safety margin and prices the full prompt" {
     assert m.cache_ttl(.None).is_none()
     assert m.cache_ttl(.Long).is_none()
     assert m.cache_ttl(.Short) == .Some(300_000)
-    assert !m.replayable(Transcript { level: .High })
-    assert m.replayable(Transcript {})
+    let key = pi.Credential { secret: "fixture" }
+    assert !m.replayable(Transcript { level: .High }, key)
+    assert m.replayable(Transcript {}, key)
     assert !m.cache_decision(0, false).priced
     assert m.cache_decision(10000, false).warm
     assert !m.cache_decision(10000, true).warm
     assert m.cache_decision(100001, true).warm
     assert m.cache_decision(100001, true).miss_cost > 2.3
+}
+
+test "warm probes require the effective cap and price the Responses minimum" {
+    let model = Model {
+        id: "demo", provider: "openai", base_url: "https://api.openai.com/v1", api: "openai-responses",
+        cost: Prices { base: Rates { input: 100.0, output: 10000.0 }, tiers: [], image_output: .None },
+    }
+    let key = pi.Credential { secret: "sk-test" }
+    let t = Transcript { max_tokens: .Some(model.probe_limit()) }
+    assert !model.replayable(t, pi.Credential { secret: "consumer" })
+    assert model.replayable(t, key)
+    let request = responses_request(model, t, key)
+    assert pi.wire.count(std.json.Value.parse(request.body)?, "max_output_tokens") == 16
+    let decision = model.cache_decision(12000, true)
+    assert decision.warm_cost == 0.16 && !decision.warm
+    assert model.cache_decision(12000, true, "priority").warm_cost == 0.32
+    model.sampling_params = .Some(pi.wire.object([("max_output_tokens", pi.wire.number(1000))]))
+    assert !model.replayable(t, key)
+    model.sampling_params = .None
+    model.compat = .Some(pi.wire.object([("supportsMaxOutputTokens", .Bool(false))]))
+    assert !model.replayable(t, key)
+    model.api = "openai-codex-responses"
+    assert !model.replayable(t, key)
+    model.api = "azure-openai-responses"
+    assert model.replayable(t, key)
+    assert model.probe_limit() == 16
 }

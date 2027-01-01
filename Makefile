@@ -15,19 +15,19 @@ deps:
 	./scripts/fetch.sh
 
 release: verify-bindings deps worker
-	$(BLOOD) build --release
+	"$(BLOOD)" build --release
 
 optimized: verify-bindings deps worker
 	$(PYTHON) bench/optimize.py
 
 test-sanitizers: deps
-	BLOOD_NO_VERDICT_CACHE=1 $(BLOOD) test --frozen --dev --asan
-	BLOOD_NO_VERDICT_CACHE=1 $(BLOOD) test --frozen --dev --tsan
-	BLOOD_NO_VERDICT_CACHE=1 $(BLOOD) test --frozen --release --ubsan
+	BLOOD_NO_VERDICT_CACHE=1 "$(BLOOD)" test --frozen --dev --asan
+	BLOOD_NO_VERDICT_CACHE=1 "$(BLOOD)" test --frozen --dev --tsan
+	BLOOD_NO_VERDICT_CACHE=1 "$(BLOOD)" test --frozen --release --ubsan
 
 test-concurrency: deps worker build/verify-contract
 	mkdir -p build/.tsan
-	$(BLOOD) build --frozen --dev --tsan -o build/.tsan/bpi
+	"$(BLOOD)" build --frozen --dev --tsan -o build/.tsan/bpi
 	cp bpi-js build/.tsan/bpi-js
 	BPI_TEST_TSAN=1 PI_TEST_BINARY="$(CURDIR)/build/.tsan/bpi" \
 	BPI_CONTRACT_CHECK="$(CURDIR)/build/verify-contract" PYTHONPATH="$(CURDIR)/tests" \
@@ -63,7 +63,7 @@ worker:
 	./scripts/build-runtime.sh
 
 dev: verify-bindings deps worker
-	$(BLOOD) build --dev
+	"$(BLOOD)" build --dev
 
 .PHONY: compose check-plugins verify-bindings
 
@@ -77,19 +77,19 @@ check-plugins: deps verify-bindings
 	$(PYTHON) -B scripts/check-plugins.py
 
 check: verify-bindings deps worker
-	$(BLOOD) check
-	$(BLOOD) lint
-	cd runtime && $(BLOOD) check && $(BLOOD) lint
+	"$(BLOOD)" check
+	"$(BLOOD)" lint
+	./scripts/build-runtime.sh --check
 
 unit: bench-build
-	$(BLOOD) test
+	"$(BLOOD)" test
 	$(PYTHON) bench/checks.py
 	$(PYTHON) bench/probes/checks.py
 	$(PYTHON) bench/probes/retention.py --driver build/bench-native --quick --no-heap --out build/retention-smoke.json
 
 build/verify-contract: $(shell find src -name '*.blood') bench/contracts.blood bench/footer.blood bench/activity.blood bench/editor.blood package.blood package.lock
 	mkdir -p build
-	$(BLOOD) build pi.verify.main -o $@
+	"$(BLOOD)" build pi.verify.main -o $@
 
 PI_COSMIC_REFERENCE_DIR ?= $(abspath ../cosmic-pi)
 
@@ -98,24 +98,24 @@ check-cosmic: release build/verify-contract
 	PI_REFERENCE_BINARY="$(PI_REFERENCE_BINARY)" PI_COSMIC_REFERENCE_DIR="$(PI_COSMIC_REFERENCE_DIR)" \
 	BPI_CONTRACT_CHECK="$(CURDIR)/build/verify-contract" $(PYTHON) -m unittest discover -s tests -p '*.py' -k cosmic
 
-integration: release build/verify-contract
+integration: release build/verify-contract examples
 	BPI_CONTRACT_CHECK="$(CURDIR)/build/verify-contract" $(PYTHON) -m unittest discover -s tests -p '*.py'
 
 examples: deps
 	mkdir -p build
-	$(BLOOD) build pi.example.main -o build/chat
-	$(BLOOD) build pi.example.editor.main -o build/editor
-	$(BLOOD) build pi.example.session.main -o build/session
-	$(BLOOD) build pi.example.rpc.main -o build/rpc
+	"$(BLOOD)" build pi.example.main -o build/chat
+	"$(BLOOD)" build pi.example.editor.main -o build/editor
+	"$(BLOOD)" build pi.example.session.main -o build/session
+	"$(BLOOD)" build pi.example.rpc.main -o build/rpc
 
-test: check check-plugins unit examples integration
+test: check check-plugins unit integration
 
 install: release
 	./scripts/install.sh "$(DESTDIR)" "$(PREFIX)"
 
 bench-build: release
 	mkdir -p build
-	$(BLOOD) build pi.main --release -o build/bench-native
+	"$(BLOOD)" build pi.main --release -o build/bench-native
 
 bench-quick: bench-build
 	$(PYTHON) bench/run.py --suite startup admission delivery --repeat 3 --sizes 1 8 32 --out build/quick.json

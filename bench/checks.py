@@ -140,6 +140,22 @@ with subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdin=subprocess.PIPE
                 conditions.mark(quiet, "unknown")
             self.assertEqual(json.loads(quiet.read_text())["machine"]["load"], "quiet")
 
+    def test_checkpoint_replaces_snapshots_without_disturbing_readers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "runs" / "sample.json"
+            partial = output.with_name("sample.json.partial")
+            report = {"machine": {}, "samples": [1]}
+            conditions.checkpoint(report, output)
+            with partial.open() as reader:
+                report["samples"].append(2)
+                conditions.checkpoint(report, output)
+                self.assertEqual(json.load(reader)["samples"], [1])
+            self.assertEqual(json.loads(partial.read_text()), report)
+            self.assertFalse(output.exists())
+            conditions.complete(report, output)
+            self.assertEqual(json.loads(output.read_text()), report)
+            self.assertFalse(partial.exists())
+
     @patch("conditions.sys.stderr")
     def test_quiet_check_requires_both_windows_and_keeps_measured_values(self, stderr):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"BPI_BENCH_LOAD": "unrecorded"}):

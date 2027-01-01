@@ -104,6 +104,23 @@ class Workspaces(Tree):
             self.assertEqual(self.operate(r, "apply")["details"]["testing"], "untested")
             self.assertEqual(self.note.read_text(), "merged\n")
 
+    def test_hidden_worker_edits_survive_cleanup_and_are_rechecked_before_apply(self):
+        with self.rpc() as r:
+            for flag, tag in [("assume-unchanged", "h"), ("skip-worktree", "S")]:
+                with self.subTest(flag=flag):
+                    command = f"git update-index --{flag} note.txt && echo hidden > note.txt && cat note.txt"
+                    self.child_steps = [("bash", {"command": command}), None]
+                    self.writer(r, None)
+                    self.assertTrue(self.worker.is_dir(), "modified worker discarded")
+                    review = self.operate(r, "review")
+                    self.assertIn("+hidden", json.dumps(review))
+                    self.assertEqual(self.git("-C", self.worker, "ls-files", "-v", "note.txt"), f"{tag} note.txt\n")
+                    (self.worker / "note.txt").write_text("later edit\n")
+                    result = self.operate(r, "apply", revisionId=review["details"]["revisionId"])
+                    self.assertIn("workspace_worker_changed", json.dumps(result))
+                    self.assertEqual(self.note.read_text(), "a note\n")
+                    self.operate(r, "discard")
+
     def test_unchanged_automatic_cleanup_and_orphan_adoption(self):
         with self.rpc() as r:
             self.writer(r, None)
@@ -170,6 +187,8 @@ class Workspaces(Tree):
             aged = json.loads(record.read_text())
             aged["changedAt"] = int(time.time() * 1_000) - 31 * 86400000
             record.write_text(json.dumps(aged))
+            self.git("-C", self.worker, "update-index", "--assume-unchanged", "note.txt")
+            self.git("-C", self.worker, "update-index", "--skip-worktree", "note.txt")
             (self.worker / "note.txt").write_text("later revision\n")
             with self.rpc() as concurrent:
                 self.assertNotIn("orphan", json.dumps(self.operate(concurrent, "list")["details"]))

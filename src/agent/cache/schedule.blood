@@ -30,7 +30,8 @@ priv enum CacheEvent { Request, Settled, RepeatActive, RepeatIdle }
 priv fn plan_refresh(mut w: Warmer, now: u64, tokens: u64, event: CacheEvent) needs { CacheWork } {
     let idle = event is .Settled | .RepeatIdle
     let .Some(saved) = w.source else { return }
-    let decision = saved.view().model.cache_decision(tokens, idle)
+    let source = saved.view()
+    let decision = source.model.cache_decision(tokens, idle, source.transcript.service_tier)
     if event != .Settled { w.next = now + w.delay }
     let expires = w.started + if idle { 1_800_000 } else { 3_600_000 }
     if w.next > expires || now >= expires {
@@ -51,14 +52,14 @@ priv fn last_prompt(session: Session) -> u64 {
     0
 }
 
-priv fn begin_warming(mut a: Agent, model: ai.Model, t: ai.Transcript) needs { std.sys.Clock, CacheWork } {
+priv fn begin_warming(mut a: Agent, model: ai.Model, t: ai.Transcript, key: Credential) needs { std.sys.Clock, CacheWork } {
     if a.warmer.active() { a.warmer.stop("inactive") }
     if a.config.global.cache_warming == "off" { a.warmer.reason = "cache warming disabled"; return }
-    if !model.replayable(t) { a.warmer.reason = "request cannot be replayed safely"; return }
     if t.cache_retention == .None { a.warmer.reason = "request disabled prompt caching"; return }
     let ttl = model.cache_ttl(t.cache_retention) ?? 0
     let delay = ai.refresh_delay(ttl) ?? { a.warmer.reason = "cache lifetime unavailable"; return }
-    let transcript = ai.Transcript { max_tokens: .Some(1), ..t.clone() }
+    if !model.replayable(t, key) { a.warmer.reason = "request cannot be replayed safely"; return }
+    let transcript = ai.Transcript { max_tokens: .Some(model.probe_limit()), ..t.clone() }
     transcript.retry.max_retries = 0
     let source = CacheSource { model: model.clone(), transcript, anchor: a.session.leaf.clone() ?? "" }
     let now = milliseconds()

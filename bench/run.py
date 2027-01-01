@@ -245,11 +245,7 @@ def main():
             target["metrics"] = summary(target["samples"], baseline.get(label, {}), target.get("tui_observer"))
             if opt.out:
                 # Preserve completed cases if a later reference cannot start.
-                opt.out.parent.mkdir(exist_ok=True, parents=True)
-                progress = opt.out.with_name(opt.out.name + ".partial")
-                pending = progress.with_suffix(".writing")
-                pending.write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n")
-                pending.replace(progress)
+                conditions.checkpoint(results, opt.out)
     table(results)
     conditions.complete(results, opt.out)
 

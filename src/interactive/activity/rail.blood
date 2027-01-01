@@ -1,0 +1,165 @@
+namespace pi.activity
+
+/// Expanding the count leaves keyboard focus in the current conversation.
+@derive(Copy, Eq)
+pub struct Rail {
+    pub open: bool = false,
+    first: u64 = 0,
+}
+test "the closed rail counts only live assignments and keeps reports in history" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let items = [example("Prior $i", .Agent, .Done) for i in 0..10]
+    for i in 0..12 {
+        let item = example("Agent $i", .Agent, .Running)
+        item.task = "Check routing"
+        item.summary = if i < 7 { "Thinking" } else { "Responding" }
+        items.push(move item)
+    }
+    let w = Widget.collect(move items, Set.new(), 1000)
+    let painted = WidgetRows.new()
+    for columns in [38u64, 104] {
+        let size = pi.tui.Size { columns, rows: 24 }
+        let closed = painted.render(w, theme, size, 1000, .{ rail: .Some(Rail {}) })
+        assert closed.len() == 1 && pi.tui.plain(closed[0]) == " ▸ 12 agents running"
+        assert painted.avatars().is_empty() && painted.agent_at(w, 0).is_none()
+        assert w.review == 10 && w.attention(theme, columns, 0, 0).is_empty()
+        let listed = painted.render(w, theme, size, 1000, .{ rail: .Some(Rail { open: true }) })
+        assert listed.len() == 13 && painted.avatars().len() == 12
+        for i in 0..12 {
+            assert painted.agent_at(w, i + 1) == .Some("Agent $i")
+            assert pi.tui.plain(listed[i + 1]).contains(if i < 7 { "Thinking" } else { "Responding" })
+        }
+        assert painted.due == std.u64.MAX
+    }
+}
+
+test "the rail pages through individual assignments and rejects stale recipients" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let items = [example("Reviewer $i", .Agent, .Running) for i in 0..32]
+    let w = Widget.collect(items.clone(), Set.new(), 1000)
+    let painted = WidgetRows.new()
+    let size = pi.tui.Size { columns: 38, rows: 24 }
+    let rail = Rail { open: true }
+    for first in [0u64, 14, 18, 0] {
+        let lines = painted.render(w, theme, size, 1000, .{ rail: .Some(rail) })
+        assert lines.len() == 15 && painted.agent_at(w, 1) == .Some("Reviewer $first")
+        assert painted.rail_input(mut rail, 0, .{ button: .Left, x: 37, y: 0 })
+    }
+    assert painted.rail_input(mut rail, 2, .{ button: .Down, x: 5, y: 2 })
+    let _ = painted.render(w, theme, size, 1000, .{ rail: .Some(rail) })
+    assert painted.agent_at(w, 1) == .Some("Reviewer 1")
+    items[1].assignment += 1
+    let replaced = Widget.collect(move items, Set.new(), 1000)
+    assert painted.agent_at(replaced, 1).is_none()
+    assert painted.rail_input(mut rail, 0, .{ button: .Left, x: 2, y: 0 })
+    let _ = painted.render(w, theme, size, 1000, .{ rail: .Some(rail) })
+    assert painted.agent_at(w, 1).is_none() && painted.avatars().is_empty()
+}
+
+test "the counter preserves decisions, delivery errors and failures at narrow widths" {
+    let theme = pi.tui.Theme.load("cosmic", .TrueColor, false)?
+    let w = Widget.collect([example("東京 settings", .Agent, .Parent), example("Tests", .Task, .Failed)], Set.new(), 1000)
+    let painted = WidgetRows.new()
+    for columns in 9..105 {
+        let size = pi.tui.Size { columns, rows: 24 }
+        let lines = painted.render(w, theme, size, 1000, .{ rail: .Some(Rail { open: true }) })
+        for line in lines { assert pi.tui.width(pi.tui.plain(line)) <= columns }
+        if columns == 38 {
+            let text = pi.tui.plain(std.text.join(lines, "\n"))
+            assert text.contains("1 agent waiting") && text.contains("Tests") && text.contains("東京")
+            let notice = pi.tui.plain(w.attention(theme, columns, 0, 1))
+            assert notice.contains("1 question") && notice.contains("1 issue")
+        }
+    }
+}
+
+pub fn Rail.toggle(mut rail: Rail) {
+    rail.open = !rail.open
+    rail.first = 0
+}
+
+/// Coordinates refer to the last paint. Page through longer lists without
+/// taking a row away from the conversation for permanent controls.
+@derive(Copy)
+priv struct RailArea {
+    row: u64, first: u64, shown: u64, total: u64,
+    next: Option<u64> = .None,
+}
+
+pub fn WidgetRows.rail_input(painted: WidgetRows, mut rail: Rail, row: u64, mouse: pi.tui.Mouse) -> bool {
+    let area = painted.area ?? return false
+    if row < area.row || row > area.row + area.shown { return false }
+    if row == area.row && mouse.button == .Left {
+        if area.next is .Some(x) && mouse.x >= x {
+            let end = area.first + area.shown
+            rail.first = if end == area.total { 0 } else { end }
+        } else { rail.toggle() }
+        return true
+    }
+    if area.shown == 0 || area.total == area.shown { return false }
+    if mouse.button == .Up { rail.first = remaining(area.first, 1); return true }
+    if mouse.button == .Down {
+        rail.first = std.num.min(area.total - area.shown, area.first + 1)
+        return true
+    }
+    false
+}
+
+priv fn rail_state(w: Widget, order: Vec<u64>) -> str {
+    if order.all({ i => w.live[i].state == .Running }) { return "running" }
+    if order.all({ i => w.live[i].state is .User | .Parent }) { return "waiting" }
+    if order.all({ i => w.live[i].state == .Blocked }) { return "blocked" }
+    if order.all({ i => w.live[i].state == .Stopping }) { return "stopping" }
+    if order.all({ i => w.live[i].state == .Pending }) { return "queued" }
+    "active"
+}
+
+pub fn WidgetRows.append_rail(mut painted: WidgetRows, w: Widget, rail: Rail, theme: pi.tui.Theme, size: pi.tui.Size) {
+    let order = w.agents_in_order()
+    let n = order.len()
+    let width = size.columns
+    if n == 0 || width == 0 || size.rows == 0 { return }
+    let y = painted.lines.len()
+    let room = std.num.max(1, remaining(size.rows, y + 10))
+    let shown = if rail.open { std.num.min(n, std.num.min(16, room)) } else { 0 }
+    let first = std.num.min(rail.first, n - shown)
+    let area = RailArea { row: y, first, shown, total: n }
+    let heading = pi.tui.Rich.new()
+    heading.add(if rail.open { " ▾ " } else { " ▸ " }, "accent")
+    heading.add("$n", "accent", pi.tui.BOLD)
+    heading.add(if n == 1 { " agent" } else { " agents" }, "muted")
+    let state = rail_state(w, order)
+    heading.add(" $state", if state is "blocked" | "waiting" { "warning" } else { "muted" })
+    if shown > 0 && shown < n {
+        let more = "${first+1}–${first+shown} ›"
+        let gap = remaining(width, pi.tui.width(heading.text) + pi.tui.width(more))
+        if gap > 0 {
+            area.next = .Some(width - pi.tui.width(more))
+            heading.add(std.text.repeat(" ", gap))
+            heading.add(more, "accent")
+        }
+    }
+    painted.area = .Some(area)
+    painted.lines.push(heading.clipped(theme, width))
+    if shown == 0 { return }
+    let cap = std.num.min(32, std.num.max(1, remaining(width, 18)))
+    let names: u64 = 1
+    for i in first..first+shown {
+        names = std.num.max(names, pi.tui.width(w.live[order[i]].caption(cap)))
+    }
+    for i in first..first+shown {
+        let item = w.live[order[i]]
+        let row = painted.lines.len()
+        let name = pi.tui.pad(item.caption(cap), names)
+        let text = if width < 10 { theme.paint("text", name) } else {
+            painted.pictures.push(pi.tui.avatar_placement(item.profile, 2, row))
+            let cells = remaining(width, names + 7)
+            let status = if item.delivery_issue { "Delivery issue" } else if item.stalled { "Stalled" }
+                else { item.live_label(cells) }
+            let label = theme.paint(item.lane_role(), pi.tui.end_elide(status, cells))
+            "  ${pi.tui.avatar(theme, item.profile)} ${theme.paint("text", name)}  $label"
+        }
+        painted.agents.push(.{ row, address: item.lane_assignment() })
+        painted.lines.push(move text)
+    }
+}

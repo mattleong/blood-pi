@@ -56,14 +56,10 @@ def main():
                   goals=GOALS, v2_goals=V2, cases={"bpi": case}, observations=[])
     if args.baseline:
         report["baseline"] = {"name": args.baseline.name}
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    partial = args.out.with_name(args.out.name + ".partial")
 
     def flush():
         case["metrics"] = summary(case["samples"], previous)
-        stage = partial.with_suffix(".writing")
-        stage.write_text(json.dumps(report, indent=2) + "\n")
-        stage.replace(partial)
+        conditions.checkpoint(report, args.out)
 
     def checkpoint(observation):
         report["observations"].append(dict(repeat=i + 1, **observation))

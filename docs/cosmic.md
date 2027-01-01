@@ -27,13 +27,19 @@ In fullscreen, hover over an item to preview it or click to open it. Scroll over
 
 Each profile has a stable two-cell avatar in the sidebar, live activity, updates and the recipient prompt. Kitty graphics show pixel characters. Other terminals use text silhouettes. The primary conversation keeps its plain `›`.
 
-The live rows above your draft show what each agent is doing. **Responding** means the agent is streaming text. Tap an agent’s row to go directly to its chat. To compare live agents, press Alt+J (Option+J on macOS) or click **switch**. On phones, you can also tap the **Live work** heading. Choose **Switch agents** from the command palette or press `a` in Normal to open the same live **Agents** list. Rebind the direct shortcut with `app.agent.switcher`. Existing bindings take priority if there is a conflict.
+In the transcript, tap **▸ start 3 subagents** to see each name, assignment and model route. Tap again to collapse the details. Warnings and failures stay visible either way.
+
+While agents are active, a single line above the draft shows their count. Tap **▸ 3 agents running** to show one row per agent. Tap it again to collapse the list. In Normal, press `A` or `Space a l` to toggle it. The list keeps the draft and caret in place. For long lists, scroll over the rows or tap the range on the right to advance. Tap an agent to open its conversation. **Responding** means the agent is streaming text.
+
+The count disappears when all agents finish. Completed reports remain in the conversation and in `/subagents`. Questions, failures and delivery issues keep their own notices.
+
+To switch by keyboard, press Alt+J (Option+J on macOS), choose **Switch agents** from the command palette or press `a` in Normal. Rebind the direct shortcut with `app.agent.switcher`. Existing bindings take priority if there is a conflict.
 
 The switcher selects an agent waiting for your reply first, then one with a blocker, stall or delivery issue, then an agent with a pending parent question or visible finding. New requests leave your selection in place. The list shows the current assignment or question alongside each agent’s status. Phones show the selected task or request below the names when space allows. Press Enter or tap a name to open its chat. Press `1` or tap **1 dashboard** to leave the switcher and open the selected assignment in the full Agents workspace. There you can inspect the agent’s activity and tool permissions. Move with `j`/`k`, the arrow keys or the wheel. Tap the displayed keys to move, or choose **? more** for shortcuts such as `gg` for the first agent and `G` for the last. Choose **? less** or press Esc to hide the shortcuts.
 
 In the agent editor, press Esc to enter Normal. **Esc switcher** then returns to the live list while the original assignment is still live. From there, **Esc draft** returns to editing and **Esc Normal** returns to the transcript. Press `i` or tap the **Draft** preview in the rounded composer to resume typing at the saved cursor position. `a` and `q` close the switcher, even with shortcuts visible.
 
-Two agents in the same phase can share a heading such as **2 responding**. Their names appear side by side when both fit. On a narrow screen with room above the composer, the shared status and switch key move above the names so you can read each name in full. A longer conversation or a wrapped draft uses a compact line. If a name is shortened, the first words must still distinguish the agents. A background task can show its latest output underneath them. Tap a name or portrait to chat, or the count to open the switcher. When all live agents fit and share a routine phase, the switcher shows their phase once above the names. Distinct roles stay beside the names when space allows. Questions, tool calls and mixed activities keep their own status labels. A fraction such as **2/5** means the second of five live agents is selected.
+When all live agents fit and share a routine phase, the switcher shows their phase once above the names. Distinct roles stay beside the names when space allows. Questions, tool calls and mixed activities keep their own status labels. A fraction such as **2/5** means the second of five live agents is selected.
 
 A clock (◷) marks a background task, with its latest output beside the task name. When several tasks are running on a phone, tap **more tasks** or use `/activity` for the full list.
 
@@ -49,7 +55,7 @@ Use `Space a w` or `/activity` to see all work. In an agent conversation, use Ta
 
 ### Messages and questions
 
-A subagent's explicit progress note or message to the primary agent can appear above the editor. Ordinary reads, tool calls and streaming text stay in the activity display. Updates appear one at a time, with room for up to 32 queued notices. Click the update or press Alt+O to open its conversation. Alt+X dismisses it. **Report ready** means the sender has finished and its report is unread. Findings disappear after five visible seconds. Hover pauses the timer. You can review recent progress in Activity or reopen the conversation.
+While agents are active, routine progress and messages stay out of the fullscreen composer. Check the conversation or Activity for details. When no agents remain active, a recent message or finding can appear briefly above the editor. Updates appear one at a time, with room for up to 32 queued notices. Click the update or press Alt+O to open its conversation. Alt+X dismisses it. **Report ready** means the sender has finished and its report is unread. Findings expire after five seconds, including time spent behind the live count. Hover pauses the timer. You can review recent progress in Activity or reopen the conversation.
 
 A question from a named subagent stays visible above your draft. Tap the question, choose **Answer** or press Alt+O to open the form. Choose **Later** or press Alt+X to leave it pending. On macOS, **Opt+O** and **Opt+X** are short for **Option+O** and **Option+X**. Opening a form never sends an answer. **Waiting** or **Waiting for you** means the current turn needs your input. The interrupt shortcut applies to that turn.
 

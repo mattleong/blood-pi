@@ -64,8 +64,6 @@ def main():
         flags = ["--pgo", f"use={profile}"]
     report = dict(schema=1, machine=host(opt.require_quiet), settings=dict(suite=["relink"], repeat=opt.repeat,
                   phases=opt.phases, idle_seconds=opt.idle), cases={"bpi": data}, goals=GOALS, v2_goals=V2)
-    opt.out.parent.mkdir(parents=True, exist_ok=True)
-    partial = opt.out.with_name(opt.out.name + ".partial")
     for i in range(opt.repeat):
         with tempfile.TemporaryDirectory(prefix="bpi-fresh-") as dest:
             # Each new path uses a distinct basename so the native launcher
@@ -85,7 +83,7 @@ def main():
             data["images"].append(digest)
             data["samples"].append(observation)
             data["metrics"] = summary(data["samples"], baseline)
-            partial.write_text(json.dumps(report, indent=2) + "\n")
+            conditions.checkpoint(report, opt.out)
     table(report)
     conditions.complete(report, opt.out)
 

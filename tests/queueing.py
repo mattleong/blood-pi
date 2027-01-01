@@ -123,6 +123,26 @@ class QueuedInput(Harness):
         self.assertEqual(self.last_text(0), "describe that")
         self.assertIn("available", json.dumps(self.requests[0][2]["messages"]))
 
+    def test_foreground_shell_queue_drains_before_deferred_new_session(self):
+        with self.terminal("--no-session", "--approve") as tty:
+            tty.send("!while [ ! -f go ]; do sleep 0.05; done; echo available\r")
+            tty.wait("while [ ! -f go ]")
+            try:
+                tty.send("describe that\r")
+                tty.wait("Steering: describe that")
+                # /session runs immediately, after /new and /name are deferred.
+                tty.send("/new\r/name Fresh\r/session\r")
+                tty.wait("Cache Warming")
+            finally:
+                (self.cwd / "go").touch()
+            tty.wait("Session name: Fresh")
+            tty.send("second prompt\r")
+            tty.wait("Done ✓")
+        self.assertEqual([self.last_text(i) for i in range(len(self.requests))],
+                         ["describe that", "second prompt"])
+        self.assertIn("available", json.dumps(self.requests[0][2]["messages"]))
+        self.assertNotIn("describe that", json.dumps(self.requests[1][2]["messages"]))
+
     def test_quit_during_active_request_does_not_wait_for_provider(self):
         self.pause = True
         with self.terminal("--no-session", "--approve") as tty:

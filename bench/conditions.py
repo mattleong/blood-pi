@@ -46,6 +46,19 @@ def capture(require_quiet=False):
     return conditions
 
 
+def partial_path(output):
+    return output.with_name(output.name + ".partial")
+
+
+def checkpoint(report, output):
+    """Publish a whole snapshot without truncating the previous one."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    partial = partial_path(output)
+    pending = partial.with_suffix(".writing")
+    pending.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    pending.replace(partial)
+
+
 def complete(report, output):
     """Publish a complete result, preserving measurements even on a busy finish."""
     machine = report["machine"]
@@ -55,12 +68,9 @@ def complete(report, output):
         after = observation()
         machine.update(idle_after=after, **label("quiet" if after["passed"] else "mixed"))
     if output:
-        partial = output.with_name(output.name + ".partial")
         if guarded:
-            pending = partial.with_suffix(".writing")
-            pending.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-            pending.replace(partial)
-        partial.replace(output)
+            checkpoint(report, output)
+        partial_path(output).replace(output)
     if guarded and machine["provisional"]:
         raise SystemExit(f"Results are provisional. Closing CPU idle percentages were {after['idle_pct']}")
 

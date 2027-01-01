@@ -4,6 +4,7 @@ import os
 import unittest
 
 import auth
+from model_picker import pasted
 import subagents
 import terminal
 
@@ -22,6 +23,55 @@ class CredentialTests(subagents.Tree):
 
     def sent(self, name="authorization"):
         return [{k.lower(): v for k, v in headers.items()}.get(name) for _, headers, _ in self.requests]
+
+    def add_mirror(self):
+        path = self.agent / "models.json"
+        doc = json.loads(path.read_text())
+        doc["providers"]["mirror"] = dict(doc["providers"]["lab"], models=[{"id": "shared"}],
+                                           baseUrl=self.url + "/mirror", apiKey="mirror-key")
+        path.write_text(json.dumps(doc))
+
+    def test_reload_keeps_cli_key_bound_to_launch_provider(self):
+        self.add_mirror()
+        with self.terminal("--no-approve", "--api-key", "launch-key", "--no-session", rows=45) as tty:
+            tty.send(pasted("/model mirror/shared"))
+            tty.wait("Model: shared")
+            tty.send("/reload\r")
+            tty.wait("Reloaded skills")
+            tty.send("ask the mirror\r")
+            tty.wait_answers(1)
+            tty.send(pasted("/model lab/demo"))
+            tty.wait("Model: demo")
+            tty.send("ask the original\r")
+            tty.wait_answers(2)
+        self.assertIn("/mirror/", self.requests[0][0])
+        self.assertNotIn("/mirror/", self.requests[1][0])
+        self.assertEqual(self.sent(), ["Bearer mirror-key", "Bearer launch-key"])
+
+    def test_new_session_does_not_rebind_cli_key_to_changed_default(self):
+        self.add_mirror()
+        self.base_args = ("--models", "lab/demo,mirror/shared", "--api-key", "launch-key")
+        self.settings(dict(defaultProvider="lab", defaultModel="demo"))
+        with self.rpc() as rpc:
+            self.assertEqual(rpc.call("get_state")["model"]["provider"], "lab")
+            self.settings(dict(defaultProvider="mirror", defaultModel="shared"))
+            rpc.call("new_session")
+            self.assertEqual(rpc.call("get_state")["model"]["provider"], "mirror")
+            rpc.call("prompt", message="ask the mirror")
+            self.settled(rpc)
+            rpc.call("set_model", provider="lab", modelId="demo")
+            rpc.call("prompt", message="ask the original")
+            self.settled(rpc)
+        self.assertEqual(self.sent(), ["Bearer mirror-key", "Bearer launch-key"])
+
+    def test_logout_does_not_clear_cli_override(self):
+        self.store("stored-key")
+        with self.terminal("--no-session", "--api-key", "launch-key") as tty:
+            tty.send("/logout lab\r")
+            tty.wait("Removed stored API key")
+            tty.send("still using the override\r")
+            tty.wait("Done ✓")
+        self.assertEqual(self.sent(), ["Bearer launch-key"])
 
     def test_command_cache_is_process_scoped_and_skips_listing(self):
         self.store("!echo .. >> hits; printf fixture")

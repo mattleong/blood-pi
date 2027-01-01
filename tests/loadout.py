@@ -77,6 +77,20 @@ class Loadout(Harness):
             proc.until(lambda event: event["type"] == "agent_settled")
             self.assertEqual(self.names(), ["read", "ls"])
 
+    def test_empty_defaults_replace_rather_than_inherit(self):
+        local = self.cwd / ".blood-pi"
+        local.mkdir()
+        for base, project, wanted in [
+            (["read", "bash"], [], []),
+            ([], ["+grep"], ["grep"]),
+            ([], ["-bash"], []),
+        ]:
+            with self.subTest(base=base, project=project):
+                self.settings({"defaultTools": base})
+                (local / "settings.json").write_text(json.dumps({"defaultTools": project}))
+                self.cli("--no-session", "--approve", "-p", "local")
+                self.assertEqual(self.names(), wanted)
+
     def test_project_modifiers(self):
         self.settings({"defaultTools": ["read", "bash", "+codemode"]})
         local = self.cwd / ".blood-pi"

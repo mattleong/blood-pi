@@ -39,6 +39,36 @@ class ConcurrentShell(Harness):
         self.assertEqual(history[-1]["output"], "parallel")
         self.assertNotIn("parallel", json.dumps(self.requests[-1][2]["messages"]))
 
+    def test_manual_compaction_commits_concurrent_shell_even_on_failure(self):
+        self.settings({"compaction": {"keepRecentTokens": 1}})
+        for finish in ("stop", "length"):
+            with self.subTest(finish=finish), self.rpc() as rpc:
+                self.pause = False
+                self.finish = "stop"
+                for message in ("first", "second"):
+                    rpc.call("prompt", message=message)
+                    rpc.until(lambda e: e["type"] == "agent_settled")
+                self.pause = True
+                self.finish = finish
+                self.release.clear()
+                self.request_started.clear()
+                rpc.send("compact")
+                try:
+                    self.assertTrue(self.request_started.wait(5))
+                    result = rpc.call("bash", command="printf shell-$((20+3))")
+                    self.assertEqual(result["output"], "shell-23")
+                    self.assertNotIn("shell-23", json.dumps(rpc.call("get_messages")))
+                finally:
+                    self.release.set()
+                rpc.response("compact", ok=finish == "stop")
+                history = rpc.call("get_messages")["messages"]
+                self.assertEqual(history[-1]["role"], "bashExecution")
+                self.assertEqual(history[-1]["output"], "shell-23")
+                self.finish = "stop"
+                rpc.call("prompt", message="what was printed?")
+                rpc.until(lambda e: e["type"] == "agent_settled")
+                self.assertEqual(json.dumps(self.requests[-1][2]["messages"]).count("shell-23"), 1)
+
     def test_parallel_shell_requests_preserve_ids_and_allow_independent_abort(self):
         with self.rpc("--no-session") as rpc:
             self.pause_turn(rpc)

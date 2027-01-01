@@ -1,6 +1,11 @@
 #!/bin/sh
 # The engine is a build dependency, not part of the agent's address space.
 set -eu
+blood=${BLOOD:-blood}
+case "$blood" in
+    /*) ;;
+    */*) blood="$PWD/$blood" ;;
+esac
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
 version=0.19.0
@@ -21,4 +26,9 @@ if [ ! -f "runtime/quickjs/.verified-$digest" ]; then
     mv "$tmp/src" runtime/quickjs
 fi
 cd runtime
-"${BLOOD:-blood}" build --release -o ../bpi-js
+if [ "${1:-}" = --check ]; then
+    "$blood" check
+    "$blood" lint
+else
+    "$blood" build --release -o ../bpi-js
+fi

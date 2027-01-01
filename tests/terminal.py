@@ -389,6 +389,33 @@ class TerminalTests(Harness):
         self.assertIn("New name", (self.cwd / "trashed").read_text())
         self.assertEqual(len(list(self.agent.rglob("*.jsonl"))), 1)
 
+    def test_transcript_search_dense_matches_bound_frame_size(self):
+        with self.terminal("--no-session") as tty:
+            # Eight hits were enough to amplify a single frame to 600 KiB.
+            text = "zzzzzzzz"
+            tty.send(text + "\r")
+            tty.wait_answers(1)
+            tty.send("\x1b[102;6u")
+            tty.wait_frame(" Find     Type to search")
+            tty.send("z")
+            tty.wait_frame("1/8")
+            self.assertLess(len(tty.log) - tty.start, 65536)
+            self.assertIn(text, tty.painted_rows())
+            tty.send("\x1b")
+            tty.wait_editor()
+
+    def test_transcript_search_navigation_in_query_batch(self):
+        with self.terminal("--no-session") as tty:
+            tty.send("zz\r")
+            tty.wait_answers(1)
+            tty.send("\x1b[102;6u")
+            tty.wait_frame(" Find     Type to search")
+            tty.send("z\r")
+            tty.wait_frame("2/2")
+            self.assertIn(" Find     z", tty.painted_rows())
+            tty.send("\x1b")
+            tty.wait_editor()
+
     def test_transcript_search(self):
         with self.terminal("--no-session") as tty:
             tty.send("before 🍐猫 after\nhere 🍐猫 there\r")

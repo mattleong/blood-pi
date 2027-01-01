@@ -397,11 +397,12 @@ def redraw(proc, screen, data, previous=None):
             for number, value in zip(parts[1::2], parts[2::2]):
                 screen[int(number)] = " ".join(terminal.CONTROL.sub(b"", value).decode().split())
             rows = [row for _, row in sorted(screen.items()) if row]
-            # The user prompt marker is presentation outside the tool rows.
+            # The prompt and Spark markers are outside the tool rows.
             start = "▎ Preview probes" if "▎ Preview probes" in rows else "Preview probes"
-            if start in rows and "End of items" in rows:
+            finish = "✦ End of items" if "✦ End of items" in rows else "End of items"
+            if start in rows and finish in rows:
                 begin = rows.index(start) + 1
-                visible = rows[begin:rows.index("End of items", begin)]
+                visible = rows[begin:rows.index(finish, begin)]
         chunk = proc.read(.15)
         if not chunk and visible and visible != previous:
             return visible
@@ -454,9 +455,25 @@ class PreviewReference(unittest.TestCase):
             for phase, expected, actual in zip(("collapsed", "expanded"), reference, native):
                 with self.subTest(style=style, phase=phase):
                     self.assertTrue(expected)
+                    if samples is agent_calls and style == "preview":
+                        expected = self.launch_receipts(expected, phase)
                     if retired_admissions:
                         expected = self.historical_questions(expected, style, phase)
                     self.assertEqual(actual, expected)
+
+    def launch_receipts(self, reference, phase):
+        """Only the launch summary differs. Compare all issues and expanded tasks verbatim."""
+        if phase == "expanded":
+            self.assertEqual(reference.count("start 2 subagents"), 1)
+            return ["start 2 subagents · 1 started" if row == "start 2 subagents" else row
+                    for row in reference]
+        self.assertEqual(reference[:3], [
+            "start 1 subagent ▸", "Child · Inspect the tests", "start 2 subagents ▸",
+        ])
+        self.assertEqual(reference[5:8], [
+            "Child · Inspect the tests", "Blocked · Plan the release", "✓ Started Child",
+        ])
+        return [reference[0], "start 2 subagents · 1 started ▸", *reference[3:5], *reference[8:]]
 
     def historical_questions(self, reference, style, phase):
         """Only the two saved admissions lack a live questionnaire in this replay.
