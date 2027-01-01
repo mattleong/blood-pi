@@ -1,5 +1,5 @@
 #!/bin/sh
-# Blood 0.0.23 treats --frozen as offline. On a new machine fetch into
+# Blood treats --frozen as offline. On a new machine fetch into
 # the shared package cache using a throwaway copy of the pinned manifest.
 set -eu
 cd "$(dirname "$0")/.."

@@ -6,7 +6,7 @@ The Cosmic interface has a live status row, a responsive footer and a shared Act
 
 ## Build and run
 
-The primary development target is Apple silicon macOS. Install Blood 0.0.23 and the Xcode Command Line Tools. The build uses Make, Python 3 for native binding verification, a C compiler, curl, tar and shasum. Its first run fetches the pinned Blood dependencies and verifies the QuickJS-NG source archive against a SHA-256 digest.
+The primary development target is Apple silicon macOS. Install Blood 0.0.30 and the Xcode Command Line Tools with Apple Clang 17 or newer. The build uses Make, Python 3 for native binding verification, a C compiler, curl, tar and shasum. Its first run fetches the pinned Blood dependencies and verifies the QuickJS-NG source archive against a SHA-256 digest.
 
 ```sh
 make
