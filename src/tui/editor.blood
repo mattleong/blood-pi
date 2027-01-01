@@ -15,6 +15,13 @@ priv struct Paste {
 @derive(Copy, Eq)
 priv enum Edit { Other, Type, Space, Delete, KillBefore, KillAfter, Yank }
 
+@derive(Copy)
+priv struct DraftHit {
+    point: Position,
+    span: Span,
+    caret: u64,
+}
+
 pub struct Editor {
     pub text: str = "",
     pub at: u64 = 0,
@@ -22,6 +29,8 @@ pub struct Editor {
     priv goal: Option<u64> = .None,
     priv snapped: Option<u64> = .None,
     priv scroll: u64 = 0,
+    priv anchor: Option<DraftHit> = .None,
+    priv selection: Option<Span> = .None,
     priv undo: Vec<Snapshot> = [],
     priv redo: Vec<Snapshot> = [],
     // Snapshots share immutable paste bodies. Editing a marker only
@@ -92,19 +101,36 @@ pub fn Editor.restore_draft(mut e: Editor, move draft: ComposerDraft) {
 pub fn Editor.new() -> Editor { Editor {} }
 
 pub fn Editor.value(e: Editor) -> str {
-    if e.pastes.is_empty() { return e.text.clone() }
+    e.expanded(Span { start: 0, end: e.text.len() })
+}
+
+pub fn Editor.selected(e: Editor) -> Option<str> {
+    let span = e.selection ?? return .None
+    .Some(e.expanded(span))
+}
+
+pub fn Editor.has_selection(e: Editor) -> bool { e.selection.is_some() }
+
+pub fn Editor.clear_selection(mut e: Editor) {
+    e.anchor = .None
+    e.selection = .None
+}
+
+priv fn Editor.expanded(e: Editor, span: Span) -> str {
+    let text = e.text[span.start..span.end]
+    if e.pastes.is_empty() { return text.clone() }
     // Scan the draft once. Literal marker text inside a paste is data.
     let result = ""
     let offset: u64 = 0
-    while offset < e.text.len() {
-        let start = std.text.find_from(e.text, "[paste #", offset) ?? break
-        result.push(e.text[offset..start])
-        if marker_at(e, start) is .Some((index, size)) {
+    while offset < text.len() {
+        let start = std.text.find_from(text, "[paste #", offset) ?? break
+        result.push(text[offset..start])
+        if marker_at(e, span.start + start) is .Some((index, size)) && start + size <= text.len() {
             result.push(e.bodies[e.pastes[index].body])
             offset = start + size
         } else { result.push("["); offset = start + 1 }
     }
-    result.push(e.text[offset..])
+    result.push(text[offset..])
     result
 }
 
@@ -132,6 +158,7 @@ pub fn Editor.clear_history(mut e: Editor) {
 }
 
 pub fn Editor.reset(mut e: Editor, text: str = "") {
+    e.clear_selection()
     e.text = editor_text(text)
     e.at = e.text.len()
     e.undo.clear()
@@ -192,6 +219,7 @@ priv fn Editor.after(e: Editor, at: u64) -> u64 {
 }
 
 priv fn Editor.locate(mut e: Editor, at: u64) {
+    e.clear_selection()
     e.goal = .None
     e.snapped = .None
     e.last = .Other
@@ -210,8 +238,17 @@ priv fn Editor.checkpoint(mut e: Editor) {
     e.bodies.truncate(e.paste_count)
 }
 
-priv fn Editor.edit(mut e: Editor, start: u64, end: u64, text: str, kind: Edit) {
+// A user edit replaces the selected range in a single undo step. Explicit
+// replacements (e.g. completion) already know their exact source range.
+priv fn Editor.edit(mut e: Editor, left: u64, right: u64, text: str, kind: Edit) {
+    if e.has_selection() && text.is_empty() && (kind is .Other | .Type | .Space) { return }
+    let span = e.selection ?? Span { start: left, end: right }
+    e.replace_range(span.start, span.end, text, kind)
+}
+
+priv fn Editor.replace_range(mut e: Editor, start: u64, end: u64, text: str, kind: Edit) {
     if start > end || end > e.text.len() || !e.text.is_char_boundary(start) || !e.text.is_char_boundary(end) { return }
+    e.clear_selection()
     e.leave_history()
     if start == end && text.is_empty() {
         if kind == .Delete { e.last = .Other }
@@ -237,10 +274,10 @@ priv fn Editor.edit(mut e: Editor, start: u64, end: u64, text: str, kind: Edit) 
 }
 
 pub fn Editor.replace(mut e: Editor, start: u64, end: u64, text: str) {
-    e.edit(start, end, editor_text(text), .Other)
+    e.replace_range(start, end, editor_text(text), .Other)
 }
 
-pub fn Editor.insert(mut e: Editor, text: str) { e.replace(e.at, e.at, text) }
+pub fn Editor.insert(mut e: Editor, text: str) { e.edit(e.at, e.at, editor_text(text), .Other) }
 
 /// tmux can encode pasted tabs and line breaks as Ctrl+letter CSI-u.
 /// Decode only those controls, then apply the ordinary paste filter.
@@ -274,8 +311,9 @@ priv fn decode_paste_keys(text: str) -> str {
 
 pub fn Editor.paste(mut e: Editor, text: str) {
     let clean = editor_text(decode_paste_keys(text))
-    if e.at > 0 && (clean.starts_with("/") || clean.starts_with("~") || clean.starts_with(".")) {
-        let last = e.text.byte(e.at - 1)
+    let at = if e.selection is .Some(span) { span.start } else { e.at }
+    if at > 0 && (clean.starts_with("/") || clean.starts_with("~") || clean.starts_with(".")) {
+        let last = e.text.byte(at - 1)
         if last == '_' || std.text.is_ascii_alnum(last) { clean = " $clean" }
     }
     let chars: u64 = 0
@@ -298,7 +336,7 @@ priv fn Editor.backspace(mut e: Editor) {
     let start = e.before(e.at)
     // Even an empty delete leaves history and ends a run of cuts. Retire
     // a paste only when the cursor actually crossed its marker.
-    let removed: Option<(u64, u64)> = if start < e.at { marker_at(e, start) } else { .None }
+    let removed: Option<(u64, u64)> = if !e.has_selection() && start < e.at { marker_at(e, start) } else { .None }
     e.edit(start, e.at, "", .Delete)
     let (index, _) = removed ?? return
     let _ = e.pastes.remove(index) ?? return
@@ -318,6 +356,7 @@ priv fn Editor.backspace(mut e: Editor) {
 }
 
 priv fn Editor.restore(mut e: Editor, redo: bool) {
+    e.clear_selection()
     e.leave_history()
     let old = if redo { e.redo.pop() ?? return } else { e.undo.pop() ?? return }
     let current = Snapshot { text: std.mem.take(mut e.text), at: e.at, paste_count: e.paste_count, pastes: e.pastes.clone() }
@@ -329,6 +368,7 @@ priv fn Editor.restore(mut e: Editor, redo: bool) {
 }
 
 priv fn Editor.recall(mut e: Editor, up: bool) {
+    e.clear_selection()
     e.last = .Other
     if e.recalled > e.history.len() { e.return_to_draft(); return }
     if up && e.recalled >= e.history.len() || !up && e.recalled == 0 { return }
@@ -392,14 +432,18 @@ priv fn Editor.word(e: Editor, left: bool) -> u64 needs { Dictionary } {
 
 priv fn Editor.move_horizontal(mut e: Editor, destination: u64) {
     e.last = .Other
-    if destination != e.at { e.locate(destination) }
+    if destination != e.at { e.locate(destination) } else { e.clear_selection() }
 }
 
 pub fn Editor.row(e: Editor, rows: Vec<Span>) -> u64 {
     let i = rows.len()
     while i > 0 {
         i -= 1
-        if e.at >= rows[i].start { return i }
+        if e.at < rows[i].start { continue }
+        // The inclusive last glyph belongs to the row before a soft wrap.
+        // Scrolling here would move a different row under the release.
+        if i > 0 && rows[i - 1].end == e.at && e.selection is .Some(area) && area.end == e.at { return i - 1 }
+        return i
     }
     0
 }
@@ -479,8 +523,8 @@ pub fn Editor.handle(mut e: Editor, input: Input, keys: Bindings, cells: u64, he
     }
     if keys.matches("tui.input.newLine", name) { e.insert("\n"); return true }
     match keys.action("tui.editor", name) {
-        "cursorLeft" => e.move_horizontal(e.before(e.at)),
-        "cursorRight" => e.locate(e.after(e.at)),
+        "cursorLeft" => e.move_horizontal(if e.selection is .Some(span) { span.start } else { e.before(e.at) }),
+        "cursorRight" => e.locate(if e.selection is .Some(span) { span.end } else { e.after(e.at) }),
         "cursorLineStart" => e.locate(e.start()),
         "cursorLineEnd" => e.locate(e.end()),
         "cursorWordLeft" => e.move_horizontal(e.word(true)),
@@ -503,8 +547,8 @@ pub fn Editor.handle(mut e: Editor, input: Input, keys: Bindings, cells: u64, he
         "undo" => e.restore(false),
         "yank" => e.yank_text(false),
         "yankPop" => e.yank_text(true),
-        "jumpForward" => e.jump = .Some(true),
-        "jumpBackward" => e.jump = .Some(false),
+        "jumpForward" => { e.clear_selection(); e.jump = .Some(true) },
+        "jumpBackward" => { e.clear_selection(); e.jump = .Some(false) },
         _ if name == "ctrl+shift+-" => e.restore(true),
         _ => match input {
             .Paste(text) => e.paste(text),
@@ -592,7 +636,18 @@ priv fn paint_editor(e: Editor, layout: EditRows, current: u64, first: u64, coun
         let range = layout.spans[i]
         let text = if masked { std.text.repeat("•", std.text.str_width_range(e.text, range.start, range.end)) }
             else { e.text[range.start..range.end].clone() }
-        if i == current && !hardware {
+        if !masked && e.selection is .Some(area) {
+            let start = std.num.max(area.start, range.start)
+            let end = std.num.min(area.end, range.end)
+            // A hard line break occupies one selection cell, even on a
+            // blank line. Soft wraps and hanging indents are not text.
+            let newline = area.start <= range.end && area.end > range.end &&
+                e.text.byte(range.end) == '\n' && edit_indent(layout, range) + width(text) < columns
+            if start < end || newline {
+                let gap = if newline { " " } else { "" }
+                text = "${e.text[range.start..start]}$REVERSE${e.text[start..end]}$gap\x1b[27m${e.text[end..range.end]}"
+            }
+        } else if i == current && !hardware {
             let at = if masked { fit(text, cursor.x) } else { e.at - range.start }
             if at < text.len() {
                 let marker = if masked { 0 } else { marker_width(e, e.at) }
@@ -608,12 +663,46 @@ priv fn paint_editor(e: Editor, layout: EditRows, current: u64, first: u64, coun
 
 /// A pointer reports terminal columns. Keep graphemes and collapsed pastes
 /// indivisible, even when the draft has scrolled.
-pub fn Editor.point(mut e: Editor, columns: u64, row: u64, x: u64) {
+priv fn Editor.hit(e: Editor, columns: u64, row: u64, x: u64) -> Option<DraftHit> {
     let layout = edit_rows(e, columns)
-    let span = layout.spans.get(e.scroll + row) ?? return
-    let at = span.start + fit(e.text[span.start..span.end], x - std.num.min(x, edit_indent(layout, span)))
-    if marker_covering(e, at) is .Some(marker) {
-        at = if at - marker.start < marker.end - at { marker.start } else { marker.end }
+    // A click can itself scroll the caret. Compare pointer movement in
+    // viewport coordinates, but derive the text span from the visible row.
+    let point = Position { row, column: x }
+    let line = layout.spans.get(e.scroll + row) ?? return .None
+    let indent = edit_indent(layout, line)
+    let at = line.start + fit(e.text[line.start..line.end], x - std.num.min(x, indent))
+    if marker_covering(e, at) is .Some(span) {
+        let caret = if at - span.start < span.end - at { span.start } else { span.end }
+        return .Some(DraftHit { point, span, caret })
     }
-    e.move_horizontal(at)
+    let end = if x < indent || at == line.end { at } else { e.after(at) }
+    .Some(DraftHit { point, span: Span { start: at, end }, caret: at })
+}
+
+pub fn Editor.point(mut e: Editor, columns: u64, row: u64, x: u64) {
+    let hit = e.hit(columns, row, x) ?? return
+    e.locate(hit.caret)
+}
+
+pub fn Editor.begin_drag(mut e: Editor, columns: u64, row: u64, x: u64) {
+    let hit = e.hit(columns, row, x) ?? return
+    e.jump = .None
+    e.locate(hit.caret)
+    e.anchor = .Some(hit)
+}
+
+/// Like transcript selection, include both touched cells. Returning to
+/// the press restores the ordinary caret, including its paste-marker snap.
+pub fn Editor.drag(mut e: Editor, columns: u64, row: u64, x: u64) {
+    let anchor = e.anchor ?? return
+    let hit = e.hit(columns, row, x) ?? return
+    let start = std.num.min(anchor.span.start, hit.span.start)
+    let end = std.num.max(anchor.span.end, hit.span.end)
+    if hit.point == anchor.point || start == end {
+        e.selection = .None
+        e.at = anchor.caret
+    } else {
+        e.selection = .Some(Span { start, end })
+        e.at = if hit.point < anchor.point { start } else { end }
+    }
 }

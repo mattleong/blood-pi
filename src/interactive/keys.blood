@@ -78,6 +78,11 @@ priv fn can_browse_draft(p: Panel) -> bool {
 
 pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs { tui.Dictionary, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, clipboard.Reader } {
     let now = std.sys.Clock.now()
+    if p.header.moon.covering() {
+        // Opening a terminal can deliver the release of the click that
+        // focused it. Neither this nor passive pointer motion is an edit.
+        if !(input is .Mouse(event) && event.button is .Hover | .Release) { p.header.moon.reveal(now) }
+    }
     if !p.chat.recovery.focused() && p.issue_origin.is_some() { p.issue_origin = .None }
     if p.leader.active && input.name() == "eof" { return .Quit }
     if p.leader.active && std.mem.take(mut p.palette) is .Some(menu) {
@@ -118,10 +123,57 @@ pub fn Panel.key(mut p: Panel, input: tui.Input, busy: bool) -> UserAction needs
     p.key_body(input, busy, now)
 }
 
+priv fn Panel.drag_draft(mut p: Panel, event: tui.Mouse) -> UserAction {
+    p.dirty = true
+    p.draft_drag = event.button != .Release
+    if p.editor_rows == 0 { return .None }
+    let y = std.num.max(p.block_start, event.y) - p.block_start + p.block_cut
+    let row = std.num.clamp(y, p.editor_row, p.editor_row + p.editor_rows - 1) - p.editor_row
+    let x = std.num.max(event.x, p.editor_left) - p.editor_left
+    p.editor.drag(p.editor_cells, row, x)
+    if !p.draft_drag && p.settings.fullscreen_copy_on_select && p.editor.selected() is .Some(text) {
+        return .Copy { text: move text, target: .None }
+    }
+    .None
+}
+
 priv fn Panel.key_body(mut p: Panel, input: tui.Input, busy: bool, now: u64) -> UserAction needs { tui.Dictionary, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, clipboard.Reader } {
-    let tools: PointTools = if input is .Mouse(m) && m.button == .Hover { point_tools(p, m) } else { .None }
+    let tools: PointTools = if input is .Mouse(m) && m.button == .Hover { point_tools(p, m) }
+        else if input is .Mouse(m) && (m.alt || p.tip_press is .Some(press) && press.alt) { p.point_tools }
+        else { .None }
     if p.point_tools != tools { p.point_tools = tools; p.dirty = true }
     if p.flip.is_some() { return p.compare_key(input) }
+    // A press becomes a click only on release in the same cell. A drag
+    // belongs to its original surface, even if it crosses the composer.
+    let pressed: Option<tui.Mouse> = .None
+    if !(input is .Mouse(tui.Mouse { button: .Hover, .. })) {
+        pressed = std.mem.take(mut p.tip_press)
+        if std.mem.take(mut p.inspection) is .Some(old) {
+            p.dirty = true
+            if input is .Key("escape") { return .None }
+            if input is .Mouse(m) && m.button == .Left && old.slot is .Some(slot) &&
+                (slot.contains(m) || old.pointer == m && p.local_row(m.y).is_some()) { return .None }
+        }
+        if p.draft_drag && input is .Mouse(m) && m.button is .Drag | .Release {
+            return p.drag_draft(m)
+        }
+        p.draft_drag = false
+        if input is .Mouse(m) && m.button == .Left {
+            p.editor.clear_selection()
+            // Preserve direct clicks on actions, agents and tools.
+            if m.alt && inspection_enabled(p) && !p.browse.labels.active {
+                p.tip_press = .Some(m)
+                return .None
+            }
+        }
+        if pressed is .Some(start) && start.alt && input is .Mouse(m) && m.button == .Release {
+            if start.x == m.x && start.y == m.y {
+                p.inspection = .Some(Inspection { pointer: start })
+                p.dirty = true
+            }
+            return .None
+        }
+    }
     // The preview is a return target. A tap must never relocate the
     // caret, apply a selection or execute a label in the jump overlay.
     if p.parked_draft is .Some(row) &&
@@ -133,7 +185,6 @@ priv fn Panel.key_body(mut p: Panel, input: tui.Input, busy: bool, now: u64) -> 
         if p.chat.recovery.focused() { p.chat.unfocus(); p.viewport.bottom() }
         p.viewport.close_search()
         p.viewport.clear_selection()
-        p.hover = .None
         p.dirty = true
         return .None
     }
@@ -151,19 +202,11 @@ priv fn Panel.key_body(mut p: Panel, input: tui.Input, busy: bool, now: u64) -> 
                 } else if p.inspector.is_none() && !p.completion.menu.visible.is_empty() &&
                     p.completion.menu.hover(row, event.x) { p.dirty = true }
             }
-            p.hover_image(event, now)
-            p.hover_text(event, now)
             return .None
         }
     }
     p.dirty = true
     if p.development { p.last_edit = now }
-    if std.mem.take(mut p.hover) is .Some(text) && text.tip.is_some() && input is .Key("escape") {
-        return .None
-    }
-    if std.mem.take(mut p.image_hover) is .Some(hover) && hover.due == 0 && input is .Key("escape") {
-        return .None
-    }
     if std.mem.take(mut p.popup) is .Some(menu) { return p.transcript_action(move menu, input) }
     if std.mem.take(mut p.palette) is .Some(menu) { return p.palette_key(move menu, input, busy) }
     if std.mem.take(mut p.inspector) is .Some(view) {
@@ -279,13 +322,14 @@ priv fn Panel.key_body(mut p: Panel, input: tui.Input, busy: bool, now: u64) -> 
                 return .OpenAgent(move id)
             }
             if p.completion.point(mut p.editor, event.button, row) { return .None }
-            if event.button == .Left && row >= p.editor_row && row < p.editor_row + p.editor_rows {
+            if event.button == .Left && row >= p.editor_row && row < p.editor_row + p.editor_rows &&
+                event.x < p.composer.width - p.composer.side {
                 let cells = p.editor_cells
                 let pad = p.editor_left
-                if event.x >= p.composer.width - p.composer.side { return .None }
                 if palette_arrow(p, event.x, row) { return .Command("palette") }
                 p.browse = tui.Browse {}
-                p.editor.point(cells, row - p.editor_row, std.num.max(event.x, pad) - pad)
+                p.editor.begin_drag(cells, row - p.editor_row, std.num.max(event.x, pad) - pad)
+                p.draft_drag = true
                 p.completion.close()
                 p.viewport.clear_selection()
                 return .None
@@ -304,6 +348,12 @@ priv fn Panel.key_body(mut p: Panel, input: tui.Input, busy: bool, now: u64) -> 
         }
         if p.viewport.toggle_tool(mut p.chat, event) { return .None }
         if p.viewport.mouse(event, p.chat, p.settings, now) is .Some(text) { return p.copy_selection(move text, true) }
+        if event.button == .Left && inspection_enabled(p) {
+            p.tip_press = .Some(event)
+        } else if event.button == .Release && pressed is .Some(start) && start.x == event.x && start.y == event.y &&
+            (p.local_row(start.y).is_some() || !p.viewport.has_selection()) {
+            p.inspection = .Some(Inspection { pointer: start })
+        }
         return .None
     }
     let key = input.name()
@@ -333,6 +383,12 @@ priv fn Panel.key_body(mut p: Panel, input: tui.Input, busy: bool, now: u64) -> 
             .Copy(text) => return p.copy_selection(move text),
             .Quote(text) => { p.completion.close(); p.editor.quote(text); return .None },
         }
+    }
+    if p.editor.has_selection() {
+        if p.keys.matches("tui.input.copy", key) && p.editor.selected() is .Some(text) {
+            return .Copy { text: move text, target: .None }
+        }
+        if key == "escape" { p.editor.clear_selection(); return .None }
     }
     if p.keys.matches("tui.input.copy", key) && p.viewport.selection(p.chat) is .Some(text) {
         return p.copy_selection(move text)
@@ -533,13 +589,13 @@ pub fn Panel.next(mut p: Panel, busy: bool) -> UserAction needs { tui.Console, s
         let reflow = p.browse.active && p.chat.needs_layout() || p.browse.labels.active && p.dirty
         if !read_first { p.draw(reflow || p.dirty && p.index >= p.pending.len() && (edited || !busy))? }
         let deadline = std.num.min(p.leader.deadline(), std.num.min(p.pulse.deadline(), p.feedback.deadline()))
-        let delay = chrome.frame_wait(editor_wait(p, busy), deadline)
+        let delay = chrome.frame_wait(editor_wait(p, busy), std.num.min(deadline, p.header.moon.due))
         if p.paste_ticket != 0 {
             if !poll_paste(mut p, busy)? { return .None }
             edited = true
             continue
         }
-        let next = p.read(p.hover_wait(p.completion.wait(delay)), true)?
+        let next = p.read(p.completion.wait(delay), true)?
         if read_first && next.is_none() { p.draw()? }
         if next is .Some(input) {
             edited = true

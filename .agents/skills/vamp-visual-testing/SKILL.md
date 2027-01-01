@@ -34,7 +34,7 @@ python3 "$visual/capture.py" --scenario gallery
 | `feedback` | Copied text, switched model and checked setting. The clipboard writers are private test stubs. |
 | `dialog` | A blocking questionnaire with the second choice highlighted, followed by submission |
 | `recovery` | Simulated HTTP 429, Vim-style action selection and successful retry with draft intact |
-| `attachments` | A screenshot from this run dropped into the editor, thumbnail, hover, dismissal, keyboard inspection, full-size zoom and pan |
+| `attachments` | A screenshot from this run dropped into the editor, thumbnail, click preview, dismissal, keyboard inspection, full-size zoom and pan |
 | `home`, `empty` | Startup, expanded shortcuts, quiet editor and slash menu |
 | `long`, `suggest` | Multi-turn replies, inline code, fences, command, model and file completion |
 | `inspect`, `activity` | Context estimates, concurrent agents and a session-owned test process across Attention, All work and Agents |

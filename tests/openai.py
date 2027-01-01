@@ -128,8 +128,8 @@ class OpenAI(Native):
         self.assertEqual(len(self.received), 2)
         self.assertFalse(self.requests)
 
-    def test_single_line_keeps_subscription_windows_in_the_context_hover(self):
-        from interaction import hover, row_of
+    def test_single_line_keeps_subscription_windows_in_the_context_details(self):
+        from interaction import click, row_of
 
         self.subscribe({"rate_limit": {"primary_window": {"used_percent": 28},
                                        "secondary_window": {"used_percent": 15}}})
@@ -141,7 +141,7 @@ class OpenAI(Native):
             tty.until(lambda: bool(self.received), "local subscription refresh", timeout=3)
             row = row_of(tty, "ctx 0%")
             self.assertNotIn(b"72%", tty.log)
-            tty.send(hover(77, row))
+            tty.send(click(77, row))
             tty.wait("Context window")
             tty.wait("5h 72% left")
             tty.wait("7d 85% left")

@@ -96,7 +96,7 @@ class PaletteActions(Harness):
             with self.subTest(width=width), self.terminal("--no-session", columns=width, rows=24) as tty:
                 tty.send("drft\x1b[D\x1b[D")
                 line = row_of(tty, "drft")
-                tty.send(hover(4, line))
+                tty.send(click(4, line, 8))
                 tty.wait("Command palette")
                 tty.wait("Ctrl+Q")
                 tty.send(click(4, line))

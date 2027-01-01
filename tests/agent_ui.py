@@ -8,7 +8,7 @@ import time
 import unittest
 
 import terminal
-from interaction import click, hover, label_cell, row_of
+from interaction import click, label_cell, row_of
 from subagents import Tree, content, launch, start, tools
 
 
@@ -674,6 +674,7 @@ class Activity(Tree):
             tty.send("\x15")  # Leave an empty prompt so Ctrl+D can exit.
 
     def test_kitty_avatar_follows_the_recipient_and_releases_on_return_to_main(self):
+        self.settings({"reducedMotion": True})  # Keep welcome PNGs out of the Kitty transfer count.
         self.env["TERM_PROGRAM"] = "Rex"
         self.scripts = [start(launch(name="Scout"))]
         self.child_steps = [("agent_contact_parent", {"kind": "question", "message": "Branch?"}), None]
@@ -1161,7 +1162,7 @@ class Activity(Tree):
             self.assertTrue(self.arrived.wait(2))
             tty.send(click(*label_cell(tty, "▸ 1 agent running", history=True)))
             tty.wait_frame("⡯⢽ Waiter  Thinking")
-            tty.send(hover(4, row_of(tty, "⡯⢽ Waiter  Thinking", history=True)))
+            tty.send(click(4, row_of(tty, "⡯⢽ Waiter  Thinking", history=True), 8))
             caption = row_of(tty, "Click to open the conversation")
             # The spinner changes several times without changing the assignment.
             until = time.monotonic() + .48

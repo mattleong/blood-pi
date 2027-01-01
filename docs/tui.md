@@ -24,6 +24,12 @@ Vampyre writes a private, one-use handoff under `restarts/<id>.json` in the agen
 
 If launch fails after shutdown, use a compatible build in the original working directory with the same profile and launch options and add `--restart-state <id>` using the file name without `.json`. Omit the original prompt, file arguments and session selection flags. Keep `--no-session` if it was in use. A changed session file can prevent recovery. Inspect it before deciding how to continue.
 
+## Moonrise
+
+A new fullscreen session opens with a 2.5-second moonrise across the top of the terminal. The shortcuts and editor stay visible. Typing or pasting puts text straight into the draft and fades the panorama into a smaller scene. The scene continues above the Vampyre logo until you send your message or leave the welcome screen. Resuming a session skips the animation.
+
+Rex and other Kitty graphics terminals show the wide banner. Other color terminals use a smaller half-block animation above the logo. Small windows, regular scrollback and `NO_COLOR` keep the static welcome. Turn on **Reduce motion** in `/settings` to skip the animation or **Quiet startup** to hide the welcome entirely.
+
 ## Compose a message
 
 The primary prompt starts with `›`. A subagent’s name appears before it when you are writing to that agent. Change the default Rounded frame in [Footer layout](cosmic.md#choose-a-footer-layout) under `/cosmic-ui settings`.
@@ -78,7 +84,7 @@ Terminals usually send drops as pasted paths. Pasting just the absolute paths or
 
 On macOS you can also copy files in Finder and press Ctrl+V. Mixed Finder selections insert paths on separate lines. In shell mode, copied paths are quoted as individual arguments.
 
-In fullscreen, hover over a thumbnail to see a larger preview with its dimensions and filename when available. With multiple images, the counter identifies the current attachment. Move away, press Esc or type in your draft to dismiss the preview. Hover requires a terminal that reports pointer movement. Press Alt+A to inspect the image from the keyboard. A single visible card expands in place so you can still see your draft and use the close button.
+In fullscreen, click a thumbnail or press Alt+A to inspect it. The larger preview shows its dimensions and filename when available. With multiple images, the counter identifies the current attachment. Press Esc to return to editing. A single visible card expands in place so you can still see your draft and use the close button.
 
 - Click **×** to remove a picture in fullscreen. Click the card or press Alt+A (`app.attachments`) to focus it. Backspace at the beginning of the draft focuses the last card.
 - Move with `h` and `l`, Left and Right, or Shift+Tab and Tab. Press `x`, Delete or Backspace to remove the focused image. Press `i`, Esc or Enter to return to the editor.
@@ -190,7 +196,7 @@ From a draft, **Quote last reply** is normally first after a completed answer. A
 
 The full reply is fixed when the palette opens. Thinking, tool output and unfinished responses are excluded. If you open the palette during streaming, reopen it after the turn ends. The shortcut stays hidden in command and shell drafts.
 
-To read a linked source file directly, press Ctrl+R and type its name, such as `session.ts`. Choose **View session.ts:1** marked **On disk** to read the project file at the referenced line. Esc returns to the draft or Normal where you started. Press `i` to edit your draft from either route. The palette offers up to six visible project file links from completed assistant replies when terminal hyperlinks are enabled. It checks the [source preview restrictions](#inspect-a-hover-preview) again when you press Enter. If the reference changes or the file is unavailable, reopen the palette to refresh the choices.
+To read a linked source file directly, press Ctrl+R and type its name, such as `session.ts`. Choose **View session.ts:1** marked **On disk** to read the project file at the referenced line. Esc returns to the draft or Normal where you started. Press `i` to edit your draft from either route. The palette offers up to six visible project file links from completed assistant replies when terminal hyperlinks are enabled. It checks the [source preview restrictions](#inspect-details) again when you press Enter. If the reference changes or the file is unavailable, reopen the palette to refresh the choices.
 
 The palette and inspector can open while a response streams. Commands and setting or model changes selected through the palette wait for the turn to finish. Chat actions and the inspector open immediately.
 
@@ -275,7 +281,7 @@ On terminals with pointer reporting, tap **? more**, **? less**, **Esc** or **i 
 
 **Jump to an item.** Press `s` and type the one or two letters shown, or tap the label. For example, `[a] Expand` opens the tool group in place and `[s] Read` reads a project file from disk at the referenced line. This can differ from the recorded tool result. `Link` previews the actual destination. In tight spaces the labels shorten to keys. You can also tap the marked path or link itself. An agent opens its conversation. Press `y` in the file viewer to copy the path. Backspace or Esc resets a partial label. Labels stay tied to their original targets through streaming updates. From the labels in Normal, press Esc then `s` for a fresh set.
 
-**Read a source file.** The reader keeps the text it opened. Reopen **On disk** to see later edits. Long lines wrap by default. A `↳` in the gutter marks a continuation. Press `w` to toggle wrapping. Scroll by display row with `j`/`k` or the mouse wheel, use the page keys or jump with `gg`/`G`. Pan with `h`/`l`. Press `0` to return to the left edge and restore your wrap setting. The reader shares the [hover preview](#inspect-a-hover-preview) file restrictions and limits each line to 512 bytes.
+**Read a source file.** The reader keeps the text it opened. Reopen **On disk** to see later edits. Long lines wrap by default. A `↳` in the gutter marks a continuation. Press `w` to toggle wrapping. Scroll by display row with `j`/`k` or the mouse wheel, use the page keys or jump with `gg`/`G`. Pan with `h`/`l`. Press `0` to return to the left edge and restore your wrap setting. The reader shares the [click preview](#inspect-details) file restrictions and limits each line to 512 bytes.
 
 **Find or copy lines in a file.** Press `?` to see the available file actions. Tap **/ find text** or press `/`, type a literal, case-sensitive search and press Enter. The current hit uses a contrasting accent. Use `n` and `N` for the next and previous hits. Once you have matches, you can also tap the corresponding letter in **n/N matches** in help. Esc while typing restores the earlier position and search. Press `v` to start a line selection, extend it with `j` or `k` and press `y` to copy. Esc cancels the selection first. Without a selection, `y` copies the path. The reader searches and copies the redacted preview, including its 512-byte limit per line. The original expanded tool output can show more than the preview.
 
@@ -310,11 +316,13 @@ Press `?` for extra commands above the controls. **Esc back** on a phone or **Es
 - **MCP** lets you inspect the available diagnostics or reconnect. A lost reply leaves the operation’s outcome unknown. Reconnect only restores the connection. Check the server before repeating a write.
 - **Subagents** let you inspect the conversation and any partial work. **Resume** opens a prompt for follow-up instructions when the assignment supports continuation.
 
-## Inspect a hover preview
+## Inspect details
 
-In fullscreen, rest the pointer for about 280 ms over the model, context meter, repository, usage totals, a live agent or a tool call. The preview leaves the target row visible and uses open space when available. A tool preview omits a target already visible in full. Typing, moving away or pressing Esc dismisses it. Hover can highlight searchable menu entries and Activity rows. Moving the pointer never submits a prompt, switches conversations or accepts a confirmation.
+In fullscreen, click the model, context meter, workspace or usage totals for details. The card opens near the clicked cell and stays put when you move the pointer. Press Esc, type or click elsewhere to dismiss it. Moving the pointer can still highlight menu entries, but it never opens a tooltip.
 
-Hover a source path to preview up to five syntax-highlighted lines. A suffix like `:42` starts the preview at line 42. Previews are local and limited to recognized source files inside the working directory, up to 256 KiB. Hidden paths, binary files and some credential filenames are excluded. Redaction is best effort. The preview doesn't add file contents to your prompt. Mouse features require a terminal that forwards motion reports.
+For controls that already have a click action, such as a live agent, tool heading or reply action, use **Alt+click** (Option+click on macOS) for details if your terminal forwards the modifier. A normal click still performs the action.
+
+Click a source path in a message to preview up to five syntax-highlighted lines. A suffix like `:42` starts the preview at line 42. Previews are local and limited to recognized source files inside the working directory, up to 256 KiB. Hidden paths, binary files and some credential filenames are excluded. Redaction is best effort. The preview doesn't add file contents to your prompt. Mouse features require a terminal that forwards mouse events.
 
 ## Inspect context
 
@@ -348,13 +356,13 @@ Fenced `mermaid` diagrams adapt to the terminal width. The Mermaid setting contr
 
 ## Navigate the transcript
 
-A colored vertical mark identifies each prompt. On narrow screens the prompt drops its extra padding. Related tool calls sit together. With timing enabled, headings omit durations below 100 ms. Hover over a tool heading in fullscreen to see its exact recorded duration. Prose wraps at 104 cells on wide screens. Code blocks and tables can use the full width.
+A colored vertical mark identifies each prompt. On narrow screens the prompt drops its extra padding. Related tool calls sit together. With timing enabled, headings omit durations below 100 ms. Alt+click a tool heading in fullscreen to see its exact recorded duration. Prose wraps at 104 cells on wide screens. Code blocks and tables can use the full width.
 
 In an expanded group, a blank line separates successive inspection results. Tap the group heading to collapse them together. On narrow screens, expanded source previews put the line number beside the code. A subtle tint marks each new line in color themes with plain tool backgrounds. A `↳` in place of a number continues the same source line. It lines up with the last digit when space allows, moving left when an expression needs the room. The original indentation stays visible.
 
 In fullscreen, tap the filename or the underlined **Snapshot** link on an expanded read to inspect the result saved in the conversation. The link shortens to **Saved** on crowded rows. It appears when a complete source read fits the preview limits and the heading has room. The reader filters common credentials and lets you scroll or unwrap the saved text even if the file has changed or disappeared. Esc returns you to the draft or Normal. A separate disclosure arrow still toggles the tool output. Dragging across the filename selects text.
 
-Press Ctrl+R and type a visible filename. **On disk** reads the project file when you open it. **Snapshot** shows what the tool read earlier. The palette prioritizes the first exact filename or stem match in the action list. If both versions appear, add `on disk` or `snapshot` to your search. For example, type `session` to find `session.ts`, check the source beside its name and press Enter. Type `/session` for the command. Jump and hovering a file reference in a reply inspect the project file on disk. Hovering a Snapshot heading describes the saved result.
+Press Ctrl+R and type a visible filename. **On disk** reads the project file when you open it. **Snapshot** shows what the tool read earlier. The palette prioritizes the first exact filename or stem match in the action list. If both versions appear, add `on disk` or `snapshot` to your search. For example, type `session` to find `session.ts`, check the source beside its name and press Enter. Type `/session` for the command. Jump and clicking a file reference in a reply inspect the project file on disk. Alt+click a Snapshot heading for details about the saved result.
 
 For a short capture, the reader can keep the next assistant reply above the code when the whole reply is visible and fits in the spare space. This text is for context. Return to the conversation to follow a link.
 
@@ -363,7 +371,8 @@ For a short capture, the reader can keep the next assistant reply above the code
 - While you read above the latest message, the view tracks the first visible message and your line within it. Incoming messages and changes to earlier tool output preserve that position when space permits. Ctrl+End resumes following the conversation.
 - Page Up and Page Down scroll a page. Ctrl+Home and Ctrl+End go to the top and bottom. Ctrl+Up and Ctrl+Down jump between prompts.
 - Ctrl+Shift+F opens **Find** below the transcript. Type a search term, including literal characters such as `?` and `i`. The count shows which match you’re on. Enter or Ctrl+G selects the next match. Shift+Enter or Ctrl+Shift+G selects the previous one. You can also tap the displayed controls. Esc closes search and returns to editing or browsing.
-- Use the mouse wheel to scroll. Drag to select text. `fullscreenCopyOnSelect` controls automatic copying. Click a tool heading to expand or collapse it.
+- Use the mouse wheel to scroll. Click a tool heading to expand or collapse it.
+- Drag to highlight text in the chat history or your draft. Releasing the mouse copies the selection by default. Set `fullscreenCopyOnSelect` to `false` to copy only with Ctrl+C. In the draft, type or paste to replace the selection, or press Esc to deselect without changing the text.
 - Right-click transcript text to copy the line or selection, quote it in your draft, or paste text. Right-click a hyperlink to copy its target. Esc dismisses the menu.
 - Follow URLs and existing local file references with your terminal’s link gesture, often Cmd+click or Ctrl+click. A reference such as `src/main.blood:42` links to the file and keeps the line number visible.
 - Set `fullscreenExitOutput` to `transcript` or `resume-hint` for the text left on exit. `fullscreenScrollbar` accepts `auto`, `always` or `hidden`.

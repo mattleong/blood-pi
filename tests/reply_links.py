@@ -111,6 +111,8 @@ class ReplyLinks(Harness):
                 tty.wait_draft("drft")
                 self.assertNotIn("Copy · Select lines", tty.painted_rows())
                 tty.send(hover(*quote))
+                tty.wait_frame("Quote reply")
+                tty.send(click(*quote, 8))
                 tty.wait("Insert the full Markdown")
                 tty.send(click(*copy))
                 tty.wait("Copied")

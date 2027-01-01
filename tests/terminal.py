@@ -297,8 +297,9 @@ class TerminalTests(Harness):
                     tty.wait("Done ✓")
                     tty.wait("demo does not support images")
                     if program == "Rex":
-                        tty.wait("\x1b_Ga=p")
-                        self.assertIn(b"c=10,r=5", tty.log)
+                        # Wait for the tool image, not a welcome frame.
+                        tty.wait("c=10,r=5")
+                        self.assertIn(b"\x1b_Ga=p", tty.log)
                         self.assertIn(png.encode(), tty.log)
                         # "Done" streams before the second usage event. That
                         # repaint can also delete and replace the image.

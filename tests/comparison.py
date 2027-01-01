@@ -25,6 +25,7 @@ class Comparison(Harness):
         self.command = '/compare "before 1.png" after.bmp'
 
     def test_press_release_pin_repeat_synchronized_zoom_and_mouse(self):
+        self.settings({"reducedMotion": True})  # Keep welcome PNGs out of the Kitty transfer count.
         with self.terminal("--no-session", columns=104) as tty:
             tty.send(self.command + "\r")
             tty.wait("\x1b[>11u")

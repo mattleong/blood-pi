@@ -148,7 +148,7 @@ class Interaction(Harness):
             tty.send("A界C\x1b[D" + drop(escaped + " "))
             row = row_of(tty, "Image 1")
             tty.wait("PNG 64×32")
-            tty.send(hover(8, row + 1))
+            tty.send(click(8, row + 1))
             tty.wait("▼")
             self.assertFalse(self.requests)
             screenshot.unlink()
@@ -285,7 +285,7 @@ class Interaction(Harness):
                 # The rounded frame leaves three cells after the input area.
                 last = columns - 3
                 first = last - len(hint) + 1
-                tty.send(hover(first, y))
+                tty.send(click(first, y, 8))
                 tty.wait("Find an action")
                 for x in (first, last):
                     tty.send(click(x, y))
@@ -317,28 +317,88 @@ class Interaction(Harness):
                     tty.send("A\u754cC")
                     line = row_of(tty, "A\u754cC")
                     provider = row_of(tty, "lab ", history=True)
-                    tty.send(hover(provider_x, provider))
+                    tty.send(click(provider_x, provider))
                     tty.wait("Text and images")
                     tty.send(click(8, line) + "B\r")
                     tty.wait("Done ✓")
                     self.assertEqual(self.content(-1)[0]["text"], "A\u754cBC")
 
-    def test_hover_uses_painted_footer_and_cancels_on_typing(self):
+    def test_drag_in_draft_highlights_and_copies_without_submitting(self):
+        from visual_select import private_clipboard
+        copied = private_clipboard(self)
+        with self.terminal("--no-session") as tty:
+            tty.send("left A界B right")
+            tty.wait_draft("left A界B right")
+            x, y = label_cell(tty, "A界B", history=True)
+            tty.send(f"\x1b[<0;{x};{y}M\x1b[<32;{x+3};{y}M")
+            tty.wait("\x1b[7m")
+            self.assertFalse(copied.exists())
+            tty.send(f"\x1b[<0;{x+3};{y}m")
+            tty.wait("Copied")
+            self.assertEqual(copied.read_text(), "A界B")
+            tty.send("X")
+            tty.wait_draft("left X right")
+            tty.send("\x1f")
+            tty.wait_draft("left A界B right")
+            tty.send("\x03")
+        self.assertFalse(self.requests)
+
+    def test_drag_across_draft_rows_and_manual_copy(self):
+        from visual_select import private_clipboard
+        copied = private_clipboard(self)
+        self.settings({"fullscreenCopyOnSelect": False})
+        with self.terminal("--no-session", columns=38, rows=24) as tty:
+            tty.send("\x1b[200~hello world\nnext line\x1b[201~")
+            tty.wait_frame("next line")
+            a, top = label_cell(tty, "world", history=True)
+            b, bottom = label_cell(tty, "next", history=True)
+            tty.send(f"\x1b[<0;{b+3};{bottom}M\x1b[<32;{a};{top}M\x1b[<0;{a};{top}m")
+            tty.wait("\x1b[7m")
+            self.assertFalse(copied.exists())
+            tty.send("\x03")
+            tty.wait("Copied")
+            self.assertEqual(copied.read_text(), "world\nnext")
+            tty.send("\x1b[200~new\x1b[201~")
+            tty.wait_draft("hello new line")
+            tty.send("\x03")
+            tty.wait_editor(24)
+        self.assertFalse(self.requests)
+
+    def test_hover_does_not_open_details_and_click_stays_local(self):
+        with self.terminal("--no-session", columns=120, rows=36) as tty:
+            x, row = label_cell(tty, "Context ", history=True)
+            tty.send(hover(x, row))
+            with self.assertRaisesRegex(AssertionError, "Timed out"):
+                tty.wait("Context window", timeout=.42)
+            tty.send(click(x, row))
+            tty.wait_frame("Context window")
+            left, title = label_cell(tty, "Context window", history=True)
+            self.assertLessEqual(left, x + 3)
+            self.assertLess(x - left, 58)
+            self.assertLess(row - title, 14)
+            tty.send(hover(1, 1))
+            tty.send("\x1b")
+            tty.until(lambda: "Context window" not in tty.painted_rows(), "dismissal")
+            tty.send("draft")
+            tty.wait_draft("draft")
+            tty.send("\x03")
+
+    def test_click_uses_painted_footer_and_cancels_on_typing(self):
         folder = self.agent / "extensions"
         folder.mkdir(exist_ok=True)
         (folder / "cosmic-ui.json").write_text(json.dumps({"footer": {"density": "comfortable"}}))
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             row = row_of(tty, "demo-alpha")
-            tty.send(hover(5, row))
+            tty.send(click(5, row))
             tty.wait("Text and images")
             tty.wait("Max output")
-            tty.send(hover(83, row))
+            tty.send(click(83, row))
             tty.wait("Context window")
             tty.wait("Auto-compact")
             tty.send("hello\r")
             tty.wait("Done ✓")
             tokens = row_of(tty, "Tokens 100 in · 9 out")
-            tty.send(hover(*label_cell(tty, "100 in", history=True)))
+            tty.send(click(*label_cell(tty, "100 in", history=True)))
             tty.wait_frame("Last turn")
             title = row_of(tty, "Session usage", history=True)
             # Protect the actions in the spare row directly above the composer.
@@ -352,7 +412,7 @@ class Interaction(Harness):
             self.assertNotIn(b"Session usage", tty.log[tty.start:])
         self.assertEqual(self.content()[0]["text"], "hello")
 
-    def test_auto_usage_shows_desktop_tokens_and_keeps_the_context_hover(self):
+    def test_auto_usage_shows_desktop_tokens_and_keeps_the_context_details(self):
         for columns, rows, label in ((38, 24, "ctx "), (104, 28, "Context ")):
             with self.subTest(columns=columns), self.terminal("--no-session", columns=columns, rows=rows) as tty:
                 tty.send("hello\r")
@@ -360,10 +420,10 @@ class Interaction(Harness):
                 tty.wait_draft("")
                 self.assertEqual("100 in · 9 out" in tty.painted_rows(), columns == 104)
                 if columns == 104:
-                    tty.send(hover(*label_cell(tty, "100 in", history=True)))
+                    tty.send(click(*label_cell(tty, "100 in", history=True)))
                     tty.wait_frame("Session usage")
                     tty.wait("Last turn")
-                tty.send(hover(*label_cell(tty, label, history=True)))
+                tty.send(click(*label_cell(tty, label, history=True)))
                 tty.wait("Context window")
                 tty.wait("100 in · 9 out")
                 tty.wait("Last turn")
@@ -383,11 +443,11 @@ class Interaction(Harness):
             tty.send("sample.ts alias.ts .private.ts\r")
             tty.wait("Done ✓")
             row = row_of(tty, "sample.ts", history=True)
-            tty.send(hover(7, row))
+            tty.send(click(7, row))
             tty.wait("export const retries")
             tty.wait("[REDACTED]")
             for x in (16, 26):
-                tty.send(hover(x, row))
+                tty.send(click(x, row))
                 with self.assertRaisesRegex(AssertionError, "Timed out"):
                     tty.wait("secret", timeout=.42)
             tty.send("still here")
@@ -396,7 +456,8 @@ class Interaction(Harness):
             for value in (b"hidden", b"outside_project_secret", b"private_file_secret"):
                 self.assertNotIn(value, tty.log)
 
-    def test_hover_is_transient_and_does_not_change_the_draft(self):
+    def test_preview_requires_click_and_does_not_change_the_draft(self):
+        self.settings({"reducedMotion": True})  # Keep welcome PNGs out of the Kitty transfer count.
         self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             self.assertIn(b"\x1b[?1003h", tty.log)
@@ -404,16 +465,19 @@ class Interaction(Harness):
             row = row_of(tty, "Image 1")
             tty.wait("\x1b_Ga=p")
             tty.send(hover(5, row + 1) + hover(8, row + 2))
+            with self.assertRaisesRegex(AssertionError, "Timed out"):
+                tty.wait("▼", timeout=.4)
+            tty.send(click(8, row + 2))
             tty.wait("▼")
             tty.wait(",p=2,q=2,C=1")
             self.assertNotIn(b"\x1b_Ga=t", tty.log[tty.start:])
-            tty.send(hover(10, row + 3) + hover(1, 1))
+            tty.send(hover(10, row + 3) + click(1, 1))
             tty.wait(",p=2,q=2;")
-            tty.send(hover(9, row + 2))
+            tty.send(click(9, row + 2))
             tty.wait("▼")
             tty.send("\x1b")
             tty.wait(",p=2,q=2;")
-            tty.send(hover(11, row + 2))
+            tty.send(click(11, row + 2))
             tty.wait("▼")
             tty.send(" this\r")
             tty.wait("Done ✓")
@@ -479,19 +543,19 @@ class Interaction(Harness):
             card = row_of(tty, "Image 1")
             tty.wait(f"{ATTACHMENTS_KEY} preview")
             tty.wait(",p=1,q=2,C=1")
-            tty.send(hover(7, card + 1))
-            hovered = preview_height()
+            tty.send(click(7, card + 1))
+            clicked = preview_height()
             tty.wait(",p=1,q=2;")
             self.assertNotIn(b"\x1b_Ga=t", tty.log[tty.start:])
             tab = row_of(tty, "Image 1")
             self.assertGreater(tab, card)
-            tty.send("\x1b[<64;5;3M")  # Scroll without clicking the card.
+            tty.send("\x1b")
             tty.wait(",p=2,q=2;")
             tty.wait(",p=1,q=2,C=1")
             tty.send("\x1ba")
             tty.wait("▼")
             tty.wait(",p=1,q=2;")
-            self.assertEqual(preview_height(), hovered)
+            self.assertEqual(preview_height(), clicked)
             self.assertNotIn(b"\x1b_Ga=t", tty.log[tty.start:])
             self.assertEqual(row_of(tty, "Image 1"), tab)
             tty.send("\x1b")
@@ -499,14 +563,16 @@ class Interaction(Harness):
             tty.wait(",p=1,q=2,C=1")
             self.assertNotIn(b"\x1b_Ga=t", tty.log[tty.start:])
             self.assertEqual(row_of(tty, "Image 1"), card)
-            tty.send(hover(8, card))
+            tty.send(click(8, card))
             tty.wait("▼")
             tty.wait(",p=2,q=2,C=1")
             # The original close button is underneath the preview. Clicking
-            # there should pin the preview without removing or replacing it.
+            # there should leave the preview open without removing or replacing it.
             tty.send(click(19, card))
+            tty.send("\x1b")
+            tty.wait(",p=2,q=2;")
+            tty.send(click(8, card))
             tty.wait("x remove")
-            self.assertNotIn(b"\x1b_Ga=", tty.log[tty.start:])
             self.assertEqual(row_of(tty, "Image 1"), tab)
             tty.send(click(19, tab))
             tty.wait("\x1b_Ga=d,d=I")
@@ -515,38 +581,31 @@ class Interaction(Harness):
             tty.wait("Done ✓")
         self.assertEqual(self.content(), [{"type": "text", "text": "review 界 intact"}])
 
-    def test_hover_switches_cards_and_closes_on_resize_or_blur(self):
+    def test_click_switches_cards_and_keeps_focus_on_resize(self):
         with self.terminal("--no-session", model="lab/demo-alpha") as tty:
             tty.send("\x16")
             tty.wait("Image 1")
             self.image.write_bytes(attachments.bitmap())
             tty.send("\x16")
             row = row_of(tty, "Image 2")
-            tty.send(hover(9, row + 1))
+            tty.send(click(9, row + 1))
             tty.wait("╭─ Image 1 ")
-            tty.send(hover(30, row + 1))
-            tty.wait("╭─ Image 2 ")
-            tty.send("\x1b[O")
-            tty.wait(",p=3,q=2;")
-            tty.send("\x1b[I" + hover(9, row + 1))
-            tty.wait("╭─ Image 1 ")
-            tty.wait(",p=3,q=2,C=1")
+            tty.send(click(30, row + 1))
+            tty.wait_frame("╭─ Image 2 ")
             tty.resize(38, 25)
-            tty.wait("2/2")
-            self.assertNotIn("▼".encode(), tty.log[tty.start:])
-            row = row_of(tty, "Image 2")
-            tty.send(hover(9, row + 1))
-            tty.wait("╭─ Image 2 ")
+            tty.wait_frame("2/2")
             tty.wait("▼")
             tab = row_of(tty, "Image 2")
-            self.assertGreater(tab, row)
+            self.assertGreater(tab, row_of(tty, "▼", history=True))
             tty.send(hover(19, tab) + click(19, tab))
-            tty.wait("Image 1")
+            tty.wait_frame("Image 1")
             self.assertFalse(self.requests)
+            tty.send("\x1b[27u")
+            tty.wait_editor(25)
             tty.send("\x03")
             tty.wait("\x1b_Ga=d")
 
-    def test_iterm_hover_during_streaming_restores_updated_transcript(self):
+    def test_iterm_preview_during_streaming_restores_updated_transcript(self):
         self.env["VAMPYRE_IMAGE_PROTOCOL"] = "iterm2"
         self.env["VAMPYRE_PROGRAM_STATUS"] = "1"
         self.pause = True
@@ -556,12 +615,12 @@ class Interaction(Harness):
             tty.send("draft\x16")
             row = row_of(tty, "Image 1")
             tty.wait("File=inline=1;")
-            tty.send(hover(8, row + 1))
+            tty.send(click(8, row + 1))
             tty.wait("▼")
             tty.wait("File=inline=1;")
             self.release.set()
             tty.wait("\x1b]7501;state=done:app=vamp")
-            tty.send(hover(1, 1))
+            tty.send("\x1b")
             tty.wait("Done ✓")
             tty.send("\r")
             tty.until(lambda: len(self.requests) == 2, "draft with attachment")
@@ -948,6 +1007,85 @@ class Interaction(Harness):
                 tty.send("q")
                 tty.wait_editor(rows)
         self.assertFalse(self.requests)
+
+    def test_moonrise_animates_over_drafts_until_submit_and_rearms_on_new(self):
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
+        with self.terminal("--no-session") as tty:
+            tty.wait_frame("/hotkeys")
+            tty.wait("c=87,r=13;")
+            tty.send("a\x1b[200~bc\x1b[201~")
+            tty.wait_frame("› abc")
+            # Reveal promptly, then keep animating in the nine spare rows.
+            tty.wait("c=54,r=9;", timeout=1)
+            start = len(tty.log)
+            tty.until(lambda: tty.log[start:].count(b"c=54,r=9;") >= 2, "animation while drafting")
+            self.assertNotIn(b"c=87,r=13;", tty.log[start:])
+            self.assertIn("› abc", tty.painted_rows())
+            tty.send("\r")
+            tty.wait_frame("Done ✓")
+            self.assertGreater(tty.log.rfind(b"\x1b_Ga=d,"), tty.log.rfind(b"\x1b_Ga=p,"))
+            self.assertEqual(self.content()[0]["text"], "abc")
+            tty.send("/new\r")
+            tty.wait("c=87,r=13;")
+            tty.send("x")
+            tty.wait_frame("› x")
+            tty.send("\x03")
+            tty.wait_editor()
+        self.assertEqual(len(self.requests), 1)
+
+    def test_moonrise_survives_startup_warnings_and_passive_pointer_reports(self):
+        # Use Rex autodetection, not the graphics override. The server can
+        # fail either before the first frame or during the introduction.
+        self.env.update(TERM_PROGRAM="rex", TERM="xterm-256color", COLORTERM="truecolor")
+        server = {"command": str(self.dir / "missing-peer"), "exposure": "direct"}
+        (self.agent / "mcp.json").write_text(json.dumps({"mcpServers": {"offline": server}}))
+        with self.terminal("--approve", columns=104, rows=28) as tty:
+            tty.wait_frame("MCP disconnected")
+            tty.send("\x1b[<0;4;3m" + hover(5, 28))
+            tty.until(lambda: tty.log[tty.start:].count(b"c=104,r=13;") >= 8,
+                      "wide animation after startup reports")
+            tty.wait("c=54,r=9;", timeout=4)
+            self.assertIn("MCP disconnected", tty.painted_rows())
+            tty.send("draft")
+            tty.wait_frame("› draft")
+            tty.send("\x03")
+            tty.wait_editor()
+
+    def test_moonrise_banner_resizes_without_covering_shortcuts_or_editor(self):
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
+        with self.terminal("--no-session", columns=104, rows=28) as tty:
+            tty.wait("c=104,r=13;")
+            self.assertGreater(row_of(tty, "/hotkeys", history=True), 13)
+            self.assertGreater(row_of(tty, "›", history=True), 13)
+            self.assertNotIn(b"c=104,r=28;", tty.log)
+            tty.resize(38, 24)
+            tty.wait("c=38,r=7;")
+            self.assertGreater(row_of(tty, "/hotkeys", history=True), 7)
+            self.assertGreater(row_of(tty, "›", history=True), 7)
+            self.assertNotIn(b"c=38,r=24;", tty.log[tty.start:])
+            tty.send("narrow")
+            tty.wait_frame("› narrow")
+            tty.wait("c=36,r=6;", timeout=1)
+            tty.send("\x03")
+            tty.wait_editor(24)
+
+    def test_moonrise_skips_resume_and_regular_scrollback(self):
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
+        self.cli("--session-id", "reopen", "remember this")
+        with self.terminal("--session", "reopen") as tty:
+            tty.wait_frame("remember this")
+            self.assertNotIn(b"\x1b_Ga=t,", tty.log)
+        with self.terminal("--no-session", mode="regular", ready="/hotkeys") as tty:
+            self.assertNotIn(b"\x1b_Ga=t,", tty.log)
+
+    def test_moonrise_respects_static_welcome_preferences(self):
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
+        for settings in ({"reducedMotion": True}, {"quietStartup": True}):
+            self.settings(settings)
+            with self.subTest(settings=settings), self.terminal("--no-session") as tty:
+                tty.wait_frame("demo")
+                self.assertNotIn(b"\x1b_Ga=", tty.log)
+                self.assertEqual(b"/hotkeys" in tty.log, "quietStartup" not in settings)
 
     def test_welcome_routes_and_the_compact_guide_preserve_an_unsent_draft(self):
         for columns, rows in ((38, 24), (104, 28)):

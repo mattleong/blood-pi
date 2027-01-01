@@ -89,6 +89,11 @@ def document(source, theme, images=""):
 body {{margin:20px 24px;background:{bg};color:{fg}}}
 div {{font-family:'OpenMono Nerd',Menlo,monospace!important;font-size:20px;
      line-height:24px;font-variant-ligatures:none}}
+/* Rex exports SGR 7 as a CSS filter. On a transparent inline element
+   that inverts only the glyphs. Swap the default terminal colors instead. */
+div[style="display: inline;filter: invert(100%);"] {{
+    filter:none!important;color:{bg};background:{fg}
+}}
 a {{color:inherit}}
 .wide {{display:inline-block;width:24px;text-align:center}}
 img {{position:absolute;object-fit:contain}}

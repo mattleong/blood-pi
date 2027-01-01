@@ -393,7 +393,7 @@ class JumpTests(Harness):
         self.assertFalse(self.opened.exists())
         self.assertFalse(self.copied.exists())
 
-    def test_hover_preserves_prompt_reply_and_draft_across_motion_and_resize(self):
+    def test_click_preview_anchors_and_restores_chat_across_motion_and_resize(self):
         log = fixture(self, [
             ("read", {"path": "session.ts"}, "export const retryLimit = 2;"),
             ("read", {"path": "retry.ts"}, "export const shouldRetry = (status: number) => status >= 500;"),
@@ -414,18 +414,22 @@ class JumpTests(Harness):
                 second = label_cell(tty, "read retry.ts")
                 before = tty.painted_rows()
                 self.assertNotIn("Find actions", before)
-                tty.send(hover(*first))
+                tty.send(click(*first, 8))
                 tty.wait_frame("View session.ts")
                 frame = tty.painted_rows()
-                for text in (prompt, "2 reads", "read session.ts", "read retry.ts",
-                             "Refresh retries", "401", "immediately.", draft, "View saved tool result"):
+                for text in ("read session.ts", draft, "View saved tool result"):
                     self.assertIn(text, frame)
                 self.assertNotIn("Quote reply", frame)
-                if columns == 38:
-                    self.assertLess(frame.index("immediately."), frame.index("View saved tool result"))
-
-                # Only the last dwell may survive a burst of pointer motion.
+                # A tooltip may temporarily cover nearby text. Motion must
+                # not retarget it; Escape restores all of the underlying rows.
                 tty.send(hover(*second) + hover(*first) + hover(*second))
+                with self.assertRaisesRegex(AssertionError, "Timed out"):
+                    tty.wait("View retry.ts", timeout=.35)
+                tty.send("\x1b[27u")
+                tty.until(lambda: "View session.ts" not in tty.painted_rows(), "dismissed")
+                for text in (prompt, "2 reads", "read retry.ts", "Refresh retries", "401", "immediately.", draft):
+                    self.assertIn(text, tty.painted_rows())
+                tty.send(click(*second, 8))
                 tty.wait_frame("View retry.ts")
                 self.assertNotIn("View session.ts", tty.painted_rows())
                 tty.resize(*((104, 28) if columns == 38 else (38, 24)))
@@ -453,7 +457,7 @@ class JumpTests(Harness):
                 tty.wait("2 reads")
                 x, y = label_cell(tty, "read b.ts")
                 x += len("read ")
-                tty.send(hover(x, y))
+                tty.send(click(x, y, 8))
                 tty.wait("View saved tool result")
                 tty.wait("View b.ts")
                 tty.send(click(x, y))

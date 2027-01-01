@@ -293,7 +293,7 @@ priv fn editor_block(mut p: Panel, size: tui.Size, now: u64, updates: bool = tru
     p.prompt_rows = [rows.len() + position for position in prompt.positions]
     if reading && (edit_in_draft || !p.editor.text.is_empty() || !p.chat.gallery.drafts.is_empty()) {
         // The parked draft replaces the workspace rail, including its
-        // hover region. The model on the lower rail keeps its usual details.
+        // click target. The model on the lower rail keeps its usual details.
         p.parked_draft = .Some(p.editor_row)
         p.prompt_rows[0] = std.u64.MAX
     }
@@ -431,6 +431,10 @@ priv fn panel_frame(mut p: Panel, size: tui.Size, now: u64) -> tui.Frame needs {
 pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails { Problem } {
     let now = std.sys.Clock.now()
     p.tty.progress(p.settings.terminal.show_terminal_progress && !p.busy.is_empty(), now)
+    if p.header.moon.due != std.u64.MAX && (!has_prompt(p) || p.presenting_form || p.presenting_activity || p.tree.is_some()) {
+        p.header.moon.cancel(mut p.chat.gallery)
+        p.dirty = true
+    }
     if p.presenting_form || p.presenting_activity || p.tree.is_some() { p.pulse.cancel(); p.bubbles.suspend(now); return }
     if p.flip.is_some() { p.bubbles.suspend(now) }
     if p.bubbles.expire(now) { p.dirty = true }
@@ -451,18 +455,18 @@ pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails
     if settled { p.dirty = true }
     let reflow = p.chat.update_cells(cells)
     if reflow || size != p.size {
-        p.image_hover = .None
-        p.hover = .None
+        p.dismiss_pointer()
         p.point_tools = .None
         p.bubbles.suspend(now)
     }
-    let reveal = p.image_hover is .Some(hover) && hover.due != 0 && now >= hover.due
-    if p.index >= p.pending.len() && p.leader.tick(now) { reveal = true }
-    if p.hover is .Some(text) && text.due != 0 && now >= text.due { reveal = true }
+    let reveal = p.index >= p.pending.len() && p.leader.tick(now)
     let pulse = p.pulse.deadline() != std.u64.MAX && p.pulse.tick(now,
         p.cosmic && p.style.pulses(p.theme, size, p.settings.reduced_motion) &&
         (has_prompt(p) || p.full && p.inspector.is_some() && inspector_width(size) > 0))
-    if !force && !pulse && !settled && !reveal && !reflow && size == p.size {
+    // Keep the current frame while draining a key batch or clipboard read.
+    // An animation upload must not get ahead of the next input event.
+    let animate = p.index >= p.pending.len() && p.paste_ticket == 0 && now >= p.header.moon.due
+    if !force && !animate && !pulse && !settled && !reveal && !reflow && size == p.size {
         let elapsed = now - p.painted
         if p.dirty && elapsed < 16_000_000 { return }
         if !p.dirty && (p.busy.is_empty() || elapsed < 85_000_000) { return }
@@ -478,10 +482,21 @@ pub fn Panel.draw(mut p: Panel, force: bool = false) needs { tui.Console } fails
     }
     p.chat.tick(now)
     let frame = panel_frame(mut p, size, now)
+    if p.header.moon.due != std.u64.MAX {
+        // Startup warnings share the welcome card. They aren't user input:
+        // keep them in place underneath the scene until it fades.
+        let visible = p.full && !p.settings.reduced_motion && on_welcome(p) && !p.header.guide &&
+            p.header.scope.is_empty() && tui.width(p.header.compact) + 10 <= size.columns &&
+            !p.browse.active && !p.viewport.searching() && p.completion.menu.visible.is_empty() &&
+            p.block_cut == 0 && p.viewport.top == 0 && p.busy.is_empty() && p.chat.gallery.drafts.is_empty() &&
+            !p.exiting && !p.finished
+        let above = if visible { welcome_space(size) } else { 0 }
+        p.header.moon.paint(now, animate, p.theme, size, above, mut frame, mut p.chat.gallery)
+    }
     if p.browse.labels.active && has_prompt(p) { p.mark_jumps(mut frame, size) }
     frame.pointer = p.full && p.inspector.is_none()
-    if has_prompt(p) { p.preview_image(mut frame, now, size.columns) }
-    p.preview_text(mut frame, now)
+    if has_prompt(p) { p.preview_image(mut frame, size.columns) }
+    p.preview_text(mut frame)
     p.leader.paint(mut frame, p.theme, size.columns)
     p.tty.draw(move frame, size, p.chat.gallery)?
     if p.measure {
@@ -499,8 +514,7 @@ pub fn Panel.modal(mut p: Panel, size: tui.Size, move block: tui.Frame, preview:
     p.bubbles.suspend(std.sys.Clock.now())
     if !p.presenting_form { p.chat.question_dock("") }
     p.release_compare()
-    p.hover = .None
-    p.image_hover = .None
+    p.dismiss_pointer()
     let frame = compose(mut p, size, move block, preview)
     p.leader.paint(mut frame, p.theme, size.columns)
     p.tty.draw(move frame, size, p.chat.gallery)?
@@ -509,7 +523,7 @@ pub fn Panel.modal(mut p: Panel, size: tui.Size, move block: tui.Frame, preview:
 }
 
 pub fn Panel.read(mut p: Panel, wait: u64, hover: bool = false) -> Option<tui.Input> needs { tui.Console } fails { Problem } {
-    if !hover { p.image_hover = .None; p.hover = .None; p.point_tools = .None }
+    if !hover { p.dismiss_pointer(); p.point_tools = .None }
     if p.index >= p.pending.len() {
         p.pending = p.tty.read(wait)?
         if p.tty.colors_changed() && p.themes.adaptive() {
@@ -525,12 +539,15 @@ pub fn Panel.read(mut p: Panel, wait: u64, hover: bool = false) -> Option<tui.In
     while p.index < p.pending.len() {
         match p.pending[p.index] {
             .Focus(false) => {
+                if p.header.moon.due != std.u64.MAX {
+                    p.header.moon.cancel(mut p.chat.gallery)
+                    p.dirty = true
+                }
                 p.release_compare()
                 if p.bubbles.point(.Outside, std.sys.Clock.now()) { p.dirty = true }
-                if p.hover.is_some() || p.image_hover.is_some() || p.point_tools != .None {
-                    p.hover = .None
+                if p.inspection.is_some() || p.tip_press.is_some() || p.draft_drag || p.point_tools != .None {
+                    p.dismiss_pointer()
                     p.point_tools = .None
-                    p.image_hover = .None
                     p.dirty = true
                 }
             },

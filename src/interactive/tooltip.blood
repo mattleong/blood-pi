@@ -1,10 +1,9 @@
 namespace vampyre
 
-/// Pending motion has no rendering cost. Keep a visible preview while the
-/// same cells are on screen, without reading a file on each streaming frame.
-priv struct Hover {
+/// Anchor to painted content rather than subsequent pointer motion.
+/// Read file contents only once per inspection.
+priv struct Inspection {
     pointer: tui.Mouse,
-    due: u64,
     tip: Option<tui.Tooltip> = .None,
     slot: Option<tui.TipSlot> = .None,
     anchor: str = "",
@@ -89,16 +88,16 @@ priv fn footer_tip(p: Panel, key: str) -> Option<tui.Tooltip> {
     .Some(move tip)
 }
 
-priv fn preview_agent(p: Panel, row: u64, mut hover: Hover) -> bool needs { std.sys.Clock } {
-    let id = p.agent_at(row, hover.pointer.x) ?? return false
+priv fn preview_agent(p: Panel, row: u64, mut detail: Inspection) -> bool needs { std.sys.Clock } {
+    let id = p.agent_at(row, detail.pointer.x) ?? return false
     for item in p.activity.live {
         if item.kind != .Agent || item.id != id { continue }
         // The spinner and clock change while the target stays put. A slot
         // reused by another assignment must dismiss the old preview.
         let key = "${item.owner}/$id/${item.assignment}"
-        if hover.due == 0 && (!hover.agent || hover.anchor != key) { return false }
-        hover.agent = true
-        hover.anchor = move key
+        if detail.tip.is_some() && (!detail.agent || detail.anchor != key) { return false }
+        detail.agent = true
+        detail.anchor = move key
         let tip = tui.Tooltip.new(item.title)
         tip.field("Task", item.task)
         tip.field("Model", item.model)
@@ -108,7 +107,7 @@ priv fn preview_agent(p: Panel, row: u64, mut hover: Hover) -> bool needs { std.
         tip.field("State", if elapsed.is_empty() { state } else { "$state · $elapsed" })
         tip.field("Activity", item.summary)
         tip.field("", "Click to open the conversation", "dim")
-        hover.tip = .Some(move tip)
+        detail.tip = .Some(move tip)
         return true
     }
     false
@@ -121,94 +120,91 @@ priv fn palette_arrow(p: Panel, x: u64, row: u64) -> bool {
     x + 2 == p.editor_left || p.header.target is .Some(span) && x >= span.start && x < span.end && empty_start(p)
 }
 
-priv fn hover_enabled(p: Panel) -> bool {
+pub fn Panel.dismiss_pointer(mut p: Panel) {
+    p.inspection = .None
+    p.tip_press = .None
+    p.draft_drag = false
+}
+
+priv fn inspection_enabled(p: Panel) -> bool {
     p.full && p.inspector.is_none() && p.popup.is_none() && p.palette.is_none() &&
-        !p.viewport.searching() && p.image_hover.is_none() && p.image_focus.is_none() && p.block_cut == 0
+        !p.viewport.searching() && p.image_focus.is_none() && p.block_cut == 0
 }
 
-pub fn Panel.hover_text(mut p: Panel, pointer: tui.Mouse, now: u64) {
-    if p.hover is .Some(old) {
-        if old.pointer == pointer { return }
-        if old.tip.is_some() { p.dirty = true }
+pub fn Panel.preview_text(mut p: Panel, mut frame: tui.Frame) needs { std.sys.Fs, std.sys.Clock } {
+    let detail = std.mem.take(mut p.inspection) ?? return
+    if !inspection_enabled(p) || detail.pointer.y >= frame.rows.len() { return }
+    if p.header.moon.covering() {
+        p.inspection = .Some(move detail)
+        return
     }
-    p.hover = .None
-    if !hover_enabled(p) { return }
-    p.hover = .Some(Hover { pointer, due: now + tui.HOVER_DELAY })
-}
-
-pub fn Panel.preview_text(mut p: Panel, mut frame: tui.Frame, now: u64) needs { std.sys.Fs, std.sys.Clock } {
-    let hover = std.mem.take(mut p.hover) ?? return
-    if !hover_enabled(p) || hover.pointer.y >= frame.rows.len() { return }
-    if now >= hover.due {
-        let event = hover.pointer
-        let local = p.local_row(event.y)
-        let footer: Option<u64> = if local is .Some(row) { p.prompt_rows.find_index { y => y == row } } else { .None }
-        // A pulse can change rail colors while the label stays put.
-        let anchor = if footer.is_some() { tui.plain(frame.rows[event.y]) } else { frame.rows[event.y].clone() }
-        let guide = draft_action(p, event)
-        let welcome = welcome_action(p, event)
-        if reply_action(p, event) is .Some(action) {
-            highlight_reply(action, p.theme, mut frame.rows[event.y])
-            let tip = tui.Tooltip.new(if action == .Copy { "Copy reply" } else { reply_label(action) })
-            if action == .Quote {
-                tip.field("Draft", "Insert the full Markdown at the cursor")
-            } else if action == .Lines {
-                tip.field("Tap", "Extend to a line, then quote or copy")
-            } else {
-                let binding = p.keys.hint("app.message.copy")
-                tip.field(if binding.is_empty() { "Copy" } else { binding }, "Copy the full Markdown")
-            }
-            hover.tip = .Some(move tip)
-        } else if p.parked_draft.is_some() && p.parked_draft == local {
-            let tip = tui.Tooltip.new("Return to the draft")
-            let key = if p.chat.recovery.focused() && !tui.recovery_edit(p.keys) { "Tap" } else { "i" }
-            tip.field(key, "Resume editing at the saved cursor")
-            hover.tip = .Some(move tip)
-        } else if guide is .Some(.Browse) {
-            let tip = tui.Tooltip.new("Browse chat")
-            tip.field("j/k", "Scroll")
-            if !p.keys.matches("app.navigation", "v") { tip.field("v", "Select lines to copy or quote") }
-            tip.field("i", "Return to the draft")
-            hover.tip = .Some(move tip)
-        } else if welcome is .Some(.Shortcuts) {
-            let tip = tui.Tooltip.new("Shortcut reference")
-            tip.field("/hotkeys", "Search by key or action")
-            hover.tip = .Some(move tip)
-        } else if guide is .Some(.Actions) || welcome is .Some(.Actions) || local is .Some(row) && palette_arrow(p, event.x, row) {
-            let tip = tui.Tooltip.new("Command palette")
-            let key = p.keys.hint("app.palette")
-            tip.field(if key.is_empty() { "/palette" } else { key }, "Find an action")
-            hover.tip = .Some(move tip)
-        } else if local is .Some(row) && footer.is_none() {
-            if !preview_agent(p, row, mut hover) { return }
-        } else if hover.agent { return }
-        else if hover.due != 0 {
-            hover.tip = if footer is .Some(index) {
-                footer_tip(p, p.composer.content.at(event.x, index))
-            } else { p.viewport.tip(p.chat, p.source.paths, event, p.keys.hint("app.palette")) }
-            if hover.tip.is_none() { return }
-            hover.anchor = move anchor
-        } else if hover.anchor != anchor { return }
-        hover.due = 0
-        if hover.tip is .Some(tip) {
-            // These controls occupy spare transcript rows, above the
-            // editor boundary. Covering one would leave a hidden hit area.
-            let controls: Vec<u64> = []
-            if p.reply_links is .Some(links) { controls.push(links.row) }
-            if p.draft_guide.browse.is_some() || p.draft_guide.palette.is_some() { controls.push(p.draft_guide.row) }
-            if p.header.paint is .Some(title) && title.welcome {
-                for link in title.links {
-                    if link.row >= p.viewport.top { controls.push(link.row - p.viewport.top) }
-                }
-            }
-            let startup = if !p.header.compact.is_empty() && p.header.paint is .Some(title) &&
-                    !title.welcome && title.rows.len() > p.viewport.top {
-                title.rows.len() - p.viewport.top
-            } else { 0u64 }
-            hover.slot = frame.tooltip(tip, p.theme, p.size.columns, hover.pointer, p.viewport.height,
-                hover.slot, controls, startup)
-            if hover.slot.is_none() { return }
+    let event = detail.pointer
+    let local = p.local_row(event.y)
+    let footer: Option<u64> = if local is .Some(row) { p.prompt_rows.find_index { y => y == row } } else { .None }
+    // A pulse can change rail colors while the label stays put.
+    let anchor = if footer.is_some() { tui.plain(frame.rows[event.y]) } else { frame.rows[event.y].clone() }
+    let guide = draft_action(p, event)
+    let welcome = welcome_action(p, event)
+    if reply_action(p, event) is .Some(action) {
+        highlight_reply(action, p.theme, mut frame.rows[event.y])
+        let tip = tui.Tooltip.new(if action == .Copy { "Copy reply" } else { reply_label(action) })
+        if action == .Quote {
+            tip.field("Draft", "Insert the full Markdown at the cursor")
+        } else if action == .Lines {
+            tip.field("Tap", "Extend to a line, then quote or copy")
+        } else {
+            let binding = p.keys.hint("app.message.copy")
+            tip.field(if binding.is_empty() { "Copy" } else { binding }, "Copy the full Markdown")
         }
+        detail.tip = .Some(move tip)
+    } else if p.parked_draft.is_some() && p.parked_draft == local {
+        let tip = tui.Tooltip.new("Return to the draft")
+        let key = if p.chat.recovery.focused() && !tui.recovery_edit(p.keys) { "Tap" } else { "i" }
+        tip.field(key, "Resume editing at the saved cursor")
+        detail.tip = .Some(move tip)
+    } else if guide is .Some(.Browse) {
+        let tip = tui.Tooltip.new("Browse chat")
+        tip.field("j/k", "Scroll")
+        if !p.keys.matches("app.navigation", "v") { tip.field("v", "Select lines to copy or quote") }
+        tip.field("i", "Return to the draft")
+        detail.tip = .Some(move tip)
+    } else if welcome is .Some(.Shortcuts) {
+        let tip = tui.Tooltip.new("Shortcut reference")
+        tip.field("/hotkeys", "Search by key or action")
+        detail.tip = .Some(move tip)
+    } else if guide is .Some(.Actions) || welcome is .Some(.Actions) || local is .Some(row) && palette_arrow(p, event.x, row) {
+        let tip = tui.Tooltip.new("Command palette")
+        let key = p.keys.hint("app.palette")
+        tip.field(if key.is_empty() { "/palette" } else { key }, "Find an action")
+        detail.tip = .Some(move tip)
+    } else if local is .Some(row) && footer.is_none() {
+        if !preview_agent(p, row, mut detail) { return }
+    } else if detail.agent { return }
+    else if detail.tip.is_none() {
+        detail.tip = if footer is .Some(index) {
+            footer_tip(p, p.composer.content.at(event.x, index))
+        } else { p.viewport.tip(p.chat, p.source.paths, event, p.keys.hint("app.palette")) }
+        if detail.tip.is_none() { return }
+        detail.anchor = move anchor
+    } else if detail.anchor != anchor { return }
+    if detail.tip is .Some(tip) {
+        // These controls occupy spare transcript rows, above the
+        // editor boundary. Covering one would leave a hidden hit area.
+        let controls: Vec<u64> = []
+        if p.reply_links is .Some(links) { controls.push(links.row) }
+        if p.draft_guide.browse.is_some() || p.draft_guide.palette.is_some() { controls.push(p.draft_guide.row) }
+        if p.header.paint is .Some(title) && title.welcome {
+            for link in title.links {
+                if link.row >= p.viewport.top { controls.push(link.row - p.viewport.top) }
+            }
+        }
+        let startup = if !p.header.compact.is_empty() && p.header.paint is .Some(title) &&
+                !title.welcome && title.rows.len() > p.viewport.top {
+            title.rows.len() - p.viewport.top
+        } else { 0u64 }
+        detail.slot = frame.tooltip(tip, p.theme, p.size.columns, detail.pointer, p.viewport.height,
+            detail.slot, controls, startup)
+        if detail.slot.is_none() { return }
     }
-    p.hover = .Some(move hover)
+    p.inspection = .Some(move detail)
 }

@@ -4,7 +4,7 @@ import re
 import unittest
 
 import terminal
-from interaction import hover, row_of
+from interaction import click, row_of
 from subagents import Tree, launch, start
 
 
@@ -34,11 +34,11 @@ class ComposerPulse(Tree):
                 tty.send("\x03")
                 tty.wait_editor(24)
 
-    def test_hovering_the_model_survives_color_changes_on_the_border(self):
+    def test_clicking_the_model_survives_color_changes_on_the_border(self):
         with self.terminal("--no-session", "--use-theme", "cosmic", columns=104) as tty:
             tty.send("answer\r")
             tty.wait("Done ✓")
-            tty.send(hover(5, row_of(tty, "demo", history=True)))
+            tty.send(click(5, row_of(tty, "demo", history=True)))
             preview = row_of(tty, "Max output")
             tty.until(lambda: "╰" in tips(tty), "pulse passing the model tooltip")
             tty.send("\x1b")

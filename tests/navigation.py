@@ -280,6 +280,7 @@ class NormalNavigation(Harness):
                 tty.wait_draft("drft")
                 tty.send(hover(5, hint))
                 tty.wait("Esc Normal")
+                tty.send(click(5, hint, 8))
                 tty.wait("Browse chat")
                 tty.wait("Return to the draft")
                 tty.send(click(5, hint))

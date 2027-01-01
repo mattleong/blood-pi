@@ -33,6 +33,12 @@ priv fn Tooltip.tool_keys(mut tip: Tooltip, click: str, expand: str) {
 pub struct TipSlot {
     priv x: u64,
     priv y: u64,
+    priv columns: u64 = 0,
+    priv rows: u64 = 0,
+}
+
+pub fn TipSlot.contains(slot: TipSlot, m: Mouse) -> bool {
+    m.x >= slot.x && m.x < slot.x + slot.columns && m.y >= slot.y && m.y < slot.y + slot.rows
 }
 
 priv fn has_rail(text: str, columns: u64) -> bool {
@@ -89,7 +95,11 @@ priv fn tip_slot(frame: Frame, pointer: Mouse, columns: u64, right: u64, height:
                  controls: Vec<u64>, startup: u64) -> Option<TipSlot> {
     let ink = tip_ink(frame, columns, limit)
     let span = columns - right
-    let anchor = std.num.min(std.num.max(3, pointer.x) - 3, right)
+    // Clicks deliberately open an overlay. Keep it next to the clicked
+    // cell, even over text. Keyboard peeks can still seek out empty space.
+    let clicked = pointer.button == .Left
+    let inset = if clicked { span / 2 } else { 3 }
+    let anchor = std.num.min(std.num.max(inset, pointer.x) - inset, right)
     let best: Option<TipSlot> = .None
     let least = std.u64.MAX
     let least_chat = std.u64.MAX
@@ -104,10 +114,12 @@ priv fn tip_slot(frame: Frame, pointer: Mouse, columns: u64, right: u64, height:
         // Leave one row between them when an equally clear patch permits.
         let near_control = controls.any({ row => row != pointer.y && (row + 1 == y || row == y + height) })
         let vertical = 5 * gap + if near_control { 6 } else { 0 }
-        if least == 0 && vertical >= distance { continue }
+        if clicked && gap > distance { continue }
+        if !clicked && least == 0 && vertical >= distance { continue }
         offsets.clear()
         offsets.push(anchor)
         for i in y..y + height {
+            if clicked { break }
             let row = ink[i]
             if row.end == 0 { continue }
             if row.end <= right { offsets.push(row.end) }
@@ -115,7 +127,7 @@ priv fn tip_slot(frame: Frame, pointer: Mouse, columns: u64, right: u64, height:
         }
         for x in offsets {
             let shift = if x < anchor { anchor - x } else { x - anchor }
-            let travel = vertical + shift
+            let travel = if clicked { gap } else { vertical + shift }
             if least == 0 && travel >= distance { continue }
             let loss: u64 = 0
             let chat_loss: u64 = 0
@@ -127,7 +139,8 @@ priv fn tip_slot(frame: Frame, pointer: Mouse, columns: u64, right: u64, height:
             }
             // When every gap is occupied, prefer temporarily covering
             // startup guidance to losing even one line of the exchange.
-            if chat_loss < least_chat || chat_loss == least_chat && (loss < least || loss == least && travel < distance) {
+            let clearer = chat_loss < least_chat || chat_loss == least_chat && (loss < least || loss == least && travel < distance)
+            if clicked && travel < distance || clearer {
                 best = .Some(TipSlot { x, y })
                 distance = travel
                 least = loss
@@ -140,7 +153,7 @@ priv fn tip_slot(frame: Frame, pointer: Mouse, columns: u64, right: u64, height:
 }
 
 /// Keep a live preview in its original slot until the anchor moves. Limit
-/// placement to transcript rows so a footer hover never covers the draft.
+/// placement to transcript rows so a footer click never covers the draft.
 pub fn Frame.tooltip(mut frame: Frame, tip: Tooltip, theme: Theme, columns: u64, pointer: Mouse,
     room: u64 = std.u64.MAX, pinned: Option<TipSlot> = .None, controls: Vec<u64> = [],
     startup: u64 = 0) -> Option<TipSlot> {
@@ -207,7 +220,7 @@ pub fn Frame.tooltip(mut frame: Frame, tip: Tooltip, theme: Theme, columns: u64,
     frame.pictures.retain { box =>
         box.x + box.columns <= x || box.x >= x + cells + 6 || box.y + box.rows <= top || box.y >= top + height
     }
-    .Some(slot)
+    .Some(TipSlot { x, y: top, columns: cells + 6, rows: height })
 }
 
 priv fn reference_at(row: str, x: u64) -> str {
@@ -236,7 +249,7 @@ priv fn reference_at(row: str, x: u64) -> str {
     if path_candidate(word) { word } else { "" }
 }
 
-/// Read once on dwell or an explicit jump. Both views share the same
+/// Read once on click or an explicit jump. Both views share the same
 /// project boundary, size cap and exclusions for hidden and sensitive files.
 priv fn preview_source(paths: vampyre.Paths, reference: str) -> Option<PreviewSource> needs { std.sys.Fs } {
     let file = file_part(reference)
@@ -378,6 +391,18 @@ test "source preview wraps a declaration without growing over the editor" {
     file.name = "packages/利用者/project/src/session.ts"
     let title = source_tooltip(file, 38).title
     assert title.starts_with("On disk · ") && title.ends_with("session.ts · L1") && width(title) <= 30
+}
+
+test "click previews stay next to the selected cell even with empty space far away" {
+    let theme = Theme.load("cosmic", .TrueColor, false)?
+    let tip = Tooltip.new("Details")
+    tip.field("File", "test.ts")
+    let frame = Frame { rows: ["", "", "", "", "text", "occupied", "click", "occupied", "text", "text", "", "", "", "draft"] }
+    let pointer = Mouse { button: .Left, x: 3, y: 6 }
+    let slot = frame.tooltip(tip, theme, 90, pointer, 13) ?? fail vampyre.problem("missing tooltip")
+    assert slot.y + 3 == pointer.y || slot.y == pointer.y + 1
+    assert slot.contains(.{ button: .Left, x: pointer.x, y: slot.y })
+    assert !slot.contains(pointer) && frame.rows[6] == "click" && frame.rows[13] == "draft"
 }
 
 test "hover cards fit the viewport and never expose sensitive fields" {
