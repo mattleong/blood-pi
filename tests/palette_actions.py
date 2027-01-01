@@ -174,7 +174,7 @@ class PaletteActions(Harness):
         self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
         (self.agent / "keybindings.json").write_text(json.dumps({"app.palette": "ctrl+w", "app.tools.expand": "ctrl+y"}))
         log = fixture(self, [
-            ("bash", {"command": "pwd"}, "unrelated result"),
+            ("bash", {"command": "git clean -fd"}, "unrelated result"),
             ("read", {"path": "first.txt"}, "first result"),
             ("read", {"path": "second.txt"}, "second result"),
         ])
@@ -197,7 +197,7 @@ class PaletteActions(Harness):
                 tty.wait("Collapse 2 reads")
                 tty.wait("Only this group")
                 tty.send("collapse 2\r")
-                tty.wait("▸ Explored")
+                tty.wait("✓ Explored")
                 tty.wait_frame(" Normal   ")
                 tty.send("i!\x17")
                 tty.wait("Command palette")

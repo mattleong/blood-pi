@@ -42,105 +42,124 @@ priv fn Trail.names(t: Trail, cells: u64) -> str {
     if width(short) <= cells { short } else { "" }
 }
 
-priv fn trail_head(open: bool, name: str) -> Rich {
-    let row = Rich {}
-    row.add("${tool_marker(open)} ", "accent")
-    row.add(call_title(name), if open { "toolTitle" } else { "muted" })
-    row
+/// Count operations, not files: a script may read the same file twice or
+/// omit its path. Never infer the purpose or outcome of a shell command.
+priv struct Work {
+    reads: u64 = 0,
+    searches: u64 = 0,
+    commands: u64 = 0,
+    starts: u64 = 0,
+    finishes: u64 = 0,
+    changes: Trail = Trail {},
 }
 
-priv fn trail_tail(mut row: Rich, cells: u64, text: str, role: str = "muted") {
-    let used = width(row.text) + width(text)
-    if text.is_empty() || used + 2 > cells { return }
-    row.add(std.text.repeat(" ", cells - used))
-    row.add(text, role)
-}
-
-priv fn trail_status(mut row: Rich, cells: u64, time: str) {
-    if !time.is_empty() && width(row.text) + width(time) + 4 <= cells {
-        trail_tail(mut row, cells - width(time) - 1, "✓", "success")
-        row.add(" $time", "muted")
-    } else { trail_tail(mut row, cells, "✓", "success") }
-}
-
-priv fn Trail.delta(t: Trail, mut row: Rich, cells: u64) {
-    if !t.measured || t.edits + t.writes == 0 { return }
-    let plus = "+${t.added}"
-    let minus = " −${t.removed}"
-    let used = width(row.text) + width(plus) + width(minus)
-    if used + 2 > cells { return }
-    row.add(" ")
-    row.add(plus, "toolDiffAdded")
-    row.add(minus, "toolDiffRemoved")
-}
-
-priv fn Trail.describe(t: Trail, mut row: Rich, cells: u64) {
-    let count = t.edits + t.writes
-    let label = t.operations()
-    let room = cells - std.num.min(cells, width(row.text))
-    let reserve = if t.measured { width("+${t.added} −${t.removed}") + 2 } else { 0 }
-    let name_room = room - std.num.min(room, reserve)
-    let names = t.names(name_room)
-    if !names.is_empty() && count == t.files.len() {
-        row.add(names, "activityTarget")
-    } else if t.known_paths {
-        row.add(vampyre.previews.counted(t.files.len(), "file"), "activityTarget")
-        if count > t.files.len() && width(row.text) + 3 + width(label) <= cells { row.add(" · $label", "muted") }
-    } else {
-        row.add(label, "muted")
+priv fn Work.count(mut w: Work, name: str, path: str = "", delta: Option<vampyre.codemode.LineCounts> = .None) {
+    match name {
+        "read" => w.reads += 1,
+        "grep" | "find" | "ls" => w.searches += 1,
+        "bash" => w.commands += 1,
+        "task-start" => w.starts += 1,
+        "task-end" => w.finishes += 1,
+        "edit" | "write" => w.changes.change(name, path, delta),
+        _ => {},
     }
-    t.delta(mut row, cells)
 }
 
-pub fn Chat.trail_header(chat: Chat, start: u64, end: u64, open: bool, theme: Theme, cells: u64, p: vampyre.previews.Policy) -> str {
-    let t = Trail {}
-    let key = chat.items[start].group
-    let task = ""
-    let command = ""
-    let time = ""
-    let direct = ""
+priv fn Work.describe(w: Work, cells: u64) -> str {
+    let parts: Vec<str> = []
+    if w.reads > 0 { parts.push(vampyre.previews.counted(w.reads, "read")) }
+    if w.searches > 0 { parts.push(if w.searches == 1 { "1 search" } else { "${w.searches} searches" }) }
+    let changes = w.changes.operations()
+    if !changes.is_empty() { parts.push(changes.clone()) }
+    if w.commands > 0 { parts.push(vampyre.previews.counted(w.commands, "command")) }
+    if w.starts > 0 { parts.push("${vampyre.previews.counted(w.starts, "task")} started") }
+    if w.finishes > 0 { parts.push("${vampyre.previews.counted(w.finishes, "task")} finished") }
+    let label = std.text.join(parts, " · ")
+    if width(label) <= cells { return label }
+    let brief = label.replace(" command", " cmd").replace(" started", "")
+    if width(brief) <= cells { return brief }
+    let minimal = brief.replace(" · ", ", ")
+    if width(minimal) <= cells { return minimal }
+    let tasks = w.starts + w.finishes
+    let calls = w.reads + w.searches + w.commands + tasks + w.changes.edits + w.changes.writes
+    let short = vampyre.previews.counted(calls, "call")
+    if !changes.is_empty() && width(short) + 3 + width(changes) <= cells { return "$short · $changes" }
+    short
+}
+
+priv fn script_counts(e: vampyre.previews.Entry, cells: u64) -> str {
+    let w = Work {}
+    for child in e.tree.children {
+        if !child.groupable { return "" }
+        w.count(child.name, "", child.changes)
+    }
+    let label = w.describe(cells)
+    if width(label) <= cells { label } else { "" }
+}
+
+priv fn Work.delta(w: Work) -> str {
+    let t = w.changes
+    if !t.measured || t.edits + t.writes == 0 { "" } else { "+${t.added} −${t.removed}" }
+}
+
+pub fn Chat.trail_header(chat: Chat, start: u64, end: u64, open: bool, theme: Theme, cells: u64, p: vampyre.previews.Policy) -> Vec<str> {
+    let first = chat.items[start].group
+    let last = chat.items[end - 1]
+    if first == "task-poll" || first == "task-start" && last.group == "task-end" &&
+        chat.previous_card(end - 1) == start && chat.same_task(start, end - 1) {
+        // The last receipt owns the outcome. Keep its diagnostics on screen
+        // even if earlier polls have been folded into this row.
+        if last.card is .Some(card) && card.native is .Some(box) {
+            let e = box.view()
+            let s = e.summary(plain(last.body))
+            s.action = "task"
+            if last.group == "task-poll" { s.state = .Info; s.issues.clear() }
+            let time = ""
+            if p.settings.tool_call_timing && e.task is .Some(data) && data.view() is .Result(.Wait { wait, .. }) &&
+                wait.snapshot.ended_at is .Some(ms) && ms >= wait.snapshot.started_at {
+                time = vampyre.previews.milliseconds(ms - wait.snapshot.started_at)
+            }
+            let rows: Vec<str> = [heading(s, theme, cells, true, true, time, false, open)]
+            if !open {
+                let issues: Vec<str> = []
+                issue_rows(s, theme, inner_width(cells), false, mut issues)
+                indent(mut rows, move issues, inset(cells))
+            }
+            return rows
+        }
+    }
+    let w = Work {}
     for i in start..end {
         let card = chat.items[i].card ?? continue
         let box = card.native ?? continue
         let e = box.view()
         match e.renderer {
-            .Task => {
-                if e.task is .Some(data) && data.view() is .Result(.Wait { wait, .. }) {
-                    let done = wait.snapshot
-                    task = vampyre.previews.task_name(done.name, done.command)
-                    command = vampyre.plugins.redact(line(done.command))
-                    if p.settings.tool_call_timing && done.ended_at is .Some(ms) && ms >= done.started_at {
-                        time = vampyre.previews.milliseconds(ms - done.started_at)
-                    }
-                }
+            .Program => {
+                for c in e.tree.children { w.count(c.name, "", c.changes) }
             },
+            .Task => w.count(chat.items[i].group),
             .Write | .Edit => {
-                if direct.is_empty() { direct = e.name.clone() }
-                else if direct != e.name { direct = "changes" }
                 let delta: Option<vampyre.codemode.LineCounts> = .None
                 if e.diff is .Some(diff) { delta = .Some(vampyre.codemode.LineCounts.diff(diff)) }
                 else if e.comparison is .New {
                     delta = .Some(vampyre.codemode.LineCounts { added: vampyre.previews.lines_of(vampyre.wire.text(e.args, "content")), removed: 0 })
                 }
-                t.change(e.name, e.file, delta)
+                w.count(e.name, e.file, delta)
             },
-            _ => {},
+            _ => w.count(e.name),
         }
     }
-    let title = if key == "task-start" { "task" }
-        else { direct.clone() }
-    let row = trail_head(open, title)
-    row.add(if key == "task-start" || cells < 28 { " " } else { std.text.repeat(" ", 10 - width(title)) })
-    if key == "task-start" {
-        let room = cells - std.num.min(cells, width(row.text))
-        row.add(clip(task, room), "activityTarget")
-        if !command.is_empty() && task != command && width(task) + width(command) + width(time) + 7 <= room {
-            row.add(" · ", "dim")
-            row.add(command, "activityTarget")
+    let room = cells - std.num.min(cells, 5)
+    let delta = w.delta()
+    let s = vampyre.previews.Summary { action: w.describe(room), state: .Ok }
+    if w.changes.known_paths && w.changes.edits + w.changes.writes == end - start && w.changes.files.len() > 0 {
+        let reserved = width(delta) + 11
+        let names = w.changes.names(room - std.num.min(room, reserved))
+        if !names.is_empty() {
+            s.action = "changed"
+            s.subject = names
         }
-        trail_status(mut row, cells, time)
-    } else {
-        t.describe(mut row, cells)
     }
-    row.clipped(theme, cells)
+    s.fact(delta)
+    [heading(s, theme, cells, true, true, "", true, open)]
 }

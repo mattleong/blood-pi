@@ -579,7 +579,7 @@ class JumpTests(Harness):
             tty.send("draft\x1bnsa")
             tty.wait("hidden body 2")
             tty.send("\r")
-            tty.wait("▸ Explored")
+            tty.wait("✓ Explored")
             tty.send("i\x15")
         self.assertFalse(self.requests)
 

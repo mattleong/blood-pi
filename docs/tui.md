@@ -338,15 +338,15 @@ On the first response text, a single pulse travels clockwise around all four edg
 
 With code previews enabled, three or more consecutive successful inspections, file changes with diffs or matching MCP results can fold into a single row. A pair of consecutive successful reads also folds once the answer starts. Both filenames appear when space permits. MCP results indicate receipt. Successful agent and background task reports share a summary when they arrive in one batch or in consecutive notices at most one second apart. A reply or other intervening message keeps the reports separate.
 
-Choose **Compact** under **Collapsed tool calls** in `/settings` to show each CodeMode run on one row. The row shows the call count and measured line changes when available. A failed call stays visible even if the script handled the error.
+Choose **Compact** under **Collapsed tool calls** in `/settings` to fold consecutive routine work into a row such as **✓ 3 reads · 1 edit · 4 commands ▸**. Counts include calls inside CodeMode, not the script wrapper. A reply, a running operation, a warning or a failed call breaks the group. A failed nested call stays visible even when the script handled the error. A normal wait for a task to exit shows **still running** without a warning. Consecutive exit checks for the same task show the latest outcome; expand to see each check.
 
-1. Open **CodeMode** to see the calls in execution order.
-2. Open a call to see its output underneath. The open branch is lightly highlighted. You can leave multiple results open to compare them. Text returned by the script itself appears under **Script output**.
-3. Close the parent to fold the entire tree. Reopening it starts with just the calls.
+1. Open a mixed group to see individual tools. A group of just inspections still opens directly to the results.
+2. Open **codemode** to see its calls in execution order. The summary shows operation counts and measured line changes when available.
+3. Open a call to see its output underneath. You can leave multiple results open to compare them. Text returned by the script itself appears under **Script output**. Close a parent to fold its results.
 
 Click a row in fullscreen, or use `J` and `K` in Normal mode to focus a row and Enter to toggle it. Ctrl+O expands or collapses all results, including the JavaScript source. Older sessions may have only arguments or an error for a call. Vampyre never reruns a tool or reads a file to reconstruct missing output.
 
-**Group tool calls** can combine neighboring file changes without merging them into a CodeMode row. Turn grouping off to separate the other tools. The tree works either way. **Preview** keeps inline content and can group routine CodeMode runs.
+Turn off **Group tool calls** to keep every top-level tool separate. CodeMode calls remain individually expandable. **Preview** keeps inline content and can group routine CodeMode runs.
 
 ## Read equations and diagrams
 

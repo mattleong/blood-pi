@@ -19,6 +19,7 @@ priv struct Bubble {
     priv card: Option<ToolCard> = .None,
     priv images: Vec<u64> = [],
     priv toggle: Option<bool> = .None,
+    priv member: Option<bool> = .None,
     priv nested: Vec<u64> = [],
     priv branches: Vec<CallRow> = [],
     priv group: str = "",
@@ -243,7 +244,8 @@ priv fn Chat.tool_output(mut chat: Chat, id: str, name: str, content: Vec<vampyr
                 else if prior == .Info { entry.state = .Info }
             }
             if entry.renderer == .Image { entry.image_result(policy, content) }
-            if kind == .Success && entry.text_only && card.file.is_empty() && card.unsupported.is_empty() {
+            let textual = entry.text_only || entry.renderer == .Program && content.all({ b => b is .Text { .. } })
+            if kind == .Success && textual && card.file.is_empty() && card.unsupported.is_empty() {
                 chat.items[i].group = group_key(entry, body, policy.settings.tool_call_collapsed_style == "compact")
             }
             if entry.session is .Some(report) { chat.peers.remember(report.view()) }
@@ -565,10 +567,13 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
     let room = std.num.max(1, columns - n * 2)
     let empty = std.text.repeat(" ", columns)
     let group_end: u64 = 0
+    let group_start: u64 = 0
+    let progressive = false
     let open = false
     for i in chat.offsets.len()..chat.items.len() {
         chat.offsets.push(chat.rows.len())
         chat.disclosures.push(false)
+        chat.items[i].branches.clear()
         let item = chat.items[i]
         if item.issue is .Some(index) {
             chat.recovery.issues[index].owner = i
@@ -585,13 +590,17 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
             group_end = chat.group_end(i)
             open = item.toggle ?? chat.expanded
             if chat.grouped(i, group_end) {
+                group_start = i
+                progressive = chat.progressive(i, group_end)
                 chat.group_header(i, group_end, open, theme, columns)
                 chat.disclosures[i] = true
             }
             else { group_end = 0 }
         }
         if i < group_end && !open { continue }
-        let expanded = if i < group_end { open } else { item.toggle ?? chat.expanded }
+        let member = i < group_end && progressive
+        let expanded = if member { item.member ?? chat.expanded }
+            else if i < group_end { open } else { item.toggle ?? chat.expanded }
         if item.failed_test && !expanded { chat.rows.push(""); continue }
         if item.kind == .Shell {
             shell_rows(mut chat.rows, item, theme, columns, gap, expanded, chat.expand_key, chat.interrupt_key, .Recorded)
@@ -615,22 +624,23 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
                     available = std.num.max(1, columns)
                 }
             }
+            if member && available > 8 { margin += 2; available -= 2 }
             if compact && !expanded { images = false }
             if chat.syntax.is_none() { chat.syntax = .Some(code_theme(theme, policy.settings.shiki_theme)) }
             let (rows, disclosure) = if compact && boxed.view().renderer == .Program &&
                 boxed.view().tree.available && (boxed.view().script != .Missing || boxed.view().state == .Running) &&
                 !boxed.view().tree.children.is_empty() {
-                let all = chat.expanded && item.toggle.is_none()
+                let all = chat.expanded && (if member { item.member.is_none() } else { item.toggle.is_none() })
                 let rows = inline_program(policy, boxed.view(), card, item, chat.syntax ?? theme, available, expanded, all, mut branches)
                 if expanded && (!chat.gallery.enabled || chat.gallery.protocol == .None) {
                     for index in item.images { rows.push(theme.paint("muted", clip(chat.gallery.pictures[index].label, available))) }
                 }
                 (move rows, true)
             } else { match chat.syntax {
-                .Some(syntax) => render_preview(policy, boxed.view(), card, item, syntax, available, expanded, chat.gallery, i >= group_end, chat.expand_key, docked, margin),
-                .None => render_preview(policy, boxed.view(), card, item, theme, available, expanded, chat.gallery, i >= group_end, chat.expand_key, docked, margin),
+                .Some(syntax) => render_preview(policy, boxed.view(), card, item, syntax, available, expanded, chat.gallery, member || i >= group_end, chat.expand_key, docked, margin),
+                .None => render_preview(policy, boxed.view(), card, item, theme, available, expanded, chat.gallery, member || i >= group_end, chat.expand_key, docked, margin),
             } }
-            if disclosure { chat.disclosures[i] = true }
+            if disclosure && !member { chat.disclosures[i] = true }
             rows
         } else { render(item, theme, available, expanded, chat.gallery, chat.format,
                         chat.streaming is .Some(start) && i >= start, chat.expand_key, mut wraps) }
@@ -674,9 +684,15 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
                 }
             }
         }
-        for branch in mut branches {
-            branch.start += chat.rows.len()
-            branch.end += chat.rows.len()
+        // J/K and clicks share the same visible order, including the first
+        // member (which shares its item slot with the group heading).
+        let owner = if member { group_start } else { i }
+        let member_row = chat.rows.len()
+        for k in 0..branches.len() {
+            branches[k].start += chat.rows.len()
+            branches[k].end += chat.rows.len()
+            branches[k].item = i
+            branches[k].child = .Some(k)
         }
         for row in move output {
             let text = if prompt { "$gap${theme.paint("accent", "▎")} $row" }
@@ -692,7 +708,10 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
             for index in item.images { reserve_picture(mut chat.gallery, index, available, margin, mut chat.rows) }
         }
         if pad { chat.rows.push(theme.background(bg, empty)) }
-        chat.items[i].branches = move branches
+        if member && chat.rows.len() > member_row {
+            chat.items[owner].branches.push(CallRow { start: member_row, end: member_row + 1, open: expanded, item: i })
+        }
+        chat.items[owner].branches.append_move(move branches)
     }
     pending_rows(mut chat, theme, columns, gap)
 }

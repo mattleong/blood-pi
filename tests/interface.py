@@ -145,7 +145,8 @@ class Interface(Harness):
             tty.wait("4 reads")
             self.assertNotIn(b"Ctrl+O expand", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertIn(b"\x1b[38;2;184;219;255minspect", tty.log)
-            self.assertIn(b"\x1b[38;2;170;183;207mExplored", tty.log)
+            tool_title = b"\x1b[1m\x1b[38;2;188;163;255m"
+            self.assertIn(tool_title + b"Explored", tty.log)
             tty.wait("◆ Thinking")
             tty.send("\x12")
             tty.wait("Command palette")
@@ -168,7 +169,7 @@ class Interface(Harness):
             tty.wait("4 reads")
             tty.send("\x0f")
             tty.wait("a note")
-            self.assertIn("\x1b[38;2;188;163;255m≡ read".encode(), tty.log)
+            self.assertIn(tool_title + "≡ read".encode(), tty.log)
             self.assertIn(b"\x1b[38;2;133;198;255m note.txt", tty.log)
             tty.send("\x0f")
             tty.wait("4 reads")
@@ -226,7 +227,7 @@ class Interface(Harness):
         self.assertEqual(log.read_bytes(), original)
         self.assertFalse(h.requests)
 
-    def test_command_trail_pairs_only_an_uninterrupted_matching_successful_task(self):
+    def test_compact_activity_only_claims_a_single_task_for_matching_receipts(self):
         self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
         calls = list(background_calls())
         start = calls[0]
@@ -242,23 +243,56 @@ class Interface(Harness):
                                  ([start, work, failure], False)]:
             with self.subTest(sequence=sequence):
                 log = fixture(self, sequence)
-                with self.terminal("--session", log, "--approve", ready="End of items") as tty:
+                with self.terminal("--session", log, "--approve", rows=50, ready="End of items") as tty:
                     screen = previews.shown(tty)
                     if folded:
-                        self.assertIn("▸ task Build", screen)
-                        self.assertNotIn("task start", screen)
-                        tty.send("\x0f")
-                        tty.wait("task start")
-                        tty.wait("task wait")
+                        self.assertIn("✓ task Build", screen)
                     else:
-                        self.assertIn("task start", screen)
-                        if work in sequence:
-                            self.assertIn("▸ CodeMode  1 call", screen)
-                        self.assertIn("task wait", screen)
-                        if shell in sequence:
-                            self.assertIn("echo visible", screen)
+                        self.assertNotIn("✓ task Build", screen)
+                        self.assertIn("1 task started", screen)
                         if failure in sequence:
                             self.assertIn("Exit 7", screen)
+                            self.assertNotIn("1 task finished", screen)
+                        else:
+                            self.assertIn("1 task finished", screen)
+                    self.assertNotIn("task start Build", screen)
+                    tty.send("\x0f")
+                    tty.wait("task start")
+                    tty.wait("task wait")
+                    if work in sequence:
+                        tty.wait("✓ codemode")
+                        tty.wait("a.ts")
+                    if shell in sequence:
+                        tty.wait("echo visible")
+        self.assertFalse(self.requests)
+
+    def test_compact_exit_polls_keep_the_latest_outcome_and_every_receipt(self):
+        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
+        waits = [c for c in background_calls() if c[1].get("action") == "wait"]
+        success, failure, _, _, output, *_ = waits
+        poll = (output[0], dict(output[1], until="exit"), *output[2:])
+        poll[1].pop("contains")
+        for last, label in [(poll, "still running"), (success, "✓ task Build"), (failure, "Exit 7")]:
+            with self.subTest(label=label):
+                log = fixture(self, [poll, poll, last])
+                with self.terminal("--session", log, "--approve", columns=38, rows=38, ready="End of items") as tty:
+                    tty.wait_frame("End of items")
+                    screen = tty.painted_rows()
+                    self.assertEqual(screen.count(label), 1)
+                    self.assertNotIn("Waited", screen)
+                    self.assertNotIn("⚠", screen)
+                    if last != poll:
+                        self.assertNotIn("still running", screen)
+                    tty.send("\x1bnJ\r")
+                    tty.wait_frame("task wait Build")
+                    self.assertEqual(tty.painted_rows().count("task wait Build"), 3)
+                    tty.send("J\r")
+                    tty.wait_frame("Waited 3s")
+                    tty.send("i")
+                    tty.wait_editor(38)
+        log = fixture(self, [output, poll])
+        with self.terminal("--session", log, "--approve", ready="End of items") as tty:
+            tty.wait_frame('Waited 3s for "ready"')
         self.assertFalse(self.requests)
 
     def test_grouping_can_be_disabled_independently(self):

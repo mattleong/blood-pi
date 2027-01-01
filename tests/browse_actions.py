@@ -324,7 +324,7 @@ class BrowseActions(Harness):
         self.assertFalse(self.requests)
 
     def test_multiple_results_stay_independent_and_ignore_taps_in_the_gutter(self):
-        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact", "groupToolCalls": False}})
+        self.settings({"groupToolCalls": False, "codePreview": {"toolCallCollapsedStyle": "compact"}})
         log = fixture(self, [("read", {"path": "alpha.txt"}, "alpha details"),
                              ("bash", {"command": "echo x"}, "beta details")])
         for columns in (38, 104):

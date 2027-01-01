@@ -526,7 +526,7 @@ class NormalNavigation(Harness):
             ("read", {"path": f"file-{i}.txt"}, f"first body {i}") for i in range(3)
         ] + [("bash", {"command": "pwd"}, "next output")])
         with self.terminal("--session", str(log), "--approve", columns=60, rows=36, ready="End of items") as tty:
-            tty.send("\x1bnJ\rJ\r")
+            tty.send("\x1bnJ\rJJJ\rJ\r")
             tty.wait("first body 2")
             tty.wait("next output")
             tty.send("i")
@@ -542,7 +542,7 @@ class NormalNavigation(Harness):
         with self.terminal("--session", str(log), "--approve", columns=38, rows=24, ready="End of items") as tty:
             tty.send("draft\x1bn")
             tty.wait_frame(" Normal   ")
-            tty.wait_frame("Space actions")
+            tty.wait_frame("Enter expand")
             tty.wait("i edit ?")
             self.assertNotIn("v select lines", tty.painted_rows())
             self.assertNotIn(b"Ctrl+R actions", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
@@ -550,19 +550,23 @@ class NormalNavigation(Harness):
             tty.wait("? less")
             tty.wait("Esc back")
             for hint in ("v select lines", "/ find text", "s jump to item", "J/K tools",
-                         "Ctrl+O all tools", "Ctrl+R actions", "h/l prompts", "gg first", "G last"):
+                         "Ctrl+O all tools", "Space actions", "h/l prompts", "gg first", "G last"):
                 tty.wait(hint)
             self.assertNotIn(b"[e ]e errors", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             self.assertNotIn(b"a live agents", terminal.CONTROL.sub(b"", tty.log[tty.start:]))
             tty.send("\x1b")
             tty.wait_frame("i edit ?")
             tty.send("J\r")
+            tty.wait_frame("file-2.txt")
+            self.assertNotIn("hidden body", tty.painted_rows())
+            tty.send("JJJ\r")
             tty.wait("hidden body 2")
             self.assertNotIn(b"hidden working directory", terminal.CONTROL.sub(b"", tty.log))
             tty.send("J\r")
             tty.wait("hidden working directory")
             tty.send("K\r")
-            tty.wait("▸ Explored")
+            tty.wait_frame("file-2.txt")
+            self.assertNotIn("hidden body 2", tty.painted_rows())
             tty.resize(84, 28)
             tty.wait("hidden working directory")
             self.assertNotIn(b"hidden body", terminal.CONTROL.sub(b"", tty.log[tty.start:]))

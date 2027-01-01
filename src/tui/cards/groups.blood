@@ -9,17 +9,20 @@ priv fn group_key(e: vampyre.previews.Entry, body: str, compact: bool) -> str {
         .Edit | .Write if !e.file.is_empty() && e.diff.is_some() => "changes",
         .Write if compact && !e.file.is_empty() && e.comparison is .New => "changes",
         .Task if compact => task_group(e),
+        .Bash if compact => "command",
         .Mcp => { let remote = e.confirmed ?? return ""; "mcp/${remote.server}/${remote.tool}" },
         .Program => {
-            // In compact mode every script owns its own disclosure tree.
-            if compact || e.script != .Completed || !e.tree.complete() || e.tree.children.is_empty() ||
-                e.tree.children.any({ child => !child.routine || child.state != .Ok }) { return "" }
+            if e.script != .Completed || !e.tree.complete() || e.tree.children.is_empty() ||
+                e.tree.children.any({ child => if compact { !child.groupable } else { !child.routine || child.state != .Ok } }) { return "" }
             "program"
         },
         _ => return "",
     }
     if key.is_empty() { return "" }
     let summary = e.summary(plain(body))
+    if key == "task-poll" && summary.state == .Warning && summary.issues.len() == 1 &&
+        summary.issues[0].state == .Warning { return key }
+    if key == "task-failed" && summary.state == .Error { return key }
     if !summary.issues.is_empty() || !(summary.state is .Ok | .Info) { return "" }
     key
 }
@@ -48,14 +51,53 @@ priv fn successful_completion(e: vampyre.previews.Entry) -> bool {
     true
 }
 
+priv fn activity(key: str) -> bool {
+    key is "inspection" | "command" | "program" | "changes" | "task-start" | "task-end"
+}
+
+priv fn Chat.compact_tools(chat: Chat) -> bool {
+    chat.policy is .Some(p) && p.settings.tool_call_collapsed_style == "compact"
+}
+
+pub fn Chat.previous_card(chat: Chat, i: u64) -> u64 {
+    let prev = i - 1
+    if chat.hide_thinking && chat.compact_tools() {
+        while prev > 0 && chat.items[prev].kind == .Thinking { prev -= 1 }
+    }
+    prev
+}
+
 pub fn Chat.joins(chat: Chat, i: u64) -> bool {
     let item = chat.items[i]
-    let previous = chat.items[i - 1]
-    if previous.group == "task-start" { return item.group == "task-end" && chat.same_task(i - 1, i) }
-    if item.group == "task-end" { return false }
-    if item.group.is_empty() || item.group != previous.group { return false }
+    let prev = chat.previous_card(i)
+    let previous = chat.items[prev]
+    if chat.compact_tools() {
+        if previous.group == "task-poll" {
+            return item.group is "task-poll" | "task-end" | "task-failed" && chat.same_task(prev, i)
+        }
+        if previous.group == "task-end" && prev > 0 && chat.items[chat.previous_card(prev)].group == "task-poll" { return false }
+        if item.group is "task-poll" | "task-failed" { return false }
+        if activity(previous.group) && activity(item.group) { return true }
+    }
+    if item.group.is_empty() || item.group != previous.group || prev != i - 1 { return false }
     if item.group != "completed" { return true }
     item.completed_at >= previous.completed_at && item.completed_at - previous.completed_at <= 1000
+}
+
+/// Compact mixed runs have a disclosure level between the heading and
+/// the payloads. Short, homogeneous inspections keep their read shortcuts.
+pub fn Chat.progressive(chat: Chat, start: u64, end: u64) -> bool {
+    if !chat.compact_tools() { return false }
+    let key = chat.items[start].group
+    if key == "task-poll" { return true }
+    if !activity(key) { return false }
+    if key == "inspection" {
+        for i in start..end {
+            if chat.items[i].group != "inspection" { return true }
+        }
+        return false
+    }
+    true
 }
 
 pub fn Chat.read_pair(chat: Chat, start: u64, end: u64) -> bool {
@@ -72,10 +114,7 @@ pub fn Chat.read_pair(chat: Chat, start: u64, end: u64) -> bool {
 }
 
 pub fn Chat.grouped(chat: Chat, start: u64, end: u64) -> bool {
-    if chat.items[start].group is "changes" | "task-start" &&
-        chat.policy is .Some(p) && p.settings.tool_call_collapsed_style == "compact" {
-        return end - start >= 2
-    }
+    if end - start >= 2 && chat.progressive(start, end) { return true }
     if chat.items[start].group != "completed" { return end - start >= 3 || chat.read_pair(start, end) }
     if end - start >= 2 { return true }
     // The supervisor can already deliver several receipts in one message.
@@ -89,25 +128,31 @@ pub fn Chat.grouped(chat: Chat, start: u64, end: u64) -> bool {
 pub fn Chat.group_start(chat: Chat, index: u64) -> u64 {
     if !chat.group_tools || index >= chat.items.len() || chat.items[index].group.is_empty() { return index }
     let start = index
-    while start > 0 && chat.joins(start) { start -= 1 }
+    while start > 0 && chat.joins(start) { start = chat.previous_card(start) }
     start
 }
 
 pub fn Chat.group_end(chat: Chat, index: u64) -> u64 {
     let end = index + 1
     if !chat.group_tools || chat.items[index].group.is_empty() { return end }
-    while end < chat.items.len() && chat.joins(end) { end += 1 }
+    while end < chat.items.len() {
+        let next = end
+        if chat.hide_thinking && chat.compact_tools() {
+            while next < chat.items.len() && chat.items[next].kind == .Thinking { next += 1 }
+        }
+        if next >= chat.items.len() || !chat.joins(next) { break }
+        end = next + 1
+    }
     end
 }
 
 pub fn Chat.group_header(mut chat: Chat, start: u64, end: u64, open: bool, theme: Theme, cells: u64) {
     let key = chat.items[start].group
-    if key is "changes" | "task-start" &&
-        chat.policy is .Some(p) && p.settings.tool_call_collapsed_style == "compact" {
-        let margin = chat.inset(cells)
-        let header = chat.trail_header(start, end, open, theme, cells - margin * 2, p)
-        if start == 0 || chat.items[start - 1].card.is_none() { transcript_gap(mut chat.rows) }
-        chat.rows.push("${std.text.repeat(" ", margin)}$header")
+    if chat.progressive(start, end) && chat.policy is .Some(p) {
+        let margin = if p.settings.tool_call_background == "border" || cells < 30 { 0 } else { chat.inset(cells) }
+        let headers = chat.trail_header(start, end, open, theme, std.num.max(1, cells - margin * 2), p)
+        if start == 0 || chat.items[chat.previous_card(start)].card.is_none() { transcript_gap(mut chat.rows) }
+        for header in move headers { chat.rows.push("${std.text.repeat(" ", margin)}$header") }
         return
     }
     let count = end - start
@@ -171,18 +216,20 @@ pub fn Chat.group_header(mut chat: Chat, start: u64, end: u64, open: bool, theme
     let head = if remote { "•" } else { "✓" }
     transcript_gap(mut chat.rows)
     let row = Rich {}
-    let margin = std.text.repeat(" ", std.num.min(chat.padding, cells / 4))
-    row.add("$margin$marker ", "accent")
-    if key == "inspection" {
-        row.add(title, "muted")
-    } else {
-        row.add("$head ", if remote { "muted" } else { "success" })
-        row.add(title, "toolTitle", BOLD)
-    }
+    let compact = chat.compact_tools()
+    let edge = compact && (cells < 30 || chat.policy is .Some(p) && p.settings.tool_call_background == "border")
+    let margin = std.text.repeat(" ", if edge { 0 } else { chat.inset(cells) })
+    if compact {
+        row.add(margin)
+        if key == "inspection" { row.add("✓ ", "success") }
+    } else { row.add("$margin$marker ", "accent") }
+    if key != "inspection" { row.add("$head ", if remote { "muted" } else { "success" }) }
+    row.add(title, "toolTitle", BOLD)
     row.add(" · ", "dim")
     // Two distinct filenames are more useful than a count on a phone.
     // Keep the count if shortening the paths would make them ambiguous.
-    let room = cells - std.num.min(width(row.text), cells)
+    let limit = if compact && cells >= 8 { cells - width(margin) - 3 } else { cells }
+    let room = limit - std.num.min(width(row.text), limit)
     let names = ""
     if !open && targets.len() == 2 && !targets.contains("") {
         names = std.text.join(targets, ", ")
@@ -204,8 +251,13 @@ pub fn Chat.group_header(mut chat: Chat, start: u64, end: u64, open: bool, theme
         row.add(" −$removed", "toolDiffRemoved")
     }
     let total = width(row.text) + width(duration_text)
-    if total <= cells { row.add(duration_text, "muted") }
-    chat.rows.push(row.clipped(theme, cells))
+    if total <= limit { row.add(duration_text, "muted") }
+    let label = row.clipped(theme, limit)
+    if compact && cells >= 8 {
+        label.push(std.text.repeat(" ", cells - width(margin) - width(plain(label)) - 1))
+        label.push(theme.paint("accent", marker))
+    }
+    chat.rows.push(move label)
     if !open {
         for i in 0..std.num.min(files.len(), 4) {
             chat.rows.push(theme.paint("toolTarget", clip("    ${line(vampyre.plugins.redact(files[i]))}", cells)))
