@@ -549,6 +549,12 @@ priv fn Bubble.background(item: Bubble) -> str {
 
 pub fn Chat.inset(chat: Chat, columns: u64) -> u64 { std.num.min(chat.padding, columns / 4) }
 
+/// Tool recovery controls belong to the failed call, not a new message.
+priv fn tool_activity(chat: Chat, i: u64) -> bool {
+    let item = chat.items[i]
+    item.card.is_some() || item.issue is .Some(k) && chat.recovery.issues[k].output.is_some()
+}
+
 pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) {
     // iTerm has no crop command. Keep an image within one screen and
     // reserve room for its tool caption, response and navigation row.
@@ -570,22 +576,39 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
     let group_start: u64 = 0
     let progressive = false
     let open = false
+    let compact = chat.compact_tools()
+    // Resume at the last painted item, not the last ledger entry. Hidden
+    // thinking, folded members and docked questions may share an offset.
+    let after_tool = !chat.rows.is_empty() && chat.owner_at(chat.rows.len() - 1) is .Some(last) && tool_activity(chat, last)
     for i in chat.offsets.len()..chat.items.len() {
         chat.offsets.push(chat.rows.len())
         chat.disclosures.push(false)
         chat.items[i].branches.clear()
         let item = chat.items[i]
         if item.issue is .Some(index) {
+            let activity = tool_activity(chat, i)
+            let joined = compact && after_tool && activity
+            // Only the generic failure title repeats the card. Keep test
+            // counts and titles for outputs that aren't right above us.
+            let controls_only = joined && i > 0 && chat.recovery.issues[index].output == .Some(i - 1) &&
+                chat.items[i - 1].card.is_some() && !chat.items[i - 1].failed_test
+            if !chat.recovery.issues[index].title.is_empty() { after_tool = activity }
             chat.recovery.issues[index].owner = i
             let selected = chat.recovery.focus == .Some(index)
             let button = chat.recovery.button
             let shortcut = if chat.recovery.latest == .Some(index) { chat.recovery.shortcut } else { "" }
-            paint_issue(mut chat.recovery.issues[index], mut chat.rows, theme, gap, room, selected, button, shortcut)
+            paint_issue(mut chat.recovery.issues[index], mut chat.rows, theme, gap, room, selected, button, shortcut, joined, controls_only)
             continue
         }
         let docked = item.kind == .Pending && chat.docked == .Some(i) || item.shows_request(chat.docked_request)
         if docked && !chat.deferred { continue }
         if item.kind == .Thinking && chat.hide_thinking { continue }
+        if item.failed_test && !(item.toggle ?? chat.expanded) { continue }
+        let joined = after_tool && item.card.is_some()
+        if i >= group_end && item.kind != .Shell && !joined {
+            transcript_gap(mut chat.rows, item.kind == .User && !after_tool)
+        }
+        after_tool = item.card.is_some()
         if i >= group_end && chat.group_tools && !item.group.is_empty() {
             group_end = chat.group_end(i)
             open = item.toggle ?? chat.expanded
@@ -601,7 +624,6 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
         let member = i < group_end && progressive
         let expanded = if member { item.member ?? chat.expanded }
             else if i < group_end { open } else { item.toggle ?? chat.expanded }
-        if item.failed_test && !expanded { chat.rows.push(""); continue }
         if item.kind == .Shell {
             shell_rows(mut chat.rows, item, theme, columns, gap, expanded, chat.expand_key, chat.interrupt_key, .Recorded)
             continue
@@ -615,7 +637,6 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
         let wraps: Vec<ProseLine> = []
         let branches: Vec<CallRow> = []
         let output = if item.card is .Some(card) && card.native is .Some(boxed) && chat.policy is .Some(policy) {
-            let compact = policy.settings.tool_call_collapsed_style == "compact"
             if compact || policy.settings.tool_call_background != "on" {
                 bg = ""
                 // Keep framed cards edge-to-edge. Text headings align with prose.
@@ -637,24 +658,18 @@ pub fn Chat.layout(mut chat: Chat, theme: Theme, columns: u64, height: u64 = 0) 
                 }
                 (move rows, true)
             } else { match chat.syntax {
-                .Some(syntax) => render_preview(policy, boxed.view(), card, item, syntax, available, expanded, chat.gallery, member || i >= group_end, chat.expand_key, docked, margin),
-                .None => render_preview(policy, boxed.view(), card, item, theme, available, expanded, chat.gallery, member || i >= group_end, chat.expand_key, docked, margin),
+                .Some(syntax) => render_preview(policy, boxed.view(), card, item, syntax, available, expanded, chat.gallery, member || i >= group_end, chat.expand_key, docked, margin, member),
+                .None => render_preview(policy, boxed.view(), card, item, theme, available, expanded, chat.gallery, member || i >= group_end, chat.expand_key, docked, margin, member),
             } }
             if disclosure && !member { chat.disclosures[i] = true }
             rows
         } else { render(item, theme, available, expanded, chat.gallery, chat.format,
                         chat.streaming is .Some(start) && i >= start, chat.expand_key, mut wraps) }
-        // Keep adjacent operations together. Separate expanded inspections
-        // with payloads so a line number never runs into the next title.
-        let previous = i
-        if item.card.is_some() && chat.hide_thinking {
-            while previous > 0 && chat.items[previous - 1].kind == .Thinking { previous -= 1 }
-        }
-        let joined = item.card.is_some() && previous > 0 && chat.items[previous - 1].card.is_some()
         let pad = !bg.is_empty() && item.kind != .User
-        if !joined && i >= group_end { transcript_gap(mut chat.rows, item.kind == .User) }
-        else if joined && expanded && !pad && output.len() > 1 && item.group == "inspection" &&
-            chat.items[previous - 1].group == "inspection" && chat.rows.len() == chat.offsets[i] {
+        // Preview keeps its source separator; Compact uses the heading
+        // itself to separate calls, even when their output is open.
+        if !compact && joined && expanded && !pad && output.len() > 1 && item.group == "inspection" &&
+            chat.items[i - 1].group == "inspection" && chat.rows.len() == chat.offsets[i] {
             transcript_gap(mut chat.rows)
         }
         if pad && !joined { chat.rows.push(theme.background(bg, empty)) }

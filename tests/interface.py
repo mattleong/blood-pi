@@ -251,7 +251,8 @@ class Interface(Harness):
                         self.assertNotIn("✓ task Build", screen)
                         self.assertIn("1 task started", screen)
                         if failure in sequence:
-                            self.assertIn("Exit 7", screen)
+                            self.assertIn("✗ Build failed · Exit 7", screen)
+                            self.assertEqual(screen.count("Build failed"), 1)
                             self.assertNotIn("1 task finished", screen)
                         else:
                             self.assertIn("1 task finished", screen)
@@ -266,19 +267,40 @@ class Interface(Harness):
                         tty.wait("echo visible")
         self.assertFalse(self.requests)
 
+    def test_compact_task_failure_preserves_diagnostics_and_narrow_exit_codes(self):
+        self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
+        failure = next(c for c in background_calls() if c[1].get("action") == "wait"
+                       and c[3]["wait"]["snapshot"]["state"] == "failed")
+        for columns, reason in [(24, "Build failed"), (38, "No input")]:
+            with self.subTest(columns=columns):
+                failure[3]["wait"]["snapshot"]["failureCause"] = reason
+                log = fixture(self, [failure])
+                with self.terminal("--session", log, "--approve", columns=columns, rows=38, ready="End of items") as tty:
+                    tty.wait_frame("End of items")
+                    screen = tty.painted_rows()
+                    self.assertEqual(screen.count("✗"), 1)
+                    self.assertEqual(screen.count("Build failed"), 1)
+                    self.assertIn("Exit 7" if reason == "Build failed" else "Exit 7: No input", screen)
+                    tty.send("\x0f")
+                    tty.wait_frame("task wait Build")
+                    self.assertIn(f"Exit 7: {reason}", tty.painted_rows())
+
     def test_compact_exit_polls_keep_the_latest_outcome_and_every_receipt(self):
         self.settings({"codePreview": {"toolCallCollapsedStyle": "compact"}})
         waits = [c for c in background_calls() if c[1].get("action") == "wait"]
         success, failure, _, _, output, *_ = waits
         poll = (output[0], dict(output[1], until="exit"), *output[2:])
         poll[1].pop("contains")
-        for last, label in [(poll, "still running"), (success, "✓ task Build"), (failure, "Exit 7")]:
+        for last, label in [(poll, "still running"), (success, "✓ task Build"), (failure, "✗ Build failed · Exit 7")]:
             with self.subTest(label=label):
                 log = fixture(self, [poll, poll, last])
                 with self.terminal("--session", log, "--approve", columns=38, rows=38, ready="End of items") as tty:
                     tty.wait_frame("End of items")
                     screen = tty.painted_rows()
                     self.assertEqual(screen.count(label), 1)
+                    if last == failure:
+                        self.assertEqual(screen.count("✗"), 1)
+                        self.assertEqual(screen.count("Build failed"), 1)
                     self.assertNotIn("Waited", screen)
                     self.assertNotIn("⚠", screen)
                     if last != poll:

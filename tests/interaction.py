@@ -1012,26 +1012,52 @@ class Interaction(Harness):
         self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
         with self.terminal("--no-session") as tty:
             tty.wait_frame("/hotkeys")
-            tty.wait("c=87,r=13;")
+            tty.wait("c=87,r=9;")
+            self.assertEqual(row_of(tty, "█▄ ▄█", history=True), 10)
             tty.send("a\x1b[200~bc\x1b[201~")
             tty.wait_frame("› abc")
-            # Reveal promptly, then keep animating in the nine spare rows.
-            tty.wait("c=54,r=9;", timeout=1)
             start = len(tty.log)
-            tty.until(lambda: tty.log[start:].count(b"c=54,r=9;") >= 2, "animation while drafting")
-            self.assertNotIn(b"c=87,r=13;", tty.log[start:])
+            tty.until(lambda: tty.log[start:].count(b"c=87,r=9;") >= 2, "animation while drafting")
+            self.assertEqual(set(re.findall(rb"c=\d+,r=\d+;", tty.log)), {b"c=87,r=9;"})
             self.assertIn("› abc", tty.painted_rows())
             tty.send("\r")
             tty.wait_frame("Done ✓")
             self.assertGreater(tty.log.rfind(b"\x1b_Ga=d,"), tty.log.rfind(b"\x1b_Ga=p,"))
             self.assertEqual(self.content()[0]["text"], "abc")
             tty.send("/new\r")
-            tty.wait("c=87,r=13;")
+            tty.wait("c=87,r=9;")
             tty.send("x")
             tty.wait_frame("› x")
             tty.send("\x03")
             tty.wait_editor()
         self.assertEqual(len(self.requests), 1)
+
+    def test_moonrise_returns_above_the_logo_after_the_shortcut_guide(self):
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
+        with self.terminal("--no-session", columns=104, rows=28) as tty:
+            tty.wait("c=104,r=9;")
+            tty.send("\x0f")
+            tty.wait_frame("hide this guide")
+            self.assertGreater(tty.log.rfind(b"\x1b_Ga=d,"), tty.log.rfind(b"\x1b_Ga=p,"))
+            tty.send("\x0f")
+            tty.wait("c=104,r=9;")
+            self.assertEqual(row_of(tty, "█▄ ▄█", history=True), 10)
+
+    def test_moonrise_survives_focus_changes_palette_and_temporary_small_window(self):
+        self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
+        with self.terminal("--no-session", columns=104, rows=28) as tty:
+            tty.wait("c=104,r=9;")
+            tty.send("\x1b[O\x1b[I")
+            tty.wait("c=104,r=9;", timeout=2)
+            tty.send("\x12")
+            tty.wait_frame("Command palette")
+            tty.send("\x1b[27u")
+            tty.wait("c=104,r=9;", timeout=2)
+            tty.resize(38, 16)
+            tty.wait_editor(16)
+            tty.resize(180, 48)
+            tty.wait("c=180,r=10;", timeout=2)
+            self.assertEqual(row_of(tty, "█▄ ▄█", history=True), 11)
 
     def test_moonrise_survives_startup_warnings_and_passive_pointer_reports(self):
         # Use Rex autodetection, not the graphics override. The server can
@@ -1042,9 +1068,8 @@ class Interaction(Harness):
         with self.terminal("--approve", columns=104, rows=28) as tty:
             tty.wait_frame("MCP disconnected")
             tty.send("\x1b[<0;4;3m" + hover(5, 28))
-            tty.until(lambda: tty.log[tty.start:].count(b"c=104,r=13;") >= 8,
-                      "wide animation after startup reports")
-            tty.wait("c=54,r=9;", timeout=4)
+            tty.until(lambda: tty.log[tty.start:].count(b"c=104,r=9;") >= 8,
+                      "banner animation after startup reports")
             self.assertIn("MCP disconnected", tty.painted_rows())
             tty.send("draft")
             tty.wait_frame("› draft")
@@ -1054,18 +1079,18 @@ class Interaction(Harness):
     def test_moonrise_banner_resizes_without_covering_shortcuts_or_editor(self):
         self.env["VAMPYRE_IMAGE_PROTOCOL"] = "kitty"
         with self.terminal("--no-session", columns=104, rows=28) as tty:
-            tty.wait("c=104,r=13;")
-            self.assertGreater(row_of(tty, "/hotkeys", history=True), 13)
-            self.assertGreater(row_of(tty, "›", history=True), 13)
-            self.assertNotIn(b"c=104,r=28;", tty.log)
+            tty.wait("c=104,r=9;")
+            self.assertEqual(row_of(tty, "█▄ ▄█", history=True), 10)
+            self.assertGreater(row_of(tty, "/hotkeys", history=True), 10)
+            self.assertGreater(row_of(tty, "›", history=True), 10)
             tty.resize(38, 24)
             tty.wait("c=38,r=7;")
-            self.assertGreater(row_of(tty, "/hotkeys", history=True), 7)
-            self.assertGreater(row_of(tty, "›", history=True), 7)
-            self.assertNotIn(b"c=38,r=24;", tty.log[tty.start:])
+            self.assertEqual(row_of(tty, "█▄ ▄█", history=True), 8)
+            self.assertGreater(row_of(tty, "/hotkeys", history=True), 8)
+            self.assertGreater(row_of(tty, "›", history=True), 8)
             tty.send("narrow")
             tty.wait_frame("› narrow")
-            tty.wait("c=36,r=6;", timeout=1)
+            tty.wait("c=38,r=7;", timeout=1)
             tty.send("\x03")
             tty.wait_editor(24)
 

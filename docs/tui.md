@@ -26,9 +26,9 @@ If launch fails after shutdown, use a compatible build in the original working d
 
 ## Moonrise
 
-A new fullscreen session opens with a 2.5-second moonrise across the top of the terminal. The shortcuts and editor stay visible. Typing or pasting puts text straight into the draft and fades the panorama into a smaller scene. The scene continues above the Vampyre logo until you send your message or leave the welcome screen. Resuming a session skips the animation.
+A new fullscreen session opens with a full-width animated banner above the Vampyre logo. The logo, shortcuts and editor are visible from the first frame. Typing and pasting go straight into the draft without interrupting the animation. After 2.5 seconds the bats have flown past and only the stars and clouds move. Switching focus keeps the banner in place. If a menu or a small window hides it, it returns when the welcome screen has room again. Sending a message clears it. Resuming a session skips the animation.
 
-Rex and other Kitty graphics terminals show the wide banner. Other color terminals use a smaller half-block animation above the logo. Small windows, regular scrollback and `NO_COLOR` keep the static welcome. Turn on **Reduce motion** in `/settings` to skip the animation or **Quiet startup** to hide the welcome entirely.
+Rex and other Kitty graphics terminals show pixel art. Other color terminals draw the same scene with half-block characters. Small windows, regular scrollback and `NO_COLOR` keep the static welcome. Turn on **Reduce motion** in `/settings` to skip the animation or **Quiet startup** to hide the welcome entirely.
 
 ## Compose a message
 
@@ -358,7 +358,7 @@ Fenced `mermaid` diagrams adapt to the terminal width. The Mermaid setting contr
 
 A colored vertical mark identifies each prompt. On narrow screens the prompt drops its extra padding. Related tool calls sit together. With timing enabled, headings omit durations below 100 ms. Alt+click a tool heading in fullscreen to see its exact recorded duration. Prose wraps at 104 cells on wide screens. Code blocks and tables can use the full width.
 
-In an expanded group, a blank line separates successive inspection results. Tap the group heading to collapse them together. On narrow screens, expanded source previews put the line number beside the code. A subtle tint marks each new line in color themes with plain tool backgrounds. A `↳` in place of a number continues the same source line. It lines up with the last digit when space allows, moving left when an expression needs the room. The original indentation stays visible.
+In **Compact**, a single blank line separates a block of tools from the conversation on each side. A failed task shows its exit code beside the title when it fits. A distinct failure reason appears underneath. **Preview** keeps a blank line between expanded inspection results. Tap the group heading to collapse them together. On narrow screens, expanded source previews put the line number beside the code. A subtle tint marks each new line in color themes with plain tool backgrounds. A `↳` in place of a number continues the same source line. It lines up with the last digit when space allows, moving left when an expression needs the room. The original indentation stays visible.
 
 In fullscreen, tap the filename or the underlined **Snapshot** link on an expanded read to inspect the result saved in the conversation. The link shortens to **Saved** on crowded rows. It appears when a complete source read fits the preview limits and the heading has room. The reader filters common credentials and lets you scroll or unwrap the saved text even if the file has changed or disappeared. Esc returns you to the draft or Normal. A separate disclosure arrow still toggles the tool output. Dragging across the filename selects text.
 
